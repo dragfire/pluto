@@ -1,13 +1,13 @@
+use pluto_tui::input::translate_key;
 use std::sync::Arc;
 use std::time::Duration;
-use pluto_tui::input::translate_key;
 
 use anyhow::{Context, Result};
 use futures::StreamExt;
-use tokio::sync::{mpsc, watch};
 use pluto_engine::agent::{AgentEvent, AgentRunner};
 use pluto_engine::config::ModelDescriptor;
 use pluto_engine::history::{History, HistoryEntry, SessionSummary};
+use tokio::sync::{mpsc, watch};
 
 use super::effects::{EffectDeps, ExecutionOutcome, HostState};
 use super::renderer::ActiveRenderer;
@@ -18,7 +18,7 @@ use crate::theme::ThemeSelection;
 use crate::ui::agent_picker::AgentChoice;
 use crate::ui::command::builtin_registry_with_providers;
 use crate::ui::contract::{
-    PromptDispatch, Reducer, SessionLaunch, TICK_INTERVAL, UiCommand, UiEffect, UiEvent, PlutoEvent,
+    PlutoEvent, PromptDispatch, Reducer, SessionLaunch, TICK_INTERVAL, UiCommand, UiEffect, UiEvent,
 };
 use crate::ui::experiments::ExperimentNotice;
 use crate::ui::provider_setup::ProviderOption;
@@ -1182,8 +1182,8 @@ mod tests {
     }
 
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use std::time::Duration;
     use pluto_engine::history::SessionSummary;
+    use std::time::Duration;
 
     fn session(id: &str, messages: usize) -> SessionSummary {
         SessionSummary {

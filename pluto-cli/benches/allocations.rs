@@ -1,11 +1,11 @@
 use dhat::{HeapStats, Profiler};
-use std::sync::Arc;
 use pluto_cli::ui::bench::{RenderCase, Workload, benchmark_registry, new_end_to_end};
 use pluto_cli::ui::contract::{Key, Reducer, UiEvent};
 use pluto_cli::ui::screen::statusline::UiLayout;
 use pluto_cli::ui::state::UiState;
 use pluto_tui::geometry::Size;
 use pluto_tui::theme::Theme;
+use std::sync::Arc;
 
 #[global_allocator]
 static ALLOCATOR: dhat::Alloc = dhat::Alloc;

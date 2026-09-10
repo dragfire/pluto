@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use chrono::{SecondsFormat, Utc};
-use serde::Serialize;
 use pluto_engine::agent::{
     AgentEvent, ApprovalDecision, BudgetUsage, PromptTurnBudget, ToolStatus,
 };
@@ -17,6 +16,7 @@ use pluto_engine::history::{History, WorkspaceKey};
 use pluto_engine::providers;
 use pluto_engine::runtime::HeadlessOptions;
 use pluto_engine::tools::{ApprovalPolicy, ApprovalReason};
+use serde::Serialize;
 
 use super::session;
 use crate::config::ensure_config_file;
@@ -1111,7 +1111,7 @@ api_key_env = "STALE_PROVIDER_KEY"
 "#,
             server.uri()
         );
-        std::fs::write(home.join(".pluto/config.toml"), config).unwrap();
+        std::fs::write(home.join(".visor/config.toml"), config).unwrap();
         let key_name = "PLUTO_CONFIGURED_PROVIDER_KEY";
         // SAFETY: this test owns a unique credential name and holds HOME_LOCK.
         unsafe { std::env::set_var(key_name, "test-key") };

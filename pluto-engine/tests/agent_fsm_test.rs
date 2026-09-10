@@ -724,10 +724,10 @@ mod transition_faulted {
 
 mod run_loop_integration {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::{Duration, Instant};
     use pluto_engine::providers::LlmProviderRegistry;
     use pluto_engine::registry::Registry;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
 
     #[derive(Debug)]
     struct LoopingProvider {

@@ -1,0 +1,1375 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PLUTO / Terminal-first marks</title><style>
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;background:#e8e6e1;color:#191C1B;font:15px/1.6 Inter,ui-sans-serif,system-ui,-apple-system,sans-serif}
+header,main,footer{max-width:1320px;margin:auto;padding:0 32px}
+header{padding-top:64px;padding-bottom:24px}
+h1{font-size:clamp(32px,5vw,64px);letter-spacing:-.06em;line-height:1.05;margin:16px 0}
+header p{max-width:720px;color:#55525b}
+header small{letter-spacing:.16em;font-size:11px;color:#6d6a72}
+nav{display:flex;gap:10px;flex-wrap:wrap;margin-top:24px}
+nav a{border:1px solid #b7b4bc;border-radius:30px;padding:9px 16px;text-decoration:none;color:inherit;font-size:13px}
+section{margin:32px 0 64px;background:#F3F1E8;border-radius:20px;overflow:hidden;box-shadow:0 12px 40px #0000000c;scroll-margin-top:20px}
+.direction{background:#191C1B;color:#ADB6AB;padding:22px 36px;display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap;font:11px ui-monospace,SFMono-Regular,Consolas,monospace;letter-spacing:.1em}
+.hero{background:#191C1B;color:#F3F1E8;padding:44px 36px 56px;display:grid;grid-template-columns:1fr 1.1fr;gap:40px;align-items:center}
+.glyph{font:clamp(44px,7vw,92px)/1 ui-monospace,SFMono-Regular,Consolas,monospace;letter-spacing:-.02em;color:#D4ED82;white-space:nowrap}
+.hero h2{font-size:clamp(28px,3.4vw,44px);letter-spacing:-.04em;line-height:1.1;margin:0 0 14px}
+.hero p{margin:0;color:#ADB6AB}
+.prose{padding:28px 36px;display:grid;grid-template-columns:1fr 1fr;gap:36px}
+.prose h4{margin:0 0 6px;font:11px ui-monospace,monospace;letter-spacing:.12em;color:#6d6a72;text-transform:uppercase}
+.prose p{margin:0;font-size:14px}
+.widths{padding:0 24px 24px;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:16px}
+article{border-radius:12px;padding:18px;overflow:auto;min-width:0}
+pre{font:12px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace;margin:0;tab-size:4}
+table{border-collapse:collapse;width:100%;font-size:13px}
+th,td{text-align:left;padding:8px 12px;border-bottom:1px solid #d8d5cb}
+th{font:11px ui-monospace,monospace;letter-spacing:.08em;text-transform:uppercase;color:#6d6a72}
+td.fail{color:#8d2f19;font-weight:700}
+td.pass{color:#2f5d21;font-weight:700}
+.tier{padding:0 36px 8px}.tier h4{margin:16px 0 8px;font:11px ui-monospace,monospace;letter-spacing:.12em;color:#6d6a72;text-transform:uppercase}
+.swatches{display:grid;grid-template-columns:repeat(6,1fr);border-radius:8px;overflow:hidden}
+.swatch{padding:20px 22px;min-height:104px;display:flex;flex-direction:column;justify-content:space-between;gap:14px;font-size:12px}
+.swatch b{text-transform:uppercase;letter-spacing:.08em;font-size:10px}
+footer{padding-bottom:56px;font-size:12px;color:#55525b}
+@media(max-width:900px){.hero,.prose{grid-template-columns:1fr;gap:24px}.swatches{grid-template-columns:repeat(3,1fr)}
+header,main,footer{padding:0 16px}header{padding-top:32px}.direction{padding:18px 20px}.hero,.prose{padding:28px 20px}.widths{padding:0 12px 12px}}
+@media print{body{background:white}nav{display:none}section{break-inside:avoid;box-shadow:none}*{print-color-adjust:exact;-webkit-print-color-adjust:exact}}
+</style></head><body>
+<header><small>NAMING &amp; IDENTITY EXPLORATION / 03</small>
+<h1>Marks built from characters,<br>not pictures of a planet.</h1>
+<p>The first round drew orbits that need eight rows to read. The session header has three rows above
+56 columns and one below it, so every study here is judged at 120, 80, 56 and 44 columns, on a dark and a
+light host terminal, rendered by the same code that prints to the terminal.</p>
+<p><b>01&ndash;04 are marks</b> that sit beside the wordmark. <b>05&ndash;08 are wordmarks</b>, where the
+<code>o</code> of <i>pluto</i> does the work of the mark and there is nothing beside the word at all. All
+copy, model names and session ids are illustrative.</p>
+<p><b>Two surfaces, opposite properties.</b> The session header is cemented into native scrollback exactly
+once and never revised; the status region is the live tail, redrawn every frame, and already owns the
+context numbers. So a mark whose position encodes context fill cannot live in the header &mdash; it would
+freeze at the fill it was cemented with. Every preview below shows both: the header form at the zero fill
+that is true when cement is written, and the status region sweeping 0&ndash;100%.</p>
+<nav><a href="#ecliptic">01 Ecliptic</a><a href="#barycenter">02 Barycenter</a><a href="#perihelion">03 Perihelion</a><a href="#interpunct">04 Interpunct</a><a href="#drift">05 Drift</a><a href="#recede">06 Recede</a><a href="#aphelion">07 Aphelion</a><a href="#bowls">08 Bowls</a><a href="#palette">09 Color</a></nav></header>
+<main>
+<section id="ecliptic">
+  <div class="direction"><span>01 / ECLIPTIC / MARK</span><span>Good in the status region, weak in the header — its zero-fill form is not a wordmark.</span></div>
+  <div class="hero">
+    <div class="glyph">────·&nbsp;pluto</div>
+    <div><h2>The small one at the far edge, still on the line.</h2><p>The mark is the header divider, and the body on it is the live context gauge. It costs no extra rows because the header already draws that rule, and no competitor can copy it, because their mark is decoration and this one is an instrument.</p></div>
+  </div>
+  <div class="prose">
+    <div><h4>Risk</h4><p>Superseded by Drift. The gauge cannot live in the header at all — cement is written once and never revised — and on the header&#x27;s write-once surface, at the zero fill that is true when it is written, the body sits at position zero and reads as a stray bullet: `·──────────`. Drift&#x27;s degenerate case is the intact word instead. Ecliptic keeps the idea and loses the tie-break.</p></div>
+    <div><h4>Terminal fit</h4><p>Good in the status region, weak in the header — its zero-fill form is not a wordmark.</p></div>
+  </div>
+  
+  <div class="widths"><article style="background:#181818;color:#EEEEEE"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">ECLIPTIC  ·  dark  ·  120 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="font-weight:700;color:rgb(200,205,214);">  pluto</span><span style="color:rgb(173,182,171);">     ling-3.0-flash-sante · openrouter · free</span><span style="">
+</span><span style="color:rgb(173,182,171);">  </span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">  session 23a895fa</span><span style="color:rgb(173,182,171);">                                                                                        </span><span style="color:rgb(173,182,171);">/ for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  The small one at the far edge, still on the line.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  status region — live tail, redrawn every frame</span><span style="">
+</span><span style="color:rgb(173,182,171);">    0%</span><span style="color:rgb(173,182,171);">  </span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">─────────────────────────────────────────────────────────────────────────────────────────────────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">   35%</span><span style="color:rgb(173,182,171);">  ──────────────────────────────────────</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">───────────────────────────────────────────────────────────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">   70%</span><span style="color:rgb(173,182,171);">  ────────────────────────────────────────────────────────────────────────────</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">─────────────────────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">  100%</span><span style="color:rgb(173,182,171);">  ─────────────────────────────────────────────────────────────────────────────────────────────────────────────</span><span style="color:rgb(212,237,130);">·</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                                                                                                   </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(200,205,214);">  ↑12.4k ↓3.1k</span><span style="">                                                                        </span><span style="color:rgb(173,182,171);">ctx </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">─────────</span><span style="color:rgb(173,182,171);"> 48.2k/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#FAFAF7;color:#202020"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">ECLIPTIC  ·  light  ·  120 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="font-weight:700;color:rgb(60,63,70);">  pluto</span><span style="color:rgb(173,182,171);">     ling-3.0-flash-sante · openrouter · free</span><span style="">
+</span><span style="color:rgb(173,182,171);">  </span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">  session 23a895fa</span><span style="color:rgb(173,182,171);">                                                                                        </span><span style="color:rgb(173,182,171);">/ for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  The small one at the far edge, still on the line.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  status region — live tail, redrawn every frame</span><span style="">
+</span><span style="color:rgb(173,182,171);">    0%</span><span style="color:rgb(173,182,171);">  </span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">─────────────────────────────────────────────────────────────────────────────────────────────────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">   35%</span><span style="color:rgb(173,182,171);">  ──────────────────────────────────────</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">───────────────────────────────────────────────────────────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">   70%</span><span style="color:rgb(173,182,171);">  ────────────────────────────────────────────────────────────────────────────</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">─────────────────────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">  100%</span><span style="color:rgb(173,182,171);">  ─────────────────────────────────────────────────────────────────────────────────────────────────────────────</span><span style="color:rgb(212,237,130);">·</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                                                                                                   </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(60,63,70);">  ↑12.4k ↓3.1k</span><span style="">                                                                        </span><span style="color:rgb(173,182,171);">ctx </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">─────────</span><span style="color:rgb(173,182,171);"> 48.2k/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#181818;color:#EEEEEE"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">ECLIPTIC  ·  dark  ·  80 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="font-weight:700;color:rgb(200,205,214);">  pluto</span><span style="color:rgb(173,182,171);">     ling-3.0-flash-sante · openrouter · free</span><span style="">
+</span><span style="color:rgb(173,182,171);">  </span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">─────────────────────────────────────────────────────────────────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">  session 23a895fa</span><span style="color:rgb(173,182,171);">                                                </span><span style="color:rgb(173,182,171);">/ for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  The small one at the far edge, still on the line.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  status region — live tail, redrawn every frame</span><span style="">
+</span><span style="color:rgb(173,182,171);">    0%</span><span style="color:rgb(173,182,171);">  </span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">─────────────────────────────────────────────────────────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">   35%</span><span style="color:rgb(173,182,171);">  ────────────────────────</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">─────────────────────────────────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">   70%</span><span style="color:rgb(173,182,171);">  ────────────────────────────────────────────────</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">─────────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">  100%</span><span style="color:rgb(173,182,171);">  ─────────────────────────────────────────────────────────────────────</span><span style="color:rgb(212,237,130);">·</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                                                           </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(200,205,214);">  ↑12.4k ↓3.1k</span><span style="">                                </span><span style="color:rgb(173,182,171);">ctx </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">─────────</span><span style="color:rgb(173,182,171);"> 48.2k/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#FAFAF7;color:#202020"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">ECLIPTIC  ·  light  ·  80 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="font-weight:700;color:rgb(60,63,70);">  pluto</span><span style="color:rgb(173,182,171);">     ling-3.0-flash-sante · openrouter · free</span><span style="">
+</span><span style="color:rgb(173,182,171);">  </span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">─────────────────────────────────────────────────────────────────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">  session 23a895fa</span><span style="color:rgb(173,182,171);">                                                </span><span style="color:rgb(173,182,171);">/ for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  The small one at the far edge, still on the line.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  status region — live tail, redrawn every frame</span><span style="">
+</span><span style="color:rgb(173,182,171);">    0%</span><span style="color:rgb(173,182,171);">  </span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">─────────────────────────────────────────────────────────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">   35%</span><span style="color:rgb(173,182,171);">  ────────────────────────</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">─────────────────────────────────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">   70%</span><span style="color:rgb(173,182,171);">  ────────────────────────────────────────────────</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">─────────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">  100%</span><span style="color:rgb(173,182,171);">  ─────────────────────────────────────────────────────────────────────</span><span style="color:rgb(212,237,130);">·</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                                                           </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(60,63,70);">  ↑12.4k ↓3.1k</span><span style="">                                </span><span style="color:rgb(173,182,171);">ctx </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">─────────</span><span style="color:rgb(173,182,171);"> 48.2k/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#181818;color:#EEEEEE"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">ECLIPTIC  ·  dark  ·  56 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="font-weight:700;color:rgb(200,205,214);">  pluto</span><span style="color:rgb(173,182,171);">     ling-3.0-flash-sante · openrouter · free</span><span style="">
+</span><span style="color:rgb(173,182,171);">  </span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">─────────────────────────────────────────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">  session 23a895fa</span><span style="color:rgb(173,182,171);">                        </span><span style="color:rgb(173,182,171);">/ for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  The small one at the far edge, still on the line.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  status region — live tail, redrawn every frame</span><span style="">
+</span><span style="color:rgb(173,182,171);">    0%</span><span style="color:rgb(173,182,171);">  </span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">─────────────────────────────────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">   35%</span><span style="color:rgb(173,182,171);">  ────────────────</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">─────────────────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">   70%</span><span style="color:rgb(173,182,171);">  ───────────────────────────────</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">──────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">  100%</span><span style="color:rgb(173,182,171);">  ─────────────────────────────────────────────</span><span style="color:rgb(212,237,130);">·</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                                   </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(200,205,214);">  ↑12.4k ↓3.1k</span><span style="">        </span><span style="color:rgb(173,182,171);">ctx </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">─────────</span><span style="color:rgb(173,182,171);"> 48.2k/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#FAFAF7;color:#202020"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">ECLIPTIC  ·  light  ·  56 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="font-weight:700;color:rgb(60,63,70);">  pluto</span><span style="color:rgb(173,182,171);">     ling-3.0-flash-sante · openrouter · free</span><span style="">
+</span><span style="color:rgb(173,182,171);">  </span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">─────────────────────────────────────────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">  session 23a895fa</span><span style="color:rgb(173,182,171);">                        </span><span style="color:rgb(173,182,171);">/ for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  The small one at the far edge, still on the line.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  status region — live tail, redrawn every frame</span><span style="">
+</span><span style="color:rgb(173,182,171);">    0%</span><span style="color:rgb(173,182,171);">  </span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">─────────────────────────────────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">   35%</span><span style="color:rgb(173,182,171);">  ────────────────</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">─────────────────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">   70%</span><span style="color:rgb(173,182,171);">  ───────────────────────────────</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">──────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">  100%</span><span style="color:rgb(173,182,171);">  ─────────────────────────────────────────────</span><span style="color:rgb(212,237,130);">·</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                                   </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(60,63,70);">  ↑12.4k ↓3.1k</span><span style="">        </span><span style="color:rgb(173,182,171);">ctx </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">─────────</span><span style="color:rgb(173,182,171);"> 48.2k/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#181818;color:#EEEEEE"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">ECLIPTIC  ·  dark  ·  44 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="font-weight:700;color:rgb(200,205,214);">  pluto</span><span style="color:rgb(173,182,171);">  ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(173,182,171);">  </span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">─────────────────────────────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">  / for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  The small one at the far edge, still on </span><span style="">
+</span><span style="color:rgb(173,182,171);">  the line.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  status region — live tail, redrawn every </span><span style="">
+</span><span style="color:rgb(173,182,171);">  frame</span><span style="">
+</span><span style="color:rgb(173,182,171);">    0%</span><span style="color:rgb(173,182,171);">  </span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">─────────────────────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">   35%</span><span style="color:rgb(173,182,171);">  ────────────</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">─────────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">   70%</span><span style="color:rgb(173,182,171);">  ───────────────────────</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">──────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">  100%</span><span style="color:rgb(173,182,171);">  ─────────────────────────────────</span><span style="color:rgb(212,237,130);">·</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                       </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(200,205,214);">  ↑12.4k ↓3.1k</span><span style="">
+</span><span style="color:rgb(173,182,171);">ctx </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">─────────</span><span style="color:rgb(173,182,171);"> 48.2k/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#FAFAF7;color:#202020"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">ECLIPTIC  ·  light  ·  44 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="font-weight:700;color:rgb(60,63,70);">  pluto</span><span style="color:rgb(173,182,171);">  ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(173,182,171);">  </span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">─────────────────────────────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">  / for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  The small one at the far edge, still on </span><span style="">
+</span><span style="color:rgb(173,182,171);">  the line.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  status region — live tail, redrawn every </span><span style="">
+</span><span style="color:rgb(173,182,171);">  frame</span><span style="">
+</span><span style="color:rgb(173,182,171);">    0%</span><span style="color:rgb(173,182,171);">  </span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">─────────────────────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">   35%</span><span style="color:rgb(173,182,171);">  ────────────</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">─────────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">   70%</span><span style="color:rgb(173,182,171);">  ───────────────────────</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">──────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">  100%</span><span style="color:rgb(173,182,171);">  ─────────────────────────────────</span><span style="color:rgb(212,237,130);">·</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                       </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(60,63,70);">  ↑12.4k ↓3.1k</span><span style="">
+</span><span style="color:rgb(173,182,171);">ctx </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">─────────</span><span style="color:rgb(173,182,171);"> 48.2k/262.1k</span><span style="">
+
+</span></pre></article></div>
+</section>
+<section id="barycenter">
+  <div class="direction"><span>02 / BARYCENTER / MARK</span><span>Excellent — three cells, identical in a TUI, a README, and a favicon.</span></div>
+  <div class="hero">
+    <div class="glyph">⬤·◯&nbsp;pluto</div>
+    <div><h2>Two bodies, neither one the center.</h2><p>Pluto and Charon are the only pair in the solar system orbiting a point outside both bodies. That is the human/agent relationship exactly. Three cells, typeable, and the accent falls on the single interior dot — the one element small enough to stay legible when a large colored field would not.</p></div>
+  </div>
+  <div class="prose">
+    <div><h4>Risk</h4><p>At a glance it can still read as two eyes, i.e. as PLUTO with a nose. Never center it over a mouth glyph, and keep the two body weights unequal.</p></div>
+    <div><h4>Terminal fit</h4><p>Excellent — three cells, identical in a TUI, a README, and a favicon.</p></div>
+  </div>
+  <div class="prose" style="grid-template-columns:repeat(3,1fr)"><div><h4>glyph &nbsp;●·○</h4><p>Original pair. ● U+25CF and ○ U+25CB, three cells.</p></div><div><h4>large &nbsp;⬤·◯</h4><p>Same three cells, largest single-cell glyphs: ⬤ U+2B24 and ◯ U+25EF.</p></div><div><h4>tall &nbsp;▜▛·◟◞</h4><p>Two rows of quadrant and arc blocks — genuinely double height, not just heavier. Wide headers only; a one-row header falls back to `large`.</p></div></div><div class="widths"><article style="background:#181818;color:#EEEEEE"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">BARYCENTER  ·  dark  ·  72 cols  ·  glyph</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="color:rgb(200,205,214);">  </span><span style="color:rgb(200,205,214);">●</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(200,205,214);">○</span><span style="font-weight:700;color:rgb(200,205,214);">  pluto</span><span style="color:rgb(173,182,171);">     model    </span><span style="color:rgb(200,205,214);">ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(200,205,214);">                 </span><span style="color:rgb(173,182,171);">session  </span><span style="color:rgb(200,205,214);">23a895fa</span><span style="">
+</span><span style="color:rgb(200,205,214);">                 </span><span style="color:rgb(173,182,171);">openrouter · free · / for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  Two bodies, neither one the center.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                                                   </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(200,205,214);">  ↑12.4k ↓3.1k</span><span style="">                          </span><span style="color:rgb(173,182,171);">ctx </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">───────</span><span style="color:rgb(200,205,214);"> 48.2k</span><span style="color:rgb(173,182,171);">/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#181818;color:#EEEEEE"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">BARYCENTER  ·  dark  ·  72 cols  ·  large</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="color:rgb(200,205,214);">  </span><span style="color:rgb(200,205,214);">⬤</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(200,205,214);">◯</span><span style="font-weight:700;color:rgb(200,205,214);">  pluto</span><span style="color:rgb(173,182,171);">     model    </span><span style="color:rgb(200,205,214);">ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(200,205,214);">                 </span><span style="color:rgb(173,182,171);">session  </span><span style="color:rgb(200,205,214);">23a895fa</span><span style="">
+</span><span style="color:rgb(200,205,214);">                 </span><span style="color:rgb(173,182,171);">openrouter · free · / for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  Two bodies, neither one the center.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                                                   </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(200,205,214);">  ↑12.4k ↓3.1k</span><span style="">                          </span><span style="color:rgb(173,182,171);">ctx </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">───────</span><span style="color:rgb(200,205,214);"> 48.2k</span><span style="color:rgb(173,182,171);">/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#181818;color:#EEEEEE"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">BARYCENTER  ·  dark  ·  72 cols  ·  tall</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="color:rgb(200,205,214);">  ▟▙</span><span style="color:rgb(200,205,214);"> </span><span style="color:rgb(200,205,214);">◜◝</span><span style="color:rgb(200,205,214);">          </span><span style="color:rgb(173,182,171);">model    </span><span style="color:rgb(200,205,214);">ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(200,205,214);">  ▜▛</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(200,205,214);">◟◞</span><span style="font-weight:700;color:rgb(200,205,214);">  pluto</span><span style="color:rgb(173,182,171);">   session  </span><span style="color:rgb(200,205,214);">23a895fa</span><span style="">
+</span><span style="color:rgb(200,205,214);">                 </span><span style="color:rgb(173,182,171);">openrouter · free · / for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  Two bodies, neither one the center.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                                                   </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(200,205,214);">  ↑12.4k ↓3.1k</span><span style="">                          </span><span style="color:rgb(173,182,171);">ctx </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">───────</span><span style="color:rgb(200,205,214);"> 48.2k</span><span style="color:rgb(173,182,171);">/262.1k</span><span style="">
+
+</span></pre></article></div>
+  <div class="widths"><article style="background:#181818;color:#EEEEEE"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">BARYCENTER  ·  dark  ·  120 cols  ·  large</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="color:rgb(200,205,214);">  </span><span style="color:rgb(200,205,214);">⬤</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(200,205,214);">◯</span><span style="font-weight:700;color:rgb(200,205,214);">  pluto</span><span style="color:rgb(173,182,171);">     model    </span><span style="color:rgb(200,205,214);">ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(200,205,214);">                 </span><span style="color:rgb(173,182,171);">session  </span><span style="color:rgb(200,205,214);">23a895fa</span><span style="">
+</span><span style="color:rgb(200,205,214);">                 </span><span style="color:rgb(173,182,171);">openrouter · free · / for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  Two bodies, neither one the center.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                                                                                                   </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(200,205,214);">  ↑12.4k ↓3.1k</span><span style="">                                                                          </span><span style="color:rgb(173,182,171);">ctx </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">───────</span><span style="color:rgb(200,205,214);"> 48.2k</span><span style="color:rgb(173,182,171);">/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#FAFAF7;color:#202020"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">BARYCENTER  ·  light  ·  120 cols  ·  large</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="color:rgb(60,63,70);">  </span><span style="color:rgb(60,63,70);">⬤</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(60,63,70);">◯</span><span style="font-weight:700;color:rgb(60,63,70);">  pluto</span><span style="color:rgb(173,182,171);">     model    </span><span style="color:rgb(60,63,70);">ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(60,63,70);">                 </span><span style="color:rgb(173,182,171);">session  </span><span style="color:rgb(60,63,70);">23a895fa</span><span style="">
+</span><span style="color:rgb(60,63,70);">                 </span><span style="color:rgb(173,182,171);">openrouter · free · / for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  Two bodies, neither one the center.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                                                                                                   </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(60,63,70);">  ↑12.4k ↓3.1k</span><span style="">                                                                          </span><span style="color:rgb(173,182,171);">ctx </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">───────</span><span style="color:rgb(60,63,70);"> 48.2k</span><span style="color:rgb(173,182,171);">/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#181818;color:#EEEEEE"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">BARYCENTER  ·  dark  ·  80 cols  ·  large</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="color:rgb(200,205,214);">  </span><span style="color:rgb(200,205,214);">⬤</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(200,205,214);">◯</span><span style="font-weight:700;color:rgb(200,205,214);">  pluto</span><span style="color:rgb(173,182,171);">     model    </span><span style="color:rgb(200,205,214);">ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(200,205,214);">                 </span><span style="color:rgb(173,182,171);">session  </span><span style="color:rgb(200,205,214);">23a895fa</span><span style="">
+</span><span style="color:rgb(200,205,214);">                 </span><span style="color:rgb(173,182,171);">openrouter · free · / for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  Two bodies, neither one the center.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                                                           </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(200,205,214);">  ↑12.4k ↓3.1k</span><span style="">                                  </span><span style="color:rgb(173,182,171);">ctx </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">───────</span><span style="color:rgb(200,205,214);"> 48.2k</span><span style="color:rgb(173,182,171);">/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#FAFAF7;color:#202020"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">BARYCENTER  ·  light  ·  80 cols  ·  large</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="color:rgb(60,63,70);">  </span><span style="color:rgb(60,63,70);">⬤</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(60,63,70);">◯</span><span style="font-weight:700;color:rgb(60,63,70);">  pluto</span><span style="color:rgb(173,182,171);">     model    </span><span style="color:rgb(60,63,70);">ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(60,63,70);">                 </span><span style="color:rgb(173,182,171);">session  </span><span style="color:rgb(60,63,70);">23a895fa</span><span style="">
+</span><span style="color:rgb(60,63,70);">                 </span><span style="color:rgb(173,182,171);">openrouter · free · / for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  Two bodies, neither one the center.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                                                           </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(60,63,70);">  ↑12.4k ↓3.1k</span><span style="">                                  </span><span style="color:rgb(173,182,171);">ctx </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">───────</span><span style="color:rgb(60,63,70);"> 48.2k</span><span style="color:rgb(173,182,171);">/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#181818;color:#EEEEEE"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">BARYCENTER  ·  dark  ·  56 cols  ·  large</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="color:rgb(200,205,214);">  </span><span style="color:rgb(200,205,214);">⬤</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(200,205,214);">◯</span><span style="font-weight:700;color:rgb(200,205,214);">  pluto</span><span style="color:rgb(173,182,171);">     model    </span><span style="color:rgb(200,205,214);">ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(200,205,214);">                 </span><span style="color:rgb(173,182,171);">session  </span><span style="color:rgb(200,205,214);">23a895fa</span><span style="">
+</span><span style="color:rgb(200,205,214);">                 </span><span style="color:rgb(173,182,171);">openrouter · free · / for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  Two bodies, neither one the center.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                                   </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(200,205,214);">  ↑12.4k ↓3.1k</span><span style="">          </span><span style="color:rgb(173,182,171);">ctx </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">───────</span><span style="color:rgb(200,205,214);"> 48.2k</span><span style="color:rgb(173,182,171);">/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#FAFAF7;color:#202020"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">BARYCENTER  ·  light  ·  56 cols  ·  large</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="color:rgb(60,63,70);">  </span><span style="color:rgb(60,63,70);">⬤</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(60,63,70);">◯</span><span style="font-weight:700;color:rgb(60,63,70);">  pluto</span><span style="color:rgb(173,182,171);">     model    </span><span style="color:rgb(60,63,70);">ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(60,63,70);">                 </span><span style="color:rgb(173,182,171);">session  </span><span style="color:rgb(60,63,70);">23a895fa</span><span style="">
+</span><span style="color:rgb(60,63,70);">                 </span><span style="color:rgb(173,182,171);">openrouter · free · / for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  Two bodies, neither one the center.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                                   </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(60,63,70);">  ↑12.4k ↓3.1k</span><span style="">          </span><span style="color:rgb(173,182,171);">ctx </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">───────</span><span style="color:rgb(60,63,70);"> 48.2k</span><span style="color:rgb(173,182,171);">/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#181818;color:#EEEEEE"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">BARYCENTER  ·  dark  ·  44 cols  ·  large</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="color:rgb(200,205,214);">  </span><span style="color:rgb(200,205,214);">⬤</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(200,205,214);">◯</span><span style="font-weight:700;color:rgb(200,205,214);">  pluto</span><span style="">
+</span><span style="color:rgb(200,205,214);">  ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(173,182,171);">  23a895fa · / for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  Two bodies, neither one the center.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                       </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(200,205,214);">  ↑12.4k ↓3.1k</span><span style="">
+</span><span style="color:rgb(173,182,171);">ctx </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">───────</span><span style="color:rgb(200,205,214);"> 48.2k</span><span style="color:rgb(173,182,171);">/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#FAFAF7;color:#202020"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">BARYCENTER  ·  light  ·  44 cols  ·  large</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="color:rgb(60,63,70);">  </span><span style="color:rgb(60,63,70);">⬤</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(60,63,70);">◯</span><span style="font-weight:700;color:rgb(60,63,70);">  pluto</span><span style="">
+</span><span style="color:rgb(60,63,70);">  ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(173,182,171);">  23a895fa · / for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  Two bodies, neither one the center.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                       </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(60,63,70);">  ↑12.4k ↓3.1k</span><span style="">
+</span><span style="color:rgb(173,182,171);">ctx </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">───────</span><span style="color:rgb(60,63,70);"> 48.2k</span><span style="color:rgb(173,182,171);">/262.1k</span><span style="">
+
+</span></pre></article></div>
+</section>
+<section id="perihelion">
+  <div class="direction"><span>03 / PERIHELION / MARK</span><span>Poor — depends on a diagonal the character set does not really have.</span></div>
+  <div class="hero">
+    <div class="glyph">─╱·─&nbsp;pluto</div>
+    <div><h2>The one that crosses the line it was not supposed to.</h2><p>Pluto&#x27;s orbit cuts inside Neptune&#x27;s. A strong story for an agent that goes into your repository and changes things.</p></div>
+  </div>
+  <div class="prose">
+    <div><h4>Risk</h4><p>Weakest execution of the four. The box-drawing set has no clean diagonal, and ╱ beside · renders inconsistently across terminal fonts. Ranked third for the glyphs, not the idea.</p></div>
+    <div><h4>Terminal fit</h4><p>Poor — depends on a diagonal the character set does not really have.</p></div>
+  </div>
+  
+  <div class="widths"><article style="background:#181818;color:#EEEEEE"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">PERIHELION  ·  dark  ·  120 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="color:rgb(200,205,214);">  </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(169,199,223);">╱</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">──</span><span style="font-weight:700;color:rgb(200,205,214);">  pluto</span><span style="color:rgb(173,182,171);">    model    </span><span style="color:rgb(200,205,214);">ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(200,205,214);">                   </span><span style="color:rgb(173,182,171);">session  </span><span style="color:rgb(200,205,214);">23a895fa</span><span style="">
+</span><span style="color:rgb(200,205,214);">                   </span><span style="color:rgb(173,182,171);">openrouter · free · / for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  The one that crosses the line it was not supposed to.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                                                                                                   </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(200,205,214);">  ↑12.4k ↓3.1k</span><span style="">                                                                          </span><span style="color:rgb(173,182,171);">ctx </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">───────</span><span style="color:rgb(200,205,214);"> 48.2k</span><span style="color:rgb(173,182,171);">/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#FAFAF7;color:#202020"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">PERIHELION  ·  light  ·  120 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="color:rgb(60,63,70);">  </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(169,199,223);">╱</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">──</span><span style="font-weight:700;color:rgb(60,63,70);">  pluto</span><span style="color:rgb(173,182,171);">    model    </span><span style="color:rgb(60,63,70);">ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(60,63,70);">                   </span><span style="color:rgb(173,182,171);">session  </span><span style="color:rgb(60,63,70);">23a895fa</span><span style="">
+</span><span style="color:rgb(60,63,70);">                   </span><span style="color:rgb(173,182,171);">openrouter · free · / for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  The one that crosses the line it was not supposed to.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                                                                                                   </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(60,63,70);">  ↑12.4k ↓3.1k</span><span style="">                                                                          </span><span style="color:rgb(173,182,171);">ctx </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">───────</span><span style="color:rgb(60,63,70);"> 48.2k</span><span style="color:rgb(173,182,171);">/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#181818;color:#EEEEEE"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">PERIHELION  ·  dark  ·  80 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="color:rgb(200,205,214);">  </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(169,199,223);">╱</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">──</span><span style="font-weight:700;color:rgb(200,205,214);">  pluto</span><span style="color:rgb(173,182,171);">    model    </span><span style="color:rgb(200,205,214);">ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(200,205,214);">                   </span><span style="color:rgb(173,182,171);">session  </span><span style="color:rgb(200,205,214);">23a895fa</span><span style="">
+</span><span style="color:rgb(200,205,214);">                   </span><span style="color:rgb(173,182,171);">openrouter · free · / for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  The one that crosses the line it was not supposed to.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                                                           </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(200,205,214);">  ↑12.4k ↓3.1k</span><span style="">                                  </span><span style="color:rgb(173,182,171);">ctx </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">───────</span><span style="color:rgb(200,205,214);"> 48.2k</span><span style="color:rgb(173,182,171);">/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#FAFAF7;color:#202020"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">PERIHELION  ·  light  ·  80 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="color:rgb(60,63,70);">  </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(169,199,223);">╱</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">──</span><span style="font-weight:700;color:rgb(60,63,70);">  pluto</span><span style="color:rgb(173,182,171);">    model    </span><span style="color:rgb(60,63,70);">ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(60,63,70);">                   </span><span style="color:rgb(173,182,171);">session  </span><span style="color:rgb(60,63,70);">23a895fa</span><span style="">
+</span><span style="color:rgb(60,63,70);">                   </span><span style="color:rgb(173,182,171);">openrouter · free · / for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  The one that crosses the line it was not supposed to.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                                                           </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(60,63,70);">  ↑12.4k ↓3.1k</span><span style="">                                  </span><span style="color:rgb(173,182,171);">ctx </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">───────</span><span style="color:rgb(60,63,70);"> 48.2k</span><span style="color:rgb(173,182,171);">/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#181818;color:#EEEEEE"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">PERIHELION  ·  dark  ·  56 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="color:rgb(200,205,214);">  </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(169,199,223);">╱</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">──</span><span style="font-weight:700;color:rgb(200,205,214);">  pluto</span><span style="color:rgb(173,182,171);">    model    </span><span style="color:rgb(200,205,214);">ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(200,205,214);">                   </span><span style="color:rgb(173,182,171);">session  </span><span style="color:rgb(200,205,214);">23a895fa</span><span style="">
+</span><span style="color:rgb(200,205,214);">                   </span><span style="color:rgb(173,182,171);">openrouter · free · / for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  The one that crosses the line it was not supposed to.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                                   </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(200,205,214);">  ↑12.4k ↓3.1k</span><span style="">          </span><span style="color:rgb(173,182,171);">ctx </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">───────</span><span style="color:rgb(200,205,214);"> 48.2k</span><span style="color:rgb(173,182,171);">/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#FAFAF7;color:#202020"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">PERIHELION  ·  light  ·  56 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="color:rgb(60,63,70);">  </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(169,199,223);">╱</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">──</span><span style="font-weight:700;color:rgb(60,63,70);">  pluto</span><span style="color:rgb(173,182,171);">    model    </span><span style="color:rgb(60,63,70);">ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(60,63,70);">                   </span><span style="color:rgb(173,182,171);">session  </span><span style="color:rgb(60,63,70);">23a895fa</span><span style="">
+</span><span style="color:rgb(60,63,70);">                   </span><span style="color:rgb(173,182,171);">openrouter · free · / for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  The one that crosses the line it was not supposed to.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                                   </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(60,63,70);">  ↑12.4k ↓3.1k</span><span style="">          </span><span style="color:rgb(173,182,171);">ctx </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">───────</span><span style="color:rgb(60,63,70);"> 48.2k</span><span style="color:rgb(173,182,171);">/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#181818;color:#EEEEEE"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">PERIHELION  ·  dark  ·  44 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="color:rgb(200,205,214);">  </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(169,199,223);">╱</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">──</span><span style="font-weight:700;color:rgb(200,205,214);">  pluto</span><span style="">
+</span><span style="color:rgb(200,205,214);">  ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(173,182,171);">  23a895fa · / for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  The one that crosses the line it was not </span><span style="">
+</span><span style="color:rgb(173,182,171);">  supposed to.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                       </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(200,205,214);">  ↑12.4k ↓3.1k</span><span style="">
+</span><span style="color:rgb(173,182,171);">ctx </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">───────</span><span style="color:rgb(200,205,214);"> 48.2k</span><span style="color:rgb(173,182,171);">/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#FAFAF7;color:#202020"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">PERIHELION  ·  light  ·  44 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="color:rgb(60,63,70);">  </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(169,199,223);">╱</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">──</span><span style="font-weight:700;color:rgb(60,63,70);">  pluto</span><span style="">
+</span><span style="color:rgb(60,63,70);">  ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(173,182,171);">  23a895fa · / for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  The one that crosses the line it was not </span><span style="">
+</span><span style="color:rgb(173,182,171);">  supposed to.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                       </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(60,63,70);">  ↑12.4k ↓3.1k</span><span style="">
+</span><span style="color:rgb(173,182,171);">ctx </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">───────</span><span style="color:rgb(60,63,70);"> 48.2k</span><span style="color:rgb(173,182,171);">/262.1k</span><span style="">
+
+</span></pre></article></div>
+</section>
+<section id="interpunct">
+  <div class="direction"><span>04 / INTERPUNCT / MARK</span><span>Excellent — but it is a system rule, not a signature.</span></div>
+  <div class="hero">
+    <div class="glyph">·&nbsp;pluto</div>
+    <div><h2>Discipline instead of a drawing.</h2><p>No mark at all. One glyph — the interpunct already threaded through the status line — promoted to the whole identity: separator, bullet, spinner, prompt, product family. The safest direction, and the one that composes with Ecliptic rather than competing.</p></div>
+  </div>
+  <div class="prose">
+    <div><h4>Risk</h4><p>Least memorable. Alone it is not ownable; it earns its place as the connective tissue under a stronger mark.</p></div>
+    <div><h4>Terminal fit</h4><p>Excellent — but it is a system rule, not a signature.</p></div>
+  </div>
+  
+  <div class="widths"><article style="background:#181818;color:#EEEEEE"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">INTERPUNCT  ·  dark  ·  120 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="font-weight:700;color:rgb(200,205,214);">  pluto</span><span style="color:rgb(212,237,130);">  ·  </span><span style="color:rgb(173,182,171);">code</span><span style="">
+</span><span style="color:rgb(200,205,214);">  ling-3.0-flash-sante</span><span style="color:rgb(212,237,130);">  ·  </span><span style="color:rgb(173,182,171);">openrouter  ·  free</span><span style="">
+</span><span style="color:rgb(173,182,171);">  23a895fa</span><span style="color:rgb(212,237,130);">  ·  </span><span style="color:rgb(173,182,171);">/ for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  Discipline instead of a drawing.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                                                                                                   </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(200,205,214);">  ↑12.4k ↓3.1k</span><span style="">                                                                          </span><span style="color:rgb(173,182,171);">ctx </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">───────</span><span style="color:rgb(200,205,214);"> 48.2k</span><span style="color:rgb(173,182,171);">/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#FAFAF7;color:#202020"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">INTERPUNCT  ·  light  ·  120 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="font-weight:700;color:rgb(60,63,70);">  pluto</span><span style="color:rgb(212,237,130);">  ·  </span><span style="color:rgb(173,182,171);">code</span><span style="">
+</span><span style="color:rgb(60,63,70);">  ling-3.0-flash-sante</span><span style="color:rgb(212,237,130);">  ·  </span><span style="color:rgb(173,182,171);">openrouter  ·  free</span><span style="">
+</span><span style="color:rgb(173,182,171);">  23a895fa</span><span style="color:rgb(212,237,130);">  ·  </span><span style="color:rgb(173,182,171);">/ for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  Discipline instead of a drawing.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                                                                                                   </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(60,63,70);">  ↑12.4k ↓3.1k</span><span style="">                                                                          </span><span style="color:rgb(173,182,171);">ctx </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">───────</span><span style="color:rgb(60,63,70);"> 48.2k</span><span style="color:rgb(173,182,171);">/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#181818;color:#EEEEEE"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">INTERPUNCT  ·  dark  ·  80 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="font-weight:700;color:rgb(200,205,214);">  pluto</span><span style="color:rgb(212,237,130);">  ·  </span><span style="color:rgb(173,182,171);">code</span><span style="">
+</span><span style="color:rgb(200,205,214);">  ling-3.0-flash-sante</span><span style="color:rgb(212,237,130);">  ·  </span><span style="color:rgb(173,182,171);">openrouter  ·  free</span><span style="">
+</span><span style="color:rgb(173,182,171);">  23a895fa</span><span style="color:rgb(212,237,130);">  ·  </span><span style="color:rgb(173,182,171);">/ for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  Discipline instead of a drawing.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                                                           </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(200,205,214);">  ↑12.4k ↓3.1k</span><span style="">                                  </span><span style="color:rgb(173,182,171);">ctx </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">───────</span><span style="color:rgb(200,205,214);"> 48.2k</span><span style="color:rgb(173,182,171);">/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#FAFAF7;color:#202020"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">INTERPUNCT  ·  light  ·  80 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="font-weight:700;color:rgb(60,63,70);">  pluto</span><span style="color:rgb(212,237,130);">  ·  </span><span style="color:rgb(173,182,171);">code</span><span style="">
+</span><span style="color:rgb(60,63,70);">  ling-3.0-flash-sante</span><span style="color:rgb(212,237,130);">  ·  </span><span style="color:rgb(173,182,171);">openrouter  ·  free</span><span style="">
+</span><span style="color:rgb(173,182,171);">  23a895fa</span><span style="color:rgb(212,237,130);">  ·  </span><span style="color:rgb(173,182,171);">/ for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  Discipline instead of a drawing.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                                                           </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(60,63,70);">  ↑12.4k ↓3.1k</span><span style="">                                  </span><span style="color:rgb(173,182,171);">ctx </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">───────</span><span style="color:rgb(60,63,70);"> 48.2k</span><span style="color:rgb(173,182,171);">/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#181818;color:#EEEEEE"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">INTERPUNCT  ·  dark  ·  56 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="font-weight:700;color:rgb(200,205,214);">  pluto</span><span style="color:rgb(212,237,130);">  ·  </span><span style="color:rgb(173,182,171);">code</span><span style="">
+</span><span style="color:rgb(200,205,214);">  ling-3.0-flash-sante</span><span style="color:rgb(212,237,130);">  ·  </span><span style="color:rgb(173,182,171);">openrouter  ·  free</span><span style="">
+</span><span style="color:rgb(173,182,171);">  23a895fa</span><span style="color:rgb(212,237,130);">  ·  </span><span style="color:rgb(173,182,171);">/ for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  Discipline instead of a drawing.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                                   </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(200,205,214);">  ↑12.4k ↓3.1k</span><span style="">          </span><span style="color:rgb(173,182,171);">ctx </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">───────</span><span style="color:rgb(200,205,214);"> 48.2k</span><span style="color:rgb(173,182,171);">/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#FAFAF7;color:#202020"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">INTERPUNCT  ·  light  ·  56 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="font-weight:700;color:rgb(60,63,70);">  pluto</span><span style="color:rgb(212,237,130);">  ·  </span><span style="color:rgb(173,182,171);">code</span><span style="">
+</span><span style="color:rgb(60,63,70);">  ling-3.0-flash-sante</span><span style="color:rgb(212,237,130);">  ·  </span><span style="color:rgb(173,182,171);">openrouter  ·  free</span><span style="">
+</span><span style="color:rgb(173,182,171);">  23a895fa</span><span style="color:rgb(212,237,130);">  ·  </span><span style="color:rgb(173,182,171);">/ for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  Discipline instead of a drawing.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                                   </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(60,63,70);">  ↑12.4k ↓3.1k</span><span style="">          </span><span style="color:rgb(173,182,171);">ctx </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">───────</span><span style="color:rgb(60,63,70);"> 48.2k</span><span style="color:rgb(173,182,171);">/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#181818;color:#EEEEEE"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">INTERPUNCT  ·  dark  ·  44 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="font-weight:700;color:rgb(200,205,214);">  pluto</span><span style="color:rgb(212,237,130);">  ·  </span><span style="color:rgb(173,182,171);">code</span><span style="">
+</span><span style="color:rgb(200,205,214);">  ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(173,182,171);">  23a895fa</span><span style="color:rgb(212,237,130);">  ·  </span><span style="color:rgb(173,182,171);">/ for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  Discipline instead of a drawing.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                       </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(200,205,214);">  ↑12.4k ↓3.1k</span><span style="">
+</span><span style="color:rgb(173,182,171);">ctx </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">───────</span><span style="color:rgb(200,205,214);"> 48.2k</span><span style="color:rgb(173,182,171);">/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#FAFAF7;color:#202020"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">INTERPUNCT  ·  light  ·  44 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="font-weight:700;color:rgb(60,63,70);">  pluto</span><span style="color:rgb(212,237,130);">  ·  </span><span style="color:rgb(173,182,171);">code</span><span style="">
+</span><span style="color:rgb(60,63,70);">  ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(173,182,171);">  23a895fa</span><span style="color:rgb(212,237,130);">  ·  </span><span style="color:rgb(173,182,171);">/ for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  Discipline instead of a drawing.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                       </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(60,63,70);">  ↑12.4k ↓3.1k</span><span style="">
+</span><span style="color:rgb(173,182,171);">ctx </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">───────</span><span style="color:rgb(60,63,70);"> 48.2k</span><span style="color:rgb(173,182,171);">/262.1k</span><span style="">
+
+</span></pre></article></div>
+</section>
+<section id="drift">
+  <div class="direction"><span>05 / DRIFT / WORDMARK</span><span>Excellent — degrades to the plain wordmark on the write-once surface, and drives the meter the status region already draws.</span></div>
+  <div class="hero">
+    <div class="glyph">plut──o&nbsp;pluto</div>
+    <div><h2>The word comes apart as the context fills.</h2><p>Ecliptic and the wordmark are the same object. The `o` of pluto is the body on the track and its position is context usage, so the live form belongs in the status region, which is redrawn every frame and already owns the context numbers. The header gets the same mark at zero fill — which is simply the intact word `pluto`, and is the truth at the instant cement is written. One mark, two surfaces, no contradiction.</p></div>
+  </div>
+  <div class="prose">
+    <div><h4>Risk</h4><p>The wordmark is only intact at low context, so a screenshot of a nearly-full session shows `plut────o` in the status region. Whether that is a defect or the entire charm is the decision to make. The header form is unaffected: it is always the whole word.</p></div>
+    <div><h4>Terminal fit</h4><p>Excellent — degrades to the plain wordmark on the write-once surface, and drives the meter the status region already draws.</p></div>
+  </div>
+  
+  <div class="widths"><article style="background:#181818;color:#EEEEEE"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">DRIFT  ·  dark  ·  120 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="color:rgb(200,205,214);">  </span><span style="font-weight:700;color:rgb(200,205,214);">plut</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(173,182,171);">─────────────────────────────────────────────────────────────────────────────────────────────────────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">  model    </span><span style="color:rgb(200,205,214);">ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(173,182,171);">  session  </span><span style="color:rgb(200,205,214);">23a895fa</span><span style="color:rgb(173,182,171);">                                                                                       </span><span style="color:rgb(173,182,171);">/ for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  The word comes apart as the context fills.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  status region — live tail, redrawn every frame</span><span style="">
+</span><span style="color:rgb(173,182,171);">    0%</span><span style="color:rgb(200,205,214);">  </span><span style="font-weight:700;color:rgb(200,205,214);">plut</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(173,182,171);">─────────────────────────────────────────────────────────────────────────────────────────────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">   35%</span><span style="color:rgb(200,205,214);">  </span><span style="font-weight:700;color:rgb(200,205,214);">plut</span><span style="color:rgb(173,182,171);">─────────────────────────────────────</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(173,182,171);">────────────────────────────────────────────────────────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">   70%</span><span style="color:rgb(200,205,214);">  </span><span style="font-weight:700;color:rgb(200,205,214);">plut</span><span style="color:rgb(173,182,171);">──────────────────────────────────────────────────────────────────────────</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(173,182,171);">───────────────────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">  100%</span><span style="color:rgb(200,205,214);">  </span><span style="font-weight:700;color:rgb(200,205,214);">plut</span><span style="color:rgb(173,182,171);">─────────────────────────────────────────────────────────────────────────────────────────────────────────</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                                                                                                   </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(200,205,214);">  ↑12.4k ↓3.1k</span><span style="">                                                                        </span><span style="font-weight:700;color:rgb(200,205,214);">plut</span><span style="color:rgb(173,182,171);">──</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(173,182,171);">─────────</span><span style="color:rgb(173,182,171);"> 48.2k/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#FAFAF7;color:#202020"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">DRIFT  ·  light  ·  120 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="color:rgb(60,63,70);">  </span><span style="font-weight:700;color:rgb(60,63,70);">plut</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(173,182,171);">─────────────────────────────────────────────────────────────────────────────────────────────────────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">  model    </span><span style="color:rgb(60,63,70);">ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(173,182,171);">  session  </span><span style="color:rgb(60,63,70);">23a895fa</span><span style="color:rgb(173,182,171);">                                                                                       </span><span style="color:rgb(173,182,171);">/ for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  The word comes apart as the context fills.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  status region — live tail, redrawn every frame</span><span style="">
+</span><span style="color:rgb(173,182,171);">    0%</span><span style="color:rgb(60,63,70);">  </span><span style="font-weight:700;color:rgb(60,63,70);">plut</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(173,182,171);">─────────────────────────────────────────────────────────────────────────────────────────────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">   35%</span><span style="color:rgb(60,63,70);">  </span><span style="font-weight:700;color:rgb(60,63,70);">plut</span><span style="color:rgb(173,182,171);">─────────────────────────────────────</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(173,182,171);">────────────────────────────────────────────────────────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">   70%</span><span style="color:rgb(60,63,70);">  </span><span style="font-weight:700;color:rgb(60,63,70);">plut</span><span style="color:rgb(173,182,171);">──────────────────────────────────────────────────────────────────────────</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(173,182,171);">───────────────────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">  100%</span><span style="color:rgb(60,63,70);">  </span><span style="font-weight:700;color:rgb(60,63,70);">plut</span><span style="color:rgb(173,182,171);">─────────────────────────────────────────────────────────────────────────────────────────────────────────</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                                                                                                   </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(60,63,70);">  ↑12.4k ↓3.1k</span><span style="">                                                                        </span><span style="font-weight:700;color:rgb(60,63,70);">plut</span><span style="color:rgb(173,182,171);">──</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(173,182,171);">─────────</span><span style="color:rgb(173,182,171);"> 48.2k/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#181818;color:#EEEEEE"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">DRIFT  ·  dark  ·  80 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="color:rgb(200,205,214);">  </span><span style="font-weight:700;color:rgb(200,205,214);">plut</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(173,182,171);">─────────────────────────────────────────────────────────────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">  model    </span><span style="color:rgb(200,205,214);">ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(173,182,171);">  session  </span><span style="color:rgb(200,205,214);">23a895fa</span><span style="color:rgb(173,182,171);">                                               </span><span style="color:rgb(173,182,171);">/ for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  The word comes apart as the context fills.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  status region — live tail, redrawn every frame</span><span style="">
+</span><span style="color:rgb(173,182,171);">    0%</span><span style="color:rgb(200,205,214);">  </span><span style="font-weight:700;color:rgb(200,205,214);">plut</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(173,182,171);">─────────────────────────────────────────────────────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">   35%</span><span style="color:rgb(200,205,214);">  </span><span style="font-weight:700;color:rgb(200,205,214);">plut</span><span style="color:rgb(173,182,171);">───────────────────────</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(173,182,171);">──────────────────────────────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">   70%</span><span style="color:rgb(200,205,214);">  </span><span style="font-weight:700;color:rgb(200,205,214);">plut</span><span style="color:rgb(173,182,171);">──────────────────────────────────────────────</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(173,182,171);">───────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">  100%</span><span style="color:rgb(200,205,214);">  </span><span style="font-weight:700;color:rgb(200,205,214);">plut</span><span style="color:rgb(173,182,171);">─────────────────────────────────────────────────────────────────</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                                                           </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(200,205,214);">  ↑12.4k ↓3.1k</span><span style="">                                </span><span style="font-weight:700;color:rgb(200,205,214);">plut</span><span style="color:rgb(173,182,171);">──</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(173,182,171);">─────────</span><span style="color:rgb(173,182,171);"> 48.2k/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#FAFAF7;color:#202020"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">DRIFT  ·  light  ·  80 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="color:rgb(60,63,70);">  </span><span style="font-weight:700;color:rgb(60,63,70);">plut</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(173,182,171);">─────────────────────────────────────────────────────────────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">  model    </span><span style="color:rgb(60,63,70);">ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(173,182,171);">  session  </span><span style="color:rgb(60,63,70);">23a895fa</span><span style="color:rgb(173,182,171);">                                               </span><span style="color:rgb(173,182,171);">/ for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  The word comes apart as the context fills.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  status region — live tail, redrawn every frame</span><span style="">
+</span><span style="color:rgb(173,182,171);">    0%</span><span style="color:rgb(60,63,70);">  </span><span style="font-weight:700;color:rgb(60,63,70);">plut</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(173,182,171);">─────────────────────────────────────────────────────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">   35%</span><span style="color:rgb(60,63,70);">  </span><span style="font-weight:700;color:rgb(60,63,70);">plut</span><span style="color:rgb(173,182,171);">───────────────────────</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(173,182,171);">──────────────────────────────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">   70%</span><span style="color:rgb(60,63,70);">  </span><span style="font-weight:700;color:rgb(60,63,70);">plut</span><span style="color:rgb(173,182,171);">──────────────────────────────────────────────</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(173,182,171);">───────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">  100%</span><span style="color:rgb(60,63,70);">  </span><span style="font-weight:700;color:rgb(60,63,70);">plut</span><span style="color:rgb(173,182,171);">─────────────────────────────────────────────────────────────────</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                                                           </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(60,63,70);">  ↑12.4k ↓3.1k</span><span style="">                                </span><span style="font-weight:700;color:rgb(60,63,70);">plut</span><span style="color:rgb(173,182,171);">──</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(173,182,171);">─────────</span><span style="color:rgb(173,182,171);"> 48.2k/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#181818;color:#EEEEEE"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">DRIFT  ·  dark  ·  56 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="color:rgb(200,205,214);">  </span><span style="font-weight:700;color:rgb(200,205,214);">plut</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(173,182,171);">─────────────────────────────────────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">  model    </span><span style="color:rgb(200,205,214);">ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(173,182,171);">  session  </span><span style="color:rgb(200,205,214);">23a895fa</span><span style="color:rgb(173,182,171);">                       </span><span style="color:rgb(173,182,171);">/ for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  The word comes apart as the context fills.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  status region — live tail, redrawn every frame</span><span style="">
+</span><span style="color:rgb(173,182,171);">    0%</span><span style="color:rgb(200,205,214);">  </span><span style="font-weight:700;color:rgb(200,205,214);">plut</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(173,182,171);">─────────────────────────────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">   35%</span><span style="color:rgb(200,205,214);">  </span><span style="font-weight:700;color:rgb(200,205,214);">plut</span><span style="color:rgb(173,182,171);">──────────────</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(173,182,171);">───────────────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">   70%</span><span style="color:rgb(200,205,214);">  </span><span style="font-weight:700;color:rgb(200,205,214);">plut</span><span style="color:rgb(173,182,171);">─────────────────────────────</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(173,182,171);">────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">  100%</span><span style="color:rgb(200,205,214);">  </span><span style="font-weight:700;color:rgb(200,205,214);">plut</span><span style="color:rgb(173,182,171);">─────────────────────────────────────────</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                                   </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(200,205,214);">  ↑12.4k ↓3.1k</span><span style="">        </span><span style="font-weight:700;color:rgb(200,205,214);">plut</span><span style="color:rgb(173,182,171);">──</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(173,182,171);">─────────</span><span style="color:rgb(173,182,171);"> 48.2k/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#FAFAF7;color:#202020"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">DRIFT  ·  light  ·  56 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="color:rgb(60,63,70);">  </span><span style="font-weight:700;color:rgb(60,63,70);">plut</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(173,182,171);">─────────────────────────────────────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">  model    </span><span style="color:rgb(60,63,70);">ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(173,182,171);">  session  </span><span style="color:rgb(60,63,70);">23a895fa</span><span style="color:rgb(173,182,171);">                       </span><span style="color:rgb(173,182,171);">/ for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  The word comes apart as the context fills.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  status region — live tail, redrawn every frame</span><span style="">
+</span><span style="color:rgb(173,182,171);">    0%</span><span style="color:rgb(60,63,70);">  </span><span style="font-weight:700;color:rgb(60,63,70);">plut</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(173,182,171);">─────────────────────────────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">   35%</span><span style="color:rgb(60,63,70);">  </span><span style="font-weight:700;color:rgb(60,63,70);">plut</span><span style="color:rgb(173,182,171);">──────────────</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(173,182,171);">───────────────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">   70%</span><span style="color:rgb(60,63,70);">  </span><span style="font-weight:700;color:rgb(60,63,70);">plut</span><span style="color:rgb(173,182,171);">─────────────────────────────</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(173,182,171);">────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">  100%</span><span style="color:rgb(60,63,70);">  </span><span style="font-weight:700;color:rgb(60,63,70);">plut</span><span style="color:rgb(173,182,171);">─────────────────────────────────────────</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                                   </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(60,63,70);">  ↑12.4k ↓3.1k</span><span style="">        </span><span style="font-weight:700;color:rgb(60,63,70);">plut</span><span style="color:rgb(173,182,171);">──</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(173,182,171);">─────────</span><span style="color:rgb(173,182,171);"> 48.2k/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#181818;color:#EEEEEE"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">DRIFT  ·  dark  ·  44 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="color:rgb(200,205,214);">  </span><span style="font-weight:700;color:rgb(200,205,214);">plut</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(173,182,171);">─────────────────────────────────────</span><span style="">
+</span><span style="color:rgb(200,205,214);">  ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(173,182,171);">  23a895fa · / for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  The word comes apart as the context fills.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  status region — live tail, redrawn every </span><span style="">
+</span><span style="color:rgb(173,182,171);">  frame</span><span style="">
+</span><span style="color:rgb(173,182,171);">    0%</span><span style="color:rgb(200,205,214);">  </span><span style="font-weight:700;color:rgb(200,205,214);">plut</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(173,182,171);">─────────────────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">   35%</span><span style="color:rgb(200,205,214);">  </span><span style="font-weight:700;color:rgb(200,205,214);">plut</span><span style="color:rgb(173,182,171);">──────────</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(173,182,171);">───────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">   70%</span><span style="color:rgb(200,205,214);">  </span><span style="font-weight:700;color:rgb(200,205,214);">plut</span><span style="color:rgb(173,182,171);">────────────────────</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(173,182,171);">─────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">  100%</span><span style="color:rgb(200,205,214);">  </span><span style="font-weight:700;color:rgb(200,205,214);">plut</span><span style="color:rgb(173,182,171);">─────────────────────────────</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                       </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(200,205,214);">  ↑12.4k ↓3.1k</span><span style="">
+</span><span style="font-weight:700;color:rgb(200,205,214);">plut</span><span style="color:rgb(173,182,171);">──</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(173,182,171);">─────────</span><span style="color:rgb(173,182,171);"> 48.2k/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#FAFAF7;color:#202020"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">DRIFT  ·  light  ·  44 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="color:rgb(60,63,70);">  </span><span style="font-weight:700;color:rgb(60,63,70);">plut</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(173,182,171);">─────────────────────────────────────</span><span style="">
+</span><span style="color:rgb(60,63,70);">  ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(173,182,171);">  23a895fa · / for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  The word comes apart as the context fills.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  status region — live tail, redrawn every </span><span style="">
+</span><span style="color:rgb(173,182,171);">  frame</span><span style="">
+</span><span style="color:rgb(173,182,171);">    0%</span><span style="color:rgb(60,63,70);">  </span><span style="font-weight:700;color:rgb(60,63,70);">plut</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(173,182,171);">─────────────────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">   35%</span><span style="color:rgb(60,63,70);">  </span><span style="font-weight:700;color:rgb(60,63,70);">plut</span><span style="color:rgb(173,182,171);">──────────</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(173,182,171);">───────────────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">   70%</span><span style="color:rgb(60,63,70);">  </span><span style="font-weight:700;color:rgb(60,63,70);">plut</span><span style="color:rgb(173,182,171);">────────────────────</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(173,182,171);">─────────</span><span style="">
+</span><span style="color:rgb(173,182,171);">  100%</span><span style="color:rgb(60,63,70);">  </span><span style="font-weight:700;color:rgb(60,63,70);">plut</span><span style="color:rgb(173,182,171);">─────────────────────────────</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                       </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(60,63,70);">  ↑12.4k ↓3.1k</span><span style="">
+</span><span style="font-weight:700;color:rgb(60,63,70);">plut</span><span style="color:rgb(173,182,171);">──</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(173,182,171);">─────────</span><span style="color:rgb(173,182,171);"> 48.2k/262.1k</span><span style="">
+
+</span></pre></article></div>
+</section>
+<section id="recede">
+  <div class="direction"><span>06 / RECEDE / WORDMARK</span><span>Good — one row, three cells of movement.</span></div>
+  <div class="hero">
+    <div class="glyph">plut°&nbsp;pluto</div>
+    <div><h2>The o shrinks because it is far away.</h2><p>Perspective inside a five-letter word: pluto, then plut°, then plut· as context fills, so the wordmark carries distance rather than drawing it. The moving element is a single cell rather than a track, which is why it gets no fill sweep — the three states above are the whole vocabulary.</p></div>
+  </div>
+  <div class="prose">
+    <div><h4>Risk</h4><p>At high context the wordmark reads `plut·`, which looks like a rendering fault rather than a design. Weaker than Drift for the same idea, because a missing letter reads as breakage where a moved letter reads as motion.</p></div>
+    <div><h4>Terminal fit</h4><p>Good — one row, three cells of movement.</p></div>
+  </div>
+  
+  <div class="widths"><article style="background:#181818;color:#EEEEEE"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">RECEDE  ·  dark  ·  120 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="color:rgb(200,205,214);">  </span><span style="font-weight:700;color:rgb(200,205,214);">plut</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(200,205,214);">     </span><span style="color:rgb(173,182,171);">model    </span><span style="color:rgb(200,205,214);">ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(200,205,214);">            </span><span style="color:rgb(173,182,171);">session  </span><span style="color:rgb(200,205,214);">23a895fa</span><span style="">
+</span><span style="color:rgb(200,205,214);">            </span><span style="color:rgb(173,182,171);">openrouter · free · / for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  The o shrinks because it is far away.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                                                                                                   </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(200,205,214);">  ↑12.4k ↓3.1k</span><span style="">                                                                               </span><span style="color:rgb(173,182,171);">ctx </span><span style="font-weight:700;color:rgb(200,205,214);">plut</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(173,182,171);"> 48.2k/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#FAFAF7;color:#202020"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">RECEDE  ·  light  ·  120 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="color:rgb(60,63,70);">  </span><span style="font-weight:700;color:rgb(60,63,70);">plut</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(60,63,70);">     </span><span style="color:rgb(173,182,171);">model    </span><span style="color:rgb(60,63,70);">ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(60,63,70);">            </span><span style="color:rgb(173,182,171);">session  </span><span style="color:rgb(60,63,70);">23a895fa</span><span style="">
+</span><span style="color:rgb(60,63,70);">            </span><span style="color:rgb(173,182,171);">openrouter · free · / for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  The o shrinks because it is far away.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                                                                                                   </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(60,63,70);">  ↑12.4k ↓3.1k</span><span style="">                                                                               </span><span style="color:rgb(173,182,171);">ctx </span><span style="font-weight:700;color:rgb(60,63,70);">plut</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(173,182,171);"> 48.2k/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#181818;color:#EEEEEE"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">RECEDE  ·  dark  ·  80 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="color:rgb(200,205,214);">  </span><span style="font-weight:700;color:rgb(200,205,214);">plut</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(200,205,214);">     </span><span style="color:rgb(173,182,171);">model    </span><span style="color:rgb(200,205,214);">ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(200,205,214);">            </span><span style="color:rgb(173,182,171);">session  </span><span style="color:rgb(200,205,214);">23a895fa</span><span style="">
+</span><span style="color:rgb(200,205,214);">            </span><span style="color:rgb(173,182,171);">openrouter · free · / for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  The o shrinks because it is far away.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                                                           </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(200,205,214);">  ↑12.4k ↓3.1k</span><span style="">                                       </span><span style="color:rgb(173,182,171);">ctx </span><span style="font-weight:700;color:rgb(200,205,214);">plut</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(173,182,171);"> 48.2k/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#FAFAF7;color:#202020"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">RECEDE  ·  light  ·  80 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="color:rgb(60,63,70);">  </span><span style="font-weight:700;color:rgb(60,63,70);">plut</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(60,63,70);">     </span><span style="color:rgb(173,182,171);">model    </span><span style="color:rgb(60,63,70);">ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(60,63,70);">            </span><span style="color:rgb(173,182,171);">session  </span><span style="color:rgb(60,63,70);">23a895fa</span><span style="">
+</span><span style="color:rgb(60,63,70);">            </span><span style="color:rgb(173,182,171);">openrouter · free · / for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  The o shrinks because it is far away.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                                                           </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(60,63,70);">  ↑12.4k ↓3.1k</span><span style="">                                       </span><span style="color:rgb(173,182,171);">ctx </span><span style="font-weight:700;color:rgb(60,63,70);">plut</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(173,182,171);"> 48.2k/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#181818;color:#EEEEEE"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">RECEDE  ·  dark  ·  56 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="color:rgb(200,205,214);">  </span><span style="font-weight:700;color:rgb(200,205,214);">plut</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(200,205,214);">     </span><span style="color:rgb(173,182,171);">model    </span><span style="color:rgb(200,205,214);">ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(200,205,214);">            </span><span style="color:rgb(173,182,171);">session  </span><span style="color:rgb(200,205,214);">23a895fa</span><span style="">
+</span><span style="color:rgb(200,205,214);">            </span><span style="color:rgb(173,182,171);">openrouter · free · / for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  The o shrinks because it is far away.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                                   </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(200,205,214);">  ↑12.4k ↓3.1k</span><span style="">               </span><span style="color:rgb(173,182,171);">ctx </span><span style="font-weight:700;color:rgb(200,205,214);">plut</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(173,182,171);"> 48.2k/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#FAFAF7;color:#202020"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">RECEDE  ·  light  ·  56 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="color:rgb(60,63,70);">  </span><span style="font-weight:700;color:rgb(60,63,70);">plut</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(60,63,70);">     </span><span style="color:rgb(173,182,171);">model    </span><span style="color:rgb(60,63,70);">ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(60,63,70);">            </span><span style="color:rgb(173,182,171);">session  </span><span style="color:rgb(60,63,70);">23a895fa</span><span style="">
+</span><span style="color:rgb(60,63,70);">            </span><span style="color:rgb(173,182,171);">openrouter · free · / for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  The o shrinks because it is far away.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                                   </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(60,63,70);">  ↑12.4k ↓3.1k</span><span style="">               </span><span style="color:rgb(173,182,171);">ctx </span><span style="font-weight:700;color:rgb(60,63,70);">plut</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(173,182,171);"> 48.2k/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#181818;color:#EEEEEE"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">RECEDE  ·  dark  ·  44 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="color:rgb(200,205,214);">  </span><span style="font-weight:700;color:rgb(200,205,214);">plut</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="">
+</span><span style="color:rgb(200,205,214);">  ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(173,182,171);">  23a895fa · / for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  The o shrinks because it is far away.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                       </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(200,205,214);">  ↑12.4k ↓3.1k</span><span style="">   </span><span style="color:rgb(173,182,171);">ctx </span><span style="font-weight:700;color:rgb(200,205,214);">plut</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(173,182,171);"> 48.2k/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#FAFAF7;color:#202020"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">RECEDE  ·  light  ·  44 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="color:rgb(60,63,70);">  </span><span style="font-weight:700;color:rgb(60,63,70);">plut</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="">
+</span><span style="color:rgb(60,63,70);">  ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(173,182,171);">  23a895fa · / for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  The o shrinks because it is far away.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                       </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(60,63,70);">  ↑12.4k ↓3.1k</span><span style="">   </span><span style="color:rgb(173,182,171);">ctx </span><span style="font-weight:700;color:rgb(60,63,70);">plut</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(173,182,171);"> 48.2k/262.1k</span><span style="">
+
+</span></pre></article></div>
+</section>
+<section id="aphelion">
+  <div class="direction"><span>07 / APHELION / WORDMARK</span><span>Excellent — it is the word, so it fits wherever the word fits.</span></div>
+  <div class="hero">
+    <div class="glyph">pluto·&nbsp;pluto</div>
+    <div><h2>The o was always the planet.</h2><p>No new glyph at all: the o keeps its letterform, takes the accent, and gains a single companion dot. Strips to `o` alone for an app icon and survives NO_COLOR intact, because nothing but color was doing the work.</p></div>
+  </div>
+  <div class="prose">
+    <div><h4>Risk</h4><p>The quietest study. Without color it is the bare word, so it needs the interpunct system underneath it to feel designed rather than undecided.</p></div>
+    <div><h4>Terminal fit</h4><p>Excellent — it is the word, so it fits wherever the word fits.</p></div>
+  </div>
+  
+  <div class="widths"><article style="background:#181818;color:#EEEEEE"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">APHELION  ·  dark  ·  120 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="color:rgb(200,205,214);">  </span><span style="font-weight:700;color:rgb(200,205,214);">p</span><span style="font-weight:700;color:rgb(200,205,214);">l</span><span style="font-weight:700;color:rgb(200,205,214);">u</span><span style="font-weight:700;color:rgb(200,205,214);">t</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(169,199,223);">·</span><span style="color:rgb(200,205,214);">    </span><span style="color:rgb(173,182,171);">model    </span><span style="color:rgb(200,205,214);">ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(200,205,214);">            </span><span style="color:rgb(173,182,171);">session  </span><span style="color:rgb(200,205,214);">23a895fa</span><span style="">
+</span><span style="color:rgb(200,205,214);">            </span><span style="color:rgb(173,182,171);">openrouter · free · / for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  The o was always the planet.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                                                                                                   </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(200,205,214);">  ↑12.4k ↓3.1k</span><span style="">                                                                          </span><span style="color:rgb(173,182,171);">ctx </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">───────</span><span style="color:rgb(200,205,214);"> 48.2k</span><span style="color:rgb(173,182,171);">/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#FAFAF7;color:#202020"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">APHELION  ·  light  ·  120 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="color:rgb(60,63,70);">  </span><span style="font-weight:700;color:rgb(60,63,70);">p</span><span style="font-weight:700;color:rgb(60,63,70);">l</span><span style="font-weight:700;color:rgb(60,63,70);">u</span><span style="font-weight:700;color:rgb(60,63,70);">t</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(169,199,223);">·</span><span style="color:rgb(60,63,70);">    </span><span style="color:rgb(173,182,171);">model    </span><span style="color:rgb(60,63,70);">ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(60,63,70);">            </span><span style="color:rgb(173,182,171);">session  </span><span style="color:rgb(60,63,70);">23a895fa</span><span style="">
+</span><span style="color:rgb(60,63,70);">            </span><span style="color:rgb(173,182,171);">openrouter · free · / for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  The o was always the planet.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                                                                                                   </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(60,63,70);">  ↑12.4k ↓3.1k</span><span style="">                                                                          </span><span style="color:rgb(173,182,171);">ctx </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">───────</span><span style="color:rgb(60,63,70);"> 48.2k</span><span style="color:rgb(173,182,171);">/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#181818;color:#EEEEEE"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">APHELION  ·  dark  ·  80 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="color:rgb(200,205,214);">  </span><span style="font-weight:700;color:rgb(200,205,214);">p</span><span style="font-weight:700;color:rgb(200,205,214);">l</span><span style="font-weight:700;color:rgb(200,205,214);">u</span><span style="font-weight:700;color:rgb(200,205,214);">t</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(169,199,223);">·</span><span style="color:rgb(200,205,214);">    </span><span style="color:rgb(173,182,171);">model    </span><span style="color:rgb(200,205,214);">ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(200,205,214);">            </span><span style="color:rgb(173,182,171);">session  </span><span style="color:rgb(200,205,214);">23a895fa</span><span style="">
+</span><span style="color:rgb(200,205,214);">            </span><span style="color:rgb(173,182,171);">openrouter · free · / for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  The o was always the planet.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                                                           </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(200,205,214);">  ↑12.4k ↓3.1k</span><span style="">                                  </span><span style="color:rgb(173,182,171);">ctx </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">───────</span><span style="color:rgb(200,205,214);"> 48.2k</span><span style="color:rgb(173,182,171);">/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#FAFAF7;color:#202020"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">APHELION  ·  light  ·  80 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="color:rgb(60,63,70);">  </span><span style="font-weight:700;color:rgb(60,63,70);">p</span><span style="font-weight:700;color:rgb(60,63,70);">l</span><span style="font-weight:700;color:rgb(60,63,70);">u</span><span style="font-weight:700;color:rgb(60,63,70);">t</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(169,199,223);">·</span><span style="color:rgb(60,63,70);">    </span><span style="color:rgb(173,182,171);">model    </span><span style="color:rgb(60,63,70);">ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(60,63,70);">            </span><span style="color:rgb(173,182,171);">session  </span><span style="color:rgb(60,63,70);">23a895fa</span><span style="">
+</span><span style="color:rgb(60,63,70);">            </span><span style="color:rgb(173,182,171);">openrouter · free · / for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  The o was always the planet.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                                                           </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(60,63,70);">  ↑12.4k ↓3.1k</span><span style="">                                  </span><span style="color:rgb(173,182,171);">ctx </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">───────</span><span style="color:rgb(60,63,70);"> 48.2k</span><span style="color:rgb(173,182,171);">/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#181818;color:#EEEEEE"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">APHELION  ·  dark  ·  56 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="color:rgb(200,205,214);">  </span><span style="font-weight:700;color:rgb(200,205,214);">p</span><span style="font-weight:700;color:rgb(200,205,214);">l</span><span style="font-weight:700;color:rgb(200,205,214);">u</span><span style="font-weight:700;color:rgb(200,205,214);">t</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(169,199,223);">·</span><span style="color:rgb(200,205,214);">    </span><span style="color:rgb(173,182,171);">model    </span><span style="color:rgb(200,205,214);">ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(200,205,214);">            </span><span style="color:rgb(173,182,171);">session  </span><span style="color:rgb(200,205,214);">23a895fa</span><span style="">
+</span><span style="color:rgb(200,205,214);">            </span><span style="color:rgb(173,182,171);">openrouter · free · / for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  The o was always the planet.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                                   </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(200,205,214);">  ↑12.4k ↓3.1k</span><span style="">          </span><span style="color:rgb(173,182,171);">ctx </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">───────</span><span style="color:rgb(200,205,214);"> 48.2k</span><span style="color:rgb(173,182,171);">/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#FAFAF7;color:#202020"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">APHELION  ·  light  ·  56 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="color:rgb(60,63,70);">  </span><span style="font-weight:700;color:rgb(60,63,70);">p</span><span style="font-weight:700;color:rgb(60,63,70);">l</span><span style="font-weight:700;color:rgb(60,63,70);">u</span><span style="font-weight:700;color:rgb(60,63,70);">t</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(169,199,223);">·</span><span style="color:rgb(60,63,70);">    </span><span style="color:rgb(173,182,171);">model    </span><span style="color:rgb(60,63,70);">ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(60,63,70);">            </span><span style="color:rgb(173,182,171);">session  </span><span style="color:rgb(60,63,70);">23a895fa</span><span style="">
+</span><span style="color:rgb(60,63,70);">            </span><span style="color:rgb(173,182,171);">openrouter · free · / for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  The o was always the planet.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                                   </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(60,63,70);">  ↑12.4k ↓3.1k</span><span style="">          </span><span style="color:rgb(173,182,171);">ctx </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">───────</span><span style="color:rgb(60,63,70);"> 48.2k</span><span style="color:rgb(173,182,171);">/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#181818;color:#EEEEEE"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">APHELION  ·  dark  ·  44 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="color:rgb(200,205,214);">  </span><span style="font-weight:700;color:rgb(200,205,214);">p</span><span style="font-weight:700;color:rgb(200,205,214);">l</span><span style="font-weight:700;color:rgb(200,205,214);">u</span><span style="font-weight:700;color:rgb(200,205,214);">t</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(169,199,223);">·</span><span style="">
+</span><span style="color:rgb(200,205,214);">  ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(173,182,171);">  23a895fa · / for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  The o was always the planet.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                       </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(200,205,214);">  ↑12.4k ↓3.1k</span><span style="">
+</span><span style="color:rgb(173,182,171);">ctx </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">───────</span><span style="color:rgb(200,205,214);"> 48.2k</span><span style="color:rgb(173,182,171);">/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#FAFAF7;color:#202020"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">APHELION  ·  light  ·  44 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="color:rgb(60,63,70);">  </span><span style="font-weight:700;color:rgb(60,63,70);">p</span><span style="font-weight:700;color:rgb(60,63,70);">l</span><span style="font-weight:700;color:rgb(60,63,70);">u</span><span style="font-weight:700;color:rgb(60,63,70);">t</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(169,199,223);">·</span><span style="">
+</span><span style="color:rgb(60,63,70);">  ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(173,182,171);">  23a895fa · / for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  The o was always the planet.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                       </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(60,63,70);">  ↑12.4k ↓3.1k</span><span style="">
+</span><span style="color:rgb(173,182,171);">ctx </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">───────</span><span style="color:rgb(60,63,70);"> 48.2k</span><span style="color:rgb(173,182,171);">/262.1k</span><span style="">
+
+</span></pre></article></div>
+</section>
+<section id="bowls">
+  <div class="direction"><span>08 / BOWLS / WORDMARK</span><span>Poor in a terminal, strong in print.</span></div>
+  <div class="hero">
+    <div class="glyph">pluto&nbsp;pluto</div>
+    <div><h2>Two round letters at opposite ends, with the distance in between.</h2><p>Barycenter discovered inside the letterforms: p and o are the only closed bowls in pluto, they sit at the two ends, and the three letters between them are the separation. The strongest of these for a website wordmark, where the letterforms can be drawn.</p></div>
+  </div>
+  <div class="prose">
+    <div><h4>Risk</h4><p>Nearly invisible in a terminal, where p and o are whatever the user&#x27;s font makes them and the only available emphasis is color — which the contrast table says is a per-theme role. It asks for custom lettering the terminal cannot supply.</p></div>
+    <div><h4>Terminal fit</h4><p>Poor in a terminal, strong in print.</p></div>
+  </div>
+  
+  <div class="widths"><article style="background:#181818;color:#EEEEEE"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">BOWLS  ·  dark  ·  120 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="color:rgb(200,205,214);">  </span><span style="font-weight:700;color:rgb(212,237,130);">p</span><span style="font-weight:700;color:rgb(200,205,214);">l</span><span style="font-weight:700;color:rgb(200,205,214);">u</span><span style="font-weight:700;color:rgb(200,205,214);">t</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(200,205,214);">     </span><span style="color:rgb(173,182,171);">model    </span><span style="color:rgb(200,205,214);">ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(200,205,214);">            </span><span style="color:rgb(173,182,171);">session  </span><span style="color:rgb(200,205,214);">23a895fa</span><span style="">
+</span><span style="color:rgb(200,205,214);">            </span><span style="color:rgb(173,182,171);">openrouter · free · / for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  Two round letters at opposite ends, with the distance in between.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                                                                                                   </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(200,205,214);">  ↑12.4k ↓3.1k</span><span style="">                                                                          </span><span style="color:rgb(173,182,171);">ctx </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">───────</span><span style="color:rgb(200,205,214);"> 48.2k</span><span style="color:rgb(173,182,171);">/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#FAFAF7;color:#202020"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">BOWLS  ·  light  ·  120 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="color:rgb(60,63,70);">  </span><span style="font-weight:700;color:rgb(212,237,130);">p</span><span style="font-weight:700;color:rgb(60,63,70);">l</span><span style="font-weight:700;color:rgb(60,63,70);">u</span><span style="font-weight:700;color:rgb(60,63,70);">t</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(60,63,70);">     </span><span style="color:rgb(173,182,171);">model    </span><span style="color:rgb(60,63,70);">ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(60,63,70);">            </span><span style="color:rgb(173,182,171);">session  </span><span style="color:rgb(60,63,70);">23a895fa</span><span style="">
+</span><span style="color:rgb(60,63,70);">            </span><span style="color:rgb(173,182,171);">openrouter · free · / for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  Two round letters at opposite ends, with the distance in between.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                                                                                                   </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(60,63,70);">  ↑12.4k ↓3.1k</span><span style="">                                                                          </span><span style="color:rgb(173,182,171);">ctx </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">───────</span><span style="color:rgb(60,63,70);"> 48.2k</span><span style="color:rgb(173,182,171);">/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#181818;color:#EEEEEE"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">BOWLS  ·  dark  ·  80 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="color:rgb(200,205,214);">  </span><span style="font-weight:700;color:rgb(212,237,130);">p</span><span style="font-weight:700;color:rgb(200,205,214);">l</span><span style="font-weight:700;color:rgb(200,205,214);">u</span><span style="font-weight:700;color:rgb(200,205,214);">t</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(200,205,214);">     </span><span style="color:rgb(173,182,171);">model    </span><span style="color:rgb(200,205,214);">ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(200,205,214);">            </span><span style="color:rgb(173,182,171);">session  </span><span style="color:rgb(200,205,214);">23a895fa</span><span style="">
+</span><span style="color:rgb(200,205,214);">            </span><span style="color:rgb(173,182,171);">openrouter · free · / for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  Two round letters at opposite ends, with the distance in between.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                                                           </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(200,205,214);">  ↑12.4k ↓3.1k</span><span style="">                                  </span><span style="color:rgb(173,182,171);">ctx </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">───────</span><span style="color:rgb(200,205,214);"> 48.2k</span><span style="color:rgb(173,182,171);">/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#FAFAF7;color:#202020"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">BOWLS  ·  light  ·  80 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="color:rgb(60,63,70);">  </span><span style="font-weight:700;color:rgb(212,237,130);">p</span><span style="font-weight:700;color:rgb(60,63,70);">l</span><span style="font-weight:700;color:rgb(60,63,70);">u</span><span style="font-weight:700;color:rgb(60,63,70);">t</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(60,63,70);">     </span><span style="color:rgb(173,182,171);">model    </span><span style="color:rgb(60,63,70);">ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(60,63,70);">            </span><span style="color:rgb(173,182,171);">session  </span><span style="color:rgb(60,63,70);">23a895fa</span><span style="">
+</span><span style="color:rgb(60,63,70);">            </span><span style="color:rgb(173,182,171);">openrouter · free · / for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  Two round letters at opposite ends, with the distance in between.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                                                           </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(60,63,70);">  ↑12.4k ↓3.1k</span><span style="">                                  </span><span style="color:rgb(173,182,171);">ctx </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">───────</span><span style="color:rgb(60,63,70);"> 48.2k</span><span style="color:rgb(173,182,171);">/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#181818;color:#EEEEEE"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">BOWLS  ·  dark  ·  56 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="color:rgb(200,205,214);">  </span><span style="font-weight:700;color:rgb(212,237,130);">p</span><span style="font-weight:700;color:rgb(200,205,214);">l</span><span style="font-weight:700;color:rgb(200,205,214);">u</span><span style="font-weight:700;color:rgb(200,205,214);">t</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(200,205,214);">     </span><span style="color:rgb(173,182,171);">model    </span><span style="color:rgb(200,205,214);">ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(200,205,214);">            </span><span style="color:rgb(173,182,171);">session  </span><span style="color:rgb(200,205,214);">23a895fa</span><span style="">
+</span><span style="color:rgb(200,205,214);">            </span><span style="color:rgb(173,182,171);">openrouter · free · / for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  Two round letters at opposite ends, with the distance </span><span style="">
+</span><span style="color:rgb(173,182,171);">  in between.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                                   </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(200,205,214);">  ↑12.4k ↓3.1k</span><span style="">          </span><span style="color:rgb(173,182,171);">ctx </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">───────</span><span style="color:rgb(200,205,214);"> 48.2k</span><span style="color:rgb(173,182,171);">/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#FAFAF7;color:#202020"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">BOWLS  ·  light  ·  56 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="color:rgb(60,63,70);">  </span><span style="font-weight:700;color:rgb(212,237,130);">p</span><span style="font-weight:700;color:rgb(60,63,70);">l</span><span style="font-weight:700;color:rgb(60,63,70);">u</span><span style="font-weight:700;color:rgb(60,63,70);">t</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="color:rgb(60,63,70);">     </span><span style="color:rgb(173,182,171);">model    </span><span style="color:rgb(60,63,70);">ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(60,63,70);">            </span><span style="color:rgb(173,182,171);">session  </span><span style="color:rgb(60,63,70);">23a895fa</span><span style="">
+</span><span style="color:rgb(60,63,70);">            </span><span style="color:rgb(173,182,171);">openrouter · free · / for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  Two round letters at opposite ends, with the distance </span><span style="">
+</span><span style="color:rgb(173,182,171);">  in between.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                                   </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(60,63,70);">  ↑12.4k ↓3.1k</span><span style="">          </span><span style="color:rgb(173,182,171);">ctx </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">───────</span><span style="color:rgb(60,63,70);"> 48.2k</span><span style="color:rgb(173,182,171);">/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#181818;color:#EEEEEE"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">BOWLS  ·  dark  ·  44 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="color:rgb(200,205,214);">  </span><span style="font-weight:700;color:rgb(212,237,130);">p</span><span style="font-weight:700;color:rgb(200,205,214);">l</span><span style="font-weight:700;color:rgb(200,205,214);">u</span><span style="font-weight:700;color:rgb(200,205,214);">t</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="">
+</span><span style="color:rgb(200,205,214);">  ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(173,182,171);">  23a895fa · / for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  Two round letters at opposite ends, with </span><span style="">
+</span><span style="color:rgb(173,182,171);">  the distance in between.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                       </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(200,205,214);">  ↑12.4k ↓3.1k</span><span style="">
+</span><span style="color:rgb(173,182,171);">ctx </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">───────</span><span style="color:rgb(200,205,214);"> 48.2k</span><span style="color:rgb(173,182,171);">/262.1k</span><span style="">
+
+</span></pre></article><article style="background:#FAFAF7;color:#202020"><pre><span style="">
+</span><span style="color:rgb(173,182,171);">BOWLS  ·  light  ·  44 cols</span><span style="">
+</span><span style="color:rgb(173,182,171);">Ink / Acid / Chalk</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  header — cemented once, never revised</span><span style="">
+</span><span style="color:rgb(60,63,70);">  </span><span style="font-weight:700;color:rgb(212,237,130);">p</span><span style="font-weight:700;color:rgb(60,63,70);">l</span><span style="font-weight:700;color:rgb(60,63,70);">u</span><span style="font-weight:700;color:rgb(60,63,70);">t</span><span style="font-weight:700;color:rgb(212,237,130);">o</span><span style="">
+</span><span style="color:rgb(60,63,70);">  ling-3.0-flash-sante</span><span style="">
+</span><span style="color:rgb(173,182,171);">  23a895fa · / for commands</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">  Two round letters at opposite ends, with </span><span style="">
+</span><span style="color:rgb(173,182,171);">  the distance in between.</span><span style="">
+
+</span><span style="color:rgb(173,182,171);">╭──────────────────────────────────────────╮</span><span style="">
+</span><span style="color:rgb(173,182,171);">│ </span><span style="color:rgb(212,237,130);">❯</span><span style="">                                       </span><span style="color:rgb(173,182,171);"> │</span><span style="">
+</span><span style="color:rgb(173,182,171);">╰──────────────────────────────────────────╯</span><span style="">
+</span><span style="font-weight:700;color:rgb(212,237,130);">build</span><span style="color:rgb(60,63,70);">  ↑12.4k ↓3.1k</span><span style="">
+</span><span style="color:rgb(173,182,171);">ctx </span><span style="color:rgb(173,182,171);">──</span><span style="color:rgb(212,237,130);">·</span><span style="color:rgb(173,182,171);">───────</span><span style="color:rgb(60,63,70);"> 48.2k</span><span style="color:rgb(173,182,171);">/262.1k</span><span style="">
+
+</span></pre></article></div>
+</section>
+<section id="palette">
+  <div class="direction"><span>09 / COLOR</span><span>FOREGROUND ONLY</span></div>
+  <div class="hero">
+    <div class="glyph">#</div>
+    <div><h2>Three tiers, because the terminal and the web have opposite freedoms.</h2>
+    <p>PLUTO inherits the terminal background and inks foreground only, so no candidate hex clears
+    4.5:1 on both a dark and a light terminal. Tier 1 is therefore gated at 3:1 — decorative chrome,
+    never body copy, which always inherits the terminal's own foreground. Tiers 2 and 3 are for
+    surfaces we own and owe the full 4.5:1 on their own background.</p>
+    <p><b>Applied as a gate rather than a promise, it reorders the recommendation.</b> Half the tier-1
+    inks miss 3:1 and need the opt-in <code>pluto-dark</code> / <code>pluto-light</code> themes.
+    Tombaugh's primary is the only family primary that is genuinely background-agnostic; New Horizons'
+    <code>#7FB4CA</code> measures 2.17 on a light terminal and does not qualify, despite being the
+    accent already shipped.</p></div>
+  </div>
+  <div class="prose" style="grid-template-columns:1fr"><table><thead><tr><th>Family</th><th>Role</th><th>Hex</th><th>on #121212</th><th>on #FAFAFA</th><th>Verdict</th></tr></thead><tbody><tr><td>Tombaugh</td><td>primary</td><td><code>#C97B84</code></td><td>5.93</td><td>3.03</td><td class="pass">chrome ok</td></tr><tr><td>Tombaugh</td><td>secondary</td><td><code>#A87FA8</code></td><td>5.59</td><td>3.21</td><td class="pass">chrome ok</td></tr><tr><td>Tombaugh</td><td>muted</td><td><code>#8E8E9E</code></td><td>5.81</td><td>3.09</td><td class="pass">chrome ok</td></tr><tr><td>Tombaugh</td><td>success</td><td><code>#6FA287</code></td><td>6.42</td><td>2.80</td><td class="fail">needs opt-in theme</td></tr><tr><td>Tombaugh</td><td>warning</td><td><code>#C9A45C</code></td><td>7.98</td><td>2.25</td><td class="fail">needs opt-in theme</td></tr><tr><td>Tombaugh</td><td>error</td><td><code>#C96A6A</code></td><td>5.13</td><td>3.50</td><td class="pass">chrome ok</td></tr><tr><td>New Horizons</td><td>primary</td><td><code>#7FB4CA</code></td><td>8.28</td><td>2.17</td><td class="fail">needs opt-in theme</td></tr><tr><td>New Horizons</td><td>secondary</td><td><code>#8E8E9E</code></td><td>5.81</td><td>3.09</td><td class="pass">chrome ok</td></tr><tr><td>New Horizons</td><td>muted</td><td><code>#8E8E9E</code></td><td>5.81</td><td>3.09</td><td class="pass">chrome ok</td></tr><tr><td>New Horizons</td><td>success</td><td><code>#6FA287</code></td><td>6.42</td><td>2.80</td><td class="fail">needs opt-in theme</td></tr><tr><td>New Horizons</td><td>warning</td><td><code>#C9A45C</code></td><td>7.98</td><td>2.25</td><td class="fail">needs opt-in theme</td></tr><tr><td>New Horizons</td><td>error</td><td><code>#C96A6A</code></td><td>5.13</td><td>3.50</td><td class="pass">chrome ok</td></tr><tr><td>Charon</td><td>primary</td><td><code>#8E8E9E</code></td><td>5.81</td><td>3.09</td><td class="pass">chrome ok</td></tr><tr><td>Charon</td><td>secondary</td><td><code>#6B6B78</code></td><td>3.57</td><td>5.03</td><td class="pass">chrome ok</td></tr><tr><td>Charon</td><td>muted</td><td><code>#8E8E9E</code></td><td>5.81</td><td>3.09</td><td class="pass">chrome ok</td></tr><tr><td>Charon</td><td>success</td><td><code>#6FA287</code></td><td>6.42</td><td>2.80</td><td class="fail">needs opt-in theme</td></tr><tr><td>Charon</td><td>warning</td><td><code>#C9A45C</code></td><td>7.98</td><td>2.25</td><td class="fail">needs opt-in theme</td></tr><tr><td>Charon</td><td>error</td><td><code>#C96A6A</code></td><td>5.13</td><td>3.50</td><td class="pass">chrome ok</td></tr><tr><td>Ink / Acid / Chalk</td><td>primary</td><td><code>#D4ED82</code></td><td>14.48</td><td>1.24</td><td class="fail">needs opt-in theme</td></tr><tr><td>Ink / Acid / Chalk</td><td>secondary</td><td><code>#A9C7DF</code></td><td>10.64</td><td>1.69</td><td class="fail">needs opt-in theme</td></tr><tr><td>Ink / Acid / Chalk</td><td>muted</td><td><code>#ADB6AB</code></td><td>8.97</td><td>2.00</td><td class="fail">needs opt-in theme</td></tr><tr><td>Ink / Acid / Chalk</td><td>success</td><td><code>#6FA287</code></td><td>6.42</td><td>2.80</td><td class="fail">needs opt-in theme</td></tr><tr><td>Ink / Acid / Chalk</td><td>warning</td><td><code>#C9A45C</code></td><td>7.98</td><td>2.25</td><td class="fail">needs opt-in theme</td></tr><tr><td>Ink / Acid / Chalk</td><td>error</td><td><code>#C96A6A</code></td><td>5.13</td><td>3.50</td><td class="pass">chrome ok</td></tr></tbody></table></div>
+  <div class="tier"><h4>tier 1 · terminal (bg-agnostic)</h4><div class="swatches"><div class="swatch" style="background:#121212;color:#D4ED82"><b>primary</b><code>#D4ED82</code></div><div class="swatch" style="background:#121212;color:#A9C7DF"><b>secondary</b><code>#A9C7DF</code></div><div class="swatch" style="background:#121212;color:#ADB6AB"><b>muted</b><code>#ADB6AB</code></div><div class="swatch" style="background:#121212;color:#6FA287"><b>success</b><code>#6FA287</code></div><div class="swatch" style="background:#121212;color:#C9A45C"><b>warning</b><code>#C9A45C</code></div><div class="swatch" style="background:#121212;color:#C96A6A"><b>error</b><code>#C96A6A</code></div></div></div><div class="tier"><h4>tier 2 · on dark</h4><div class="swatches"><div class="swatch" style="background:#101014;color:#D4ED82"><b>primary</b><code>#D4ED82</code></div><div class="swatch" style="background:#101014;color:#A9C7DF"><b>secondary</b><code>#A9C7DF</code></div><div class="swatch" style="background:#101014;color:#ADB6AB"><b>muted</b><code>#ADB6AB</code></div><div class="swatch" style="background:#101014;color:#8FC3A6"><b>success</b><code>#8FC3A6</code></div><div class="swatch" style="background:#101014;color:#D9B978"><b>warning</b><code>#D9B978</code></div><div class="swatch" style="background:#101014;color:#DA8A8A"><b>error</b><code>#DA8A8A</code></div></div></div><div class="tier"><h4>tier 3 · on light</h4><div class="swatches"><div class="swatch" style="background:#FAFAFA;color:#536C11"><b>primary</b><code>#536C11</code></div><div class="swatch" style="background:#FAFAFA;color:#365F80"><b>secondary</b><code>#365F80</code></div><div class="swatch" style="background:#FAFAFA;color:#60685D"><b>muted</b><code>#60685D</code></div><div class="swatch" style="background:#FAFAFA;color:#3F7A5C"><b>success</b><code>#3F7A5C</code></div><div class="swatch" style="background:#FAFAFA;color:#8A6A2A"><b>warning</b><code>#8A6A2A</code></div><div class="swatch" style="background:#FAFAFA;color:#A04343"><b>error</b><code>#A04343</code></div></div></div>
+  <div class="prose"><div><h4>Ink / Acid / Chalk</h4><p>The earlier preferred family, retained for comparison. Its acid green is the worst offender in the set: 14.5 on a dark terminal and 1.24 on a light one. It is a dark-terminal ink, not a background-agnostic one, and no relaxation of the gate rescues it.</p></div>
+  <div><h4>Pitch</h4><p>A little space to do big things.</p></div></div>
+</section></main>
+<footer>Concept studies, not a rename implementation. Name, domain and trademark availability have not been
+checked — <code>pluto</code> is crowded, and Pluto.jl in particular is an adjacent developer tool. System fonts
+keep this board self-contained; a final wordmark needs custom spacing and optical adjustment.</footer>
+</body></html>

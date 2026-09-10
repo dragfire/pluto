@@ -17,7 +17,7 @@ use crate::ui::command::CommandRegistry;
 use crate::ui::components::Behavior;
 use crate::ui::components::input::InputBehavior;
 use crate::ui::components::palette::PaletteBehavior;
-use crate::ui::contract::{Effects, Key, Reducer, UiCommand, UiEffect, UiEvent, PlutoEvent};
+use crate::ui::contract::{Effects, Key, PlutoEvent, Reducer, UiCommand, UiEffect, UiEvent};
 use crate::ui::header_tips::HeaderTips;
 use crate::ui::modal::Modal;
 use crate::ui::modal::approval::ApprovalAction;
@@ -695,14 +695,13 @@ mod tests {
         test_registry,
     };
     use crate::ui::contract::{
-        Key, PromptDispatch, Reducer, SessionLaunch, UiCommand, UiEffect, UiEvent, PlutoEvent,
+        Key, PlutoEvent, PromptDispatch, Reducer, SessionLaunch, UiCommand, UiEffect, UiEvent,
     };
     use crate::ui::modal::approval::ApprovalAction;
     use crate::ui::screen::statusline::StatusLine;
     use crate::ui::screen::test_api::ScreenTestExt;
     use crate::ui::transcript::{CementedItem, LiveContent};
     use crate::ui::view;
-    use std::time::Duration;
     use pluto_engine::agent::{
         AgentEvent, ApprovalCall, ApprovalDecision, SteerRejection, ToolStatus,
     };
@@ -711,6 +710,7 @@ mod tests {
     };
     use pluto_engine::tools::ApprovalReason;
     use pluto_tui::theme::Theme;
+    use std::time::Duration;
 
     const FINAL_PLAN: &str =
         "Notes first.\n\n## Implementation Plan\n\n1. **Edit** src/lib.rs.\n\n- Verify the change.";

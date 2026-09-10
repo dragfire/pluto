@@ -18,7 +18,6 @@ use crate::ui::state::UiState;
 use crate::ui::test_utils::norm;
 use crate::ui::transcript::ActivityDetail;
 use crate::ui::view;
-use unicode_width::UnicodeWidthStr;
 use pluto_engine::agent::{AgentEvent, ApprovalCall, ToolBatchCall, ToolStatus};
 use pluto_engine::tools::ApprovalReason;
 use pluto_tui::backend::CrosstermBackend;
@@ -28,6 +27,7 @@ use pluto_tui::geometry::{Position, Size, inline_content_width};
 use pluto_tui::render::{Region, RenderFrame, RenderIntent};
 use pluto_tui::term::{TermOp, VirtualTerminal};
 use pluto_tui::theme::Theme;
+use unicode_width::UnicodeWidthStr;
 
 fn assert_frame_fits_terminal(screen: &Screen, terminal_width: u16) {
     let content_width =
@@ -581,8 +581,8 @@ fn phased_live_never_double_renders_the_thought() {
 /// Guards the widths, not the strings: the action labels will change again.
 #[test]
 fn the_approval_palette_fits_every_narrow_pane() {
-    use unicode_width::UnicodeWidthStr;
     use pluto_tui::geometry::inline_content_width;
+    use unicode_width::UnicodeWidthStr;
 
     let call = |id: &str| pluto_engine::agent::ApprovalCall {
         id: id.to_string(),

@@ -16,7 +16,6 @@ use crate::ui::screen::test_api::ScreenTestExt;
 use crate::ui::toolview::MAX_TOOL_BODY_LINES;
 use crate::ui::transcript::{ActivityDetail, CementedItem, LiveContent, ToolGroupMember};
 use crossterm::style::Color;
-use unicode_width::UnicodeWidthStr;
 use pluto_engine::agent::{
     AgentEvent, ApprovalCall, BudgetKind, BudgetUsage, ToolBatchCall, ToolStatus,
 };
@@ -26,6 +25,7 @@ use pluto_tui::render::{Span, encode_line};
 use pluto_tui::text::row_text;
 use pluto_tui::text::{strip_ansi, wrap_text};
 use pluto_tui::theme::Theme;
+use unicode_width::UnicodeWidthStr;
 
 fn lines_in(frame: &Frame, region: Region) -> Vec<String> {
     frame
@@ -3768,8 +3768,8 @@ fn every_approval_action_can_be_selected_and_marks_exactly_one_row() {
 /// that limit is exactly how it would first be broken here.
 #[test]
 fn approval_lines_never_reach_the_wrap_pending_column() {
-    use unicode_width::UnicodeWidthStr;
     use pluto_tui::geometry::inline_content_width;
+    use unicode_width::UnicodeWidthStr;
 
     let screen = prompt_for(vec![
         approval_call(

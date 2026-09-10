@@ -1,8 +1,8 @@
 //! Test-only helpers for the renderer tests. Everything here is
 //! `#[cfg(test)]`, so it never ships.
 
-use proptest::prelude::*;
 use pluto_engine::agent::{AgentEvent, BudgetKind, BudgetUsage, ToolStatus};
+use proptest::prelude::*;
 
 use crate::ui::screen::Screen;
 use crate::ui::screen::test_api::ScreenTestExt;

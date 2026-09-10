@@ -12,8 +12,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
 use pluto_engine::history::WorkspaceKey;
+use serde::{Deserialize, Serialize};
 
 /// How many entries an MRU list keeps. Enough to cover the handful of models or
 /// agents anyone alternates between, short enough that the list stays scannable

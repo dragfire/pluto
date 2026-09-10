@@ -3,9 +3,9 @@
 
 use crate::ui::components::{RegionView, ViewContext};
 use crate::ui::screen::statusline::StatusLine;
-use unicode_width::UnicodeWidthStr;
 use pluto_tui::render::{Region, Span};
 use pluto_tui::text::{styled, wrap_styled};
+use unicode_width::UnicodeWidthStr;
 
 /// Renders the status line in the "Signal" design:
 /// `[agent] · layout · used/limit · ↑in · ↓out · model-id · auto`,

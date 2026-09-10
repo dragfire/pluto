@@ -13,9 +13,9 @@
 
 use crate::ui::command::{AvailabilityReason, CommandAvailability};
 use crate::ui::components::ViewContext;
-use unicode_width::UnicodeWidthStr;
 use pluto_tui::render::{Attributes, Region, RenderLine};
 use pluto_tui::text::{styled, truncate_plain};
+use unicode_width::UnicodeWidthStr;
 
 /// The marker identifies the row Enter will act on. `▸` is deliberately not
 /// reused here: in the grouped palette it means that a row opens a second

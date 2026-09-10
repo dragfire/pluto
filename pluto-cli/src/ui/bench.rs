@@ -15,7 +15,7 @@ use pluto_engine::tools::ApprovalReason;
 
 use crate::ui::command::availability::AvailabilityFacts;
 use crate::ui::command::{CommandRegistry, builtin_registry};
-use crate::ui::contract::{Key, Reducer, UiEvent, PlutoEvent};
+use crate::ui::contract::{Key, PlutoEvent, Reducer, UiEvent};
 use crate::ui::provider_setup::ProviderOption;
 use crate::ui::screen::Screen;
 use crate::ui::screen::statusline::UiLayout;
@@ -1481,13 +1481,13 @@ mod tests {
     use crate::ui::screen::statusline::UiLayout;
     use crate::ui::screen::test_api::ScreenTestExt;
     use crate::ui::transcript::{CementedItem, LiveContent};
-    use std::sync::Arc;
     use pluto_tui::driver::FrameDriver;
     use pluto_tui::frame::FrameCompiler;
     use pluto_tui::geometry::Size;
     use pluto_tui::render::RenderFrame;
     use pluto_tui::term::{TermOp, VirtualTerminal};
     use pluto_tui::theme::Theme;
+    use std::sync::Arc;
 
     #[test]
     fn model_picker_workload_exercises_inline_live_redraws() {

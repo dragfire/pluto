@@ -845,10 +845,6 @@ mod tests {
         parse_mode, segments,
     };
     use crate::ui::toolview::call_target;
-    use std::path::Path;
-    use std::sync::Arc;
-    use std::time::Duration;
-    use tokio::sync::mpsc;
     use pluto_engine::agent::{AgentCatalog, AgentEvent, AgentInput, AgentRunner};
     use pluto_engine::config::EngineConfig;
     use pluto_engine::history::History;
@@ -856,6 +852,10 @@ mod tests {
     use pluto_tui::markdown;
     use pluto_tui::render::Span;
     use pluto_tui::theme::Theme;
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::mpsc;
 
     #[test]
     fn every_mock_script_has_a_complete_event_sequence() {

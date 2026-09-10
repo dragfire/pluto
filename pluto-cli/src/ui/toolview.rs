@@ -12,9 +12,9 @@
 //! `Screen`. That is what lets both `model` (which needs the truncation
 //! predicate) and `components::transcript` (which renders) depend on it.
 
+use pluto_engine::tools::{PlanItem, PlanReport, PlanStatus};
 use serde::Deserialize;
 use std::path::Path;
-use pluto_engine::tools::{PlanItem, PlanReport, PlanStatus};
 
 use pluto_tui::geometry::{char_width, str_width};
 use pluto_tui::markdown::Row;

@@ -22,9 +22,9 @@ use crate::ui::permissions_picker::GrantChoice;
 use crate::ui::screen::Screen;
 use crate::ui::screen::statusline::StatusLine;
 use crate::ui::session_picker::SessionChoice;
-use std::time::SystemTime;
 use pluto_engine::tools::{ApprovalReason, GrantKey, GrantScope};
 use pluto_tui::theme::ThemeCatalog;
+use std::time::SystemTime;
 
 /// The dependencies effect execution draws on that never change over a run.
 ///
@@ -633,11 +633,11 @@ fn humanize(left: std::time::Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::sync::mpsc;
     use pluto_engine::agent::{Agent, AgentSpec, PromptTurnBudget, ToolFilter};
     use pluto_engine::history::History;
     use pluto_engine::registry::Registry;
     use pluto_engine::tools::ExecutionContext;
+    use tokio::sync::mpsc;
 
     async fn runner() -> Arc<AgentRunner> {
         let store = Arc::new(History::in_memory().await.expect("in-memory history"));
