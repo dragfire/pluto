@@ -186,14 +186,18 @@ Failure modes to cover: missing/unreadable HOME, conflicting roots, invalid sele
 3. Run baseline gates and capture pre-existing failures. Inspect `cargo xtask` definitions: the current full/deep tiers do **not** replace the explicitly required `cargo test --workspace`.
 4. Inventory with case-sensitive and case-insensitive searches including dotfiles, subprocess commands, `include_str!` paths, schemas, snapshots, release metadata and Python imports. Read actual dependency APIs before introducing any new call.
 
-### Phase B — Package identity and tooling
+### Phase B — Package identity and tooling — **done 2026-09-10**
+
+Crates, binary, symbols, gate selectors and snapshot filenames renamed; workspace tests 1491 passed / 2 ignored, matching the pre-rename baseline exactly. `Cargo.lock` verified name-only against a normalized 538-package comparison. Deliberately left for later phases: `~/.visor` paths and `VISOR_*` variables (C), the `"VISOR"` header assertion in `ui::regression_seeds` and the theme/statusline studio filenames (D), wire formats, Harbor, and release archive names (E).
 
 1. Rename the four crate directories/manifests and imports together; update workspace members/default-members and feature selectors such as `pluto-cli/bench`.
 2. Rename the binary target to `pluto`; there is no second entry point. Update application symbol names, diagnostics, model-facing guidance (`agent/spec.rs`), and provider error help (`providers/openai.rs`).
 3. Update xtask/CI/framework boundary paths, profiling/bench targets, test harness executables and `CARGO_BIN_EXE_*` lookups. Generate `Cargo.lock` through Cargo without dependency upgrades.
 4. Compile all targets before changing rendering behavior so path/import failures remain easy to distinguish.
 
-### Phase C — Paths, logs, sandbox, environment
+### Phase C — Paths, logs, sandbox, environment — **done 2026-09-10**
+
+`StateLayout` replaces the per-call free functions; `migrate_workspace_config` and the `visor.toml` import are deleted rather than disabled. Logs are `pluto.log` under `ProjectDirs("pluto")`, tracing defaults to `pluto=debug`, and `PLUTO_*` replaces every `VISOR_*` read including test sentinels. Both sandbox backends now take a root *slice* from one shared `protected_state_roots`, which bash and the probe share. Workspace tests 1495 passed / 2 ignored; fmt, three clippy gates and the 1024-case proptest sweep green. Deliberate `visor` keeps: the sandbox denial of the legacy root, the `paths` test proving `~/.visor` is ignored, and one comment in `headless.rs`.
 
 1. Implement the single-root layout resolution and thread it through every startup/persistence entry point, including provider/model/config subcommands, ACP and mock replay. Delete the legacy-root and `visor.toml` lookup rather than leaving it behind a disabled branch.
 2. Update log application ID/filename and tracing targets. Use actual resolved paths in onboarding and provider-add success messages.

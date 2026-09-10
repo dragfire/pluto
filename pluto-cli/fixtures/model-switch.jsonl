@@ -4,7 +4,7 @@
 {"at_ms":280,"kind":"text_chunk","text":"The workspace contains a **CLI** and an "}
 {"at_ms":360,"kind":"text_chunk","text":"engine crate.\n\nI will inspect the files next."}
 {"at_ms":480,"kind":"tool_started","id":"tool-1","name":"bash","args":"ls pluto-cli"}
-{"at_ms":700,"kind":"tool_result","id":"tool-1","name":"bash","output":"Cargo.toml\nsrc\nfixtures\nREADME.md\ntests\nexamples\nbenches\npluto.toml\n.gitignore\nLICENSE\n.github\ntarget"}
+{"at_ms":700,"kind":"tool_result","id":"tool-1","name":"bash","output":"Cargo.toml\nsrc\nfixtures\nREADME.md\ntests\nexamples\nbenches\nconfig.toml\n.gitignore\nLICENSE\n.github\ntarget"}
 {"at_ms":820,"kind":"text_chunk","text":"The UI is driven by a value-based screen model, and tool output is cemented before the next assistant stream."}
 {"at_ms":980,"kind":"stream_usage","input_tokens":42,"output_tokens":31}
 {"at_ms":30000,"kind":"turn_complete"}

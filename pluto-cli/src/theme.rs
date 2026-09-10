@@ -83,7 +83,7 @@ mod tests {
             file: Some("themes/custom.json".into()),
         };
         assert_eq!(
-            selection_from_config(&config, "/tmp/project/pluto.toml"),
+            selection_from_config(&config, "/tmp/project/config.toml"),
             ThemeSelection::File("/tmp/project/themes/custom.json".into())
         );
     }

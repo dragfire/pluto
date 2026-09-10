@@ -119,6 +119,23 @@ impl SandboxBackend {
     }
 }
 
+/// The state directories a sandboxed command must never be able to read.
+///
+/// One producer, used by both the probe in [`detect`] and by the live command
+/// in `tools::bash`. They were separate before the rename, which is precisely
+/// how a root gets added to one and missed by the other while every test still
+/// passes.
+///
+/// Two entries, and the second is not dead weight. Pluto only ever reads
+/// `~/.pluto` — the rename was a clean break with no migration — but a user
+/// upgrading from Pluto still has `~/.pluto/credentials.toml` on disk with live
+/// provider keys in it. Those keys are no less real for being unreferenced.
+/// Drop the legacy entry only when you are willing to assert no machine
+/// anywhere still holds that file.
+pub(crate) fn protected_state_roots(home: &Path) -> Vec<PathBuf> {
+    vec![home.join(".pluto"), home.join(".visor")]
+}
+
 /// Choose the backend for this machine.
 ///
 /// `configured` wins outright: someone who wrote a container runner meant it,
@@ -158,12 +175,12 @@ pub fn detect(
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/"));
-    let pluto_home = home.join(".pluto");
+    let state_roots = protected_state_roots(&home);
 
     #[cfg(target_os = "macos")]
     {
         let candidate = SandboxBackend::Seatbelt;
-        match probe(&candidate, workspace, &home, &pluto_home) {
+        match probe(&candidate, workspace, &home, &state_roots) {
             Ok(()) => {
                 tracing::info!("sandboxing bash through macOS seatbelt");
                 return candidate;
@@ -179,7 +196,7 @@ pub fn detect(
     {
         if let Some(executable) = which("bwrap") {
             let candidate = SandboxBackend::Bubblewrap { executable };
-            match probe(&candidate, workspace, &home, &pluto_home) {
+            match probe(&candidate, workspace, &home, &state_roots) {
                 Ok(()) => {
                     tracing::info!("sandboxing bash through bubblewrap");
                     return candidate;
@@ -195,7 +212,7 @@ pub fn detect(
     }
 
     // Silence unused-variable warnings on platforms with no backend.
-    let _ = (workspace, &pluto_home);
+    let _ = (workspace, &state_roots);
     SandboxBackend::Unavailable
 }
 
@@ -218,7 +235,7 @@ fn probe(
     backend: &SandboxBackend,
     workspace: &Path,
     home: &Path,
-    pluto_home: &Path,
+    state_roots: &[PathBuf],
 ) -> anyhow::Result<()> {
     use std::process::Command;
 
@@ -227,14 +244,14 @@ fn probe(
             let mut command = Command::new(SEATBELT_EXECUTABLE);
             command
                 .arg("-p")
-                .arg(seatbelt_profile(workspace, home, pluto_home))
+                .arg(seatbelt_profile(workspace, home, state_roots))
                 .args(["/bin/sh", "-c", "exit 0"]);
             command
         }
         SandboxBackend::Bubblewrap { executable } => {
             let mut command = Command::new(executable);
             command
-                .args(bubblewrap_args(workspace, home, pluto_home))
+                .args(bubblewrap_args(workspace, home, state_roots))
                 .args(["--", "/bin/sh", "-c", "exit 0"]);
             command
         }
@@ -304,10 +321,10 @@ fn escape_sbpl(path: &Path) -> String {
 /// Generated rather than shipped as a file: there is no install step to get
 /// wrong, no path to resolve, and nothing on disk for a compromised command to
 /// rewrite before the next call reads it.
-pub fn seatbelt_profile(workspace: &Path, home: &Path, pluto_home: &Path) -> String {
+pub fn seatbelt_profile(workspace: &Path, home: &Path, state_roots: &[PathBuf]) -> String {
     let workspace = resolve(workspace);
     let home = resolve(home);
-    let pluto_home = resolve(pluto_home);
+    let state_roots: Vec<PathBuf> = state_roots.iter().map(|root| resolve(root)).collect();
     let mut profile = String::from(
         "(version 1)\n\
          (deny default)\n\
@@ -346,7 +363,9 @@ pub fn seatbelt_profile(workspace: &Path, home: &Path, pluto_home: &Path) -> Str
 
     // Last, so it overrides both the broad read and the cache writes above.
     profile.push_str("(deny file-read*\n");
-    profile.push_str(&format!("  (subpath \"{}\")\n", escape_sbpl(&pluto_home)));
+    for root in &state_roots {
+        profile.push_str(&format!("  (subpath \"{}\")\n", escape_sbpl(root)));
+    }
     for denied in DENIED_HOME_PATHS {
         profile.push_str(&format!(
             "  (subpath \"{}\")\n",
@@ -367,10 +386,10 @@ pub fn seatbelt_profile(workspace: &Path, home: &Path, pluto_home: &Path) -> Str
 ///
 /// Arguments are passed as argv, so unlike the Seatbelt profile there is no
 /// string to escape and no injection surface.
-pub fn bubblewrap_args(workspace: &Path, home: &Path, pluto_home: &Path) -> Vec<String> {
+pub fn bubblewrap_args(workspace: &Path, home: &Path, state_roots: &[PathBuf]) -> Vec<String> {
     let workspace = resolve(workspace);
     let home = resolve(home);
-    let pluto_home = resolve(pluto_home);
+    let state_roots: Vec<PathBuf> = state_roots.iter().map(|root| resolve(root)).collect();
     let mut args: Vec<String> = vec![
         "--ro-bind".into(),
         "/".into(),
@@ -398,7 +417,7 @@ pub fn bubblewrap_args(workspace: &Path, home: &Path, pluto_home: &Path) -> Vec<
         }
     }
 
-    let mut denied = vec![pluto_home.clone()];
+    let mut denied = state_roots.clone();
     denied.extend(DENIED_HOME_PATHS.iter().map(|path| home.join(path)));
     for path in denied {
         if !path.exists() {
@@ -426,7 +445,10 @@ mod tests {
         seatbelt_profile(
             Path::new("/work/project"),
             Path::new("/Users/tester"),
-            Path::new("/Users/tester/.pluto"),
+            &[
+                PathBuf::from("/Users/tester/.pluto"),
+                PathBuf::from("/Users/tester/.visor"),
+            ],
         )
     }
 
@@ -471,7 +493,38 @@ mod tests {
                 "{denied} is declared but never reaches the profile"
             );
         }
-        assert!(profile.contains("/Users/tester/.pluto"));
+    }
+
+    /// Both state roots, and inside the deny block rather than merely present
+    /// somewhere in the profile — a path named only in the read *allowance*
+    /// would satisfy a `contains` while being fully readable.
+    ///
+    /// The roots come from [`protected_state_roots`] rather than being written
+    /// out here. That is the whole point: the defect being guarded is someone
+    /// dropping `~/.pluto` from that list as apparent dead code, and a test
+    /// that passes its own pair in would keep passing while it happened.
+    ///
+    /// `~/.pluto` is the load-bearing half. Nothing else in the system refers
+    /// to it any more, so if this assertion goes, an upgraded user's old
+    /// provider keys become readable by any sandboxed command.
+    #[test]
+    fn every_protected_root_reaches_the_seatbelt_deny_block() {
+        let home = Path::new("/Users/tester");
+        let roots = protected_state_roots(home);
+        assert!(
+            roots.iter().any(|root| root.ends_with(".visor")),
+            "the legacy credential root is no longer protected: {roots:?}"
+        );
+
+        let profile = seatbelt_profile(Path::new("/work/project"), home, &roots);
+        let deny_block = &profile[profile.find("(deny file-read*").expect("a deny block")..];
+        for root in &roots {
+            assert!(
+                deny_block.contains(&format!(r#"(subpath "{}")"#, root.display())),
+                "{} is not denied: {profile}",
+                root.display()
+            );
+        }
     }
 
     /// The injection boundary. A directory name can contain a quote, and an
@@ -488,7 +541,10 @@ mod tests {
         let profile = seatbelt_profile(
             hostile,
             Path::new("/Users/tester"),
-            Path::new("/Users/tester/.pluto"),
+            &[
+                PathBuf::from("/Users/tester/.pluto"),
+                PathBuf::from("/Users/tester/.visor"),
+            ],
         );
 
         assert!(
@@ -516,7 +572,10 @@ mod tests {
         let profile = seatbelt_profile(
             Path::new(r"/work/back\slash"),
             Path::new("/Users/tester"),
-            Path::new("/Users/tester/.pluto"),
+            &[
+                PathBuf::from("/Users/tester/.pluto"),
+                PathBuf::from("/Users/tester/.visor"),
+            ],
         );
         assert!(profile.contains(r"back\\slash"), "{profile}");
     }
@@ -542,7 +601,8 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         let outside = root.path().join("outside.txt");
 
-        let profile = seatbelt_profile(&hostile, &home, &home.join(".pluto"));
+        let profile =
+            seatbelt_profile(&hostile, &home, &[home.join(".pluto"), home.join(".visor")]);
         let inside = std::fs::canonicalize(&hostile).unwrap().join("inside.txt");
 
         // Both halves in one run, because "the outside write failed" alone is
@@ -595,7 +655,11 @@ mod tests {
         let home = root.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
 
-        let profile = seatbelt_profile(&workspace, &home, &home.join(".pluto"));
+        let profile = seatbelt_profile(
+            &workspace,
+            &home,
+            &[home.join(".pluto"), home.join(".visor")],
+        );
         let output = Command::new("/usr/bin/sandbox-exec")
             .arg("-p")
             .arg(&profile)
@@ -680,7 +744,11 @@ mod tests {
     fn bubblewrap_makes_the_filesystem_read_only_before_reopening_the_workspace() {
         let workspace = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
-        let args = bubblewrap_args(workspace.path(), home.path(), &home.path().join(".pluto"));
+        let args = bubblewrap_args(
+            workspace.path(),
+            home.path(),
+            &[home.path().join(".pluto"), home.path().join(".visor")],
+        );
 
         // Resolved, because the generator resolves: on macOS a tempdir lives
         // under `/var/...`, which is a symlink to `/private/var/...`.
@@ -704,11 +772,50 @@ mod tests {
     fn bubblewrap_skips_paths_that_do_not_exist() {
         let workspace = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
-        let args = bubblewrap_args(workspace.path(), home.path(), &home.path().join(".pluto"));
+        let args = bubblewrap_args(
+            workspace.path(),
+            home.path(),
+            &[home.path().join(".pluto"), home.path().join(".visor")],
+        );
         assert!(
             !args.iter().any(|arg| arg.ends_with(".gradle")),
             "a nonexistent cache directory must not be bound: {args:?}"
         );
+    }
+
+    /// The bubblewrap half of `both_state_roots_are_denied_not_merely_mentioned`.
+    ///
+    /// Written separately because the two generators share no code: the
+    /// Seatbelt profile denies by subpath and bwrap masks with a tmpfs, so a
+    /// root dropped from one would still be covered in the other's test.
+    #[test]
+    fn bubblewrap_masks_every_protected_root() {
+        let workspace = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let roots = protected_state_roots(home.path());
+        // Named explicitly, not just iterated. Deriving the expectation from
+        // the same list under test would let a dropped root pass as "every
+        // root is masked" — vacuously true of a shorter list.
+        assert!(
+            roots.iter().any(|root| root.ends_with(".visor")),
+            "the legacy credential root is no longer protected: {roots:?}"
+        );
+        for root in &roots {
+            std::fs::create_dir_all(root).unwrap();
+            std::fs::write(root.join("credentials.toml"), "token = \"secret\"").unwrap();
+        }
+
+        let args = bubblewrap_args(workspace.path(), home.path(), &roots);
+        let joined = args.join(" ");
+        for root in &roots {
+            let resolved = std::fs::canonicalize(root).unwrap();
+            let masked = format!("--tmpfs {}", resolved.display());
+            assert!(
+                joined.contains(&masked),
+                "{} is not masked: {joined}",
+                root.display()
+            );
+        }
     }
 
     #[test]
@@ -718,7 +825,11 @@ mod tests {
         std::fs::create_dir_all(home.path().join(".ssh")).unwrap();
         std::fs::write(home.path().join(".netrc"), "secret").unwrap();
 
-        let args = bubblewrap_args(workspace.path(), home.path(), &home.path().join(".pluto"));
+        let args = bubblewrap_args(
+            workspace.path(),
+            home.path(),
+            &[home.path().join(".pluto"), home.path().join(".visor")],
+        );
         let resolved_home = std::fs::canonicalize(home.path()).unwrap();
         let joined = args.join(" ");
 

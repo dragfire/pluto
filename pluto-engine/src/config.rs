@@ -985,7 +985,7 @@ mod tests {
     }
 
     fn write_config(dir: &std::path::Path, body: &str) -> PathBuf {
-        let path = dir.join("pluto.toml");
+        let path = dir.join("config.toml");
         fs::write(&path, body).expect("write config");
         path
     }

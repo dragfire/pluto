@@ -9,7 +9,7 @@ use pluto_engine::config::ModelDescriptor;
 use pluto_engine::history::{History, HistoryEntry, SessionSummary};
 use tokio::sync::{mpsc, watch};
 
-use super::effects::{EffectDeps, ExecutionOutcome, HostState};
+use super::effects::{EffectDeps, EffectParts, ExecutionOutcome, HostState};
 use super::renderer::ActiveRenderer;
 use super::session::RuntimeSession;
 use crate::config::CliConfig;
@@ -82,6 +82,9 @@ pub(super) struct RunAppArgs<'a> {
     /// Unknown labels are shown once below the session header, in addition to
     /// the bootstrap log warning that is useful outside the interactive TUI.
     pub(super) experiment_notices: &'a [ExperimentNotice],
+    /// The state root bootstrap resolved. Passed down rather than re-resolved
+    /// so every persist in this session writes to the tree it was loaded from.
+    pub(super) layout: crate::paths::StateLayout,
 }
 
 enum UiMessage {
@@ -129,6 +132,7 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
         startup_refresh,
         initial_prompt,
         experiment_notices,
+        layout,
     } = args;
     let mut configured_provider_names = configured_provider_names;
     let runner = Arc::clone(runtime_session.runner());
@@ -177,7 +181,7 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
     for problem in experiment_notices {
         state.note_session(&problem.notice());
     }
-    for notice in provider_state.notices() {
+    for notice in provider_state.notices(&layout.config()) {
         state.note_session(&notice);
     }
     if let Some(notice) = sandbox_notice(
@@ -247,15 +251,16 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
     let mocked = mock_mode.is_some();
     let (ui_tx, mut ui_rx) = mpsc::channel::<UiMessage>(128);
     let (control_tx, control_rx) = mpsc::channel::<UiCommand>(16);
-    let deps = EffectDeps::new(
-        Arc::clone(&runner),
-        session_id,
+    let deps = EffectDeps::new(EffectParts {
+        runner: Arc::clone(&runner),
+        session_id: session_id.to_string(),
         catalog,
         workspace,
-        control_tx.clone(),
-        runtime_session.task_registrar(),
-        refresh_service,
-    );
+        control: control_tx.clone(),
+        tasks: runtime_session.task_registrar(),
+        refresh: refresh_service,
+        layout,
+    });
     if startup_refresh && live_discovery {
         state.begin_model_refresh();
         if let Some(service) = deps.refresh_service() {

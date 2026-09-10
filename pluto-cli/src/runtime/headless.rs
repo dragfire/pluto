@@ -20,7 +20,7 @@ use serde::Serialize;
 
 use super::session;
 use crate::config::ensure_config_file;
-use crate::paths::{config_path, credentials_path, migrate_workspace_config, models_path};
+use crate::paths::StateLayout;
 
 /// v2 adds the `budget_exhausted` and `warning` kinds. v1 closed `kind` to a
 /// fixed enum so those were not an additive change to it — a v1 consumer
@@ -217,12 +217,15 @@ pub async fn run(raw_args: &[String]) -> i32 {
 
 async fn run_inner(raw_args: &[String]) -> Result<i32> {
     let args = parse_args(raw_args)?;
-    let config = load_optional_config()?;
+    // The global root supplies config, credentials and the model cache.
+    // `--state-dir` overrides only where this run's database lives.
+    let global = StateLayout::from_home()?;
+    let config = load_optional_config(&global)?;
     let sandbox_runner = config.tools.sandbox_runner.clone();
     let no_sandbox = args.no_sandbox;
-    let credentials = pluto_engine::credentials::load(credentials_path()?);
+    let credentials = pluto_engine::credentials::load(global.credentials());
     let model_descriptors =
-        config.model_descriptors_with(&pluto_engine::models::load(models_path()?));
+        config.model_descriptors_with(&pluto_engine::models::load(global.models()));
     let mut runtime = resolve_runtime(&args, &config, &model_descriptors)?;
     runtime.sandbox_runner = sandbox_runner;
     runtime.no_sandbox = no_sandbox;
@@ -252,7 +255,9 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
         bail!("prompt file is empty");
     }
 
-    let db_path = state_dir.join("pluto.db");
+    // `pluto.db` inside the override directory. A `visor.db` left there by a
+    // pre-rename run is not opened and not merged.
+    let db_path = StateLayout::at(&state_dir).db();
     let store = Arc::new(History::connect(&db_path).await?);
     let history = Arc::clone(&store);
     let workspace_key = WorkspaceKey::new(&workspace);
@@ -713,9 +718,8 @@ fn configured_model(
         .then(|| active_provider.to_string())
 }
 
-fn load_optional_config() -> Result<EngineConfig> {
-    migrate_workspace_config()?;
-    let config_path = config_path()?;
+fn load_optional_config(layout: &StateLayout) -> Result<EngineConfig> {
+    let config_path = layout.config();
     ensure_config_file(&config_path)?;
     Ok(EngineConfig::load(&config_path)?)
 }
@@ -1111,7 +1115,7 @@ api_key_env = "STALE_PROVIDER_KEY"
 "#,
             server.uri()
         );
-        std::fs::write(home.join(".visor/config.toml"), config).unwrap();
+        std::fs::write(home.join(".pluto/config.toml"), config).unwrap();
         let key_name = "PLUTO_CONFIGURED_PROVIDER_KEY";
         // SAFETY: this test owns a unique credential name and holds HOME_LOCK.
         unsafe { std::env::set_var(key_name, "test-key") };

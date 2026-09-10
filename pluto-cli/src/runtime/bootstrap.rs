@@ -21,10 +21,7 @@ use crate::config::{
     sessions_arg,
 };
 use crate::mock;
-use crate::paths::{
-    agents_dir, config_path, credentials_path, db_path, migrate_workspace_config, models_path,
-    state_path, pluto_home,
-};
+use crate::paths::StateLayout;
 use crate::state::CliState;
 use crate::theme::{ThemeSelection, selection_from_config, theme_file_arg};
 use crate::ui;
@@ -49,12 +46,9 @@ pub async fn run() -> Result<()> {
     let mock_mode = mock::parse_mode(&args)?;
     let project_dirs = directories::ProjectDirs::from("", "", "pluto")
         .context("failed to determine application directories (no home directory)")?;
-    let pluto_home = pluto_home().context("Failed to resolve ~/.pluto")?;
-    std::fs::create_dir_all(&pluto_home).context("Failed to create ~/.pluto")?;
-    let config_path = config_path()?;
-    if migrate_workspace_config()? {
-        tracing::info!("migrated workspace pluto.toml to ~/.pluto/config.toml");
-    }
+    let layout = StateLayout::from_home()?;
+    layout.ensure_root()?;
+    let config_path = layout.config();
     let created_config = ensure_config_file(&config_path)?;
     // No path in this context line: `ConfigError` already names the file it
     // failed on, and repeating it here printed the same long path twice in the
@@ -74,7 +68,7 @@ pub async fn run() -> Result<()> {
     let db = if mock_mode.is_some() {
         Arc::new(History::in_memory().await?)
     } else {
-        let db_path = db_path()?;
+        let db_path = layout.db();
         Arc::new(History::connect(db_path).await?)
     };
 
@@ -97,9 +91,9 @@ pub async fn run() -> Result<()> {
     }
     let active_model = config.active_model().to_string();
     let agent_file = agent_file_arg(&args)?;
-    let catalog = Arc::new(load_agent_catalog(&config, agent_file.as_deref())?);
+    let catalog = Arc::new(load_agent_catalog(&config, &layout, agent_file.as_deref())?);
     let workspace = env::current_dir()?;
-    let cli_state = CliState::load(&state_path()?);
+    let cli_state = CliState::load(&layout.state());
     // `--agent-file` names the agent it just loaded, whatever its own name key
     // says, so the flag always starts on the file the user pointed at.
     let agent_file_name = agent_file
@@ -118,7 +112,7 @@ pub async fn run() -> Result<()> {
     // One read, one merge, one map: the picker, the provider registry and the
     // context meter all select from the same catalog, so deriving it twice is
     // how they would come to disagree about what a model supports.
-    let model_cache = pluto_engine::models::load(models_path()?);
+    let model_cache = pluto_engine::models::load(layout.models());
     let model_descriptors = config.model_descriptors_with(&model_cache);
     // Hoisted once: how this process was launched — mode, theme, provider
     // picks, and the MRU they are built from — and reused verbatim across a
@@ -218,7 +212,7 @@ pub async fn run() -> Result<()> {
         .with_auto_approve(yolo_requested)
         .with_compaction_mode(config.context.compaction)
         .with_models(model_descriptors.clone())
-        .with_credentials(pluto_engine::credentials::load(credentials_path()?));
+        .with_credentials(pluto_engine::credentials::load(layout.credentials()));
         if mock_mode.is_some() {
             runtime_options = runtime_options.without_providers();
         }
@@ -238,13 +232,13 @@ pub async fn run() -> Result<()> {
             context_limit,
             super::reload::ReloadPaths {
                 config: config_path.clone(),
-                models: models_path()?,
-                credentials: credentials_path()?,
+                models: layout.models(),
+                credentials: layout.credentials(),
             },
         );
-        let credentials = pluto_engine::credentials::load(credentials_path()?);
+        let credentials = pluto_engine::credentials::load(layout.credentials());
         let refresh_service =
-            super::models::refresh_service(&config, models_path()?, &credentials)?;
+            super::models::refresh_service(&config, layout.models(), &credentials)?;
         let configured_provider_names = config
             .providers
             .iter()
@@ -282,13 +276,14 @@ pub async fn run() -> Result<()> {
             providers: providers.clone(),
             provider_state,
             reloader,
-            cli_state: CliState::load(&state_path()?),
+            cli_state: CliState::load(&layout.state()),
             workspace: workspace.clone(),
             reasoning_effort,
             auto_approve,
             startup_refresh,
             initial_prompt,
             experiment_notices: &experiment_notices,
+            layout: layout.clone(),
         })
         .await?;
 
@@ -312,9 +307,10 @@ pub async fn run() -> Result<()> {
 /// a built-in.
 pub(super) fn load_agent_catalog(
     config: &EngineConfig,
+    layout: &StateLayout,
     agent_file: Option<&Path>,
 ) -> Result<AgentCatalog> {
-    let agents_dir = agents_dir().context("Failed to resolve ~/.pluto/agents")?;
+    let agents_dir = layout.agents();
     let mut builder = AgentCatalog::builder()
         .with_builtins()
         .with_config_agents(&config.agents)
@@ -675,7 +671,7 @@ mod tests {
         let mut config = CliConfig::default();
         config.theme.name = Some("does-not-exist".into());
 
-        let error = resolve_initial_theme(&[], &config, &catalog, &root.join("pluto.toml"))
+        let error = resolve_initial_theme(&[], &config, &catalog, &root.join("config.toml"))
             .expect_err("unknown theme");
         assert!(
             error
@@ -691,7 +687,7 @@ mod tests {
         let config = CliConfig::default();
 
         let (theme, selection) =
-            resolve_initial_theme(&[], &config, &catalog, &root.path().join("pluto.toml"))
+            resolve_initial_theme(&[], &config, &catalog, &root.path().join("config.toml"))
                 .expect("default fallback");
         assert_eq!(theme, Theme::dark());
         assert_eq!(selection, ThemeSelection::Bundled("kanagawa-wave".into()));

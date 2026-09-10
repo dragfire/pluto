@@ -13,7 +13,7 @@ use super::home_relative;
 use super::renderer::ActiveRenderer;
 use super::session::TaskRegistrar;
 use crate::config::{CliConfig, StatusLinePreferences};
-use crate::paths::{config_path, credentials_path, state_path};
+use crate::paths::StateLayout;
 use crate::state::CliState;
 use crate::theme::ThemeSelection;
 use crate::ui::contract::SessionLaunch;
@@ -49,6 +49,26 @@ pub(super) struct EffectDeps {
     /// shutdown can account for it.
     tasks: TaskRegistrar,
     refresh: Option<RefreshService>,
+    /// The state root this session was launched against. Carried rather than
+    /// re-resolved per effect so a persist cannot write to a different tree
+    /// than the one the session was loaded from.
+    layout: StateLayout,
+}
+
+/// What an [`EffectDeps`] is built from.
+///
+/// A struct rather than a parameter list: these are eight values of which four
+/// are paths, channels, or handles that would read as interchangeable at a call
+/// site, and a named field is what stops two of them being swapped silently.
+pub(super) struct EffectParts {
+    pub(super) runner: Arc<AgentRunner>,
+    pub(super) session_id: String,
+    pub(super) catalog: ThemeCatalog,
+    pub(super) workspace: PathBuf,
+    pub(super) control: tokio::sync::mpsc::Sender<crate::ui::contract::UiCommand>,
+    pub(super) tasks: TaskRegistrar,
+    pub(super) refresh: Option<RefreshService>,
+    pub(super) layout: StateLayout,
 }
 
 impl EffectDeps {
@@ -60,9 +80,9 @@ impl EffectDeps {
         let Some(service) = self.refresh.clone() else {
             return Ok(None);
         };
-        let config_path = config_path()?;
+        let config_path = self.layout.config();
         let config = EngineConfig::load(&config_path)?;
-        let credentials = credentials::load(credentials_path()?);
+        let credentials = credentials::load(self.layout.credentials());
         let names = service
             .reconfigure(&config, &credentials, reqwest::Client::new())
             .await;
@@ -78,23 +98,26 @@ impl EffectDeps {
         &self.catalog
     }
 
-    pub(super) fn new(
-        runner: Arc<AgentRunner>,
-        session_id: impl Into<String>,
-        catalog: ThemeCatalog,
-        workspace: impl Into<PathBuf>,
-        control: tokio::sync::mpsc::Sender<crate::ui::contract::UiCommand>,
-        tasks: TaskRegistrar,
-        refresh: Option<RefreshService>,
-    ) -> Self {
-        Self {
+    pub(super) fn new(parts: EffectParts) -> Self {
+        let EffectParts {
             runner,
-            session_id: session_id.into(),
+            session_id,
             catalog,
-            workspace: workspace.into(),
+            workspace,
             control,
             tasks,
             refresh,
+            layout,
+        } = parts;
+        Self {
+            runner,
+            session_id,
+            catalog,
+            workspace,
+            control,
+            tasks,
+            refresh,
+            layout,
         }
     }
     pub(super) async fn execute(
@@ -193,7 +216,7 @@ impl EffectDeps {
             }
             UiEffect::SetCompaction(mode) => {
                 self.runner.set_compaction_mode(mode);
-                let path = config_path()?;
+                let path = self.layout.config();
                 CliConfig::persist_compaction(&path, mode)?;
                 ExecutionOutcome::Continue
             }
@@ -232,7 +255,7 @@ impl EffectDeps {
             }
             UiEffect::LaunchSession(launch) => ExecutionOutcome::LaunchSession(launch),
             UiEffect::PersistPreferences => {
-                persist_ui_config(screen, &host.active_theme, &host.cli_state);
+                persist_ui_config(screen, &host.active_theme, &host.cli_state, &self.layout);
                 ExecutionOutcome::Continue
             }
             UiEffect::AddProvider { name, api_key } => {
@@ -516,18 +539,19 @@ fn describe_setup(outcome: &crate::runtime::providers::SetupOutcome) -> String {
     format!("Added provider {}{models}{note}", outcome.name)
 }
 
-fn persist_ui_config(screen: &Screen, selection: &ThemeSelection, cli_state: &CliState) {
-    if let Ok(path) = state_path()
-        && let Err(error) = cli_state.store(&path)
-    {
+fn persist_ui_config(
+    screen: &Screen,
+    selection: &ThemeSelection,
+    cli_state: &CliState,
+    layout: &StateLayout,
+) {
+    if let Err(error) = cli_state.store(&layout.state()) {
         tracing::warn!(%error, "failed to persist CLI state");
     }
     let ThemeSelection::Bundled(theme_name) = selection else {
         return;
     };
-    let Ok(config_path) = config_path() else {
-        return;
-    };
+    let config_path = layout.config();
     // `persist_ui_with_statusline_ordered` takes `&str`; a non-UTF-8 config
     // path cannot be written through it. Persistence is best-effort here (every
     // other failure in this function is warned and swallowed), so this is too.
@@ -681,15 +705,16 @@ mod tests {
         let workspace = tempfile::tempdir().expect("tempdir");
         let (task_tx, mut task_rx) = mpsc::unbounded_channel();
         let (control_tx, _control_rx) = mpsc::channel(16);
-        let deps = EffectDeps::new(
-            runner().await,
-            "s-1",
-            ThemeCatalog::load(workspace.path()),
-            workspace.path(),
-            control_tx,
-            TaskRegistrar::for_test(task_tx),
-            None,
-        );
+        let deps = EffectDeps::new(EffectParts {
+            runner: runner().await,
+            session_id: "s-1".to_string(),
+            catalog: ThemeCatalog::load(workspace.path()),
+            workspace: workspace.path().to_path_buf(),
+            control: control_tx,
+            tasks: TaskRegistrar::for_test(task_tx),
+            refresh: None,
+            layout: StateLayout::at(workspace.path()),
+        });
 
         deps.spawn_session_listing();
         deps.spawn_grant_listing();
