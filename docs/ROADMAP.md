@@ -4,7 +4,7 @@
 
 - [x] Parallel tool execution (`futures::join_all`)
 - [x] Typed API parsing (structured serde structs for OpenRouter)
-- [x] TOML configuration (`pluto.toml`)
+- [x] TOML configuration (`config.toml`)
 - [x] Tool schemas + descriptions (OpenAI-compliant JSON envelopes)
 - [x] Tool call correlation (`tool_call_id` in history)
 - [x] `ReadFileTool` with workspace sandboxing
@@ -45,7 +45,7 @@ To confidently announce Pluto on Reddit/HN without getting ridiculed for glaring
 
 ### 1. Bulletproof Security
 - [ ] **SecurityManager Implementation**: `AutoApprove`, `Ask`, and `Reject` state mechanics must be fully wired up.
-- [ ] **Workspace Trust Boundary**: Implement the Merkle hash `combined_config_hash` verification for `pluto.toml` and `.pluto/` so cloning a malicious repo cannot hijack the agent.
+- [ ] **Workspace Trust Boundary**: Implement the Merkle hash `combined_config_hash` verification for `config.toml` and `.pluto/` so cloning a malicious repo cannot hijack the agent.
 - [ ] **Shell-less Bash Execution**: Ensure the `BashTool` parses arguments without passing through `sh -c` to eliminate injection vulnerabilities.
 
 ### 2. Multi-Platform Polyglot Support
@@ -62,14 +62,14 @@ label did not survive contact with the implementation. See `pluto-cli/src/ui/ARC
       multiplexing keypresses against the `AgentEvent` channel, fully rendered output, and
       Escape cancellation and timed double-`Ctrl+C` exit (`ui/state.rs`). Rendering is Pluto's own `Frame`/`RenderLine`
       pipeline rather than `ratatui` widgets.
-- [ ] **Sprint 2 — Sidebar (Layer 1)**: Add optional sidebar panel (`sidebar = true` in `pluto.toml`) with live tool tracker + token usage bars. Corresponds to Design B.
+- [ ] **Sprint 2 — Sidebar (Layer 1)**: Add optional sidebar panel (`sidebar = true` in `config.toml`) with live tool tracker + token usage bars. Corresponds to Design B.
 - [ ] **Sprint 3 — Conversation Style (Layer 2)**: Alternative message renderer with role labels and message blocks (`style = "conversation"`). Corresponds to Design C.
 - [ ] **Sprint 4 — Multi-Tab Worktree (Layer 3)**: Tab bar + `TabSession` + `WorktreeManager`. Gated behind `tabs = true`. Requires `WorktreeManager` to land first. Corresponds to Design D.
 - [ ] **History & Recovery**: Proper fallback error recovery if the LLM provider crashes mid-stream.
 - [ ] **Binary Diet**: Trim bloated `tokio` features (remove `"full"`) and optimize `Cargo.toml`.
 
 ### 4. Docs & Marketing
-- [ ] **Showcase Repository**: Build an `examples/` directory demonstrating `Balanced` vs `Autonomous` modes via `pluto.toml`.
+- [ ] **Showcase Repository**: Build an `examples/` directory demonstrating `Balanced` vs `Autonomous` modes via `config.toml`.
 - [ ] **Terminal Recording**: Generate a high-quality `vhs` (charmbracelet) GIF for the `README.md` showing Pluto autonomously solving a bug and then pausing for user permission before executing tests.
 
 ## Future Ideas

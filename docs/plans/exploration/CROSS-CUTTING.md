@@ -93,7 +93,7 @@ trace log to the same standard.
 
 Everything new is off by default until 09 passes, and is gated by mechanisms that already exist:
 
-- Tool availability: `[tools] enabled` in `pluto.toml` (`pluto-engine/src/tools/mod.rs:83`).
+- Tool availability: `[tools] enabled` in `config.toml` (`pluto-engine/src/tools/mod.rs:83`).
 - Engine settings: a new `[explore]` section — cache size budget, cache path override,
   `max_files_parsed`, `max_graph_nodes`, and an `enabled` master switch.
 - `build_registry` currently only `tracing::warn!`s on an unknown tool name (`tools/mod.rs:90`).

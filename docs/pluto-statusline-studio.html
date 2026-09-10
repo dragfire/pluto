@@ -249,7 +249,7 @@
     <div class="header-actions">
       <button id="copyTheme" class="primary">Copy theme JSON</button>
       <button id="downloadTheme">Download .json</button>
-      <button id="copyToml">Copy pluto.toml</button>
+      <button id="copyToml">Copy config.toml</button>
       <button id="reset">Reset</button>
     </div>
   </header>
@@ -334,11 +334,11 @@
         <pre class="export" id="exportOut"></pre>
         <div class="export-actions">
           <button data-exp="theme">theme JSON</button>
-          <button data-exp="toml">pluto.toml</button>
+          <button data-exp="toml">config.toml</button>
           <button data-exp="statusline">/statusline value</button>
           <button id="copyExport" class="primary">Copy</button>
         </div>
-        <p class="hint">Save the theme JSON as <code>themes/&lt;slug&gt;.json</code> (or point <code>[theme] file</code> at it), then set <code>[theme] name</code> in <code>pluto.toml</code>.</p>
+        <p class="hint">Save the theme JSON as <code>themes/&lt;slug&gt;.json</code> (or point <code>[theme] file</code> at it), then set <code>[theme] name</code> in <code>config.toml</code>.</p>
       </div>
     </section>
   </main>
@@ -671,7 +671,7 @@
 
       $("copyExport").addEventListener("click", () => copy(exportText(), "Copied"));
       $("copyTheme").addEventListener("click", () => copy(themeJson(), "Theme JSON copied"));
-      $("copyToml").addEventListener("click", () => copy(tomlSnippet(), "pluto.toml snippet copied"));
+      $("copyToml").addEventListener("click", () => copy(tomlSnippet(), "config.toml snippet copied"));
       $("downloadTheme").addEventListener("click", () => {
         const blob = new Blob([themeJson()], { type: "application/json" });
         const a = document.createElement("a");

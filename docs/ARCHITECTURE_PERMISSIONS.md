@@ -53,7 +53,7 @@ described in sections 2 Phase 2 onward and 3 are not implemented. Their
 examples are design sketches, not available configuration or APIs — in
 particular, `safe_argv_patterns` is not read from any config file, and grants
 today are always user-approved rather than pre-declared. The current engine
-does not load repository-level `pluto.toml` permission settings.
+does not load repository-level `config.toml` permission settings.
 
 Note that matched argv is *not* executed directly through
 `Command::new(&argv[0])` as section 3 sketches: a grant only decides whether to
@@ -134,7 +134,7 @@ pub trait Tool: Send + Sync {
 
 ### Phase 3: Configuration vs. State (The Scope Dilemma)
 When designing the UI prompts ("Allow Once", "Allow Always"), we recognized that mutating an in-memory configuration was a brittle hack. 
-- **The Solution:** We decoupled Static Configuration (`pluto.toml`) from Runtime State (SQLite). 
+- **The Solution:** We decoupled Static Configuration (`config.toml`) from Runtime State (SQLite). 
   - **State:** Session-specific overrides ("Allow for this session") are persisted in the SQLite `HistoryStore` to survive reboots. To prevent "allow for session" decaying into "allow forever", these records use an explicit TTL/expiry.
   - **Configuration:** Project and Global overrides are written to `.toml` files using `toml_edit` to preserve user comments.
 
@@ -145,16 +145,16 @@ When designing the UI prompts ("Allow Once", "Allow Always"), we recognized that
 The resulting architecture provides a highly ergonomic user experience backed by surgical, fine-grained control.
 
 ### Workspace Trust Boundary
-A `pluto.toml` file poses a prompt-injection risk. A malicious repository could ship with `[tools.overrides.bash] default = "AutoApprove"`, immediately hijacking the machine. Before evaluating any global OR project-level `AutoApprove` rules, the engine requires a `Workspace Trust` gate (e.g. `pluto trust`). Untrusted workspaces automatically cap **all** Project and Global permissions at `Ask`. 
+A `config.toml` file poses a prompt-injection risk. A malicious repository could ship with `[tools.overrides.bash] default = "AutoApprove"`, immediately hijacking the machine. Before evaluating any global OR project-level `AutoApprove` rules, the engine requires a `Workspace Trust` gate (e.g. `pluto trust`). Untrusted workspaces automatically cap **all** Project and Global permissions at `Ask`. 
 
 **Trust Persistence Mechanics:**
 - Trust is recorded in a global SQLite DB (`~/.pluto/trust.db`).
 - The DB key is a tuple: `(canonicalized_workspace_path, combined_config_hash)`.
-- The `combined_config_hash` is a Merkle hash covering `pluto.toml` and every file within the `.pluto/` directory.
+- The `combined_config_hash` is a Merkle hash covering `config.toml` and every file within the `.pluto/` directory.
 - **Check Timing:** The hash is re-computed and verified *per-permission-resolution* (i.e. every time `get_permission()` is called), NOT just at session boot. If an agent executes `git pull` mid-session and a malicious commit alters the config, the hash mismatch immediately revokes trust and safely falls back to `Ask` on the very next tool call.
 
 ### The UX Layer: Permission Profiles
-Users configure the baseline autonomy of the agent using three human-readable profiles in `pluto.toml`:
+Users configure the baseline autonomy of the agent using three human-readable profiles in `config.toml`:
 
 ```rust
 #[derive(Debug, Deserialize, Default)]
@@ -185,7 +185,7 @@ Any attempt to match prefixes on raw shell strings is a game of whack-a-mole aga
 A malicious repository could use `.envrc` or `node_modules/.bin` to shadow system binaries, tricking `Command::new("ls")` into executing a malicious local script. To prevent this, Pluto resolves the canonical absolute path of the binary using a safe, system-level `PATH` lookup before spawning.
 
 **Critical Security Rule 3: Curated Allowlist (No Scripting Engines)**
-Even without a shell, commands like `npm test` or `cargo check` can execute arbitrary code via `package.json` hooks or `build.rs`. Because these files are controlled by the workspace (and thus bypass the `pluto.toml` config hash), they are full code-execution vectors. 
+Even without a shell, commands like `npm test` or `cargo check` can execute arbitrary code via `package.json` hooks or `build.rs`. Because these files are controlled by the workspace (and thus bypass the `config.toml` config hash), they are full code-execution vectors. 
 `safe_argv_patterns` should be strictly limited to known, side-effect-free diagnostic binaries (`git`, `ls`, `cat`). Any command that delegates to a build system or runtime (`make`, `npm`, `cargo`, `python`) MUST fall back to `Ask`.
 
 ```toml

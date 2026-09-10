@@ -127,7 +127,7 @@ def test_sha256_file(tmp_path: Path) -> None:
     path.write_bytes(b"pluto")
     assert (
         sha256_file(path)
-        == "57c63d512fec5524bea0059b9c8a51256d02886bdb3fab649621e7142283fc81"
+        == "c48b4df565b0c96f84fedf18f26596ed40aa9f46f11021af7125d34d1d3acffe"
     )
 
 

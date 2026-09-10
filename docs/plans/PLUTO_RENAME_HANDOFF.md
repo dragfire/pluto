@@ -2,7 +2,9 @@
 
 ## Status
 
-Ready for implementation planning review; production code is not renamed. Written against checkout `3305adb` on 2026-09-10, including the untracked design artifacts in this worktree. The user approved **Pluto, the Outline wordmark with `>_` inside the O, and Ember**. Do not reopen logo exploration.
+Phases A–E are shipped, on `feat/header_redesign`, starting from `3305adb` on 2026-09-10. Only Phase F (review) and Phase G (history rewrite) remain. The user approved **Pluto, the Outline wordmark with `>_` inside the O, and Ember**. Do not reopen logo exploration.
+
+The legacy `visor` names still written out below are deliberate: they are what Phase G must find in history, and what section 8's exception list must classify. They are not leftovers.
 
 The compatibility question raised during planning is settled: on 2026-09-10 the user chose a **clean break** over the planner's compatibility recommendation. Pluto always uses `~/.pluto`, ships only the `pluto` executable, and reads only `PLUTO_*` environment variables. Existing `~/.visor` installs are ignored, not migrated; their sessions, providers, agents, and preferences do not carry over, and any migration is separate work the user has not asked for. Section 4 and the acceptance cases below reflect that decision.
 
@@ -127,7 +129,7 @@ An explicit headless state directory uses `pluto.db`; an existing `visor.db` bes
 
 Resolve the root once at the path boundary into a small layout value with private fields and accessors, feeding config, credentials, model cache, state preferences, agents, and history together. The single-root rule makes per-file fallback impossible by construction rather than by discipline — there is no second generation of files to accidentally combine. Do not rename, copy, or dual-write any database, and do not create symlinks into `~/.visor`.
 
-Payload filenames `config.toml`, `credentials.toml`, `models.toml`, `state.toml`, and `agents/` are unchanged inside the new root. Custom theme paths stay relative to their actual configuration directory. The older `visor.toml` workspace import is dropped: do not read it, and do not introduce a replacement workspace-local config convention as part of the rename. First-run config creation still uses no-clobber semantics so two concurrent launches cannot clobber each other.
+Payload filenames `config.toml`, `credentials.toml`, `models.toml`, `state.toml`, and `agents/` are unchanged inside the new root. Custom theme paths stay relative to their actual configuration directory. The older `config.toml` workspace import is dropped: do not read it, and do not introduce a replacement workspace-local config convention as part of the rename. First-run config creation still uses no-clobber semantics so two concurrent launches cannot clobber each other.
 
 Startup emits no legacy notice, because nothing legacy is inspected — an absent `~/.pluto` is an ordinary first run. Diagnostics show the resolved path rather than a hardcoded `~/.pluto` string, since `--state-dir` and `HOME` can both move it. Documentation must state plainly that upgrading from Visor starts fresh and that `~/.visor` is left on disk untouched; a migration command, if ever wanted, is separate work.
 
@@ -197,9 +199,9 @@ Crates, binary, symbols, gate selectors and snapshot filenames renamed; workspac
 
 ### Phase C — Paths, logs, sandbox, environment — **done 2026-09-10**
 
-`StateLayout` replaces the per-call free functions; `migrate_workspace_config` and the `visor.toml` import are deleted rather than disabled. Logs are `pluto.log` under `ProjectDirs("pluto")`, tracing defaults to `pluto=debug`, and `PLUTO_*` replaces every `VISOR_*` read including test sentinels. Both sandbox backends now take a root *slice* from one shared `protected_state_roots`, which bash and the probe share. Workspace tests 1495 passed / 2 ignored; fmt, three clippy gates and the 1024-case proptest sweep green. Deliberate `visor` keeps: the sandbox denial of the legacy root, the `paths` test proving `~/.visor` is ignored, and one comment in `headless.rs`.
+`StateLayout` replaces the per-call free functions; `migrate_workspace_config` and the `config.toml` import are deleted rather than disabled. Logs are `pluto.log` under `ProjectDirs("pluto")`, tracing defaults to `pluto=debug`, and `PLUTO_*` replaces every `VISOR_*` read including test sentinels. Both sandbox backends now take a root *slice* from one shared `protected_state_roots`, which bash and the probe share. Workspace tests 1495 passed / 2 ignored; fmt, three clippy gates and the 1024-case proptest sweep green. Deliberate `visor` keeps: the sandbox denial of the legacy root, the `paths` test proving `~/.visor` is ignored, and one comment in `headless.rs`.
 
-1. Implement the single-root layout resolution and thread it through every startup/persistence entry point, including provider/model/config subcommands, ACP and mock replay. Delete the legacy-root and `visor.toml` lookup rather than leaving it behind a disabled branch.
+1. Implement the single-root layout resolution and thread it through every startup/persistence entry point, including provider/model/config subcommands, ACP and mock replay. Delete the legacy-root and `config.toml` lookup rather than leaving it behind a disabled branch.
 2. Update log application ID/filename and tracing targets. Use actual resolved paths in onboarding and provider-add success messages.
 3. Update both sandbox backends with dual-root credential protection in the same phase as new Pluto storage, and comment why the inactive root is still denied. Add process-level coverage before treating this phase as complete.
 4. Rename the product env variables and remove the `VISOR_*` reads. Leave `~/.visor` untouched on disk and keep protocol stdout clean.
@@ -214,7 +216,13 @@ Ember added and defaulted; the catalog is compiled in, which also fixed an insta
 4. Verify lifecycle behavior via real session start, resume, model change, `/clear`, theme change, and terminal resize; review all affected snapshots.
 5. Inspect `ui/profile.rs`, `ui/bench.rs`, and `benches/`. Update workloads affected by changed header dimensions/metadata. If no workload update is needed, record why; all targets must still compile.
 
-### Phase E — Integrations and delivery files
+### Phase E — Integrations and delivery files — **done 2026-09-10**
+
+Harbor renamed to `harbor_pluto` / `PlutoAgent` / `LocalPlutoAgent` with no shim; `uv.lock` regenerated with a one-line diff and no dependency moved. Wire formats renamed (`pluto.events/v{1,2}`, `pluto_version`, `pluto.external-runner/v1`, `pluto.evaluation/v1`, `pluto_release`, `pluto.release/v1`), both schema documents renamed with their `$id`s. Release workflow, installer, xtask, eval scripts and every remaining doc swept. All four Harbor gates and the workspace suite green.
+
+Every replacement used `visor` **not preceded by a letter**, which protects `advisory`, `supervisor` and `divisor` automatically; the handful of ours that are letter-preceded (`harbor_visor`, `LocalVisorAgent`) were renamed by explicit token rules.
+
+### Phase E — original scope
 
 1. Rename Harbor's distribution/module/classes and update wheel package declarations, mypy configuration, runners, imports and Docker build/binary paths. No import shim: grep the whole `integrations/harbor` tree for `harbor_visor` and fix every consumer in this step, because a missed one fails only when that code path is imported. Regenerate `uv.lock` without upgrading Harbor.
 2. Update new event/stdout/stderr filenames and discovery globs together; retain old wire discriminators/keys. Exercise JSONL-to-ATIF conversion using production-emitted events.
@@ -247,6 +255,8 @@ Rewrite rules:
 - Rename paths `visor-{cli,engine,acp,tui}/` to `pluto-*/` throughout history, and the snapshot files carrying the `visor_cli__` prefix.
 - Replace text in blobs and messages case-wise: `visor`→`pluto`, `Visor`→`Pluto`, `VISOR`→`PLUTO`.
 - **The replacement must be identifier-aware, not a substring pass.** `advisory` contains `visor`; a blind `s/visor/pluto/gi` turns it into `adplutoy`. The full set across all 923 commits, scanned 2026-09-10, is: `advisory`, `advisories`, `advisory_reserve`, `PARTIAL_READ_ADVISORY`, `a_complete_read_carries_no_advisory`, `a_tiny_budget_drops_the_advisory_rather_than_failing`, `supervisor`, `MutationSupervisor`, `StartupSupervisor`, and `a_settled_supervisor_hands_out_a_fresh_token`.
+
+  `divisor` joins them (`pluto-engine/src/context.rs`), found during the Phase E sweep and missed by the 2026-09-10 scan because that scan searched for `advisor|supervisor|improvisor` by name instead of for the pattern. Scan for `visor` preceded by a letter, not for a list of words you thought of.
 
   The `supervisor` half of that list appears **only in history** — those types were deleted before the current tree. A pattern validated against a working-copy grep would therefore look correct and still corrupt `MutationSupervisor` into `MutationSuperpluto` in a hundred old commits, where nothing compiles it and no gate would ever notice. Anchor the pattern on `visor` not preceded by a letter, and re-run this scan immediately before the rewrite rather than trusting this list — it is a point-in-time result.
 - The 2026-08-15 rewrite removed three `.env` blobs containing live keys. Verify the run does not resurrect them, and that no key material is present afterwards.
