@@ -11,22 +11,36 @@ the commit that closed it and the evidence that it stays closed. A finding is
 marked fixed only when a test drives the boundary the defect crosses and that
 test was observed to fail against the defect.
 
-**Remediation pass, 2026-09-07** — 22 of 24 findings fixed, in order:
+**Remediation pass, 2026-09-07** — 22 of 24 findings addressed, in order:
 
 | Finding | Commit | Finding | Commit |
 | --- | --- | --- | --- |
-| R01 | `4ec1eb9` | R13 | `adec3d5` |
+| R01 | `4ec1eb9` | R13 | `adec3d5` + `ae13842` |
 | R02 | `caa20c8` | R14 | `233ee7f` |
 | R03 | `fbbd273` | R15 | `4aeaf30` |
-| R04 | `af45406` (macOS) | R16 | `f93aeca` |
+| R04 | `af45406` (macOS) | R16 | `f93aeca` + `ae13842`, `69d65a7` |
 | R05 | deferred | R17 | `baadab9` |
-| R06 | `c720099` | R18 | `c5a388a` |
+| R06 | `c720099` + `ae13842` | R18 | `c5a388a` |
 | R07 | `2c6db42` | R19 | `c48f88d` |
-| R08 | `8dc4b5d` | R20 | `e6afa91` |
-| R09 | `374089a` | R21 | `8a016eb` |
+| R08 | `8dc4b5d` + `ae13842` | R20 | `e6afa91` |
+| R09 | `374089a` | R21 | `8a016eb` + `ae13842` |
 | R10 | `e0e1dc3` (partial) | R22 | `8e5144a` |
-| R11 | `f0e6ddb` | R23 | `33b1eee` |
+| R11 | `f0e6ddb` + `ae13842` | R23 | `33b1eee` |
 | R12 | `0ced2bc` | R24 | `086a9a3` |
+
+**Second pass, 2026-09-09.** The count above was written by the remediation
+pass about its own work. A review of that pass — `REMEDIATION_REVIEW.md` —
+found six of the commits it credits closed less than the finding required, and
+that "22 of 24 fixed" was not supportable as written. The six rows carrying a
+second commit are those. In each case the original commit did what its own
+Status paragraph describes; what it did not do is reach the boundary the
+finding named. Their Status entries below say which part was left.
+
+`ae13842` closes all six, with a follow-up in `69d65a7`, each mutation-verified
+against the test that guards it. Every finding above is now either fixed or
+one of the two recorded as open — but that sentence is this pass's claim about
+its own work, exactly as the count above was, and it carries the same weight
+until someone else checks it.
 
 Two are not closed and say so in place: **R05** (Linux bubblewrap isolation)
 was deferred rather than written blind, because its own bar is a working
@@ -410,7 +424,15 @@ repository containing a hostile synthetic `pluto.toml`. Assert it neither
 persists those global settings nor activates approval/sandbox changes. Test
 the authorized migration path separately.
 
-**Status: fixed (c720099).** `migrate_workspace_config` is replaced by
+**Status: fixed (c720099), completed in ae13842.** Removing the automatic
+import was right and stands. What it left was an upgrade path no user could
+walk: startup writes the default global config and *then* prints "run `pluto
+config migrate`", and migration refused whenever a global config existed — so
+the launch that advertised the command was the launch that closed it.
+`ae13842` gates the refusal on the config being byte-for-byte the default
+template rather than merely present. See F03 in `REMEDIATION_REVIEW.md`.
+
+`migrate_workspace_config` is replaced by
 `legacy_workspace_config` (reports) and `import_workspace_config` (copies,
 refusing to overwrite). All three frontends now warn and continue instead of
 importing; first-run defaults come from the binary. The authorized path is
@@ -510,7 +532,16 @@ actor, and release the barrier. Assert the final file state, persisted outcome,
 idle/composer state, and behavior of a follow-up request and second process.
 Use deterministic synchronization; a sleep around a tiny write is insufficient.
 
-**Status: fixed (8dc4b5d).** `MutationSupervisor` on `ExecutionContext` owns the blocking
+**Status: fixed (8dc4b5d), completed in ae13842.** The drain below is real, but
+`RuntimeSession` still aborted the actor 500 ms into shutdown, and aborting the
+future that awaits `TaskTracker::wait()` does not stop the blocking workers it
+was waiting on — so shutdown could report complete with a mutation still live.
+An actor exiting with an error reached none of the `settle` calls at all.
+`ae13842` moves the final drain to the session, after the join/abort pass, and
+`settle_within` reports `StillRunning` rather than letting a bounded wait pass
+for proof. See F01 in `REMEDIATION_REVIEW.md`.
+
+`MutationSupervisor` on `ExecutionContext` owns the blocking
 workers: `spawn` tracks them, `token` is what they check, and `settle` cancels,
 waits for every in-flight worker, then reopens with a fresh token so the next
 turn is not born cancelled. `write_file` and `edit_file` check the token
@@ -655,7 +686,17 @@ an explicit adapter policy, rather than treating every EOF as success.
 finish-without-sentinel compatibility, HTTP 200 HTML, and partial buffered text.
 Assert persisted partial content and terminal status, not just parser output.
 
-**Status: fixed (f0e6ddb).** Three changes. `stream_error_message` rejects an upstream
+**Status: fixed (f0e6ddb), completed in ae13842.** The envelope check below was
+written to ignore any frame containing `choices`, which is precisely the shape
+OpenRouter documents for an error after the response is committed mid-stream —
+a top-level `error` beside `choices` with `finish_reason: "error"`. That frame
+parsed as an ordinary chunk and `on_eof` then read the recorded finish reason
+as proof of success, so a supported provider's documented failure arrived as an
+empty or partial successful answer. `ae13842` keys on a non-null `error`
+whatever else the frame carries, and fails on `finish_reason: "error"`
+independently. See F02 in `REMEDIATION_REVIEW.md`.
+
+Three changes. `stream_error_message` rejects an upstream
 `{"error": …}` frame before the chunk shape is applied — narrowly, an object
 with `error` and no `choices`, so a vendor extension on a real chunk is still
 a real chunk. `SseStreamParser` gains `on_eof`, making "what a closed
@@ -750,7 +791,18 @@ processes changing different keys. The original or complete replacement must
 remain parseable, unrelated keys/comments must survive, and failure reports
 must say whether a change landed.
 
-**Status: fixed (adec3d5).** `pluto_engine::persist` is the one persistence boundary.
+**Status: fixed (adec3d5), completed in ae13842.** The atomic-rename work below
+stands. What it did not cover is that `state.toml` was still written whole from
+the session's in-memory value, and that file holds
+`last_agent_by_workspace` — so a session that loaded it an hour ago wrote back
+an hour-old map, and choosing an agent in one project silently erased another
+project's mapping and changed what its next launch opened on. The disposition
+justified the missing lock as costing at most MRU ordering; that was the part
+that was wrong. Rename cannot merge two snapshots and a lock around writing one
+would only serialize them. `ae13842` persists the operation under the lock
+instead. See F06 in `REMEDIATION_REVIEW.md`.
+
+`pluto_engine::persist` is the one persistence boundary.
 `update` holds a lock on `<path>.lock` across read, edit and rename — reading
 *inside* the lock, since a caller that read first would merge into a stale
 copy — and `write_atomic` is the rename half alone, with the temporary file
@@ -897,7 +949,22 @@ supported platforms rather than claiming Unix modes cover them all.
 inspect directory, database, sidecar, log, and config modes. Start with a
 `0600` config and add a provider; it must remain private.
 
-**Status: fixed (f93aeca).** `persist::create_private_dir` is the one place a state
+**Status: fixed (f93aeca), completed in ae13842 and 69d65a7.** Routing every
+atomic write and lock through `create_private_dir` on the destination's parent
+went too far in one direction and not far enough in another. Too far: writing
+one private file narrowed an existing caller-owned directory to `0700`,
+revoking access to every unrelated file beside it — and, through a directory
+symlink, to the target's contents. Not far enough: the same parent handling
+called `fs::metadata` on the empty string that `Path::parent` returns for a
+bare relative name, so `credentials.toml` failed `NotFound` however writable
+the working directory was. `ae13842` splits `ensure_directory` (generic
+destinations, existing modes preserved) from `create_private_dir` (roots Pluto
+owns) and normalizes the empty parent in one helper. That split then exposed
+that the headless path had no explicit provisioning of `~/.pluto` at all and
+was relying on the side effect; `69d65a7` provisions it. See F04, F05 in
+`REMEDIATION_REVIEW.md`.
+
+`persist::create_private_dir` is the one place a state
 directory is made: `~/.pluto` (bootstrap and ACP), the log directory, and
 every parent `persist` writes into. It narrows an existing directory as well
 as creating a new one — an install from before this policy is exactly the case
@@ -1120,7 +1187,16 @@ selectors, and representative emoji sequences with an independent emulator
 and selected real-terminal tests. Add Unicode cases to the repaint property
 generator, and verify a relevant width mutation causes a failure.
 
-**Status: fixed (8a016eb), and it found a shipped bug.** `VirtualTerminal`'s cell became
+**Status: fixed (8a016eb), completed in ae13842, and it found a shipped bug.**
+One branch of the repaired `attach_mark` still disagreed with the terminal: a
+combining mark with no base before it was given a cell of its own and advanced
+the cursor, putting every later column on that row one to the right of where
+`vt100` puts it. Every comparison fixture wrote a base before the mark, so none
+of them reached it. `ae13842` discards the mark, as `vt100` does, and adds the
+leading-mark cases. An oracle cannot buy text preservation with a column that
+does not exist. See F07 in `REMEDIATION_REVIEW.md`.
+
+`VirtualTerminal`'s cell became
 a base character plus its combining marks, with a `None` base marking a
 double-width continuation column. A zero-width mark now attaches to the
 character before it and does not advance the cursor.
