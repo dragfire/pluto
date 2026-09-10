@@ -43,7 +43,7 @@ fn redacted_parse_error(
 /// `pluto config default` prints, and the persist writers below are
 /// format-preserving (`toml_edit`) precisely so these comments survive every
 /// model/theme/layout toggle.
-pub(crate) const DEFAULT_CONFIG: &str = r#"# Pluto configuration.
+pub const DEFAULT_CONFIG: &str = r#"# Pluto configuration.
 #
 # Everything here is optional — an empty file starts Pluto with the same
 # defaults. Commented-out keys carry the code's default value unless labelled
@@ -162,8 +162,13 @@ enabled = true
 /// remain untouched.
 pub fn ensure_config_file(path: impl AsRef<Path>) -> Result<bool> {
     let path = path.as_ref();
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    pluto_engine::persist::create_private_dir(parent)
+    // Not `create_private_dir`: this takes a caller-chosen path, and creating
+    // a config file is not authority to narrow a directory that was already
+    // there. `~/.pluto` is narrowed explicitly where it is provisioned. The
+    // helper also carries the empty-parent normalization a bare relative
+    // filename needs — `Path::new("config.toml").parent()` is `Some("")`.
+    let parent = pluto_engine::persist::parent_directory(path);
+    pluto_engine::persist::ensure_directory(parent)
         .with_context(|| format!("creating config directory {}", parent.display()))?;
 
     // Owner-only from the start: an inline `api_key` is still supported here,

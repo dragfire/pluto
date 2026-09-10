@@ -1660,6 +1660,115 @@ mod usable_registry_tests {
         assert_eq!(text, vec!["partial".to_string()]);
     }
 
+    /// F02/R11. OpenRouter's documented mid-stream error carries a top-level
+    /// `error` *and* `choices`, with `finish_reason: "error"`. The envelope
+    /// check exempted every frame containing `choices`, so the production
+    /// shape of a supported provider's failure — the one the docs describe —
+    /// was the shape that got through, and `on_eof` then accepted the recorded
+    /// finish reason as proof of success.
+    #[tokio::test]
+    async fn the_documented_openrouter_midstream_error_shape_fails_the_turn() {
+        let (text, outcome) = stream_outcome(
+            "text/event-stream",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n\
+             data: {\"error\":{\"code\":\"server_error\",\"message\":\"REVIEW_PROVIDER_DISCONNECTED\"},\
+             \"choices\":[{\"index\":0,\"delta\":{\"content\":\"\"},\"finish_reason\":\"error\"}]}\n\n",
+        )
+        .await;
+
+        let error = outcome.expect_err("a committed-stream failure is not a completed turn");
+        assert!(error.contains("REVIEW_PROVIDER_DISCONNECTED"), "{error}");
+        assert_eq!(text, vec!["partial".to_string()]);
+    }
+
+    /// The same frame as the very first event, before any text: there is no
+    /// partial answer to lend it plausibility, and it must still fail rather
+    /// than complete empty.
+    #[tokio::test]
+    async fn the_documented_error_shape_fails_even_as_the_first_event() {
+        let (text, outcome) = stream_outcome(
+            "text/event-stream",
+            "data: {\"error\":{\"code\":\"server_error\",\"message\":\"REVIEW_PROVIDER_DISCONNECTED\"},\
+             \"choices\":[{\"index\":0,\"delta\":{\"content\":\"\"},\"finish_reason\":\"error\"}]}\n\n",
+        )
+        .await;
+
+        let error = outcome.expect_err("a committed-stream failure is not a completed turn");
+        assert!(error.contains("REVIEW_PROVIDER_DISCONNECTED"), "{error}");
+        assert!(text.is_empty(), "{text:?}");
+    }
+
+    /// A trailing `[DONE]` must not launder the failure either. The error
+    /// frame is what decides the turn; the sentinel arrives after it.
+    #[tokio::test]
+    async fn the_documented_error_shape_fails_despite_a_trailing_done() {
+        let (text, outcome) = stream_outcome(
+            "text/event-stream",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n\
+             data: {\"error\":{\"code\":\"server_error\",\"message\":\"REVIEW_PROVIDER_DISCONNECTED\"},\
+             \"choices\":[{\"index\":0,\"delta\":{\"content\":\"\"},\"finish_reason\":\"error\"}]}\n\n\
+             data: [DONE]\n\n",
+        )
+        .await;
+
+        let error = outcome.expect_err("a committed-stream failure is not a completed turn");
+        assert!(error.contains("REVIEW_PROVIDER_DISCONNECTED"), "{error}");
+        assert_eq!(text, vec!["partial".to_string()]);
+    }
+
+    /// `finish_reason: "error"` on its own, with no error envelope to catch.
+    /// The reason mapping's catch-all turned it into `EndTurn`, which is a
+    /// claim that the model finished. Text from the frames before it is still
+    /// delivered; the failing frame itself is not half-processed, exactly as
+    /// with an error envelope.
+    #[tokio::test]
+    async fn an_error_finish_reason_alone_fails_the_turn() {
+        let (text, outcome) = stream_outcome(
+            "text/event-stream",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n\
+             data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"error\"}]}\n\n",
+        )
+        .await;
+
+        let error = outcome.expect_err("an error finish reason is not a completed turn");
+        assert!(error.contains("finish_reason"), "{error}");
+        assert_eq!(text, vec!["partial".to_string()]);
+    }
+
+    /// The compatibility half of dropping the `choices` exemption: an endpoint
+    /// that stamps `"error": null` on every chunk is reporting nothing, and a
+    /// present-but-null envelope must not fail a working stream.
+    #[tokio::test]
+    async fn a_null_error_member_is_not_a_failure() {
+        let (text, outcome) = stream_outcome(
+            "text/event-stream",
+            "data: {\"error\":null,\"choices\":[{\"index\":0,\"delta\":{\"content\":\"fine\"},\"finish_reason\":\"stop\"}]}\n\n\
+             data: [DONE]\n\n",
+        )
+        .await;
+
+        outcome.expect("a null error envelope is not an error");
+        assert_eq!(text, vec!["fine".to_string()]);
+    }
+
+    /// The other compatibility half: an ordinary tool-call finish, with usage
+    /// arriving in a later chunk, still completes. Dropping the exemption must
+    /// not disturb the successful shapes that carry `choices`.
+    #[tokio::test]
+    async fn a_tool_call_finish_and_a_usage_chunk_still_complete() {
+        let (text, outcome) = stream_outcome(
+            "text/event-stream",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\
+             \"function\":{\"name\":\"read_file\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n\
+             data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3}}\n\n\
+             data: [DONE]\n\n",
+        )
+        .await;
+
+        outcome.expect("a tool-call turn is a completion");
+        assert!(text.is_empty(), "{text:?}");
+    }
+
     /// EOF is transport, not completion. Without a finish reason the stream
     /// was interrupted and must say so.
     #[tokio::test]

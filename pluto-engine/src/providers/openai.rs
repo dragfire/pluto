@@ -130,16 +130,24 @@ impl OpenAiParser {
 
 /// The message inside an upstream error frame, if this is one.
 ///
-/// Deliberately narrow: an object with an `error` member and no `choices`. A
-/// chunk carrying both is an ordinary chunk with a vendor extension, and
-/// failing the turn on it would reject working providers.
+/// A *non-null* top-level `error` member is the whole test, and the presence
+/// of `choices` beside it is not an exemption. OpenRouter's documented
+/// "errors after the response is committed mid-stream" frame carries both,
+/// with `finish_reason: "error"`, so requiring the absence of `choices`
+/// handed exactly that failure back as a successful empty answer.
+///
+/// `"error": null` *is* exempt: several endpoints stamp the key on every
+/// chunk, and a present-but-null envelope is a schema artifact rather than a
+/// report of anything. Should a vendor be found that puts something
+/// meaningful under an innocuous `error` key, the exception belongs here,
+/// named and verified — not restored as a blanket pass for every chunk that
+/// happens to carry choices.
 fn stream_error_message(data: &str) -> Option<String> {
     let value = serde_json::from_str::<serde_json::Value>(data).ok()?;
-    let object = value.as_object()?;
-    if object.contains_key("choices") {
+    let error = value.as_object()?.get("error")?;
+    if error.is_null() {
         return None;
     }
-    let error = object.get("error")?;
     let message = error
         .get("message")
         .and_then(serde_json::Value::as_str)
@@ -218,6 +226,22 @@ impl SseStreamParser for OpenAiParser {
         let Some(choice) = stream_chunk.choices.first() else {
             return Ok(vec![]);
         };
+
+        // `error` is a reason the turn did *not* finish, but the reason mapping
+        // in step 5 has a catch-all that turned it into `EndTurn` — which
+        // `on_eof` then accepts as proof the model was done. OpenRouter sets it
+        // on a committed stream that failed, and not always beside a top-level
+        // error envelope for the check above to have caught.
+        //
+        // Ahead of the delta rather than in step 5 so it behaves like that
+        // envelope check: the failing frame is not half-processed first. Text
+        // from earlier frames has already been emitted and is unaffected.
+        if choice.finish_reason.as_deref() == Some("error") {
+            return Err(ProviderError::Protocol {
+                provider: "openai-compatible".to_string(),
+                message: "the provider ended the stream with finish_reason \"error\"".to_string(),
+            });
+        }
 
         let mut events = Vec::new();
 

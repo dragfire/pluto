@@ -41,9 +41,7 @@ impl FileLock {
 /// rather than silently assumed away.
 pub fn lock(path: &Path) -> io::Result<FileLock> {
     let lock_path = lock_path(path);
-    if let Some(parent) = lock_path.parent() {
-        create_private_dir(parent)?;
-    }
+    ensure_directory(parent_directory(&lock_path))?;
     let file = OpenOptions::new()
         .create(true)
         .read(true)
@@ -115,8 +113,8 @@ fn preserved_mode(_path: &Path) -> Option<u32> {
 /// written rather than after, and the parent directory is fsynced after the
 /// rename so the new name survives a power loss as well as the new bytes do.
 pub fn write_atomic(path: &Path, contents: &[u8], mode: Option<u32>) -> io::Result<()> {
-    let directory = path.parent().unwrap_or_else(|| Path::new("."));
-    create_private_dir(directory)?;
+    let directory = parent_directory(path);
+    ensure_directory(directory)?;
     let temporary = tempfile::NamedTempFile::new_in(directory)?;
     #[cfg(unix)]
     if let Some(mode) = mode {
@@ -135,11 +133,58 @@ pub fn write_atomic(path: &Path, contents: &[u8], mode: Option<u32>) -> io::Resu
     Ok(())
 }
 
+/// The directory a file lives in, with the two shapes of "no parent"
+/// normalized to `.`.
+///
+/// `Path::new("credentials.toml").parent()` is `Some("")`, not `None` — so an
+/// `unwrap_or(".")` looks like it handles a bare relative filename and does
+/// not. The empty path then reaches `fs::metadata`, which fails `NotFound`
+/// however valid and writable the working directory is, and a bare filename
+/// became an error in every persistence entry point. One helper, so the two
+/// cases cannot drift apart again.
+pub fn parent_directory(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
+/// Make sure a file's destination directory exists, without changing the
+/// permissions of one that already does.
+///
+/// This is the *generic* half, for destinations the caller chose. Writing one
+/// private file is not a mandate over the directory it lands in: routing every
+/// atomic write through [`create_private_dir`] meant saving credentials to a
+/// path inside a shared `0755` project directory silently narrowed that
+/// directory to `0700`, revoking access to every unrelated file beside it —
+/// and, through a directory symlink, to the target's contents too.
+///
+/// A directory this *creates* is narrowed, because then it is ours and nothing
+/// else is in it yet. Provisioning Pluto's own roots stays an explicit call to
+/// [`create_private_dir`] at the places that own them.
+pub fn ensure_directory(directory: &Path) -> io::Result<()> {
+    match fs::metadata(directory) {
+        Ok(metadata) if metadata.is_dir() => Ok(()),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::NotADirectory,
+            format!("{} is not a directory", directory.display()),
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => create_private_dir(directory),
+        Err(error) => Err(error),
+    }
+}
+
 /// Create — or narrow — a directory that only its owner can enter.
 ///
 /// `~/.pluto` holds credentials, transcripts and logs. Created with the
 /// process umask it is world-readable on an ordinary system, and the files
 /// beneath it are only as private as the walk to them.
+///
+/// Call this on a directory Pluto owns — `~/.pluto`, the log root — and not as
+/// a side effect of writing a file somewhere: it changes the mode of a
+/// directory that already exists, which is only defensible when the directory
+/// is ours. [`write_atomic`] and [`lock`] therefore do not call it on a
+/// destination's existing parent.
 pub fn create_private_dir(path: &Path) -> io::Result<()> {
     fs::create_dir_all(path)?;
     #[cfg(unix)]
@@ -224,6 +269,177 @@ mod tests {
 
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, OWNER_ONLY, "mode was {mode:o}");
+    }
+
+    /// F04. Writing one private file is not authority over the directory it
+    /// lands in. Routing every atomic write through `create_private_dir`
+    /// narrowed an existing, caller-owned `0755` directory to `0700` and
+    /// revoked access to every unrelated file beside the one being written.
+    #[cfg(unix)]
+    #[test]
+    fn writing_into_a_shared_directory_leaves_its_mode_alone() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let shared = directory.path().join("shared");
+        fs::create_dir(&shared).expect("create");
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o755)).expect("share");
+        let sibling = shared.join("someone-elses.txt");
+        fs::write(&sibling, "not ours\n").expect("sibling");
+
+        write_atomic(&shared.join("ours.toml"), b"a = 1\n", Some(OWNER_ONLY)).expect("write");
+
+        let mode = fs::metadata(&shared).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755, "the parent was narrowed to {mode:o}");
+        // The point of the narrowing was to protect the file; the file is
+        // still protected, by its own mode.
+        let file_mode = fs::metadata(shared.join("ours.toml"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, OWNER_ONLY, "file mode was {file_mode:o}");
+        assert_eq!(fs::read_to_string(&sibling).unwrap(), "not ours\n");
+    }
+
+    /// The same through `lock`, which took the same shortcut on the sidecar's
+    /// parent — so merely *contending* for a file narrowed its directory.
+    #[cfg(unix)]
+    #[test]
+    fn locking_in_a_shared_directory_leaves_its_mode_alone() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let shared = directory.path().join("shared");
+        fs::create_dir(&shared).expect("create");
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o755)).expect("share");
+
+        let guard = lock(&shared.join("config.toml")).expect("lock");
+        drop(guard);
+
+        let mode = fs::metadata(&shared).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755, "the parent was narrowed to {mode:o}");
+    }
+
+    /// A directory symlink broadened the same unintended change to whatever it
+    /// pointed at — a directory the caller may not own at all.
+    #[cfg(unix)]
+    #[test]
+    fn writing_through_a_directory_symlink_leaves_the_target_alone() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let target = directory.path().join("target");
+        fs::create_dir(&target).expect("create");
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).expect("share");
+        let link = directory.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+
+        write_atomic(&link.join("ours.toml"), b"a = 1\n", Some(OWNER_ONLY)).expect("write");
+
+        let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755, "the symlink target was narrowed to {mode:o}");
+    }
+
+    /// A directory this creates *is* ours, and nothing else is in it yet, so
+    /// it starts owner-only. Preserving an existing parent's mode must not
+    /// turn into leaving a fresh state directory world-readable.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_created_for_a_write_starts_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let fresh = directory.path().join("fresh");
+
+        write_atomic(&fresh.join("state.toml"), b"a = 1\n", None).expect("write");
+
+        let mode = fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "mode was {mode:o}");
+    }
+
+    /// F05. `Path::new("bare.toml").parent()` is `Some("")`, not `None`, so
+    /// the `unwrap_or(".")` never fired and the empty path reached
+    /// `fs::metadata`, which fails `NotFound` however writable the working
+    /// directory is. Every persistence entry point rejected a bare relative
+    /// filename; absolute-path fixtures could not see it.
+    #[test]
+    fn bare_and_dotted_relative_names_are_writable() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let nested = directory.path().join("nested");
+        fs::create_dir(&nested).expect("create");
+        let guard = WorkingDirectory::set(directory.path());
+
+        for name in ["bare.toml", "./dotted.toml", "nested/deeper.toml"] {
+            let path = Path::new(name);
+            write_atomic(path, b"written = true\n", None)
+                .unwrap_or_else(|error| panic!("write_atomic({name}): {error}"));
+            assert_eq!(fs::read_to_string(path).unwrap(), "written = true\n");
+
+            update::<io::Error>(path, |current| Ok(format!("{current}locked = true\n")))
+                .unwrap_or_else(|error| panic!("update({name}): {error}"));
+            assert_eq!(
+                fs::read_to_string(path).unwrap(),
+                "written = true\nlocked = true\n"
+            );
+        }
+
+        drop(guard);
+    }
+
+    /// Normalizing the empty parent must not turn into a chmod of the working
+    /// directory — the two halves of F05's fix, checked together because
+    /// fixing one alone is what would introduce the other.
+    #[cfg(unix)]
+    #[test]
+    fn a_bare_relative_name_does_not_narrow_the_working_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o755)).expect("share");
+        let guard = WorkingDirectory::set(directory.path());
+
+        write_atomic(Path::new("bare.toml"), b"a = 1\n", Some(OWNER_ONLY)).expect("write");
+
+        let mode = fs::metadata(directory.path()).unwrap().permissions().mode() & 0o777;
+        drop(guard);
+        assert_eq!(
+            mode, 0o755,
+            "the working directory was narrowed to {mode:o}"
+        );
+    }
+
+    /// The process-wide working directory, restored on drop. Tests that use it
+    /// hold the same lock, because `set_current_dir` is not per-thread and two
+    /// of them running at once would each see the other's directory.
+    struct WorkingDirectory {
+        previous: PathBuf,
+        _guard: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl WorkingDirectory {
+        fn set(next: &Path) -> Self {
+            static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let guard = LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let previous = std::env::current_dir().expect("cwd");
+            // Canonicalized because macOS hands out `/var/...` temp dirs that
+            // are really `/private/var/...`, and a later comparison against
+            // `current_dir` would otherwise fail on the symlink, not the code.
+            let next = fs::canonicalize(next).expect("canonicalize");
+            std::env::set_current_dir(&next).expect("set cwd");
+            Self {
+                previous,
+                _guard: guard,
+            }
+        }
+    }
+
+    impl Drop for WorkingDirectory {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.previous);
+        }
     }
 
     #[cfg(unix)]

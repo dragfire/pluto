@@ -55,15 +55,35 @@ pub fn models_path() -> Result<PathBuf> {
     Ok(pluto_home()?.join("models.toml"))
 }
 
+/// Whether the global config is still byte-for-byte the template a first run
+/// writes — that is, present but carrying no decision of the user's.
+///
+/// This is what keeps the migration reachable. Startup creates the default
+/// config before it prints "run `pluto config migrate`", so an existence check
+/// alone made the advertised command refuse the moment it was advertised: the
+/// upgrade path was closed by the same launch that recommended it. Comparing
+/// against the template distinguishes "we wrote this a second ago" from "the
+/// user has settings here", which is the distinction the refusal actually
+/// wants to make.
+///
+/// A missing file is not pristine — it is absent; callers check for it
+/// separately. An unreadable one is not pristine either: refusing to import
+/// over a file we cannot inspect is the safe direction.
+pub fn config_is_pristine_default(config: &std::path::Path) -> bool {
+    std::fs::read_to_string(config).is_ok_and(|body| body == crate::config::DEFAULT_CONFIG)
+}
+
 /// The legacy workspace-local `pluto.toml` an upgrade could import, if there
-/// is one and no global config has been written yet.
+/// is one and the global config is either absent or still the untouched
+/// default.
 ///
 /// Reported, never copied: startup importing this file meant a cloned
 /// repository could set the user's approval policy, sandbox, and provider
 /// endpoints for every later session. The import is
 /// [`import_workspace_config`], reached through `pluto config migrate`.
 pub fn legacy_workspace_config() -> Result<Option<PathBuf>> {
-    if config_path()?.exists() {
+    let config = config_path()?;
+    if config.exists() && !config_is_pristine_default(&config) {
         return Ok(None);
     }
     let legacy = PathBuf::from("pluto.toml");
@@ -72,15 +92,20 @@ pub fn legacy_workspace_config() -> Result<Option<PathBuf>> {
 
 /// Copy a legacy `pluto.toml` into `~/.pluto/config.toml`.
 ///
-/// Refuses to overwrite an existing global config: this is an upgrade path for
-/// an install that has none, not a way to replace one. The source is left in
-/// place for the caller to clean up.
+/// Refuses to overwrite a global config the user has settings in: this is an
+/// upgrade path for an install that has none, not a way to replace one. The
+/// untouched default template is not such a config — see
+/// [`config_is_pristine_default`] — so the file startup writes on the way to
+/// recommending this command does not block it. The source is left in place
+/// for the caller to clean up.
 pub fn import_workspace_config(legacy: &std::path::Path) -> Result<PathBuf> {
     let config = config_path()?;
     anyhow::ensure!(
-        !config.exists(),
-        "{} already exists; edit it directly rather than importing over it",
-        config.display()
+        !config.exists() || config_is_pristine_default(&config),
+        "{} already has settings in it; migrating would discard them. Merge the values \
+         you want from {} by hand instead.",
+        config.display(),
+        legacy.display()
     );
     if let Some(parent) = config.parent() {
         pluto_engine::persist::create_private_dir(parent)

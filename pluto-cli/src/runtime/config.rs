@@ -37,13 +37,18 @@ pub fn run(args: &[String]) -> i32 {
 fn migrate(confirmed: bool) -> Result<()> {
     let destination = config_path()?;
     let Some(legacy) = legacy_workspace_config()? else {
-        if destination.exists() {
-            anyhow::bail!(
-                "{} already exists; nothing to migrate",
-                destination.display()
-            );
+        // Diagnosed from the two conditions separately rather than from the
+        // `None`, which collapses them: reporting "nothing to migrate" at a
+        // user who is standing next to their `pluto.toml` is what made F03
+        // unrecoverable in practice as well as in fact.
+        if !std::path::Path::new("pluto.toml").exists() {
+            anyhow::bail!("no pluto.toml in the working directory");
         }
-        anyhow::bail!("no pluto.toml in the working directory");
+        anyhow::bail!(
+            "{} already has settings in it; migrating would discard them. Merge the values \
+             you want from pluto.toml by hand instead.",
+            destination.display()
+        );
     };
 
     let body = std::fs::read_to_string(&legacy)

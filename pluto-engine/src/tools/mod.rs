@@ -26,7 +26,10 @@ pub enum ToolConfigError {
     WebSearch(#[from] web_search::WebSearchError),
 }
 
-pub use context::{ApprovalPolicy, ExecutionContext, ExecutionPolicy, WorkspacePath};
+pub use context::{
+    ApprovalPolicy, ExecutionContext, ExecutionPolicy, MutationDrain, MutationSupervisor,
+    WorkspacePath,
+};
 pub use grants::{GrantKey, GrantScope, PermissionRule};
 pub use plan::{PlanItem, PlanReport, PlanStatus};
 pub use sandbox::{ExternalRunnerConfig, SandboxBackend};

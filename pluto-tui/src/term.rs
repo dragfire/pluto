@@ -214,9 +214,19 @@ impl VirtualTerminal {
     /// Append a zero-width mark to the cell the cursor sits after.
     ///
     /// Walks back over a double-width character's continuation column so the
-    /// mark lands on the base it belongs to. A mark with nothing before it
-    /// keeps its own cell rather than being dropped: losing text would make
-    /// this a worse oracle than misplacing it.
+    /// mark lands on the base it belongs to.
+    ///
+    /// With nothing before it — the cursor at column zero, or freshly moved
+    /// there — the mark is discarded, which is what `vt100` does: a combining
+    /// mark is a modification of a base, and there is no base to modify.
+    ///
+    /// It used to be given a column of its own, on the grounds that keeping
+    /// the text mattered more than placing it. That put every later column on
+    /// the row one to the right of where the terminal puts it, and no fixture
+    /// could see it because they all wrote a base before the mark. An oracle
+    /// whose whole job is to certify a column model cannot buy text
+    /// preservation with a column that does not exist — where this emulator
+    /// and the terminal differ, this one is wrong by definition.
     fn attach_mark(&mut self, mark: char) {
         let row = self.cursor.1 as usize;
         let mut column = self.cursor.0;
@@ -227,8 +237,6 @@ impl VirtualTerminal {
                 return;
             }
         }
-        self.screen[row][self.cursor.0 as usize] = Cell::of(mark);
-        self.cursor.0 = self.cursor.0.saturating_add(1).min(self.width);
     }
 
     fn write_text(&mut self, text: &str) {
@@ -413,6 +421,23 @@ mod tests {
             ("界\u{301}x", "a mark on a double-width base"),
             ("plain", "no marks at all"),
             ("界界", "double-width only"),
+            // F07. Every case above puts a base before the mark, so all of
+            // them take the walk-back branch and none reaches the one where
+            // there is nothing to combine with. That branch invented a column.
+            ("\u{301}x", "a leading mark"),
+            ("\u{301}\u{300}x", "two leading marks"),
+            ("\u{301}", "a leading mark and nothing else"),
+            (
+                "ab\r\u{301}x",
+                "a mark after a carriage return to column zero",
+            ),
+            ("ab\r\n\u{301}x", "a mark at the start of the next row"),
+            // `\r\n`, not a bare `\n`: this emulator moves to column zero on a
+            // line feed, where `vt100` moves down and stays in place. That
+            // divergence is real but unreachable — `TerminalCommand::NewLine`
+            // writes `\r\n` (see `backend.rs`), so nothing Pluto renders
+            // produces a bare line feed. Stated here so the next reader can
+            // tell a deliberate limit from an untested branch.
         ];
 
         for (text, label) in cases {
@@ -446,7 +471,16 @@ mod tests {
     /// else.
     #[test]
     fn a_written_row_is_as_wide_as_str_width_says() {
-        for text in ["e\u{301}x", "a\u{300}\u{301}b", "界x", "plain"] {
+        for text in [
+            "e\u{301}x",
+            "a\u{300}\u{301}b",
+            "界x",
+            "plain",
+            // The leading-mark branch, where the invented cell put the cursor
+            // a column past what `str_width` reports.
+            "\u{301}x",
+            "\u{301}\u{300}x",
+        ] {
             let mut terminal = VirtualTerminal::new(20, 3);
             terminal.write_text(text);
 
@@ -458,16 +492,22 @@ mod tests {
         }
     }
 
-    /// A mark with nothing before it must not be dropped — losing text would
-    /// make this a worse oracle than misplacing it.
+    /// F07. A mark with nothing before it is discarded, and the text after it
+    /// starts at column zero.
+    ///
+    /// This test previously asserted the opposite — that the mark was kept in
+    /// a cell of its own — on the grounds that losing text is worse than
+    /// misplacing it. For an oracle it is not: the invented cell shifted every
+    /// later column on the row, so the emulator certified a column model no
+    /// terminal implements. `vt100` drops the mark; so does this.
     #[test]
-    fn a_leading_combining_mark_is_kept() {
+    fn a_leading_combining_mark_is_discarded_rather_than_given_a_column() {
         let mut terminal = VirtualTerminal::new(20, 3);
 
         terminal.write_text("\u{301}a");
 
-        assert!(terminal.visible_lines()[0].starts_with('\u{301}'));
-        assert!(terminal.visible_lines()[0].contains('a'));
+        assert_eq!(terminal.visible_lines()[0].trim_end(), "a");
+        assert_eq!(terminal.cursor().0, 1);
     }
 
     #[test]

@@ -365,16 +365,57 @@ impl MutationSupervisor {
     /// being torn apart mid-rename; the wait is what keeps that commit ordered
     /// before the caller reports the turn over.
     pub async fn settle(&self) {
+        self.drain(None).await;
+    }
+
+    /// [`Self::settle`] under a deadline, reporting whether the drain actually
+    /// finished.
+    ///
+    /// The return value is the point. A `spawn_blocking` closure cannot be
+    /// aborted, so dropping the future that waits on it proves nothing about
+    /// the worker; a caller that needs a bounded shutdown has to be told that
+    /// a commit may still be in flight rather than infer completion from
+    /// having stopped waiting.
+    pub async fn settle_within(&self, deadline: Duration) -> MutationDrain {
+        self.drain(Some(deadline)).await
+    }
+
+    async fn drain(&self, deadline: Option<Duration>) -> MutationDrain {
         self.token().cancel();
         self.tracker.close();
-        self.tracker.wait().await;
+        let outcome = match deadline {
+            Some(deadline) => match tokio::time::timeout(deadline, self.tracker.wait()).await {
+                Ok(()) => MutationDrain::Settled,
+                Err(_elapsed) => MutationDrain::StillRunning,
+            },
+            None => {
+                self.tracker.wait().await;
+                MutationDrain::Settled
+            }
+        };
+        // Reopened even when the drain timed out: the straggler holds the token
+        // this cancelled, so the fresh one below cannot un-cancel it, and
+        // leaving the tracker closed would silently drop any later mutation
+        // instead of tracking it.
         self.tracker.reopen();
         *self
             .cancel
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             tokio_util::sync::CancellationToken::new();
+        outcome
     }
+}
+
+/// Whether a bounded [`MutationSupervisor::settle_within`] observed every
+/// tracked mutation finish.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MutationDrain {
+    /// No tracked mutation is left; nothing can still touch the filesystem.
+    Settled,
+    /// The deadline elapsed first. At least one blocking commit may still be
+    /// running, and no amount of aborting will stop it.
+    StillRunning,
 }
 
 /// An absolute path that has been resolved against the workspace root.
