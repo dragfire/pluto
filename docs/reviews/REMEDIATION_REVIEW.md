@@ -2,7 +2,11 @@
 
 ## Status
 
-Review only; no implementation fixes made. Reviewed `d4a4092..edfd890` on
+All seven findings are fixed, in `ae13842` and `69d65a7`. What follows is the
+review as written; the record of how each fix was verified is in
+[Remediation of these findings](#remediation-of-these-findings) at the end.
+
+Reviewed `d4a4092..edfd890` on
 2026-09-07, covering the remediation of `PUBLIC_RELEASE_REVIEW.md` in
 `pluto-engine`, `pluto-cli`, `pluto-tui`, and their build/test configuration.
 Line references below refer to `edfd890`.
@@ -314,3 +318,47 @@ test fail against this revision's behavior, implement the fix, then verify a
 code-derived mutation also fails. Update the original review's dispositions
 only after the relevant boundary is actually covered. Do not count the two
 already-deferred security findings as newly closed by this pass.
+
+## Remediation of these findings
+
+Fixed in `ae13842`, with one follow-up in `69d65a7`. `cargo xtask deep` is
+green: fmt, clippy, the per-crate suites, the workspace build, every target,
+the acp suite, and the 1024-case repaint sweep.
+
+Each fix was mutated and the guarding test confirmed to fail, per the
+mutation-test rule above. The tree was byte-identical to `69d65a7` afterwards.
+
+| Finding | Mutation applied | Tests that failed |
+| --- | --- | --- |
+| F01 | drop the session-level `settle_within` | all four `runtime::session::tests` shutdown tests |
+| F01 | *code-derived*: drain before the join/abort pass rather than after | `a_mutation_started_during_shutdown_is_still_drained` |
+| F02 | restore the `choices` exemption in `stream_error_message` | the three documented-shape tests |
+| F02 | disable the `finish_reason: "error"` guard | `an_error_finish_reason_alone_fails_the_turn` |
+| F03 | make `config_is_pristine_default` always false | `the_migration_a_first_launch_advertises_can_be_run_by_the_next_process` |
+| F04 | narrow an existing parent in `ensure_directory` | both shared-directory tests, the symlink test, the cwd test |
+| F05 | `parent().unwrap_or(".")` instead of the empty-parent match | `bare_and_dotted_relative_names_are_writable`, `relative_config_names_are_created_rather_than_erroring` |
+| F06 | write the session snapshot in `record_agent` | `two_sessions_that_loaded_before_either_wrote_keep_both_mappings` |
+| F07 | restore the invented cell for a leading mark | `combining_marks_agree_with_an_independent_emulator` and two others |
+| F07 | *code-derived*: `while column > 1` in `attach_mark`'s walk-back | `combining_marks_agree_with_an_independent_emulator` |
+
+Two results worth recording, because neither was predicted by the findings:
+
+- F02's two halves are only partly redundant. With the envelope fix reverted,
+  the turn still failed — the `finish_reason` guard caught it — but the
+  provider's own message was replaced by a generic one. The tests separate the
+  halves because they assert the upstream text survives, not merely that the
+  turn failed.
+- F04 had a second-order effect the finding did not anticipate. Removing the
+  narrowing of a write's parent removed the only thing making `~/.pluto`
+  owner-only on the headless path, which had no explicit provisioning of its
+  own — interactive startup does it in `bootstrap`, `pluto run` reached none of
+  that. Caught by `an_installation_is_private_under_a_permissive_umask` and
+  fixed in `69d65a7`.
+
+The pre-commit hook runs the `fast` tier only, which is `-p pluto-cli --lib`.
+It ran neither new integration test nor the workspace build, and it passed on
+the commit carrying that regression. `cargo xtask full` is the tier that
+catches this class; `fast` passing is not evidence a change is landable.
+
+R05 and R10 remain the acknowledged limitations they were. This pass did not
+touch them.
