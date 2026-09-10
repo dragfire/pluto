@@ -229,7 +229,9 @@ Every replacement used `visor` **not preceded by a letter**, which protects `adv
 3. Update installer and release workflow archive members, checksum paths, build metadata and upload/download artifact names as one set; each archive contains exactly one executable. Never publish during this phase.
 4. Update current documentation and examples; preserve or label historical demonstrations, schemas and design studies. Update moved file links in the Python preview scripts and scoped instructions.
 
-### Phase F — Review and handoff — **done 2026-09-10**
+### Phase F — Review and handoff — **implementation and code gates complete; packaging and container validation pending**
+
+Marked "done" on 2026-09-10, which overstated it: the rename, the audit, the staged install and every gate that runs on this machine are finished, but release packaging had been read rather than executed and the Docker-dependent Harbor gates had not run. The outstanding items are listed at the end of this section and Phase F is not closed until they are struck off.
 
 **Exception table.** After the final audit, `visor` survives in exactly these places, all deliberate:
 
@@ -246,7 +248,34 @@ No file name contains `visor`. The `.git` hit is the worktree's gitdir pointer i
 
 **Header captured from that installed binary** in a real 116-column terminal: the four wordmark rows are byte-identical to `header_ideas.py --design 2 --width 116`. A 56-column terminal falls back to the compact `PLUTO` line. The long absolute workspace path wraps under the metadata column without altering the lettering. Ember dark paints the wordmark `38;2;224;128;96` (`#E08060`) and Ember light `38;2;159;62;39` (`#9F3E27`) — the approved adjustment, not upstream's `#B84C30` — which also proves the embedded catalog resolves outside the checkout.
 
-**Gates not run**, and why: `mock_openai/build_local.py` and `mock_openai/run_gate.py` need a Docker daemon, which is installed but not running on this machine; the published-release Harbor gate additionally needs a real immutable Pluto artifact and hash, which does not exist because nothing has been released. Release packaging was therefore verified only by reading `release.yml`, not by building an archive.
+**Release packaging, executed 2026-09-10** using the workflow's own steps rather than by reading them. `cargo build --locked --release --target aarch64-apple-darwin -p pluto-cli --bin pluto` with `SOURCE_DATE_EPOCH=0`, then the workflow's `Package` block verbatim. Results: archive members are exactly `pluto`, `pluto-macos-arm64.sha256`, `pluto-macos-arm64-build-metadata.txt`, with no `visor` in any member name; `pluto-macos-arm64.tar.gz.sha256` verifies (`OK`) when checked from the directory it was recorded in — it stores a `dist/`-prefixed path, so it must be verified from the parent, not from inside `dist/`; the binary's own `.sha256` verifies after extraction into a clean directory; and the extracted binary, run from an unrelated directory against an isolated `HOME`, reports `pluto 0.1.0`, creates `~/.pluto`, and offers `ember-dark` as the default theme.
+
+**Docker gates, executed 2026-09-10** after starting Docker Desktop (server 29.6.2). Running them surfaced three defects that no other gate can reach, because nothing else compiles the Dockerfile or the container's build context:
+
+1. `builder.Dockerfile` copied only `repomap/`, `visor-engine/` and `visor-cli/` into the build context, while the workspace manifest has always also listed `visor-acp`, `visor-tui` and `xtask`. Cargo loads the whole workspace before building one package, so the build failed with `failed to load manifest for workspace member /workspace/pluto-acp`. **Pre-existing**: the same omission is present at `3305adb`, so this gate cannot have passed since those crates joined the workspace.
+2. The same file built `--bin visor-cli` and installed `release/visor-cli`, but the binary target has always been named `visor`. Also **pre-existing**, and carried forward faithfully by the rename as `--bin pluto-cli`.
+3. `themes/` was not in the build context. This one **is** new: Phase D compiles the bundled palettes in with `include_str!`, so the container build now needs that directory.
+
+All three are fixed in `builder.Dockerfile`, after which `build_local.py` produces a working `x86_64-unknown-linux-musl` binary.
+
+**The mock gate itself is still blocked**, by a pre-existing defect unrelated to the rename:
+
+```
+uv run python mock_openai/run_gate.py --local-binary artifacts/pluto
+→ NonZeroAgentExitCodeError; the emitted pluto.events/v2 log records
+  "provider failed: openai-compatible rejected the request (HTTP 400):
+   unexpected tool registry"
+```
+
+`mock_openai/server.py` pins `REQUIRED_TOOLS = {"read_file", "write_file", "edit_file", "bash"}` and rejects any request whose tool set differs. The engine registers eight: those four plus `list_directory`, `search_files`, `update_plan` and `web_search`. `REQUIRED_TOOLS` is unchanged at `3305adb` and the rename added no tool, so the mismatch predates this work. **Remaining requirement:** decide what the mock should assert — the current four, the full eight, or a subset the gate configures on the agent — and update `server.py` accordingly. That is a decision about the gate's contract, not a rename fix, so it is left for the owner rather than widened here to force a pass.
+
+What the run did prove: the renamed binary builds for musl, installs into the container, launches under Harbor, and emits `pluto.events/v2` records carrying `pluto_version` into `agent/pluto-events.jsonl`, with its state in `agent/state/pluto.db`.
+
+**Still pending.** Phase F closes when these are struck off:
+
+- [ ] The mock-model Harbor gate, blocked on the `REQUIRED_TOOLS` decision above.
+- [ ] The published-release Harbor gate, which needs a real immutable artifact and hash. Nothing has been released, and nothing should be published to satisfy a local gate.
+- [ ] Linux packaging. Only the macOS ARM64 half of `release.yml` was executed; the `x86_64-unknown-linux-musl` half was exercised only indirectly, through the Harbor container build.
 
 ### Phase F — original scope
 
@@ -263,29 +292,102 @@ Decided 2026-09-10: the user is the only user, nothing is published, and `visor`
 
 Preconditions, all of them:
 
-1. Every branch is merged or explicitly parked by the user. A rewrite changes all 923 SHAs across 13 refs and orphans all 12 worktrees; in-flight work on `feat/acp_agents`, `feat/models_sync`, `feat/themes_v2` and the rest is stranded unless it is in a ref being rewritten.
+1. Every branch is merged or explicitly parked by the user. See the inventory below: a rewrite changes all **930** commits across **14** refs and invalidates the HEAD of all **12** worktrees.
 2. No other session is working in this repository. The worktrees share one object store and one stash stack.
 3. A fresh mirror backup is taken and its path recorded in the PR. This is separate from the 2026-08-15 backups.
 4. `~/dev/visor-history-rewrite/preserved/` is not touched, moved, or cleaned. It is the only copy of three stashes, five dropped branch commits, and the `feat/slash_export` uncommitted work, whose base commit no longer exists in the repo. `--rollback` does not restore any of it.
+
+#### Inventory, read-only, taken 2026-09-10
+
+930 commits, 14 refs, 12 worktrees. Nothing below has been changed.
+
+| Branch | Ahead of master | Behind | Worktree working tree |
+|---|---|---|---|
+| `master` | 0 | 0 | clean |
+| `feat/header_redesign` | 7 | 1 | 2 unstaged (this work) |
+| `feat/header_redesign_kimi` | 0 | 0 | **83 unstaged, 1 untracked** |
+| `feat/models_sync` | 0 | 2 | clean |
+| `feat/themes_v2` | 0 | 17 | clean |
+| `ref/review_1` | 0 | 4 | clean |
+| `ref/screen` | 0 | 1 | clean |
+| `backup/pre-msg-rewrite` | 349 | 384 | (no worktree) |
+| `feat/model_persistence` | 330 | 384 | 4 unstaged, 1 untracked |
+| `feat/acp_agents` | 292 | 384 | clean |
+| `feat/themes_revamp` | 277 | 384 | clean |
+| `fix/context_run_cost` | 262 | 384 | (no worktree) |
+| `feat/slash_new` | 188 | 384 | 16 unstaged |
+| `review_overall` | 31 | 2 | clean |
+
+**Needs a decision before Phase G.** Seven branches hold commits that are not in `master`: `backup/pre-msg-rewrite` (349), `feat/model_persistence` (330), `feat/acp_agents` (292), `feat/themes_revamp` (277), `fix/context_run_cost` (262), `feat/slash_new` (188) and `review_overall` (31). They are rewritten in place if included, and left pointing at dead SHAs if not. Note `feat/themes_revamp`'s tip is "Add ember" — a parallel run at the same work Phase D shipped, so it needs a read before it is either merged or dropped.
+
+**Uncommitted work in three other worktrees** survives a rewrite on disk but its worktree HEAD does not: `feat/header_redesign_kimi` (83 unstaged files and 1 untracked), `feat/slash_new` (16 unstaged) and `feat/model_persistence` (4 unstaged, 1 untracked). Commit, stash to a named entry, or copy these out before the rewrite; re-creating a worktree over uncommitted changes is how they get lost.
+
+**This branch is not on top of master.** `feat/header_redesign` is 1 behind, so the rename has to be merged before or as part of the rewrite, not after it.
+
+#### The preserve list — read this before writing any substitution
+
+Four places in the **current** tree contain `visor` on purpose. A blanket substitution destroys them, and in one case destroys them silently:
+
+```rust
+// today
+vec![home.join(".pluto"), home.join(".visor")]
+// after a blanket visor -> pluto
+vec![home.join(".pluto"), home.join(".pluto")]
+```
+
+That is the legacy-credential denial collapsing to a duplicate, which removes the protection entirely. The test guarding it asserts `root.ends_with(".visor")`, and the same pass rewrites that to `.ends_with(".pluto")` — so it still passes. The rewrite would delete a credential protection and leave a green suite behind it. This is the `f(g())` trap at history scale: the substitution edits both the claim and its evidence.
+
+These literals must survive substitution verbatim, wherever they appear:
+
+| Literal | Where | What it protects |
+|---|---|---|
+| `vec![home.join(".pluto"), home.join(".visor")]` | `sandbox::protected_state_roots` | Both roots denied to a confined shell |
+| `home.join(".pluto"), home.join(".visor")` and `home.path().join(".pluto"), home.path().join(".visor")` | sandbox tests | The denial exercised on both roots |
+| `root.ends_with(".visor")` | sandbox tests | That the legacy root is still in the list |
+| `PathBuf::from("/Users/tester/.visor")` | sandbox tests | Seatbelt profile fixture |
+| `.join(".visor")` and `".visor/config.toml"` inside `paths::tests` | `paths.rs` | That the resolver ignores legacy state |
+| ``` `~/.visor` is never consulted ``` and `resolver consulting `~/.visor`` | `paths.rs` | Prose that inverts into a lie: substituted, the doc comment on `from_home` reads "`~/.pluto` is never consulted" |
+| ``A `visor.db` left there`` | `headless.rs` | Comment naming the file that is not opened |
+
+Verified 2026-09-10 that each of these matches the current source exactly — 12 occurrences in `sandbox.rs`, 4 in `paths.rs`, 1 in `headless.rs`, which reconciles with the exception table in Phase F. A preserve list that does not match is worse than none, so re-run that check immediately before the rewrite.
+
+Each is textually distinct from the historical production use of `.visor` — the pair forms carry `.pluto` beside them, and `roots`, `/Users/tester` and the `paths::tests` body did not exist before the rename — so protecting these exact strings does not accidentally preserve old commits where `.visor` was the real state root and *must* become `.pluto`.
 
 Rewrite rules:
 
 - All refs, including `backup/pre-msg-rewrite`. A ref left out is a ref that still has the old name.
 - Rename paths `visor-{cli,engine,acp,tui}/` to `pluto-*/` throughout history, and the snapshot files carrying the `visor_cli__` prefix.
-- Replace text in blobs and messages case-wise: `visor`→`pluto`, `Visor`→`Pluto`, `VISOR`→`PLUTO`.
+- Replace text in blobs and messages case-wise: `visor`→`pluto`, `Visor`→`Pluto`, `VISOR`→`PLUTO`, **except** the preserve list above and the protected-word family below.
 - **The replacement must be identifier-aware, not a substring pass.** `advisory` contains `visor`; a blind `s/visor/pluto/gi` turns it into `adplutoy`. The full set across all 923 commits, scanned 2026-09-10, is: `advisory`, `advisories`, `advisory_reserve`, `PARTIAL_READ_ADVISORY`, `a_complete_read_carries_no_advisory`, `a_tiny_budget_drops_the_advisory_rather_than_failing`, `supervisor`, `MutationSupervisor`, `StartupSupervisor`, and `a_settled_supervisor_hands_out_a_fresh_token`.
 
   `divisor` joins them (`pluto-engine/src/context.rs`), found during the Phase E sweep and missed by the 2026-09-10 scan because that scan searched for `advisor|supervisor|improvisor` by name instead of for the pattern. Scan for `visor` preceded by a letter, not for a list of words you thought of.
 
   The `supervisor` half of that list appears **only in history** — those types were deleted before the current tree. A pattern validated against a working-copy grep would therefore look correct and still corrupt `MutationSupervisor` into `MutationSuperpluto` in a hundred old commits, where nothing compiles it and no gate would ever notice. Anchor the pattern on `visor` not preceded by a letter, and re-run this scan immediately before the rewrite rather than trusting this list — it is a point-in-time result.
-- The 2026-08-15 rewrite removed three `.env` blobs containing live keys. Verify the run does not resurrect them, and that no key material is present afterwards.
 
-Verification, mechanically and not by inspection:
+#### Rehearse in an isolated clone first
 
-- Scan every blob of every commit of every ref for `visor`, case-insensitively. The only permitted survivors are the `github.com/dragfire/visor` URLs (until the hosted rename) and the `advisory` family.
-- Confirm the commit count per ref is unchanged.
-- Prove content was preserved rather than asserting it: apply the same path and text rules to the pre-rewrite tip tree independently, and diff that against the rewritten tip tree. It must be empty. A green build is not this check — it would also pass if a file had been dropped.
-- Re-create all 12 worktrees afterwards; every one of them points at a SHA that no longer exists.
+Do not run the first attempt against the shared object store. `git clone --mirror` the repository into a scratch directory, rewrite *that*, and run every check below against it. Only when the rehearsal passes unchanged does the real run happen. A worktree-shared object store gives no second chance, and the failure mode above is silent — the rehearsal is where it gets caught.
+
+#### Verification, mechanically and independent of the substitution
+
+The first three checks must not be expressed in terms of the substitution's own rules, or they inherit its bugs.
+
+- **The tip tree must not move at all.** `git diff <pre-rewrite tip> <post-rewrite tip>` is empty, byte for byte. The current tree is already fully renamed, so *any* edit the rewrite makes to it is a defect by definition. This is the load-bearing check and it is worth more than the rest combined: it needs no knowledge of what the substitution intended, and it fails loudly if a preserve-list entry was missed. Run it per ref tip, not only on `master`.
+- **The denial names two distinct roots.** In the rewritten tree, `protected_state_roots` returns two entries that are not equal, and one of them ends in `.visor`. Assert this by reading the file, not by running the test — the test is itself rewritable, which is how the defect hides.
+- **The suite passes on the rewritten tip**, including `cargo test -p pluto-engine sandbox` and `cargo test -p pluto-cli --lib paths`. This is the weakest of the three and is listed last on purpose: it would go green against the collapsed denial.
+- Confirm the commit count per ref is unchanged, and that no ref was dropped.
+- The 2026-08-15 rewrite removed three `.env` blobs containing live keys. Verify the run does not resurrect them and that no key material is present afterwards.
+- Re-create all 11 other worktrees afterwards; every one points at a SHA that no longer exists.
+
+#### The exception audit after the rewrite
+
+Scan every blob of every commit of every ref for `visor`, case-insensitively. Permitted survivors, and nothing else:
+
+1. The preserve list above, in the commits that introduced it (Phase C onward).
+2. The protected-word family — `advisory`, `advisories`, `advisory_reserve`, `divisor`, `supervisor` and friends — anywhere.
+3. The two rename documents, `PLUTO_RENAME_HANDOFF.md` and `pluto-brand-ideas.md`, which describe the rename and must keep naming the old identifiers.
+
+`github.com/dragfire/visor` is **not** on this list any more: the hosted repository was deleted on 2026-09-10 and those URLs were renamed to `/pluto` in Phase E. A surviving hit of that form is a miss, not an exception.
 
 The rewrite does not address the unrotated provider keys recorded in the leaked-keys note. Those were exposed in readable git objects before the 2026-08-15 purge, and rotation remains the only fix.
 
