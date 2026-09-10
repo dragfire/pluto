@@ -20,7 +20,9 @@ use pluto_engine::tools::{ApprovalPolicy, ApprovalReason, MutationDrain};
 
 use super::session;
 use crate::config::ensure_config_file;
-use crate::paths::{config_path, credentials_path, legacy_workspace_config, models_path};
+use crate::paths::{
+    config_path, credentials_path, legacy_workspace_config, models_path, pluto_home,
+};
 
 /// v2 adds the `budget_exhausted` and `warning` kinds. v1 closed `kind` to a
 /// fixed enum so those were not an additive change to it — a v1 consumer
@@ -734,6 +736,16 @@ fn configured_model(
 }
 
 fn load_optional_config() -> Result<EngineConfig> {
+    // Owner-only, and explicitly: `~/.pluto` holds credentials, transcripts
+    // and logs, and it used to be narrowed as a side effect of
+    // `ensure_config_file` writing into it. That side effect was removed —
+    // writing a file is not authority over the directory it lands in (see
+    // `persist::ensure_directory`) — so the code that owns this root has to
+    // provision it. Interactive startup does the same in `bootstrap`; a
+    // headless run reaches none of that.
+    let home = pluto_home().context("Failed to resolve ~/.pluto")?;
+    pluto_engine::persist::create_private_dir(&home)
+        .with_context(|| format!("Failed to create {}", home.display()))?;
     let legacy = legacy_workspace_config()?;
     let config_path = config_path()?;
     crate::runtime::bootstrap::report_legacy_workspace_config(legacy.as_deref());
