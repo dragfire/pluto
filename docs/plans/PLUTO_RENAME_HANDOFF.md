@@ -229,9 +229,9 @@ Every replacement used `visor` **not preceded by a letter**, which protects `adv
 3. Update installer and release workflow archive members, checksum paths, build metadata and upload/download artifact names as one set; each archive contains exactly one executable. Never publish during this phase.
 4. Update current documentation and examples; preserve or label historical demonstrations, schemas and design studies. Update moved file links in the Python preview scripts and scoped instructions.
 
-### Phase F — Review and handoff — **implementation and code gates complete; packaging and container validation pending**
+### Phase F — Review and handoff — **complete except the published-release gate**
 
-Marked "done" on 2026-09-10, which overstated it: the rename, the audit, the staged install and every gate that runs on this machine are finished, but release packaging had been read rather than executed and the Docker-dependent Harbor gates had not run. The outstanding items are listed at the end of this section and Phase F is not closed until they are struck off.
+Marked "done" on 2026-09-10, which overstated it: the rename, the audit, the staged install and every gate that runs on this machine are finished, but release packaging had been read rather than executed and the Docker-dependent Harbor gates had not run. As of 2026-09-11 both halves of `release.yml` have been executed end to end, the Docker gates have run, and the strict mock-model gate has **passed** on the approved `CAP_SYS_ADMIN` configuration. The only item still open is the published-release gate, which needs a real immutable artifact; nothing should be published to satisfy it. The outstanding items are listed at the end of this section.
 
 **Exception table.** After the final audit, `visor` survives in exactly these places, all deliberate:
 
@@ -292,9 +292,165 @@ With the registry contract fixed the gate executes the **whole scenario**. Harbo
 
 Both are consequences of the engine growing a sandbox backend and changing a tool schema while this gate could not be run — it could not build at all until the Dockerfile fixes above.
 
-#### Proposed sandbox configuration — awaiting approval, not applied
+#### The configuration is now written, opt-in, and still not applied — 2026-09-10
 
-The namespace error alone did not establish what is required, so each control was tested separately against a throwaway `ubuntu:24.04` + `bubblewrap` image running `bwrap --ro-bind / / --dev /dev --die-with-parent`:
+Prepared in `integrations/harbor/mock_openai/`, off by default and never
+executed here:
+
+| File | What it is |
+|---|---|
+| `sandbox/seccomp-base.json` | Docker's default profile, vendored verbatim from `moby/profiles@836ae4d3`, sha256 `536529b6…`, 13470 bytes |
+| `sandbox/LICENSE.moby-profiles` | Apache-2.0, because vendoring the base is redistribution |
+| `sandbox/PROVENANCE.json` | URL, commit, tag, digest and byte count of both files, and what the derivation changes |
+| `task_sandbox.py` | The derivation, the validation, and what the lock records |
+| `sandbox-compose.yaml` | The overlay: `build.dockerfile`, `cap_add: [SYS_ADMIN]`, `security_opt: [seccomp=${PLUTO_MOCK_OPENAI_SECCOMP:?…}]` on `main` |
+| `tasks/tool-loop/environment/Dockerfile.sandbox` | The task image plus `bubblewrap`; the default `Dockerfile` beside it is untouched |
+| `run_gate.py --task-sandbox` | The opt-in switch. Absent it the Harbor command and `gate-lock.json` are what they always were |
+
+**Three gaps from the round-2 review, and what closed them.**
+
+1. *The base was not pinned.* The first draft took the base file and its
+   checksum as arguments, which pins nothing — any base plus its own digest
+   satisfied that check, and a profile carrying an ungated `open_by_handle_at`
+   passed both `derive` and `validate`. The base is now vendored with its
+   upstream digest fixed in the repo, and `--task-sandbox` takes no profile at
+   all: the only policy the gate can apply is the one derived here.
+   `validate()` compares the whole document against that derivation, so an
+   added, widened, removed or reordered rule anywhere is rejected — spot checks
+   on `defaultAction` and the `pivot_root` entry are exactly what let the
+   defect through.
+2. *No `bwrap` in the image.* The task image installs only `ca-certificates`,
+   so capabilities and a profile would have bought nothing: `bash` would keep
+   escalating to host approval. `Dockerfile.sandbox` adds the one package and
+   is selected through the overlay's `build.dockerfile`, which Compose resolves
+   against the build context — pinned by Harbor to the task's `environment/`
+   directory, which is where that file lives.
+3. *The lock could not tell the two apart.* `scenario_hash()` covers the
+   scenario, not the container's privileges, so a default run and one holding
+   `CAP_SYS_ADMIN` recorded identical provenance. An opted-in run now writes a
+   `task_sandbox` block: mode, base commit and digest, the applied profile's
+   digest, and the digests of the overlay and the sandbox Dockerfile. A default
+   run writes exactly the six fields it always did.
+
+**Verified against the pinned APIs, from primary sources, not summaries:**
+
+- Harbor at the pinned `97e65926…`: `--extra-docker-compose` is `list[Path]`,
+  documented "Can be used multiple times", and
+  `DockerEnvironment._docker_compose_paths` extends the compose list with them
+  in the order given, after task-authored files. So the sandbox overlay is
+  appended rather than replacing the scenario's own.
+- Harbor sets no capabilities or security options on `main` — its only
+  `cap_add` is `NET_ADMIN`/`NET_RAW` on its own egress sidecar — so nothing
+  overrides or is overridden.
+- Compose's `parseSecurityOpts` reads a `seccomp=<path>` profile from disk,
+  compacts it and inlines the JSON, resolving the path through
+  `project.RelativePath`. **The path must therefore be absolute**: relative
+  resolution is against Harbor's project directory, not the overlay's. This is
+  why the overlay takes the path from an environment variable the way the
+  existing one takes its image and context.
+- Docker Engine 29.6.2's `go.mod` requires `github.com/moby/profiles/seccomp
+  v0.2.3`; that tag is commit `836ae4d37ef2ec995c77c99fc55f5b5f3af3a897`, and
+  its `seccomp/default.json` has `defaultAction: SCMP_ACT_ERRNO` and **does not
+  mention `pivot_root` anywhere** — which is exactly why the observed failure
+  was `pivot_root: Operation not permitted`. The profile lives in `moby/profiles`
+  now, not in `moby/moby`.
+
+**One narrowing versus the original proposal.** The added rule is gated on the
+capability, in the style of the profile's own `clone`/`unshare`/`mount` entry:
+
+```json
+{"names": ["pivot_root"], "action": "SCMP_ACT_ALLOW", "includes": {"caps": ["CAP_SYS_ADMIN"]}}
+```
+
+A container without `SYS_ADMIN` gains nothing from the profile alone, so the
+two halves cannot drift apart into a profile that is broader than the
+capability it was paired with.
+
+**The profile diff, in full.** The derived profile is the vendored base with a
+`_pluto` header naming its source, digest, license and modification — Apache-2.0
+4(b) wants a modified file to say so in itself — and one rule appended to
+`syscalls`:
+
+```json
+{"names": ["pivot_root"], "action": "SCMP_ACT_ALLOW", "includes": {"caps": ["CAP_SYS_ADMIN"]}}
+```
+
+`render()` emits upstream's own tab-indented formatting, and a test asserts the
+vendored base round-trips through it byte-for-byte, so the derivation is
+readable as that one-rule diff rather than as a whole-file reformat.
+
+**Supported invocation** (nothing below has been run):
+
+```sh
+cd integrations/harbor
+uv run python mock_openai/task_sandbox.py            # print the exact profile, no Docker
+uv run python mock_openai/run_gate.py --local-binary artifacts/pluto --task-sandbox
+```
+
+The profile is derived, validated and digested into the jobs directory before
+the first Docker call of any kind; a run that fails validation never reaches
+`docker`. Cleanup is Harbor's existing teardown — `--keep-containers` still maps
+to `--no-delete` and is the only thing that leaves a container behind. No daemon
+setting changes and nothing is installed on the host.
+
+**What is unchanged, and the one thing that is not.** A default run produces the
+same Harbor command and the same six `gate-lock.json` fields as before — the
+overlay and the profile are outside `scenario_hash()`, which digests the sidecar
+`Dockerfile`, `server.py`, `docker-compose.yaml` and the task tree.
+`Dockerfile.sandbox`, however, *is* in the task tree, so `scenario_hash()` — and
+with it the sidecar image name and the `scenario_sha256` field — changes once,
+for both modes. That is a cache and content identity moving because the task
+directory's contents really did change; no default behaviour moves with it.
+
+**Known gaps — this is not ready to call done.**
+
+- **It has never been run.** The control matrix below was produced against a
+  throwaway `ubuntu:24.04` + `bubblewrap` image, not against this task image
+  under Harbor. That the three controls together let the engine's bubblewrap
+  backend activate, confine `bash`, and satisfy both halves of the credential
+  check is the thing the run has to establish; nothing here establishes it.
+- Adding `Dockerfile.sandbox` to `environment/` changes
+  `environment_content_hash`, and it is inside the task tree that
+  `scenario_hash()` digests, so both identities move once, for both modes.
+  Cache and content identity, not behaviour.
+
+**A shared-image-tag gap was claimed here in round 2 and is withdrawn.** It
+said the default and bubblewrap images would collide on one
+`hb__<environment_content_hash>` tag, because that hash covers `environment/`
+and not `build.dockerfile`. The hash claim is right; the conclusion did not
+follow, because **that name is never applied to any image on the build path**.
+Traced through the installed Harbor, which `direct_url.json`, `uv.lock`,
+`pyproject.toml` and `HARBOR_COMMIT` all agree is the pinned
+`97e65926…`:
+
+- `main_image_name` has exactly three occurrences: the `ComposeInfraEnvVars`
+  field, the `_main_image_name` property, and `_validate_image_os`. Nothing
+  else reads it.
+- No compose file interpolates `${MAIN_IMAGE_NAME}`. `docker-compose-build.yaml`
+  carries `build.context`, `pull_policy` and `command` and no `image` key, and
+  none of the three generated overlays — `write_env_compose_file`,
+  `write_mounts_compose_file`, `write_resources_compose_file` — sets one
+  either; they write `environment`, `volumes` and resource fields under
+  `services.main`. The only `image` keys in the package are
+  `docker-compose-prebuilt.yaml`'s `${PREBUILT_IMAGE_NAME}`, which this task
+  never takes because it declares no `docker_image`, and a mount field in
+  `self_bind_mount`.
+- So Compose tags the built image from the **project name**, which is
+  `_sanitize_docker_compose_project_name(session_id)` — per trial. Two runs in
+  different modes cannot share it.
+- `_validate_image_os` therefore inspects a name that does not exist on the
+  build path, and its own failure branch logs "Skipping image OS validation …
+  docker inspect returned <non-zero>" and returns. An unused env value and a
+  lookup that no-ops were the whole basis of the claim.
+
+No image workaround is needed and none has been added.
+- ~~**The running daemon's version was not re-verified.**~~ **Closed
+  2026-09-11.** `docker version --format '{{.Server.Version}}'` reports
+  **29.6.2**, the engine the base is pinned to. The pin stands as written.
+
+#### Why these controls — the evidence the proposal rests on
+
+The namespace error alone did not establish what is required, so each control was tested separately against a throwaway `ubuntu:24.04` + `bubblewrap` image running `bwrap --ro-bind / / --dev /dev --die-with-parent`. That image is **not** the task image, which is why "install bubblewrap" is a third control rather than an assumption:
 
 | Configuration | Result |
 |---|---|
@@ -308,21 +464,37 @@ The namespace error alone did not establish what is required, so each control wa
 
 Docker's seccomp documentation explains the split exactly: `clone` and `unshare` "Deny cloning new namespaces. Also gated by `CAP_SYS_ADMIN` … except `CLONE_NEWUSER`", while `pivot_root` is denied outright as a "privileged operation" with no capability carve-out. That is why the capability alone advances the failure from namespace creation to `pivot_root`, and why relaxing seccomp alone changes nothing. The kernel is not the obstacle: `/proc/sys/user/max_user_namespaces` is 31735 and this LinuxKit 6.12 kernel has no `unprivileged_userns_clone` knob.
 
-**Minimum change, for approval:**
+**Minimum change, for approval** — as implemented above, with the `pivot_root`
+allow itself gated on the capability and the package the earlier experiment got
+for free made explicit:
 
 ```
+build.dockerfile = Dockerfile.sandbox          # the task image + bubblewrap
 --cap-add SYS_ADMIN
---security-opt seccomp=<docker default profile + {"names":["pivot_root"],"action":"SCMP_ACT_ALLOW"}>
+--security-opt seccomp=<moby/profiles@836ae4d3 seccomp/default.json
+                        + {"names":["pivot_root"],"action":"SCMP_ACT_ALLOW",
+                           "includes":{"caps":["CAP_SYS_ADMIN"]}}>
 ```
 
 **Security impact.** `CAP_SYS_ADMIN` is the broadest capability Linux has — mount, `setns`, and much else — so a compromised task container gains substantially more than the default. Allowing `pivot_root` on top of the default profile is comparatively narrow. This is still materially less than `--privileged`, which additionally grants every other capability, exposes host devices, and disables AppArmor and the seccomp profile wholesale. Note the exposure is bounded by what the container already is: a disposable, network-restricted task environment holding a mock credential, not a production host.
 
 **Alternatives, in order of decreasing confinement:**
 
-1. **Configure an external sandbox runner** for the task instead of relying on bubblewrap. The engine prefers a configured runner over any built-in (`SandboxBackend::External` wins outright), so a runner that is a no-op inside an already-isolated container would let the scenario run with no capability changes at all. This is the narrowest option and the one I would investigate first.
-2. The `--cap-add SYS_ADMIN` + targeted-seccomp pair above.
-3. Run the scenario with `--yolo` so host execution is auto-approved. **Not recommended:** it makes `bash` run unconfined, so the run would no longer demonstrate the confinement the credential check exists to prove.
-4. Accept that this scenario cannot verify credential isolation in-container, and cover it only by the macOS Seatbelt tests in `pluto-engine`. This loses the Linux side entirely, which is the platform that ships.
+1. The three controls above.
+2. Run the scenario with `--yolo` so host execution is auto-approved. **Not recommended:** it makes `bash` run unconfined, so the run would no longer demonstrate the confinement the credential check exists to prove.
+3. Accept that this scenario cannot verify credential isolation in-container, and cover it only by the macOS Seatbelt tests in `pluto-engine`. This loses the Linux side entirely, which is the platform that ships.
+
+**Withdrawn: the no-op external runner.** An earlier draft recommended
+configuring `SandboxBackend::External` with a runner that does nothing inside
+the already-isolated container, on the grounds that it needs no capability
+change. It cannot work as evidence, and it is dropped rather than deferred: the
+property under test is that a confined `bash` cannot read Pluto's credentials
+*while running in the same container as Pluto*. A runner that confines nothing
+leaves `~/.pluto/credentials.toml` and `MOCK_OPENAI_API_KEY` exactly as readable
+as any other file there, so `credential-unavailable` would be reporting the
+container's contents rather than any isolation the engine performed. It would
+turn the gate green while proving strictly less than the denied `bash` calls do
+today.
 
 **The strict credential check is preserved and strengthened either way.** `run_gate.py` now requires *both* halves of the scripted verification command in the same run: `result-ok`, proving the sandboxed Bash could read the workspace file the scenario wrote, and `credential-unavailable`, proving `MOCK_OPENAI_API_KEY` was absent from its environment. The control matters — `credential-unavailable` on its own is equally satisfied by a Bash that never ran, which is precisely the state the gate is in today.
 
@@ -334,9 +506,220 @@ What the run does prove: the renamed binary builds for musl, installs into the c
 
 **Still pending — Phase F is not complete.** It closes only when these pass, or when the user approves a scoped exception in writing:
 
-- [ ] **The strict mock-model gate.** One blocker remains: both `bash` calls are denied because the task container has no usable sandbox. Awaiting a decision on the proposed configuration above. Everything else in the gate now passes — the registry contract, the `read_file` call, all six turns, the token accounting.
+- [x] **The strict mock-model gate — PASSED 2026-09-11**, on the approved
+  configuration and nothing broader. See "The gate run" below. The paragraph
+  that follows is the pre-run statement of what was outstanding, kept because it
+  is what the run was judged against.
+- [ ] ~~**The strict mock-model gate.**~~ One blocker remained: both `bash` calls are denied because the task container has neither a usable sandbox nor a `bwrap` binary. The configuration is written, opt-in, pinned and statically tested, but **it has never been executed**, and what the tests establish is only that the intended policy is the one that would be applied — the profile is the pinned base plus one capability-gated rule, the overlay selects the bubblewrap image, and validation completes before any Docker call. None of that is evidence that `bash` is actually confined: that requires one approved run of `uv run python mock_openai/run_gate.py --local-binary artifacts/pluto --task-sandbox`, which launches a container holding `CAP_SYS_ADMIN`. It passes only if the engine's bubblewrap backend activates and the same command reports **both** `result-ok` and `credential-unavailable`. Everything else in the gate passes: the registry contract, the `read_file` call, all six turns, the token accounting.
+
+  Two preconditions, both established 2026-09-11 and neither of them approval:
+  **(a)** `artifacts/pluto` must be rebuilt first — the committed one is three
+  commits stale and predates the uncommitted work, so a run today would gate a
+  binary nobody is reviewing; **(b)** the configuration itself is pre-flighted.
+  Derivation, validation and digesting all succeed without touching Docker; the
+  derived profile is `4246c717…`; `harbor` resolves in the venv; and the command
+  the gate would execute places `sandbox-compose.yaml` **after** the scenario's
+  own `docker-compose.yaml`, which is the order Harbor merges in. What remains
+  is solely the privileged run.
 - [ ] **The published-release Harbor gate**, which needs a real immutable artifact and hash. Nothing has been released, and nothing should be published to satisfy a local gate.
-- [ ] **Linux packaging.** Only the macOS ARM64 half of `release.yml` was executed end to end; the `x86_64-unknown-linux-musl` half was exercised only indirectly, through the Harbor container build.
+- [x] **Linux packaging — executed 2026-09-11.** See the round-4 section below.
+
+#### The gate run — 2026-09-11, approved, passed
+
+Approved by the user on 2026-09-11 for exactly the reviewed configuration:
+`cap_add: [SYS_ADMIN]` plus the pinned base with the one capability-gated
+`pivot_root` rule. No `--privileged`, no `--yolo`, no other permission change,
+and none was needed.
+
+```sh
+cd integrations/harbor
+uv run python mock_openai/run_gate.py \
+  --local-binary ~/dev/pluto-artifacts/2026-09-11/pluto --task-sandbox
+```
+
+**The confinement is real.** All six tool results report `status = ok`,
+including **both** `bash` calls — the two that had escalated to host approval
+and been denied on every previous run. The scripted verification command emitted
+**`result-ok credential-unavailable`** in the same run: `result-ok` proves the
+sandboxed Bash could read the workspace file the scenario wrote, and
+`credential-unavailable` proves `MOCK_OPENAI_API_KEY` was absent from its
+environment. `terminal` is `completed`; every record carries `pluto.events/v2`.
+Harbor reported reward 1.0 with no exception, and its teardown left no
+container behind.
+
+`gate-lock.json` for the run:
+
+| Field | Value |
+|---|---|
+| `binary_sha256` | `b216f992…` |
+| `source_commit` | `427a52604b59034f325d57dedad1ba71046e2245-dirty` |
+| `sidecar_image_digest` | `sha256:ed253fd2…` |
+| `scenario_sha256` | `fef84bf48ec4dc8a…` |
+| `task_sandbox.applied_profile_sha256` | `4246c717…` |
+| `task_sandbox.base_commit` / `base_sha256` | `836ae4d3…` / `536529b6…` |
+| `task_sandbox.added_capabilities` | `["SYS_ADMIN"]` |
+| `task_sandbox.allowed_syscalls` | `["pivot_root"]` |
+
+The `-dirty` suffix is the new provenance marker doing its job: the binary was
+built from this working tree, which carries uncommitted work.
+
+**The binary.** Built fresh into `~/dev/pluto-artifacts/2026-09-11/` — a
+separate directory, as instructed. `integrations/harbor/artifacts/` is untouched
+and still holds the 2026-09-10 binary (`33f4e773…`, `9833640`) for comparison.
+
+**The first attempt failed, and the failure was the gate's own.** Harbor had
+already reported reward 1.0 and every tool result had already succeeded when
+`validate_output` aborted with `expected one Harbor result, found 2`. It
+`rglob`bed the whole `--jobs-dir`, which Harbor fills with **one timestamped
+directory per run** and never prunes — so the gate could only ever pass on a
+jobs directory that had never been used, and the 2026-09-10 run masked it by
+being the first. Not a sandbox failure and not a reason to broaden anything:
+`main()` now records the run directories before the Harbor call and validates
+the one that appeared, failing loudly if that is not exactly one. The
+credential-leak scan still covers `gate-lock.json` and the derived profile,
+which sit beside the run directory, via an explicit `also_scan` argument rather
+than by sweeping an earlier run's artifacts and reporting them as this run's.
+
+Covered by `test_a_second_run_validates_its_own_run_directory_not_the_whole_jobs_dir`,
+which drives `run_gate.py` end to end against a jobs directory that already
+holds a stale run, with stand-ins for `docker` and `harbor` on `PATH`. It
+asserts the failure is about *this* run's artifacts rather than about counting,
+and it **fails with `found 2`** against the reintroduced defect. The gate was
+then re-run at the same permissions and passed.
+
+#### Round 4 — 2026-09-11
+
+**Independent verification of the pinned base.** The vendored
+`sandbox/seccomp-base.json` was fetched from its recorded upstream URL and is
+**byte-identical**: `sha256 536529b6…`, 13470 bytes, matching `PROVENANCE.json`
+and `BASE_SHA256`. Until now the pin was only self-consistent — the file, the
+provenance document and the constant agreed with each other, which any tampered
+triple also does. `pivot_root` appears **zero** times in that base, so the added
+rule grants a syscall the base denies rather than widening one it already
+allows, and `render()` round-trips the base byte-for-byte. The running daemon is
+Docker Engine **29.6.2**, the version the base is pinned for.
+
+**Linux release packaging, executed end to end.** `release.yml`'s
+`linux-x86_64` `Package` block was run **verbatim** inside an ordinary
+`ubuntu:24.04` container — default seccomp, no `cap_add`, no `--privileged` —
+against the `x86_64-unknown-linux-musl` binary produced by `build_local.py`.
+This is the half that had only ever been exercised indirectly. Two
+substitutions, both stated rather than hidden: `rustc`/`cargo` are not in that
+image, so the two version lines were supplied from the build's own
+`build-metadata.txt`; and `GITHUB_REF_NAME`/`GITHUB_SHA` were set by hand, as
+the workflow reads them from the Actions environment.
+
+| Check | Result |
+|---|---|
+| Archive members | exactly `pluto`, `pluto-linux-x86_64.sha256`, `pluto-linux-x86_64-build-metadata.txt` |
+| Member names contain `visor` | none |
+| Reproducibility fields | every member `0/0`, mode `0555` on `pluto`, mtime `1970-01-01` — `--sort=name --mtime --owner=0 --group=0 --numeric-owner` all took effect |
+| `pluto-linux-x86_64.tar.gz.sha256` | `OK` from the parent of `dist/`; **fails from inside `dist/`**, because it records a `dist/`-prefixed path — same trap as the macOS half |
+| Binary `.sha256` after extraction | `OK` |
+| Extracted binary vs built binary | byte-identical (`cmp`) |
+| Linkage | `statically linked` |
+| `pluto --version`, run from an unrelated directory with `env -i HOME=/isolated` | `pluto 0.1.0` |
+| State root on `--version` | **none created** — `--version` prints and exits without touching state. The macOS note that the extracted binary "creates `~/.pluto`" came from a different invocation; `--version` alone does not, and should not. |
+| `pluto --sessions` on an empty isolated `HOME` | `no sessions recorded yet`; creates `~/.pluto/{config.toml,pluto.db}` and `~/.local/share/pluto`, and **no** `~/.visor` |
+| Generated `config.toml` | `# name = "ember-dark"  # built-in theme name; this is the default` |
+| `grep -ri visor` over the generated state | no matches |
+
+**Re-run 2026-09-11 against the binary that actually matters.** The table above
+was produced against `acea43ec…`, a binary built before the theme fix landed and
+now superseded. Packaging evidence against a binary nobody ships is not
+packaging evidence, so the whole block was re-executed verbatim against
+**`b216f992…`** — the same binary the strict Harbor gate passed with. Every row
+reproduces: members exactly `pluto` + the two metadata files, all `0/0`, `0555`,
+mtime `1970-01-01`, no `visor` in any member name; `dist/pluto-linux-x86_64.tar.gz: OK`
+from the parent and failing from inside `dist/`; `pluto: OK` after extraction;
+`cmp` byte-identical; `statically linked`; `pluto 0.1.0` from an unrelated
+directory under `env -i`; `pluto --sessions` creating
+`~/.pluto/{config.toml,pluto.db}` and `~/.local/share/pluto` with no `~/.visor`;
+`ember-dark` named as the default in the generated config; and no `visor`
+anywhere in the generated state. Archive digest `e9e4eb04…`.
+
+**Linux packaging is therefore closed, and closed against the shipped
+artifact** — not against a musl build and not by inference from the Harbor pass.
+The two are separate claims and both now hold for `b216f992…`.
+
+**Musl build versus packaging validation — they are different claims.** The
+Harbor container build produces a musl binary and proves the Dockerfile
+compiles; it says nothing about archive membership, checksum paths, extraction,
+or execution with isolated state. The table above is the second claim, and it is
+the one that was outstanding. The musl *toolchain* is still not on this host —
+no `x86_64-unknown-linux-musl` target and no musl linker — so the compile
+happened in `build_local.py`'s pinned `rust:alpine` container, not natively.
+
+**The artifact the strict gate would use is stale.** `integrations/harbor/artifacts/`
+still holds the 2026-09-10 build: `build.json` records `98336409…` (`9833640`),
+three commits behind `HEAD` (`427a526`), and predating every uncommitted change
+in this tree. A run today would pin `binary_sha256 33f4e773…` and record a
+`source_commit` that does not contain what is being gated. A freshly built
+binary from the current tree hashes `acea43ec…` — a different binary. **Rebuild
+before the strict gate runs.** Nothing in `artifacts/` was overwritten here; the
+rebuild went to a scratch directory so the existing artifact is preserved for
+comparison.
+
+**Defect found and fixed: `build_local.py` attributed a dirty-tree build to
+`HEAD`.** The Docker build context is the *working tree*, so uncommitted changes
+are compiled in while `git rev-parse HEAD` still names a commit that does not
+contain them — and `run_gate.py` copies that string into `gate-lock.json` as the
+run's provenance. `source_commit()` now appends `-dirty` when
+`git status --porcelain` is non-empty. `source_commit` is a free-form string in
+`BinarySelection`, so the suffix flows into the lock without any other change.
+Covered by `test_a_build_from_an_uncommitted_tree_is_not_attributed_to_head`,
+parametrized over a modified tracked file and an untracked one, and verified to
+fail against the reintroduced defect.
+
+**Defect found and fixed: the fallback notice named a theme that had not
+loaded.** When *every* candidate failed and the session fell through to
+`Theme::dark()`, `ThemeFallback` was constructed with the last candidate —
+`kanagawa-wave` — so the banner read `using kanagawa-wave.` about the very theme
+that had just failed. The bookkeeping behind it was also dead: the `applied =
+candidate` assignment in the loop's error arm can never change the outcome,
+because the last candidate is always `FALLBACK_THEME`, which is what `applied`
+was initialised to. Dropping that assignment passed all twelve unit tests and
+the tmux case, which is how the defect was found rather than guessed.
+
+`ThemeFallback::applied` is now a typed `AppliedTheme` — `Resolved(ThemeSelection)`
+or `BuiltIn` — rather than a `ThemeSelection` that had no way to spell "the
+framework's asset-free theme". `describe` matches it exhaustively and the
+exhausted path reports `the built-in dark theme`. The `ThemeSelection` returned
+to the rest of the session stays `kanagawa-wave`, unchanged: it is the slug the
+picker and the status line read, `Theme::dark()` has no catalog entry to name,
+and the notice — not that value — is what tells the user which palette painted
+the screen.
+
+Mutation evidence for the new guard, both drawn from the code rather than from a
+list of known failures:
+
+| Mutation | Caught by |
+|---|---|
+| `applied = candidate` dropped from the loop's error arm | **nothing** — 12 unit tests and the tmux case all stayed green. This is the defect, not a test gap: the assignment was unreachable in effect. |
+| The exhausted path reports `Resolved(kanagawa-wave)` instead of `BuiltIn` | 2 unit tests |
+| `*slug == default_name` inverted to `!=` in `failed_default` | 1 unit test |
+| `state.note_session(&fallback.notice())` replaced by a discarded call | **tmux only** — all 12 unit tests stayed green, re-confirming the terminal case is not redundant |
+
+**Defect found and fixed: `evaluation/run_funnel.py` failed `mypy --strict`.**
+Pre-existing, untouched by the rename work, and a standing failure of the Harbor
+gate: `json.loads` returns `Any`, so `load_manifest` returned `Any` from a
+function declared `dict[str, Any]`. A manifest that is a list or a bare string
+also reached `.get` as an `AttributeError` rather than as the validation failure
+every other malformed manifest gets. Both are closed by narrowing the loaded
+value before the `schema_version` check.
+
+**Gates executed 2026-09-11, after the changes above.** `cargo test --workspace
+--locked`: **1504 passed / 0 failed / 2 ignored**. `cargo fmt --check`,
+`cargo clippy --workspace --all-targets -- -D warnings`,
+`cargo clippy -p pluto-cli --all-targets --features bench -- -D warnings`,
+`cargo check -p pluto-cli --all-targets --features bench`,
+`cargo clippy -p pluto-tui --all-targets -- -D warnings`: clean.
+`cargo test -p pluto-tui --all-features --all-targets`: 92 passed. The
+`pluto-tui` boundary scan: clean. `mock_headless`: 15 passed. `tmux_interrupts`:
+18 passed. `tmux_resize_reflow`: 4 passed.
+`PROPTEST_CASES=1024 cargo test -p pluto-cli repaint_invariants --locked`:
+1 passed in **13.27 s**. Harbor: **51 passed** (was 49), `ruff check`,
+`ruff format --check` and `mypy` all clean.
 
 ### Phase F — original scope
 
@@ -345,18 +728,180 @@ What the run does prove: the renamed binary builds for musl, installs into the c
 3. Capture the actual 116-column Ember dark header and narrow/light variants. Compare them directly to the locked preview; do not accept goldens blindly.
 4. Report implementation, upgrade behavior, test evidence, exact failures/skipped gates, residual legacy names and external release tasks. The release notes must say in plain words that this version does not read `~/.visor` and that users re-onboard. Use scoped conventional commits with concise durable-context bullets. Move this plan to `done/` only when implementation is shipped.
 
+### Phase F½ — Integration onto master — planned 2026-09-11, nothing merged
+
+Every number below comes from `git merge-tree --write-tree`, which computes a
+merge and writes no ref and no commit. Nothing has been merged, rebased or
+pushed, and `master` is untouched.
+
+#### The merge order, and what it costs
+
+| Step | Merge | Conflicts |
+|---|---|---|
+| 1 | `feat/header_redesign` (rename + follow-ups) → `master` | **3** |
+| 2 | `review_overall` → `master` | **25** |
+| — | *total* | **28** |
+
+The inverted order was rehearsed too, because `review_overall` merges into
+today's `master` with **zero** conflicts and that looks like a free lunch:
+
+| Step | Merge | Conflicts |
+|---|---|---|
+| 1 | `review_overall` → `master` | 0 |
+| 2 | `feat/header_redesign` → that result | 27 |
+| — | *total* | **27** |
+
+It is not a free lunch: the rename has to be applied to `review_overall`'s 77
+files either way, and the cost simply moves from step 2 to step 2. One conflict
+apart, the orders are equivalent, so **the requested order stands** — rename
+first. It also has the better failure mode: step 1 is three conflicts in files
+this branch already owns, so `master` is renamed and green before anything
+larger is attempted.
+
+Step 1's three conflicts are the known ones, and the handoff already records the
+decision: `bootstrap.rs`, `event_loop.rs` and `tmux_interrupts.rs`, all against
+master's `ac588232f`. Master's *policy* was already adopted on this branch;
+what conflicts is the return type. **This branch's side wins**, since master's
+diff is against `visor-cli` paths that no longer exist.
+
+#### `review_overall` — the resolutions, from the diffs rather than the log
+
+Commit count and added tests are not evidence. These are the changes that
+matter, read.
+
+**Take, after renaming the paths:**
+
+| Change | Why it survives the rename |
+|---|---|
+| `sandbox.rs` write-narrowing — `.cargo` → `.cargo/{registry,git,.package-cache}`, `.npm` → `_cacache`/`_logs`, `.gradle` → four caches, `.m2` → `repository`, `.rustup` dropped entirely | The real finding: `~/.cargo` was writable as a whole, so `~/.cargo/bin/cargo` was replaceable and a planted binary there runs under the **next ordinary host command**, outside any sandbox. Denying credential *reads* did nothing about it. Orthogonal to the rename. |
+| `pluto-engine/src/persist.rs` (new) — one private-file/directory policy | Applies to `~/.pluto` verbatim. New file; no conflict beyond its location. |
+| `log_capture.rs` (new) + the default log no longer keeping a copy of the conversation | Rename `VISOR_LOG_PAYLOADS` → `PLUTO_LOG_PAYLOADS`, per section 4. |
+| `toml_diagnostic.rs` (new) — credential document kept out of parse diagnostics | Straight adoption. |
+| `pluto-tui/src/sanitize.rs` (new) + control-sequence stripping | Straight adoption. |
+| Provider byte limits; stream error / premature EOF no longer read as a finished turn; wire types out of the default public API; credential exclusions published with the registry | Straight adoption. |
+| Workspace root made private and fallible; reads bounded by the configured limit; bash under the deadline and cleanup guard; supervised mutation workers | Straight adoption. |
+| Unloadable discovered agent reported instead of discarding the rest; CRLF agent offsets; declared Rust version; full gate on both systems | Straight adoption. |
+
+**Do not take:**
+
+| Change | Why |
+|---|---|
+| `migrate_workspace_config` → `legacy_workspace_config` / `import_workspace_config` / `config_is_pristine_default`, and the `visor config migrate` command | This is the **whole** of `review_overall`'s `paths.rs` diff. It converts an automatic legacy import into an explicit command. Pluto imports nothing — section 4's clean break — so there is no legacy import to make explicit. |
+| `visor-cli/tests/config_migrate.rs` | Tests the command above. |
+| `visor-cli/tests/relative_config_paths.rs` | Depends on the same `visor_home()`-era resolver. Re-derive against `StateLayout` if the property is still wanted. |
+
+The vulnerability behind `c720099` — a cloned repository planting a
+`visor.toml` that first launch imports, setting the user's approval policy,
+sandbox and provider endpoints for every later session — **is already absent
+here, by construction**: `grep` finds no `migrate_workspace_config` and no
+workspace-local config import of any name in the current tree. Take the
+finding's absence, not its mechanism. If a workspace-local `pluto.toml` is ever
+introduced, this is the failure mode it must not reproduce.
+
+**The two resolutions that must not be done by accepting a side wholesale:**
+
+1. **`visor-cli/src/paths.rs` — reported as modify/delete.** The rename moved
+   the file; `review_overall` modified it; git leaves `review_overall`'s version
+   at the old path. Accepting it reinstates `visor-cli/src/paths.rs` as a second,
+   stale resolver beside `pluto-cli/src/paths.rs`. **Resolution: delete the old
+   path, keep `pluto-cli/src/paths.rs` exactly as it is.** Its four preserve-list
+   entries and the test proving the resolver never consults `~/.visor` are
+   unchanged by this merge.
+2. **`sandbox.rs` — the signatures differ.** `review_overall` has
+   `seatbelt_profile(workspace, home, visor_home: &Path)` — **one** state root.
+   This branch has `roots: &[PathBuf]`, holding `~/.pluto` *and* `~/.visor`,
+   which is the legacy credential denial. **Resolution: keep this branch's
+   two-root signature and `protected_state_roots`, and apply `review_overall`'s
+   new deny-write `(subpath …)` line to *both* roots.** Taking their side
+   collapses the denial to one root and removes the protection; the test that
+   guards it asserts `root.ends_with(".visor")` and would be removed with it.
+
+**Eight file-location conflicts.** Every new file lands under `visor-*/` and
+must be relocated: `pluto-engine/src/{persist,log_capture,toml_diagnostic}.rs`,
+`pluto-tui/src/sanitize.rs`, `pluto-engine/tests/fs_allocation_limits.rs`, and
+the two `pluto-cli/tests/` files above (which are dropped, not moved).
+
+**Remaining content conflicts**, all ordinary: `bootstrap.rs`, `headless.rs`,
+`config.rs`, `config/provider_section.rs`, `runtime/{acp,config,effects,session}.rs`,
+`tools/bash.rs`, `tests/support/mock_llm.rs`, `xtask/src/main.rs`, `Cargo.lock`,
+`pluto-cli/{Cargo.toml,AGENTS.md}` and three `mutation-*` snapshots.
+
+#### The other undecided branches, priced the same way
+
+| Branch | → `master` | → renamed branch | Assessment |
+|---|---|---|---|
+| `review_overall` | 0 | 25 | Merge, per above |
+| `feat/acp_agents` | **213** | **387** | **Do not merge.** See below |
+| `feat/themes_revamp` | **212** | **366** | **Do not merge.** Design decision first |
+
+**`feat/acp_agents` cannot be merged as a branch, and the rename is not why.**
+It carries 20 genuinely unique commits — an external-agent ACP client driver,
+activity-rail routing for external tools, agent-published usage/modes/commands,
+agent-owned model selection with a real-terminal gate — across 74 `visor-cli`
+files, 5 `visor-engine` files and a **new crate, `visor-acp-client`**. But its
+merge base is `e04c4d3` (2026-08-06), *before* `3305adb refactor(ui): decompose
+screen state`, which `master` absorbed and this branch builds on. So it conflicts
+213 times with plain `master` — 143 of them add/add — with no rename involved.
+The rename adds 174 more, mostly file-location, including a whole crate whose
+name carries the old brand.
+
+A 387-conflict merge is not a merge; it is a re-implementation with a misleading
+provenance. **Recommendation: preserve the ref and port the 20 commits forward
+deliberately**, onto the integrated master, feature by feature, after Phase F½.
+`visor-acp-client` becomes `pluto-acp-client` as part of that port, not as part
+of a conflict resolution. This is real product work and it is the largest
+unmerged feature in the repository; it should be scheduled, not merged.
+
+**`feat/themes_revamp`** is unchanged from the 2026-09-10 assessment: 212
+conflicts with plain `master`, and it *deletes* every `themes/*.json` and both
+studios, which the current test suite reads. It needs a product decision about
+which theme architecture ships, not a merge.
+
+#### Required gates after each integration step
+
+Unchanged from section 8, plus: `cargo test --workspace --locked` (never
+`-p` alone — see the feature-unification note), `cargo fmt --check`, both clippy
+gates, `cargo check -p pluto-cli --all-targets --features bench`,
+`cargo test -p pluto-tui --all-features --all-targets`, the `pluto-tui`
+boundary scan, `mock_headless`, both tmux suites,
+`PROPTEST_CASES=1024 … repaint_invariants`, and the Harbor suite with `ruff`,
+`ruff format --check` and `mypy`. After step 2 specifically, re-run the strict
+Harbor gate: `review_overall` changes `tools/bash.rs` and the sandbox, which is
+exactly what that gate exercises.
+
+Also after step 2, re-run the preserve-list check. `review_overall` touches
+`sandbox.rs`, so the count of deliberate `visor` occurrences will move and the
+Phase F exception table must be re-derived before Phase G reads it.
+
 ### Phase G — History rewrite
 
 Decided 2026-09-10: the user is the only user, nothing is published, and `visor` must not appear even in `git log`. A full content rewrite of all history was chosen over a message-only pass, because message-only leaves `pluto-cli/` paths and code in every historical diff and blame.
 
 **This phase runs exactly once, last, after Phases B–F are merged and green.** Rewriting before the rename lands means rewriting twice, and the second pass has to redo the first.
 
-Preconditions, all of them:
+Preconditions, all of them. **Restated 2026-09-11** — Phase G does not start
+until every one is true, and as of that date none of 1, 2, 5 or 6 is:
 
-1. **The user has explicitly decided each branch and worktree.** Phase G stays blocked until then. See the inventory and decision table below: a rewrite changes all **930** commits across **16** refs — 14 heads plus `refs/stash` and a leftover `refs/original/` namespace — and invalidates the HEAD of all **12** worktrees.
-2. No other session is working in this repository. The worktrees share one object store and one stash stack.
-3. A fresh mirror backup is taken and its path recorded in the PR. This is separate from the 2026-08-15 backups.
-4. `~/dev/visor-history-rewrite/preserved/` is not touched, moved, or cleaned. It is the only copy of three stashes, five dropped branch commits, and the `feat/slash_export` uncommitted work, whose base commit no longer exists in the repo. `--rollback` does not restore any of it.
+1. **`master` is integrated and validated.** Phase F½'s two merges are done, on
+   `master`, with every gate in section 8 green on the integrated result. A
+   rewrite of a history that does not yet contain the work is a rewrite that has
+   to be repeated.
+2. **The user has explicitly decided each retained ref and worktree.** See the
+   recommendation table above; as of 2026-09-11 it is a proposal, not a
+   decision, and nothing has been dropped. A rewrite changes every commit
+   across **19** refs — 14 heads, 3 preservation refs, `refs/stash` and the
+   leftover `refs/original/` namespace — and invalidates the HEAD of all **12**
+   worktrees.
+3. **No other session is working in this repository**, and the ones that were
+   have stopped. The worktrees share one object store and one stash stack, and
+   the three dirty worktrees are evidence that other sessions have been active.
+4. **A fresh mirror backup**, taken after the integration merges rather than
+   before them, with its path recorded in the PR. The 2026-09-11 mirror recorded
+   below predates the merges and is not a substitute.
+5. **An isolated rehearsal has succeeded.** `git clone --mirror` into a scratch
+   directory, rewrite *that*, and run every check in "Verification" below
+   against it. Only a clean rehearsal authorises the real run.
+6. `~/dev/visor-history-rewrite/preserved/` is not touched, moved, or cleaned. It is the only copy of three stashes, five dropped branch commits, and the `feat/slash_export` uncommitted work, whose base commit no longer exists in the repo. `--rollback` does not restore any of it. These are the **2026-08-15** stashes and are not the same three entries as today's `refs/stash`.
 
 #### Inventory and branch decisions, read-only, taken 2026-09-10
 
@@ -389,11 +934,351 @@ Preconditions, all of them:
 
 Nothing here is a recommendation to delete a ref. No branch should be dropped until its merge commits have been read and any dirty worktree on it has been backed up.
 
+#### Inventory refresh, read-only, 2026-09-11
+
+**As of 2026-09-11 the repository holds 19 refs**, not 16: three
+`refs/heads/preserve/*` were created that day to make the stash commits durable.
+See "Preservation refs" below. The paragraph that follows was written before
+them.
+
+**933 commits, 16 refs at the time of the scan, still 12 worktrees.** The three extra commits are
+this branch's own; no ref appeared or vanished. The 2026-09-10 table covered
+**8 of the 14 heads**. The six it did not name are decided below, and five of
+them turn out to be trivial.
+
+| Ref | Ahead of master | Finding |
+|---|---|---|
+| `feat/header_redesign_kimi` | 0 | Tip **is** `master` (`ac58823`), exactly. Its worktree is dirty. |
+| `feat/models_sync` | 0 | Ancestor of `master` |
+| `feat/themes_v2` | 0 | Ancestor of `master` |
+| `ref/review_1` | 0 | Ancestor of `master` |
+| `ref/screen` | 0 | Ancestor of `master`; it is the `3305adb` this work started from |
+| `refs/original/…/fix/edit_tool` | 349 | Tip is `9c0e3de`, **byte-identical** to `backup/pre-msg-rewrite`'s tip. A duplicate ref, not a second body of work. |
+
+Five ancestors and one duplicate carry **no commit that `master` lacks**.
+Dropping those refs loses no committed content. What they do carry is a name and
+a worktree, and `feat/header_redesign_kimi`'s worktree is not empty — see below.
+
+#### The merge-commit review, done mechanically — 2026-09-11
+
+The 2026-09-10 note left "13–27 merges each that no one has read" as the reason
+four branches could not be called superseded. That is now settled, and the
+answer is much smaller than the count suggested.
+
+`git diff-tree --cc` is the wrong instrument: it shows every hunk that differs
+from *both* parents, which an ordinary automatic merge of two overlapping edits
+also produces. It flagged 14 of `backup/pre-msg-rewrite`'s 27 merges, and that
+number means nothing. The right question is whether the recorded tree is one a
+machine could have produced, so each merge was **replayed**:
+`git merge-tree --write-tree <p1> <p2>`, compared against the merge's own tree.
+
+| Branch | Merges | Replay reproduces the tree exactly | Carries a real conflict resolution |
+|---|---|---|---|
+| `backup/pre-msg-rewrite` | 27 | 22 | 5 |
+| `feat/model_persistence` | 26 | 21 | 5 |
+| `fix/context_run_cost` | 22 | 18 | 4 |
+| `feat/slash_new` | 13 | 11 | 2 |
+| `feat/acp_agents` | 24 | 20 | 4 |
+| `feat/themes_revamp` | 24 | 20 | 4 |
+
+**The sets are nested, so there are five distinct commits in total**, not 24. In
+ancestry order:
+
+| Merge | Date | Files a human had to resolve |
+|---|---|---|
+| `90bdea0` merge(providers): integrate onboarding into master | 08-13 | `visor-cli/src/bin/visor-theme-watch.rs` (modify/delete) |
+| `0a14377` merge: integrate prompt steering | 08-13 | `docs/plans/done/PROMPT_TURN_BUDGET_REDESIGN_PLAN.md`, `visor-cli/src/bin/visor-theme-watch.rs` (modify/delete), `visor-cli/src/runtime/headless.rs`, `visor-cli/src/ui/test_utils.rs` |
+| `20dfdcc` merge(master): integrate master changes | 08-15 | `visor-engine/src/store/sqlite.rs` |
+| `ce9e9b4` merge(master): integrate theme rename and web-search approval | 08-17 | `visor-engine/src/tools/mod.rs` |
+| `2953b43` Merge branch 'master' into ref/design_revamp | 08-27 | `visor-cli/src/runtime/headless.rs`, `visor-cli/src/ui/screen/agent.rs`, `visor-engine/src/agent/budget.rs` |
+
+All five are ancestors of `backup/pre-msg-rewrite` and **none is reachable from
+`master`**. So: **retaining `backup/pre-msg-rewrite` preserves every unique
+merge resolution on all six branches.** The merge histories of
+`feat/model_persistence`, `fix/context_run_cost`, `feat/slash_new`,
+`feat/acp_agents` and `feat/themes_revamp` contain nothing it does not.
+
+That reduces the unread material from 116 merge commits to **five commits and
+nine files**. It does not by itself say the resolutions are still wanted —
+`visor-theme-watch.rs` no longer exists and two of the five are resolutions
+*against* master's line — but it makes the reading a bounded task instead of an
+open-ended one.
+
+**Patch equivalence still does not make a branch disposable, and this does not
+change that.** It narrows *which* evidence is missing.
+
+#### Dirty worktrees, re-inventoried 2026-09-11
+
+| Worktree | Branch | Unstaged | Untracked | What it holds |
+|---|---|---|---|---|
+| `visor-feat-header_redesign_kimi` | `feat/header_redesign_kimi` (= `master`) | 83 files, +128/−98 | `docs/pluto-brand-exploration.html` | Almost entirely snapshot churn plus `ui/components/status.rs`; the untracked HTML is brand-exploration work that exists nowhere else |
+| `visor-feat-slash_new` | `feat/slash_new` | 16 files, **+895/−11** | — | The largest uncommitted body in the repo: `control.rs`, `runtime/effects.rs`, `event_loop.rs`, the command layer, `agent/runner.rs` and a tmux test |
+| `visor-feat-model_persistence` | `feat/model_persistence` | 4 files, +292 | `pty_capture.py` | `pluto-tui` `driver.rs`/`term.rs` plus `regression_seeds.rs` and a resize-reflow test |
+| `visor-feat-header_redesign` | `feat/header_redesign` | 10 files | 4 | This work |
+
+The other eight worktrees are clean. Note the shape of the problem on
+`feat/header_redesign_kimi`: the **ref** is provably disposable (it is `master`)
+while the **worktree** is not. The two decisions are separate.
+
+#### `refs/stash` — read and decided, 2026-09-11
+
+Inspected by path and stat only, per the constraint below. **No entry touches
+any `.env`, `credentials.toml`, or otherwise key-shaped path**, so none of the
+three needs the redacted handling the leaked-keys note calls for.
+
+| Entry | Date | Content | Finding |
+|---|---|---|---|
+| `stash@{0}` `4c79432` | 08-18 | 9 files, +68/−6 | The `/effort` command WIP, re-stashed one day later onto a base carrying one more command (the registry assertion moves 13→14 rather than 12→13) |
+| `stash@{1}` `bc0d6da` | 08-17 | 9 files, +68/−5 | **The same work**, one revision older. Its untracked half adds `PERMISSION_RULE_GRANTS_RESEARCH_PLAN.md` and two `.cast` recordings |
+| `stash@{2}` `fe673dd` | 08-15 | 21 files, **+648/−103** | The `/resume` overlay WIP, plus untracked `ui/session_picker.rs` and `ui/components/session_picker.rs` |
+
+Two conclusions, both mechanical:
+
+1. **`stash@{0}` is the only copy of the `/effort` command in the repository.**
+   `EFFORT_COMMAND` (`visor.reasoning.effort`, `/effort`, "choose reasoning
+   effort for the current model") appears in **zero** of the 14 heads — not in
+   `master`, not on this branch. It is unshipped, unique work. `stash@{1}` is
+   the same change one revision behind, so `stash@{0}` supersedes it; the only
+   thing `stash@{1}` adds is its untracked files, and the research plan among
+   them *did* land in history (`a470b64`, later archived).
+2. **`stash@{2}`'s headline is superseded.** Both `session_picker.rs` files it
+   carries untracked now exist in `master`, and `feat/slash_new`'s tip is
+   `feat(ui): add the /resume overlay and label each session's workspace`. Its
+   648 lines may still contain unique fragments; its reason for existing does
+   not.
+
+#### Recommendations per ref and worktree — for the user to accept or overrule
+
+None of this has been acted on. Nothing was deleted, moved, stashed or popped.
+
+| Ref / worktree | Recommendation |
+|---|---|
+| `master`, `feat/header_redesign` | Keep. Active. |
+| `backup/pre-msg-rewrite` | **Keep through the rewrite.** It is the single ref that preserves all five unique merge resolutions. Revisit only after those five commits are read. |
+| `refs/original/…/fix/edit_tool` | **Drop.** Byte-identical tip to `backup/pre-msg-rewrite`, which is kept. A duplicate of a preserved ref preserves nothing extra. |
+| `feat/models_sync`, `feat/themes_v2`, `ref/review_1`, `ref/screen` | **Drop the refs.** Each is an ancestor of `master`; every commit survives in `master`. Worktrees clean. |
+| `feat/header_redesign_kimi` | **Drop the ref** (it *is* `master`) — but **back up the worktree first**: `docs/pluto-brand-exploration.html` is untracked and exists nowhere else. |
+| `feat/acp_agents` | **Merge or preserve deliberately.** Unchanged: 20 unique commits of real product work. Its 4 conflict-merges are all in `backup/pre-msg-rewrite`. |
+| `feat/themes_revamp` | **Design decision, not a merge.** Unchanged: it replaces the theme architecture Phase D shipped. |
+| `review_overall` | **Investigate.** 31 unique commits, no merges, tip dated 2026-09-10 and still named `visor-cli`. The only unreviewed body of recent unique work. |
+| `feat/model_persistence`, `fix/context_run_cost`, `feat/slash_new` | **Refs are droppable once their worktrees are backed up.** No unique non-merge patch, and every conflict resolution they hold is in `backup/pre-msg-rewrite`. `feat/slash_new`'s worktree holds +895 lines and `feat/model_persistence`'s +292; those are the reason to pause, not the refs. |
+| `stash@{0}` | **Preserve.** Sole copy of `/effort`. Worth landing as a branch rather than leaving on a shared stack another session can pop. |
+| `stash@{1}` | **Droppable after `stash@{0}` is preserved**, except the two `.cast` recordings if those are wanted. |
+| `stash@{2}` | **Preserve until read.** Superseded in purpose, 648 lines unread. |
+
+**Status 2026-09-11: recorded, not acted on.** The user directed that no ref be
+deleted yet. Nothing above has been executed; the table is a proposal with its
+evidence, held until the backups and the full Phase G review are complete.
+
+#### Preservation refs — created 2026-09-11
+
+The stash stack was left completely untouched: all three entries are still on it
+at the same commit ids, in the same order. What changed is that each is now
+*also* named by a branch, so it survives a `gc` and is carried by a rewrite:
+
+| Ref | Commit | Was |
+|---|---|---|
+| `preserve/stash-effort-command-2026-08-18` | `4c79432c…` | `stash@{0}` |
+| `preserve/stash-effort-command-2026-08-17` | `bc0d6dac…` | `stash@{1}` |
+| `preserve/stash-resume-overlay-2026-08-15` | `fe673dd0…` | `stash@{2}` |
+
+Under `refs/heads/` deliberately, not a private namespace: Phase G must not have
+to be told about them, and a tool that walks branches sees them.
+
+**All three parents of each are now ref-reachable**, verified with reflogs
+ignored — 11 commits in total: the three stash commits, their three base
+commits, their three index commits, and the **two untracked-file commits** that
+only `stash@{1}` and `stash@{2}` have. Both untracked trees still resolve and
+list their files: `PERMISSION_RULE_GRANTS_RESEARCH_PLAN.md` plus two `.cast`
+recordings for one, and the two `session_picker.rs` files plus a `.cast` for the
+other. `stash@{0}` has no third parent — it carries no untracked files.
+
+This closes the hazard recorded below: `refs/stash` named only `stash@{0}`, and
+the other two were reachable solely through the stash reflog, which a rewrite
+does not carry and a later `gc` prunes.
+
+**Rewrite inventory, updated.** Phase G must now decide about **19 refs**: 14
+heads, the 3 preservation refs, `refs/stash`, and
+`refs/original/refs/heads/fix/edit_tool`. The three preservation refs are
+**keep, unconditionally** — they are the only named copies of that work.
+
+A separate note for the rewrite: `git fsck --unreachable --no-reflogs` reports
+unreachable commits unrelated to the stashes. They are pre-existing and nothing
+here depends on them, but a rewrite plus `gc` will remove them, so anything
+wanted from that set must be named by a ref first.
+
+#### Backups taken — 2026-09-11
+
+All under `~/dev/pluto-phase-g-backups/2026-09-11/`, mode `700`, separate from
+the 2026-08-15 backups and from `~/dev/visor-history-rewrite/preserved/`, which
+was not touched.
+
+| Path | What it is |
+|---|---|
+| `repo-mirror.git` | Full mirror as of the morning of 2026-09-11: **16 refs**, `refs/stash` at `4c79432c…`, `refs/original/…`, `fsck` clean. The restore verification below was run against this one. |
+| `repo-mirror-refreshed.git` | Retaken after the preservation refs and the three follow-up commits: **19 refs**, `feat/header_redesign` at `af6dbe9`, `fsck` clean, not hardlinked |
+| `stash-0/worktree-vs-base.patch` | `stash@{0}`'s WIP against its base, addressed by commit id |
+| `stash-0/index-vs-base.patch` | Its index state (second parent) |
+| `stash-0/base-tree.tar.gz` | The full tree of base `0f9382fe…`, so the patch applies even after a rewrite |
+| `stash-0/stash-tree.tar.gz` | The stash's own tree |
+| `worktrees/<name>/` | Per dirty worktree: `head.txt`, `branch.txt`, `status.txt`, `staged.patch`, `unstaged.patch` (both `--binary`), `untracked.tar.gz` |
+
+**The mirror was hardlinked and is not any more.** `git clone --mirror` from a
+local path hardlinks the object store, so the first mirror shared inodes with
+the live repository — a backup that is the same bytes as the thing it backs up.
+It was replaced with a content copy (distinct inode, link count 1 on both
+sides). A `--no-hardlinks` clone was **not** the fix: that transfers only
+*reachable* objects, which would have dropped `stash@{1}` and `stash@{2}`
+entirely. All three stash commits are confirmed present in the mirror.
+
+**A Phase G hazard this exposed.** `refs/stash` names only `stash@{0}`.
+`stash@{1}` (`bc0d6da…`) and `stash@{2}` (`fe673dd…`) are reachable **only
+through the stash reflog**, which a history rewrite does not carry and a
+subsequent `gc` will prune. The rewrite would therefore silently destroy two of
+the three stashes even though "`refs/stash` is preserved" is true. The mirror
+above is currently the only thing standing between those two entries and a
+`gc`.
+
+**Recoverability verified, in isolation, without touching the originals.** Each
+worktree backup was restored into a scratch directory by cloning the mirror
+alone, checking out the recorded HEAD, applying the patches and unpacking the
+untracked archive:
+
+| Worktree | HEAD restored | Files compared | Content mismatches | Dirty set identical |
+|---|---|---|---|---|
+| `visor-feat-header_redesign_kimi` | `ac588232…` | 84 | 0 | yes |
+| `visor-feat-slash_new` | `510316ce…` | 16 | 0 | yes |
+| `visor-feat-model_persistence` | `16bc3344…` | 5 | 0 | yes |
+
+`docs/pluto-brand-exploration.html` — the untracked file that exists nowhere
+else — restores byte-identical (`18d89b99…`). All three source worktrees report
+the same dirty counts after the exercise as before it: 84, 16 and 5.
+
+#### `stash@{0}` — the `/effort` command, and how to recover it
+
+Read but not applied, popped or dropped. Addressed throughout by its commit id
+`4c79432c339957e44f37e9c2525bd23645f888e7`, never by `stash@{0}`, because the
+stack is shared and another session can shift the index under it.
+
+Structure: base `0f9382fe…` (`fix(cli): preserve multiline terminal pastes`,
+2026-08-18), index parent `67abc4d7…`, no third parent — **no untracked files**.
+Nine files, +68/−6.
+
+What it adds: `EFFORT_COMMAND = "visor.reasoning.effort"`, invoked as
+`/effort`, described as "choose reasoning effort for the current model"; a
+`BuiltInCommand::Effort { effort: Option<ReasoningEffort>, persist: bool }`; a
+`DispatchPlan::Effort` arm; `off` as a value; and the registry-size assertion
+moving 12 → 13. `visor-engine/src/config.rs` gains the supporting 12 lines. The
+engine validates whether the model supports the effort; the command does not.
+
+**Recommended recovery, when you want it — not done here:**
+
+```sh
+# 1. Make the stash commit reachable by a ref, so gc and the Phase G rewrite
+#    both carry it. One command, and it is the step that stops the loss.
+git branch preserve/effort-command-wip 4c79432c339957e44f37e9c2525bd23645f888e7
+
+# 2. Port it onto the renamed tree in a scratch worktree, not in place.
+git worktree add ../pluto-effort-command feat/header_redesign
+git -C ../pluto-effort-command apply --3way \
+  ~/dev/pluto-phase-g-backups/2026-09-11/stash-0/worktree-vs-base.patch
+```
+
+Step 2 will not apply cleanly: the patch is against `visor-cli/` paths that no
+longer exist, and the registry-count assertion is against a 12-command registry.
+Expect to redirect five paths and re-derive the count. The patch is small enough
+that this is a ten-minute port, and `base-tree.tar.gz` gives the exact tree it
+was written against if a three-way merge needs the base.
+
+Step 1 is worth doing **before** Phase G regardless of when the port happens: a
+branch is a ref, and Phase G rewrites all refs, so the work is carried through
+rather than left behind in a reflog.
+
+#### `review_overall` — investigated 2026-09-11, recommendation: merge, after the rename lands
+
+31 unique commits, no merges, branched from `2c41103` (the `feat/models_sync`
+tip, an ancestor of `master`), tip `ffa8aec` dated 2026-09-10. **77 files,
++7515/−511, and +96 test functions with none removed.** Nothing in it is in
+`master`: the patch-equivalent count is zero.
+
+**What it is: a public-release-readiness security and robustness review**, in
+three passes — findings recorded (`d4a4092`), fixed, re-reviewed
+(`c684368` → `ae13842`), then corrected again (`015160f`). The unique behaviour,
+grouped:
+
+| Area | Commits |
+|---|---|
+| Credentials and state | credential write no longer replaces a store it could not read; TOML document kept out of parse diagnostics; one private-file policy for owned directories; config/state given a durable locked persistence boundary |
+| Logging privacy | the default log stops keeping a copy of the conversation; payload logging moved behind an opt-in env var |
+| Providers | enforceable byte limits on provider input; stream errors and premature EOF no longer read as finished turns; wire types kept out of the default public API; credential exclusions published with the registry that reads them |
+| Tools and sandbox | workspace root made private and its resolution fallible; file reads bounded by the configured limit rather than by the file; bash runner put under the deadline and cleanup guard; mutation workers supervised so cancellation cannot outlive a turn; sandbox denies writes to credentials, toolchains and tool configuration |
+| TUI | control sequences stripped from text the renderer does not own; truncation helpers kept inside their budget; reset colour encoded as the standalone default parameter; the virtual terminal made a usable Unicode oracle |
+| Agents / build / CI | unloadable discovered agent reported instead of discarding the rest; CRLF agent files parsed at the right byte offsets; the Rust version the dependency graph needs declared; the full gate run on both systems |
+
+Tests it brings: `visor-cli/tests/config_migrate.rs` and
+`relative_config_paths.rs` (new), `visor-engine/tests/fs_allocation_limits.rs`
+(new), plus additions to `mock_headless.rs`, `tmux_interrupts.rs`,
+`agent_fsm_test.rs`, `regression_seeds.rs`, `model_invariants.rs`, four updated
+snapshots and a `repaint_invariants` proptest regression seed. New modules:
+`pluto-engine/src/{persist,log_capture,toml_diagnostic}.rs`,
+`pluto-tui/src/sanitize.rs`.
+
+**Overlap with the current tree: essentially none, and that is the problem.**
+None of these fixes exist here. Two of them are *about* the legacy name and
+collide with the locked clean break:
+
+- `c720099 fix(config): stop first launch importing a repository's visor.toml`
+  is a real vulnerability fix — a hostile repository could plant a `visor.toml`
+  and have it imported into the user's global config on first launch. The fix
+  makes the import an explicit `visor config migrate` command. The current tree
+  has **no workspace-local config import at all** (`grep` finds neither
+  `migrate_workspace_config` nor any `pluto.toml` import), so the vulnerability
+  is absent here — but so is the deliberate migration command, and the clean
+  break says Pluto imports nothing. **Take the fix's absence, not its
+  mechanism**: do not port `visor config migrate`.
+- `VISOR_LOG_PAYLOADS` must become `PLUTO_LOG_PAYLOADS`, and `69d65a7 fix(cli):
+  provision ~/.visor explicitly on the headless path` becomes `~/.pluto`. Both
+  are mechanical under section 4's policy.
+
+**Rename conflict surface, computed not guessed.** `git merge-tree` of
+`review_overall` into `feat/header_redesign` reports **25 conflicts across 77
+files**. Rename detection follows most paths, so the content conflicts are
+already reported under `pluto-*`. Two categories need hand work:
+
+- **Eight file-location conflicts.** Every *new* file review_overall adds lands
+  under `visor-cli/`, `visor-engine/` or `visor-tui/` and must be relocated:
+  `tests/config_migrate.rs`, `tests/relative_config_paths.rs`,
+  `src/log_capture.rs`, `src/persist.rs`, `src/toml_diagnostic.rs`,
+  `tests/fs_allocation_limits.rs`, `src/sanitize.rs`.
+- **One modify/delete on `visor-cli/src/paths.rs`** — the rename moved it and
+  review_overall modified it, so git leaves review_overall's version at the old
+  path. This is the file carrying four preserve-list entries. Resolving it by
+  taking the incoming version would reinstate `visor-cli/src/paths.rs` as a
+  second, stale copy of the resolver. Resolve it by hand, onto
+  `pluto-cli/src/paths.rs`.
+
+The rest are ordinary content conflicts in `bootstrap.rs`, `headless.rs`,
+`config.rs`, `effects.rs`, `session.rs`, `acp.rs`, `tools/bash.rs`,
+`xtask/src/main.rs`, `Cargo.lock`, `pluto-cli/AGENTS.md` and three snapshots.
+
+**Recommendation: merge it, but after the rename is committed, and not as one
+commit.** It is the only unreviewed body of recent unique work, it is entirely
+security and robustness fixes, it adds 96 tests and removes none, and leaving it
+unmerged means shipping a rename of a codebase whose known findings are still
+open. Merging it *now*, into an uncommitted tree, would interleave 25 conflict
+resolutions with the rename's own diff and make both unreviewable. **Not merged
+here**, per instruction. Sequence it after Phase F closes and before Phase G, so
+the rewrite has one history to rewrite rather than two.
+
 **`feat/themes_revamp` is not a parallel Ember; it is a different theme architecture.** Its `feat(theme): replace eight bundled palettes with three modes and eleven roles` deletes every `themes/*.json`, deletes both studios, and rewrites `scripts/theme_contrast.py`; `Add ember` then adds `EmberDark`/`Ember` as Rust enum variants under an elevation model, with values (`#1E1E2E`, `#1A190B`) that are not Ember's published palette. Phase D shipped the opposite: Ember as two nine-role JSON assets in the existing catalog, values verified against upstream, contrast-checked, with the studios kept because `pluto-tui`'s tests read them. The two cannot both be true. Merging this branch would delete files the current test suite depends on. It needs a design decision, not a merge.
 
 **Master's one extra commit collides with this branch head-on.** `ac588232f fix(theme): fall back gracefully on invalid startup themes` rewrites `resolve_initial_theme` in `bootstrap.rs` — the same function Phase D changed — and the two are semantically opposed:
 
-| | master `ac588232f` | this branch |
+Both tables below describe this branch **as it stood before the resolution at
+the end of this section**; they are the comparison the decision was made from,
+not the current behaviour.
+
+| | master `ac588232f` | this branch, before |
 |---|---|---|
 | Signature | `Result<(Theme, ThemeSelection, Option<String>)>` | `Result<(Theme, ThemeSelection)>` |
 | Unresolvable configured theme | warns, falls back, surfaces `⚠ …; using kanagawa-wave.` | typed error |
@@ -404,7 +1289,7 @@ Master also adds five lines in `event_loop.rs` to display that warning and a 41-
 
 **Behaviour, case by case — the two implementations agree on only one of three:**
 
-| Startup condition | master `ac588232f` | this branch |
+| Startup condition | master `ac588232f` | this branch, before |
 |---|---|---|
 | `[theme] name = "nope"` — a configured name that does not resolve | Warns, falls back to `kanagawa-wave`, shows `⚠ …; using kanagawa-wave.` Session starts. | **Typed error**, `configured theme name is unavailable`. Session does not start. |
 | `--theme-file /nope.json` — an explicit file that does not load | Warns, falls back the same way. Session starts. | **Typed error** with context, `failed to load theme file …`. Session does not start. |
@@ -419,7 +1304,59 @@ Two things must carry over from this branch when the conflict is resolved:
 
 **Tests each choice requires.** Taking master's policy: keep its tmux test; update `the_default_theme_uses_the_hard_coded_startup_fallback_without_bundled_assets` for the 3-tuple signature; **delete** this branch's assertion that an explicitly configured unknown theme is an error, and add one that it warns and starts; keep `the_shipped_catalog_resolves_the_default_to_ember_dark`. Taking this branch's policy instead: master's tmux test must be deleted or inverted, and a test is needed that a bad `--theme-file` aborts before the terminal is set up — which is the failure mode `runtime/onboarding.rs` documents as the worst one, since the form that fixes the problem cannot be reached from the failure that requires it.
 
-**This decision is pending and is not resolved here.** Merging master into this branch will conflict on the return type; do not let a conflict resolution pick a policy by accident.
+**Resolved 2026-09-10: master's policy, implemented on this branch.** Not by
+merging `ac588232f` — it was read only, and its diff is against `visor-cli`
+paths that no longer exist. `resolve_initial_theme` now returns
+`(Theme, ThemeSelection, Option<ThemeFallback>)`, every unusable startup theme
+warns and starts, and `event_loop` cements the notice beside the experiment
+notices. Merging master will still conflict on the return type; the conflict is
+now a mechanical one, and this branch's side is the policy to keep.
+
+Both carry-overs from this branch are honoured, and the fallback target was
+reconsidered as the second one asked:
+
+1. The default is `ThemeConfig::default_name()` throughout; no `"dark"` or
+   `"kanagawa-wave"` alias stands in for it.
+2. The chain is *default first, `kanagawa-wave` second*, not master's flat
+   `kanagawa-wave`. A typo'd `[theme] name` should land on the product's own
+   default, not on an unrelated Kanagawa palette; `kanagawa-wave` is the last
+   resort precisely for the case where `ember-dark` is what failed, where
+   substituting the default for itself would be no substitution at all. The
+   candidate list is a fixed-size array, so the chain is finite by construction
+   and still ends at the hard-coded `Theme::dark()`.
+
+One deliberate divergence from master: argument *syntax* still aborts.
+`--theme-file` with no path, or given twice, is a malformed command line rather
+than an unavailable theme, and `theme_file_arg`'s existing validation is
+unchanged.
+
+Tests, per the list above: master's tmux case is present as
+`an_unusable_startup_theme_warns_and_leaves_the_session_usable`, covering the
+configured name, the configured file and an explicit `--theme-file`;
+`the_default_theme_uses_the_hard_coded_startup_fallback_without_bundled_assets`
+is updated for the 3-tuple; `the_shipped_catalog_resolves_the_default_to_ember_dark`
+is kept and now also asserts no substitution occurred; the assertion that an
+unknown configured theme is an *error* is replaced by one that it warns and
+starts.
+
+Mutation evidence, three rounds:
+
+| Mutation | Caught by |
+|---|---|
+| Configured/flagged failures return a typed error again | 4 unit tests **and** the tmux case |
+| The notice is computed but never cemented | **tmux only** — all 12 unit tests stayed green, which is why the terminal case is not redundant |
+| `(!failed_default)` inverted in the candidate array | 2 unit tests and the tmux case |
+
+The third was drawn from the code — the condition that selects the first
+candidate — rather than from the list of failures already understood.
+
+Gates: workspace tests 1504 passed / 2 ignored; `cargo fmt --check`, both
+clippy gates, `cargo check -p pluto-cli --all-targets --features bench`,
+`mock_headless`, both tmux suites and the `pluto-tui` boundary scan all green.
+`PROPTEST_CASES=1024 cargo test -p pluto-cli repaint_invariants --locked`
+**passed in 13.99 s**, run by the reviewer — the implementation session could
+not set the environment variable, so an earlier note here that the heavy pass
+was skipped is superseded.
 
 #### Dirty worktrees, and how their content survives Phase G
 
@@ -490,6 +1427,19 @@ These literals must survive substitution verbatim, wherever they appear:
 
 Verified 2026-09-10 that each of these matches the current source exactly — 12 occurrences in `sandbox.rs`, 4 in `paths.rs`, 1 in `headless.rs`, which reconciles with the exception table in Phase F. A preserve list that does not match is worse than none, so re-run that check immediately before the rewrite.
 
+**Re-verified 2026-09-11, unchanged.** `sandbox.rs` 12, `paths.rs` 4,
+`headless.rs` 1 — and a scan for `visor` *not* preceded by a letter across every
+tracked file returns those 17 lines and nothing else outside the two rename
+documents. No tracked path contains `visor`. The other tracked files that match
+a case-insensitive `visor` — `SECURITY.md`, `docs/plans/exploration/05-search.md`,
+`ui/components/transcript/render.rs`, `pluto-engine/src/context.rs`,
+`models/cache.rs`, `tools/fs/read.rs` — match only the protected-word family
+(`advisory`, `advisories`, `divisor`), which is the point of anchoring the
+pattern on a non-letter rather than on a list of words. The `supervisor` half of
+that family still appears nowhere in the current tree; its only occurrences in
+the repository are inside this document. This is a point-in-time result and must
+be re-run again immediately before the rewrite.
+
 Each is textually distinct from the historical production use of `.visor` — the pair forms carry `.pluto` beside them, and `roots`, `/Users/tester` and the `paths::tests` body did not exist before the rename — so protecting these exact strings does not accidentally preserve old commits where `.visor` was the real state root and *must* become `.pluto`.
 
 Rewrite rules:
@@ -545,7 +1495,7 @@ The rewrite does not address the unrotated provider keys recorded in the leaked-
 | ACP | Initialize advertises `pluto`; protocol version/capabilities unchanged; session create/prompt/resume/approval still work; stdio remains protocol-only |
 | Header | 4×38 exact logo; centered `>_`; 116 cols reference; threshold neighbors, 80/68/56/44/32/20 and tiny widths; long Unicode workspace/model; unavailable model; Unicode/ASCII, dark/light/custom/monochrome |
 | Terminal lifecycle | One root header before restored history; model changes append compact updates; typing/theme/resize do not duplicate it or leak live rows into scrollback; composer remains usable |
-| Theme delivery | Ember available in staged install outside repo; custom theme still wins; invalid theme retains existing typed-error/warned fallback semantics; studio/catalog role parity and contrast pass |
+| Theme delivery | Ember available in staged install outside repo; custom theme still wins; an invalid theme — configured name, configured file or `--theme-file` — warns visibly and starts on the default, while `--theme-file`'s own argument validation still aborts; studio/catalog role parity and contrast pass |
 | Packaging | Manifest metadata correct; all targets compile; the installed `pluto` runs and no `visor` executable is produced; both platform archive names/members/checksums agree |
 | Harbor | `harbor_pluto` imports resolve and `harbor_visor` raises `ModuleNotFoundError`; actual new binary passes the mock gate; JSONL-to-ATIF conversion runs on freshly emitted `pluto.events/v2` records and produces valid ATIF carrying `pluto.evaluation/v1` |
 
