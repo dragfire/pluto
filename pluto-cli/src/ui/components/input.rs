@@ -259,13 +259,13 @@ mod tests {
         ArgumentSchema, CommandDescriptor, CommandId, CommandOrigin, CommandParseError,
         CommandPath, CommandRegistryBuilder, GroupDescriptor, GroupId, parse, test_registry,
     };
-    use crate::ui::contract::{Key, Reducer, UiEffect, UiEvent, PlutoEvent};
+    use crate::ui::contract::{Key, PlutoEvent, Reducer, UiEffect, UiEvent};
     use crate::ui::screen::Screen;
     use crate::ui::state::UiState;
     use crate::ui::view::layout_with_registry;
-    use std::sync::Arc;
     use pluto_tui::render::Region;
     use pluto_tui::theme::Theme;
+    use std::sync::Arc;
 
     #[test]
     fn selected_no_argument_commands_precede_raw_parse() {

@@ -15,14 +15,28 @@ def repository_root() -> Path:
     return Path(__file__).resolve().parents[3]
 
 
-def source_commit(root: Path) -> str:
+def _git(root: Path, *arguments: str) -> str:
     return subprocess.run(
-        ["git", "rev-parse", "HEAD"],
+        ["git", *arguments],
         cwd=root,
         check=True,
         capture_output=True,
         text=True,
     ).stdout.strip()
+
+
+def source_commit(root: Path) -> str:
+    """The commit this artifact came from, marked when the tree is not on it.
+
+    The build context is the working tree, not the commit: an uncommitted change
+    is compiled into the binary while `HEAD` still names a commit that does not
+    contain it. The gate copies this string into `gate-lock.json` as the run's
+    provenance, so an unmarked SHA there would attribute the result to a commit
+    that never produced it.
+    """
+    commit = _git(root, "rev-parse", "HEAD")
+    dirty = _git(root, "status", "--porcelain", "--untracked-files=normal")
+    return f"{commit}-dirty" if dirty else commit
 
 
 def build(output: Path) -> None:

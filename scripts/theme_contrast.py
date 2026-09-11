@@ -51,6 +51,8 @@ SLUGS = [
     "gruvbox-light",
     "solarized-dark",
     "solarized-light",
+    "ember-dark",
+    "ember-light",
 ]
 
 ROLES = [

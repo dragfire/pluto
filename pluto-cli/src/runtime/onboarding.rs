@@ -71,7 +71,8 @@ impl ProviderState {
 
     /// Lines to cement under the session header, in order. A `Ready` state
     /// with nothing broken has nothing to say.
-    pub(crate) fn notices(&self) -> Vec<String> {
+    /// `config_path` is resolved, not a literal, and shown home-relative.
+    pub(crate) fn notices(&self, config_path: &std::path::Path) -> Vec<String> {
         match self {
             Self::Ready { warnings } => warnings.iter().map(describe_failure).collect(),
             Self::NoModel { warnings } => warnings
@@ -83,11 +84,10 @@ impl ProviderState {
             // The header first, then one line per failure: the reasons name
             // the section and what it is missing, which is the whole remedy,
             // and collapsing several into one sentence loses exactly that.
-            Self::Unusable(failures) => std::iter::once(
-                "No usable model provider. Add one below, or press Esc and fix \
-                 ~/.pluto/config.toml:"
-                    .to_string(),
-            )
+            Self::Unusable(failures) => std::iter::once(format!(
+                "No usable model provider. Add one below, or press Esc and fix {}:",
+                crate::paths::home_relative(config_path)
+            ))
             .chain(failures.iter().map(describe_failure))
             .collect(),
         }
@@ -153,7 +153,10 @@ mod tests {
             ProviderState::Ready {
                 warnings: Vec::new()
             }
-            .notices()
+            .notices(
+                &std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+                    .join(".pluto/config.toml")
+            )
             .is_empty()
         );
 
@@ -166,7 +169,10 @@ mod tests {
         // Usable despite the warning: one bad section must not take the
         // session with it.
         assert!(partial.is_ready());
-        let notices = partial.notices();
+        let notices = partial.notices(
+            &std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+                .join(".pluto/config.toml"),
+        );
         assert_eq!(notices.len(), 1);
         assert!(notices[0].contains("broken"), "{notices:?}");
         assert!(notices[0].contains("missing base_url"), "{notices:?}");
@@ -184,7 +190,10 @@ mod tests {
             ),
         ]);
         assert!(!state.is_ready());
-        let notices = state.notices();
+        let notices = state.notices(
+            &std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+                .join(".pluto/config.toml"),
+        );
         assert_eq!(notices.len(), 3, "{notices:?}");
         assert!(notices[0].contains("/.pluto/config.toml"), "{notices:?}");
         assert!(notices[1].contains("A_API_KEY"), "{notices:?}");
@@ -247,7 +256,10 @@ mod tests {
 
     #[test]
     fn the_first_run_is_a_welcome_rather_than_a_failure() {
-        let notices = ProviderState::Missing.notices();
+        let notices = ProviderState::Missing.notices(
+            &std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+                .join(".pluto/config.toml"),
+        );
         assert_eq!(notices, vec![ONBOARDING_WELCOME.to_string()]);
         assert!(!ProviderState::Missing.is_ready());
     }

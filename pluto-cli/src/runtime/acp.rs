@@ -9,10 +9,7 @@ use pluto_engine::history::History;
 
 use super::bootstrap;
 use crate::config::{agent_arg, agent_file_arg, model_arg};
-use crate::paths::{
-    config_path, credentials_path, db_path, migrate_workspace_config, models_path, state_path,
-    pluto_home,
-};
+use crate::paths::StateLayout;
 use crate::state::CliState;
 
 #[derive(Debug, Default)]
@@ -36,11 +33,10 @@ pub async fn run(args: &[String]) -> Result<()> {
     dotenv().ok();
     let project_dirs = directories::ProjectDirs::from("", "", "pluto")
         .context("failed to determine application directories (no home directory)")?;
-    let pluto_home = pluto_home().context("failed to resolve ~/.pluto")?;
-    std::fs::create_dir_all(&pluto_home).context("failed to create ~/.pluto")?;
+    let layout = StateLayout::from_home()?;
+    layout.ensure_root()?;
 
-    let config_path = config_path()?;
-    migrate_workspace_config()?;
+    let config_path = layout.config();
     // Configuration and catalog failures happen before ACP owns stdout, so
     // the CLI wrapper can report them as ordinary stderr diagnostics.
     let config = EngineConfig::load(&config_path).context("startup failed")?;
@@ -56,12 +52,13 @@ pub async fn run(args: &[String]) -> Result<()> {
         .context("failed to resolve workspace")?;
     let catalog = Arc::new(bootstrap::load_agent_catalog(
         &config,
+        &layout,
         parsed.agent_file.as_deref(),
     )?);
-    let model_cache = pluto_engine::models::load(models_path()?);
+    let model_cache = pluto_engine::models::load(layout.models());
     let model_descriptors = config.model_descriptors_with(&model_cache);
-    let credentials = pluto_engine::credentials::load(credentials_path()?);
-    let cli_state = CliState::load(&state_path()?);
+    let credentials = pluto_engine::credentials::load(layout.credentials());
+    let cli_state = CliState::load(&layout.state());
     let agent_file_name = parsed
         .agent_file
         .as_deref()
@@ -79,7 +76,7 @@ pub async fn run(args: &[String]) -> Result<()> {
         .model
         .unwrap_or_else(|| config.active_model().to_string());
     let context_limit = parsed.context_limit.or(cli_config.ui.context_limit);
-    let history = Arc::new(History::connect(db_path()?).await?);
+    let history = Arc::new(History::connect(layout.db()).await?);
 
     pluto_acp::serve(pluto_acp::AcpServeOptions {
         config,

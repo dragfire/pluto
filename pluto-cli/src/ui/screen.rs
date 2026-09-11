@@ -67,6 +67,8 @@ pub struct Screen {
     /// Empty before `start_session`. Used to mark the current row in the
     /// `/resume` picker and to omit the current session when listing resumes.
     session_id: String,
+    /// Draw the session header with ASCII lettering. Set at bootstrap.
+    ascii_glyphs: bool,
     /// Everything in front of the transcript, in one priority-ordered stack.
     ///
     /// Approval and overlay were separate `Option` fields with the precedence
@@ -159,6 +161,7 @@ impl Screen {
             auto_approve: false,
             model_refresh: model_refresh::ModelRefresh::new(),
             session_id: String::new(),
+            ascii_glyphs: false,
             modals: ModalStack::default(),
             statusline: statusline::StatuslineState::new(),
             turn: turn::TurnState::new(),

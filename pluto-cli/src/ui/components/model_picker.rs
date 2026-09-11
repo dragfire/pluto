@@ -8,9 +8,9 @@ use crate::ui::components::{RegionView, ViewContext};
 use crate::ui::model_picker::ModelPickerState;
 use crate::ui::screen::Screen;
 use crate::ui::screen::model_refresh::{RefreshSnapshot, RowChange};
-use unicode_width::UnicodeWidthStr;
 use pluto_tui::render::{Attributes, Region, Span};
 use pluto_tui::text::{styled, truncate_plain};
+use unicode_width::UnicodeWidthStr;
 
 /// Marks a provider tab whose last refresh failed. ASCII on purpose: the tab
 /// row is the one line here that must survive a terminal with no glyph

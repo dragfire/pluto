@@ -787,7 +787,7 @@ mod tests {
         let registry = test_registry();
         let mut screen = Screen::new();
         screen.set_model("opencode/deepseek-v4-flash-free".to_string());
-        screen.start_session("session-id", "stable tip");
+        screen.start_session("session-id");
         screen
             .transcript_mut()
             .push_cemented_for_test(CementedItem::new(
@@ -845,7 +845,7 @@ mod tests {
     fn dispatch_yolo_enables_auto_approval_and_consumes_the_command() {
         let registry = test_registry();
         let mut screen = Screen::new();
-        screen.start_session("session-id", "stable tip");
+        screen.start_session("session-id");
         screen.set_input("/yolo");
 
         let effects = dispatch(

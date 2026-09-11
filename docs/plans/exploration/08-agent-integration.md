@@ -136,7 +136,7 @@ invalidate that cache on every request. The map is returned in tool output inste
 | Stage | Gate |
 |---|---|
 | 1. Dark | Registered but absent from default `enabled`. Only 01's benchmark turns them on. |
-| 2. Opt-in | Documented in `pluto.toml`; `[explore] enabled = true` for anyone who wants it. |
+| 2. Opt-in | Documented in `config.toml`; `[explore] enabled = true` for anyone who wants it. |
 | 3. Default | Only after 09 passes. Existing tools remain registered. |
 
 `edit_file`/`write_file` call `Repo::mark_dirty` so §30's lazy-reparse works — the runtime already
@@ -155,7 +155,7 @@ Wire it through `ctx.explore`, skip silently when that is `None`.
 `pluto-cli/src/ui/toolview.rs` (`group_verb`, `call_target`, optional result renderer);
 `pluto-engine/src/config.rs` (`[explore]` section);
 `pluto-engine/src/tools/fs/mod.rs` (`mark_dirty` on mutation);
-`pluto.toml` + `docs/` for the new configuration.
+`config.toml` + `docs/` for the new configuration.
 
 ## Verification
 

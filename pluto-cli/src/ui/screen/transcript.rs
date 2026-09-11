@@ -115,6 +115,12 @@ impl Screen {
     /// Stamped onto each call rather than read at render time: a restored
     /// session's rows belong to the workspace they were made in, which need
     /// not be the one running now.
+    /// Use ASCII lettering for the session header. Bootstrap-time, before
+    /// `start_session` cements it.
+    pub fn set_ascii_glyphs(&mut self, ascii: bool) {
+        self.ascii_glyphs = ascii;
+    }
+
     pub fn set_workspace_root(&mut self, root: impl Into<std::path::PathBuf>) {
         self.transcript.set_workspace_root(root.into());
     }

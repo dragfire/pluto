@@ -27,11 +27,11 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 
 use anyhow::{Context, Result};
-use serde::Deserialize;
 use pluto_engine::history::{History, HistoryEntry, Message, Role};
 use pluto_engine::providers::openai_types::{
     ChunkChoice, ChunkDelta, ChunkFunction, ChunkToolCall, ChunkUsage, StreamChunk,
 };
+use serde::Deserialize;
 
 /// One recorded assistant turn, ready to stream.
 ///

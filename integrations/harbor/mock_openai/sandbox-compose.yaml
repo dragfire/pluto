@@ -1,0 +1,29 @@
+# Opt-in only. `run_gate.py` appends this overlay after docker-compose.yaml
+# when --task-sandbox is passed, and never otherwise; the default gate runs
+# without it and its compose input is unchanged.
+#
+# Three changes, all on the task container and all needed together:
+#
+#   build.dockerfile  the task image plus bubblewrap; without a `bwrap` binary
+#                     the capability and the profile buy nothing. Resolved
+#                     relative to the build context, which Harbor pins to the
+#                     task's environment/ directory, so this names a file that
+#                     sits beside the default Dockerfile.
+#   cap_add           namespace creation; Docker's default profile allows
+#                     clone/unshare only for CAP_SYS_ADMIN.
+#   security_opt      that profile plus one rule, pivot_root, itself gated on
+#                     the same capability. See task_sandbox.py.
+#
+# The profile path must be absolute. Compose resolves a relative seccomp path
+# against the project directory, which Harbor sets to the task's environment/
+# directory — not this file's — so a relative path here would read the wrong
+# file or none. run_gate.py exports the absolute path of the profile it derived
+# and validated for this run.
+services:
+  main:
+    build:
+      dockerfile: Dockerfile.sandbox
+    cap_add:
+      - SYS_ADMIN
+    security_opt:
+      - seccomp=${PLUTO_MOCK_OPENAI_SECCOMP:?PLUTO_MOCK_OPENAI_SECCOMP is required}

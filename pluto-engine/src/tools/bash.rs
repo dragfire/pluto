@@ -32,10 +32,9 @@ fn home_directory() -> std::path::PathBuf {
         .unwrap_or_else(|| std::path::PathBuf::from("/"))
 }
 
-/// Pluto's own state directory, whose credentials a sandboxed command must not
-/// be able to read.
-fn pluto_home() -> std::path::PathBuf {
-    home_directory().join(".pluto")
+/// The state directories whose credentials a sandboxed command must not read.
+fn protected_state_roots() -> Vec<std::path::PathBuf> {
+    sandbox::protected_state_roots(&home_directory())
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -201,7 +200,7 @@ impl Tool for BashTool {
                         .arg(sandbox::seatbelt_profile(
                             &ctx.workspace_root,
                             &home_directory(),
-                            &pluto_home(),
+                            &protected_state_roots(),
                         ))
                         .args(shell_argv(&args.command));
                     (command, false)
@@ -212,7 +211,7 @@ impl Tool for BashTool {
                         .args(sandbox::bubblewrap_args(
                             &ctx.workspace_root,
                             &home_directory(),
-                            &pluto_home(),
+                            &protected_state_roots(),
                         ))
                         .arg("--")
                         .args(shell_argv(&args.command));

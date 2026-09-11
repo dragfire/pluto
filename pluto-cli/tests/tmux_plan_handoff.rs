@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use support::{IsolatedHome, LaunchSpec, TmuxSession, require_tmux};
 use pluto_engine::history::{History, HistoryEntry, Role};
+use support::{IsolatedHome, LaunchSpec, TmuxSession, require_tmux};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 

@@ -1067,11 +1067,11 @@ fn valid_identifier_segment(value: &str) -> bool {
 }
 
 #[cfg(test)]
-use std::collections::BTreeMap;
-#[cfg(test)]
 use pluto_engine::config::ModelDescriptor;
 #[cfg(test)]
 use pluto_tui::theme::ThemeCatalog;
+#[cfg(test)]
+use std::collections::BTreeMap;
 
 #[cfg(test)]
 pub fn test_registry() -> Arc<CommandRegistry> {

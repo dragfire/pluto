@@ -2,10 +2,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use tokio::sync::{mpsc, watch};
-use tokio::task::JoinHandle;
 use pluto_engine::agent::{AgentEvent, AgentInput, AgentRunner};
 use pluto_engine::runtime::RuntimeParts;
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
 
 /// Bound on graceful shutdown: how long a registered background task gets to
 /// notice cancellation and return before `RuntimeSession::shutdown` escalates

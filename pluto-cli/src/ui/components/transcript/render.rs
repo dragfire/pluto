@@ -13,9 +13,6 @@ use crate::ui::transcript::{
     PreparingCall, Rail, ReasoningState, SpinnerDetail, ToolCallPreparation, ToolGroupMember,
 };
 use crossterm::style::Color;
-use std::cell::RefCell;
-use std::collections::HashMap;
-use std::time::Duration;
 use pluto_engine::agent::{BudgetKind, BudgetUsage, ToolStatus};
 use pluto_tui::geometry::str_width;
 use pluto_tui::markdown::{self, Row};
@@ -25,6 +22,9 @@ use pluto_tui::text::{
     truncate_middle_spans, truncate_plain, wrap_styled, wrap_text,
 };
 use pluto_tui::theme::Theme;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::time::Duration;
 
 /// The model-facing clocks required by volatile transcript rendering.
 ///
@@ -173,11 +173,7 @@ pub(crate) fn render_cemented_item(
     truncated_ordinal: Option<usize>,
 ) -> Vec<Row> {
     match &item.content {
-        LiveContent::SessionHeader {
-            session_id,
-            model,
-            tip,
-        } => render_session_header(session_id, model, tip, width, theme),
+        LiveContent::SessionHeader(meta) => render_session_header(meta, width, theme),
         LiveContent::SessionUpdate(message) => render_session_update(message, width, theme),
         LiveContent::ToolComplete { output, .. } => {
             render_tool(item, output, width, theme, layout, truncated_ordinal)
@@ -1980,12 +1976,12 @@ mod tests {
         ActivityCall, ActivityState, LiveContent, ReasoningState, SpinnerDetail,
     };
     use crossterm::style::Color;
-    use std::time::Duration;
     use pluto_engine::agent::ToolStatus;
     use pluto_tui::geometry::str_width;
     use pluto_tui::render::Span;
     use pluto_tui::text::row_text;
     use pluto_tui::theme::Theme;
+    use std::time::Duration;
 
     /// The verb gets its own accent while the count and target keep the same
     /// compact spacing as an individual tool headline.

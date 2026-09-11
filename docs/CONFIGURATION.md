@@ -148,10 +148,16 @@ and report the reason.
 
 ## `[theme]`
 
-`name` selects a built-in theme (default `"dark"`; ships with catppuccin,
-gruvbox, kanagawa, solarized variants). `file` points at a custom theme JSON,
-resolved relative to the config file, and wins over `name`. Choosing a theme in
-the TUI writes `name` and clears `file`.
+`name` selects a built-in theme (default `"ember-dark"`; ships with ember,
+catppuccin, gruvbox, kanagawa and solarized variants, each in a dark and a
+light form). `file` points at a custom theme JSON, resolved relative to the
+config file, and wins over `name`. Choosing a theme in the TUI writes `name`
+and clears `file`.
+
+The session header draws its wordmark with box-drawing glyphs. Pass `--ascii`
+at launch for terminals that cannot render them; the lettering keeps the same
+shape and width. This is the only glyph option — the mark itself is not
+configurable.
 
 ## `[ui]`
 

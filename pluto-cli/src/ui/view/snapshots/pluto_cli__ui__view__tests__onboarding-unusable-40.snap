@@ -1,13 +1,10 @@
 ---
 source: pluto-cli/src/ui/view/tests.rs
+assertion_line: 3276
 expression: "text.join(\"\\n\")"
 ---
-◉ >_ ◉  PLUTO
-model    not set
-session  
-7c57b6cb-7783-4f2e-a6f6-99d04e4afbaa
-────────────────────────────────────────
-Tip: stable tip
+PLUTO  not set
+/ for commands
 
 • No usable model provider. Add one 
 below, or press Esc and fix 

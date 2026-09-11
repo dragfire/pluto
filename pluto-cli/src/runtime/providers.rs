@@ -21,7 +21,7 @@ use crate::config::{
     ensure_config_file,
     provider_section::{ProviderSection, append, validate_name},
 };
-use crate::paths::{config_path, credentials_path, models_path};
+use crate::paths::StateLayout;
 
 /// A provider the setup flow can offer, with everything already known about
 /// it.
@@ -130,10 +130,11 @@ struct ProviderPaths {
 
 impl ProviderPaths {
     fn from_environment() -> Result<Self> {
+        let layout = StateLayout::from_home()?;
         Ok(Self {
-            config: config_path()?,
-            credentials: credentials_path()?,
-            models: models_path()?,
+            config: layout.config(),
+            credentials: layout.credentials(),
+            models: layout.models(),
         })
     }
 }
@@ -342,8 +343,9 @@ async fn add_command(args: &[String]) -> Result<()> {
     // secret and then telling them it was never wanted is a bad trade for one
     // duplicated cheap check.
     validate_name(name)?;
-    let config_path = config_path()?;
-    ensure_not_configured(name, &config_path)?;
+    // One resolution for both the write and the report below.
+    let paths = ProviderPaths::from_environment()?;
+    ensure_not_configured(name, &paths.config)?;
 
     // Read from the terminal rather than from a flag or an argument: a key on
     // the command line lands in the shell history file, which is the same
@@ -354,15 +356,18 @@ async fn add_command(args: &[String]) -> Result<()> {
         None
     };
 
-    let outcome = add(ProviderSetup {
-        name: name.clone(),
-        base_url,
-        api_key,
-        api_key_env,
-    })
+    let outcome = add_at(
+        ProviderSetup {
+            name: name.clone(),
+            base_url,
+            api_key,
+            api_key_env,
+        },
+        paths.clone(),
+    )
     .await?;
 
-    report(&outcome);
+    report(&outcome, &paths.config);
     Ok(())
 }
 
@@ -450,7 +455,7 @@ fn read_key_events(mut next: impl FnMut() -> Result<crossterm::event::Event>) ->
     }
 }
 
-fn report(outcome: &SetupOutcome) {
+fn report(outcome: &SetupOutcome, config_path: &std::path::Path) {
     match outcome.credential {
         CredentialCheck::Valid => println!("{}: key accepted", outcome.name),
         CredentialCheck::Unsupported => println!(
@@ -472,16 +477,17 @@ fn report(outcome: &SetupOutcome) {
     if let Some(note) = &outcome.discovery_note {
         println!("{}: discovery unavailable ({note})", outcome.name);
     }
-    println!("added to ~/.pluto/config.toml");
+    println!("added to {}", config_path.display());
 }
 
 fn list_command() -> Result<()> {
-    let path = config_path()?;
+    let paths = ProviderPaths::from_environment()?;
+    let path = paths.config;
     ensure_config_file(&path)?;
     let config =
         EngineConfig::load(&path).with_context(|| format!("loading {}", path.display()))?;
-    let stored = credentials::load(credentials_path()?);
-    let cache = pluto_engine::models::load(models_path()?);
+    let stored = credentials::load(paths.credentials);
+    let cache = pluto_engine::models::load(paths.models);
 
     let mut any = false;
     for choice in BUILT_IN_PROVIDERS {

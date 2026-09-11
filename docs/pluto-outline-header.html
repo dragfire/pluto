@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pluto / Ember header studies</title><style>
+*{box-sizing:border-box}body{margin:0;background:#f3eee4;color:#282418;font-family:Arial,Helvetica,sans-serif}
+main{max-width:1460px;margin:auto;padding:48px 32px}.eyebrow,.caption>span,button,.small{font:12px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace}
+.eyebrow{letter-spacing:.12em;text-transform:uppercase}h1{font-size:clamp(36px,5vw,68px);line-height:1;letter-spacing:-.055em;margin:20px 0}header p{max-width:750px;line-height:1.6}
+.controls{display:flex;flex-wrap:wrap;gap:18px;margin:28px 0}.group{display:flex;flex-wrap:wrap;gap:6px}button{padding:9px 12px;border:1px solid #aaa298;background:transparent;border-radius:4px;cursor:pointer;color:#282418}button[aria-pressed="true"]{color:#f7f3eb;background:#282418}button:focus-visible{outline:3px solid #9f3e27;outline-offset:3px}
+.grid{display:grid;grid-template-columns:1fr;gap:28px;max-width:1080px;margin:auto}article{min-width:0;border:1px solid #d0c8ba;background:#faf7f0;padding:22px}.caption{display:flex;align-items:baseline;gap:14px}.caption>span{color:#9f3e27}h2{font-size:24px;letter-spacing:-.035em;margin:0}article p{font-size:14px;line-height:1.6;margin:14px 0;max-width:850px}.host{background:var(--bg);color:var(--fg);overflow:auto;border-radius:3px;padding:32px 20px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:16px;width:calc(var(--columns)*1ch + 40px);max-width:100%}pre{font:16px/1 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;margin:0;white-space:pre;min-width:max-content}.accent{color:var(--accent)}.muted{color:var(--muted)}.bold{font-weight:700}body[data-color="mono"] .accent,body[data-color="mono"] .muted{color:inherit}[hidden]{display:none!important}article .tradeoff{font-size:12px;color:#625c52;min-height:0;margin-bottom:0}footer{margin-top:28px;border-top:1px solid #c7bfb0;padding-top:18px;font-size:13px;line-height:1.6}a{color:#9f3e27}.swatch{display:inline-block;width:12px;height:12px;margin-right:6px;vertical-align:-1px}.legend{display:flex;flex-wrap:wrap;gap:20px}@media(max-width:850px){main{padding:28px 16px}.grid{grid-template-columns:1fr}article p{min-height:0}article{padding:16px}}@media print{.controls{display:none}article{break-inside:avoid}.grid{display:block}article{margin-bottom:20px}*{print-color-adjust:exact;-webkit-print-color-adjust:exact}}
+body[data-theme="dark"] {--accent:#E08060;--muted:#AAA9A6;--bg:#1C1B19;--fg:#D8D0C0}
+body[data-theme="light"] {--accent:#9F3E27;--muted:#5E5C56;--bg:#E6DAC4;--fg:#282418}</style></head><body data-theme="dark" data-color="color" data-view="welcome" data-width="116" style="--columns:116"><main>
+<header><div class="eyebrow">Pluto / Ember / whole-word studies</div><h1>Five letters.<br>One clear shape.</h1><p>Three complete four-row wordmarks, paired with the same compact model and directory stack. Coral carries the whole name. Below 68 columns, a separately composed text header preserves the name and working context.</p><p class="small">Informed by a review of shipped CLI agent headers. These are design previews, not captures of the application.</p>
+<div class="legend small"><span><i class="swatch" style="background:#e08060"></i>Coral #E08060</span><span><i class="swatch" style="background:#1c1b19"></i>Graphite #1C1B19</span><span><i class="swatch" style="background:#d8d0c0"></i>Ivory #D8D0C0</span><span><i class="swatch" style="background:#9f3e27"></i>Light coral #9F3E27</span></div></header>
+<div class="controls"><div class="group" role="group" aria-label="Preview width"><button data-width-choice="116" aria-pressed="true">116 cols</button></div>
+<div class="group" role="group" aria-label="Host theme"><button data-theme-choice="dark" aria-pressed="true">Dark host</button><button data-theme-choice="light" aria-pressed="false">Light host</button></div>
+<div class="group" role="group" aria-label="Preview color"><button data-color-choice="color" aria-pressed="true">Ember</button><button data-color-choice="mono" aria-pressed="false">No color</button></div>
+<div class="group" role="group" aria-label="Preview view"><button data-view-choice="welcome" aria-pressed="true">Welcome</button><button data-view-choice="session" aria-pressed="false">Sample turn</button></div></div>
+<div class="grid"><article><div class="caption"><span>02</span><h2>Outline</h2></div><p>A lighter four-row PLUTO with a &gt;_ prompt tucked inside the O. Rounded corners and open counters give the header a quieter feel.</p><div class="host"><pre data-width="116" data-view="welcome"><span class="text">  </span><span class="accent">╭────╮  ╷       ╷    ╷  ──┬───  ╭────╮</span><span class="text">    </span><span class="text bold">Ling 3.0 Flash</span>
+<span class="text">  </span><span class="accent">│    │  │       │    │    │     │ &gt;_ │</span><span class="text">    </span><span class="muted">OpenRouter / free</span>
+<span class="text">  </span><span class="accent">├────╯  │       │    │    │     │    │</span><span class="text">    </span><span class="text">~/code/pluto</span>
+<span class="text">  </span><span class="accent">╵       ╰─────  ╰────╯    ╵     ╰────╯</span><span class="text">    </span><span class="muted">/ for commands</span>
+
+
+<span class="text">  </span><span class="muted">────────────────────────────────────────────────────────────────────────────────────────────────────────────────</span>
+<span class="text">  </span><span class="accent bold">&gt; </span><span class="muted">What are we building?</span>
+<span class="text">  </span><span class="muted">────────────────────────────────────────────────────────────────────────────────────────────────────────────────</span>
+<span class="text">  </span><span class="muted">Type a task to begin</span></pre><pre data-width="116" data-view="session" hidden><span class="text">  </span><span class="accent">╭────╮  ╷       ╷    ╷  ──┬───  ╭────╮</span><span class="text">    </span><span class="text bold">Ling 3.0 Flash</span>
+<span class="text">  </span><span class="accent">│    │  │       │    │    │     │ &gt;_ │</span><span class="text">    </span><span class="muted">OpenRouter / free</span>
+<span class="text">  </span><span class="accent">├────╯  │       │    │    │     │    │</span><span class="text">    </span><span class="text">~/code/pluto</span>
+<span class="text">  </span><span class="accent">╵       ╰─────  ╰────╯    ╵     ╰────╯</span><span class="text">    </span><span class="muted">/ for commands</span>
+
+
+<span class="text">  </span><span class="accent bold">&gt; </span><span class="text">Inspect the parser and fix the boundary condition.</span>
+
+<span class="text">  </span><span class="text">The scan skipped the last item. Updated the loop bound; parser tests pass.</span>
+
+
+<span class="text">  </span><span class="muted">────────────────────────────────────────────────────────────────────────────────────────────────────────────────</span>
+<span class="text">  </span><span class="accent bold">&gt; </span><span class="muted">What are we building?</span>
+<span class="text">  </span><span class="muted">────────────────────────────────────────────────────────────────────────────────────────────────────────────────</span>
+<span class="text">  </span><span class="text bold">build</span><span class="muted">  in 12.4k out 3.1k</span><span class="text">                                                                   </span><span class="muted">ctx 48.2k/262.1k  18%</span></pre></div><p class="tradeoff">Approved design. The prompt sits within the existing O; box-drawing joins depend on terminal font and line spacing.</p></article></div>
+<footer><strong>Approved design: 02 Outline.</strong> A terminal prompt sits inside the O, keeping the four-row proportions. Solid and Cut remain available for comparison. All three share the same compact fallback. ASCII mode preserves Outline’s prompt in a common four-row line construction.<br>
+Generated by <code>scripts/header_ideas.py</code>. Glyph mode: Unicode (single-cell, non-CJK fonts). Sample usage: busy. All conversation and usage data are illustrative. This is a design renderer, not a capture of the application. Header metadata is static; usage belongs below the composer. Terminal output inherits the host background and body foreground.<br>
+Palette: <a href="https://embertheme.com/">Ember by Hossam Saraya</a>. Light coral is adjusted from upstream #B84C30 to #9F3E27 for small text on ivory. No external assets are loaded.</footer></main>
+<script>
+for(const kind of ['width','theme','color','view']) {
+ const buttons=[...document.querySelectorAll(`[data-${kind}-choice]`)];
+ for(const button of buttons) button.addEventListener('click',()=>{
+  const value=button.dataset[kind+'Choice'];
+  for(const other of buttons) other.setAttribute('aria-pressed',String(other===button));
+  document.body.dataset[kind]=value;
+  if(kind==='width') document.body.style.setProperty('--columns',value);
+  if(kind==='width'||kind==='view') {
+   for(const preview of document.querySelectorAll('pre[data-width]')) {
+    preview.hidden=preview.dataset.width!==document.body.dataset.width||preview.dataset.view!==document.body.dataset.view;
+   }
+  }
+ });
+}
+</script></body></html>

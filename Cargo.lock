@@ -2691,6 +2691,116 @@ dependencies = [
 ]
 
 [[package]]
+name = "pluto-acp"
+version = "0.1.0"
+dependencies = [
+ "agent-client-protocol",
+ "anyhow",
+ "futures",
+ "pluto-engine",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+ "uuid",
+ "wiremock",
+]
+
+[[package]]
+name = "pluto-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "criterion",
+ "crossterm",
+ "dhat",
+ "directories",
+ "dotenvy",
+ "futures",
+ "iai-callgrind",
+ "insta",
+ "jsonschema",
+ "pluto-acp",
+ "pluto-engine",
+ "pluto-tui",
+ "proptest",
+ "pulldown-cmark",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "strum",
+ "syntect",
+ "tempfile",
+ "tokio",
+ "toml 0.8.23",
+ "toml_edit",
+ "tracing",
+ "tracing-appender",
+ "tracing-subscriber",
+ "two-face",
+ "unicode-width",
+ "uuid",
+ "vt100",
+ "wiremock",
+]
+
+[[package]]
+name = "pluto-engine"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-stream",
+ "async-trait",
+ "criterion",
+ "dotenvy",
+ "eventsource-stream",
+ "futures",
+ "grep-regex",
+ "grep-searcher",
+ "ignore",
+ "libc",
+ "proptest",
+ "rand 0.10.1",
+ "reqwest",
+ "schemars 1.2.1",
+ "scraper",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "similar 3.1.2",
+ "sqlx",
+ "strum",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "toml 1.1.2+spec-1.1.0",
+ "tracing",
+ "tracing-subscriber",
+ "wiremock",
+]
+
+[[package]]
+name = "pluto-tui"
+version = "0.1.0"
+dependencies = [
+ "crossterm",
+ "pulldown-cmark",
+ "serde",
+ "serde_json",
+ "syntect",
+ "thiserror",
+ "tracing",
+ "two-face",
+ "unicode-width",
+ "vt100",
+]
+
+[[package]]
 name = "polling"
 version = "3.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4585,116 +4695,6 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
-
-[[package]]
-name = "pluto-acp"
-version = "0.1.0"
-dependencies = [
- "agent-client-protocol",
- "anyhow",
- "futures",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tokio-util",
- "tracing",
- "url",
- "uuid",
- "pluto-engine",
- "wiremock",
-]
-
-[[package]]
-name = "pluto-cli"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "chrono",
- "criterion",
- "crossterm",
- "dhat",
- "directories",
- "dotenvy",
- "futures",
- "iai-callgrind",
- "insta",
- "jsonschema",
- "proptest",
- "pulldown-cmark",
- "reqwest",
- "serde",
- "serde_json",
- "strum",
- "syntect",
- "tempfile",
- "tokio",
- "toml 0.8.23",
- "toml_edit",
- "tracing",
- "tracing-appender",
- "tracing-subscriber",
- "two-face",
- "unicode-width",
- "uuid",
- "pluto-acp",
- "pluto-engine",
- "pluto-tui",
- "vt100",
- "wiremock",
-]
-
-[[package]]
-name = "pluto-engine"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-stream",
- "async-trait",
- "criterion",
- "dotenvy",
- "eventsource-stream",
- "futures",
- "grep-regex",
- "grep-searcher",
- "ignore",
- "libc",
- "proptest",
- "rand 0.10.1",
- "reqwest",
- "schemars 1.2.1",
- "scraper",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "similar 3.1.2",
- "sqlx",
- "strum",
- "tempfile",
- "thiserror",
- "tokio",
- "tokio-util",
- "toml 1.1.2+spec-1.1.0",
- "tracing",
- "tracing-subscriber",
- "wiremock",
-]
-
-[[package]]
-name = "pluto-tui"
-version = "0.1.0"
-dependencies = [
- "crossterm",
- "pulldown-cmark",
- "serde",
- "serde_json",
- "syntect",
- "thiserror",
- "tracing",
- "two-face",
- "unicode-width",
- "vt100",
-]
 
 [[package]]
 name = "vsimd"

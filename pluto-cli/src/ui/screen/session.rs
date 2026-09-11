@@ -1,7 +1,7 @@
 //! Session onboarding, notices, and report-facing coordination.
 
 use crate::ui::overlay::OverlayState;
-use crate::ui::transcript::LiveContent;
+use crate::ui::transcript::{LiveContent, SessionHeaderMeta};
 use pluto_engine::models::RefreshReport;
 use pluto_engine::tools::DiffOutcome;
 
@@ -121,7 +121,7 @@ impl Screen {
 
     /// Bootstrap the header after preferences are applied and before restored
     /// history. A session gets exactly one root header.
-    pub fn start_session(&mut self, session_id: impl Into<String>, tip: impl Into<String>) {
+    pub fn start_session(&mut self, session_id: impl Into<String>) {
         if self
             .transcript()
             .cemented()
@@ -130,13 +130,36 @@ impl Screen {
         {
             return;
         }
-        let session_id = session_id.into();
-        self.session_id = session_id.clone();
-        self.transcript.cement(LiveContent::SessionHeader {
-            session_id,
-            model: self.selection.model().to_string(),
-            tip: tip.into(),
-        });
+        self.session_id = session_id.into();
+        let meta = self.header_meta();
+        self.transcript.cement(LiveContent::SessionHeader(meta));
+    }
+
+    /// Resolve what the header shows from state already applied by bootstrap.
+    ///
+    /// The session id is deliberately absent: it stays in [`Screen::session_id`]
+    /// and is reachable through `/resume`, but it is not orientation a reader
+    /// needs on every launch.
+    fn header_meta(&self) -> SessionHeaderMeta {
+        let id = self.selection.model();
+        let choice = self
+            .selection
+            .model_choices()
+            .iter()
+            .find(|choice| choice.id == id);
+        SessionHeaderMeta {
+            // The id is the honest fallback when the catalog has no entry: a
+            // model can be configured by hand and dialed successfully without
+            // ever appearing in a discovered catalog.
+            model: choice.map_or_else(|| id.to_string(), |choice| choice.display_name.clone()),
+            provider: choice.map(|choice| choice.provider.clone()),
+            workspace: self
+                .transcript()
+                .workspace_root()
+                .map(|root| crate::paths::home_relative(&root))
+                .unwrap_or_default(),
+            ascii: self.ascii_glyphs,
+        }
     }
 
     /// Record `/model` after the new id has been accepted by the reducer.

@@ -4,29 +4,28 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use dotenvy::dotenv;
-use tracing_appender::non_blocking::WorkerGuard;
-use tracing_subscriber::fmt::format::FmtSpan;
-use tracing_subscriber::layer::SubscriberExt;
-use tracing_subscriber::util::SubscriberInitExt;
 use pluto_engine::agent::{AgentCatalog, AgentSource};
 use pluto_engine::config::EngineConfig;
 use pluto_engine::history::{History, SessionSelector, WorkspaceKey};
 use pluto_engine::runtime::{self, RuntimeOptions};
+use tracing_appender::non_blocking::WorkerGuard;
+use tracing_subscriber::fmt::format::FmtSpan;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
 use super::event_loop::{RunAppArgs, run_app};
-use super::home_relative;
 use super::session;
 use crate::config::{
     CliConfig, ResumeTarget, agent_arg, agent_file_arg, ensure_config_file, resume_arg,
     sessions_arg,
 };
 use crate::mock;
-use crate::paths::{
-    agents_dir, config_path, credentials_path, db_path, migrate_workspace_config, models_path,
-    state_path, pluto_home,
-};
+use crate::paths::StateLayout;
+use crate::paths::home_relative;
 use crate::state::CliState;
-use crate::theme::{ThemeSelection, selection_from_config, theme_file_arg};
+use crate::theme::{
+    AppliedTheme, ThemeFallback, ThemeSelection, selection_from_config, theme_file_arg,
+};
 use crate::ui;
 use crate::ui::agent_picker::AgentChoice;
 use crate::ui::contract::SessionLaunch;
@@ -49,18 +48,18 @@ pub async fn run() -> Result<()> {
     let mock_mode = mock::parse_mode(&args)?;
     let project_dirs = directories::ProjectDirs::from("", "", "pluto")
         .context("failed to determine application directories (no home directory)")?;
-    let pluto_home = pluto_home().context("Failed to resolve ~/.pluto")?;
-    std::fs::create_dir_all(&pluto_home).context("Failed to create ~/.pluto")?;
-    let config_path = config_path()?;
-    if migrate_workspace_config()? {
-        tracing::info!("migrated workspace pluto.toml to ~/.pluto/config.toml");
-    }
+    let layout = StateLayout::from_home()?;
+    layout.ensure_root()?;
+    let config_path = layout.config();
     let created_config = ensure_config_file(&config_path)?;
     // No path in this context line: `ConfigError` already names the file it
     // failed on, and repeating it here printed the same long path twice in the
     // one message the user actually reads.
     let config = EngineConfig::load(&config_path).context("startup failed")?;
     let yolo_requested = args.iter().any(|arg| arg == "--yolo");
+    // The only glyph choice. Unicode is the default; this exists for
+    // terminals without box-drawing glyphs, not as a logo setting.
+    let ascii_glyphs = args.iter().any(|arg| arg == "--ascii");
     let log_level_filter = config.log_level.as_deref().unwrap_or("pluto=debug");
     let _guard = init_tracing(
         project_dirs.data_dir().join("logs"),
@@ -74,7 +73,7 @@ pub async fn run() -> Result<()> {
     let db = if mock_mode.is_some() {
         Arc::new(History::in_memory().await?)
     } else {
-        let db_path = db_path()?;
+        let db_path = layout.db();
         Arc::new(History::connect(db_path).await?)
     };
 
@@ -97,9 +96,9 @@ pub async fn run() -> Result<()> {
     }
     let active_model = config.active_model().to_string();
     let agent_file = agent_file_arg(&args)?;
-    let catalog = Arc::new(load_agent_catalog(&config, agent_file.as_deref())?);
+    let catalog = Arc::new(load_agent_catalog(&config, &layout, agent_file.as_deref())?);
     let workspace = env::current_dir()?;
-    let cli_state = CliState::load(&state_path()?);
+    let cli_state = CliState::load(&layout.state());
     // `--agent-file` names the agent it just loaded, whatever its own name key
     // says, so the flag always starts on the file the user pointed at.
     let agent_file_name = agent_file
@@ -118,18 +117,18 @@ pub async fn run() -> Result<()> {
     // One read, one merge, one map: the picker, the provider registry and the
     // context meter all select from the same catalog, so deriving it twice is
     // how they would come to disagree about what a model supports.
-    let model_cache = pluto_engine::models::load(models_path()?);
+    let model_cache = pluto_engine::models::load(layout.models());
     let model_descriptors = config.model_descriptors_with(&model_cache);
     // Hoisted once: how this process was launched — mode, theme, provider
     // picks, and the MRU they are built from — and reused verbatim across a
     // `/resume` chain. The runtime parts below, whose channels a run consumes,
     // are rebuilt per iteration, because a resumed session gets a fresh runner.
-    let theme_catalog = ThemeCatalog::load(env::current_dir()?);
+    let theme_catalog = ThemeCatalog::bundled();
     // Hoisted for the same reason: the process working directory does not move
     // between iterations, so every session in a `/resume` chain is scoped to,
     // and bound to, the one workspace this process was launched in.
     let workspace_key = WorkspaceKey::new(&workspace);
-    let (initial_theme, initial_selection, theme_warning) =
+    let (initial_theme, initial_selection, theme_fallback) =
         resolve_initial_theme(&args, &cli_config, &theme_catalog, &config_path)?;
     let providers = provider_choices(&config);
 
@@ -218,7 +217,7 @@ pub async fn run() -> Result<()> {
         .with_auto_approve(yolo_requested)
         .with_compaction_mode(config.context.compaction)
         .with_models(model_descriptors.clone())
-        .with_credentials(pluto_engine::credentials::load(credentials_path()?));
+        .with_credentials(pluto_engine::credentials::load(layout.credentials()));
         if mock_mode.is_some() {
             runtime_options = runtime_options.without_providers();
         }
@@ -238,13 +237,13 @@ pub async fn run() -> Result<()> {
             context_limit,
             super::reload::ReloadPaths {
                 config: config_path.clone(),
-                models: models_path()?,
-                credentials: credentials_path()?,
+                models: layout.models(),
+                credentials: layout.credentials(),
             },
         );
-        let credentials = pluto_engine::credentials::load(credentials_path()?);
+        let credentials = pluto_engine::credentials::load(layout.credentials());
         let refresh_service =
-            super::models::refresh_service(&config, models_path()?, &credentials)?;
+            super::models::refresh_service(&config, layout.models(), &credentials)?;
         let configured_provider_names = config
             .providers
             .iter()
@@ -282,14 +281,16 @@ pub async fn run() -> Result<()> {
             providers: providers.clone(),
             provider_state,
             reloader,
-            cli_state: CliState::load(&state_path()?),
+            cli_state: CliState::load(&layout.state()),
             workspace: workspace.clone(),
             reasoning_effort,
             auto_approve,
             startup_refresh,
             initial_prompt,
             experiment_notices: &experiment_notices,
-            theme_warning: theme_warning.as_deref(),
+            theme_fallback: theme_fallback.as_ref(),
+            layout: layout.clone(),
+            ascii_glyphs,
         })
         .await?;
 
@@ -313,9 +314,10 @@ pub async fn run() -> Result<()> {
 /// a built-in.
 pub(super) fn load_agent_catalog(
     config: &EngineConfig,
+    layout: &StateLayout,
     agent_file: Option<&Path>,
 ) -> Result<AgentCatalog> {
-    let agents_dir = agents_dir().context("Failed to resolve ~/.pluto/agents")?;
+    let agents_dir = layout.agents();
     let mut builder = AgentCatalog::builder()
         .with_builtins()
         .with_config_agents(&config.agents)
@@ -481,32 +483,83 @@ pub(super) fn load_cli_config(config_path: &Path) -> CliConfig {
     }
 }
 
+/// The last theme tried before the hard-coded one. Deliberately not the product
+/// default: when `ember-dark` is what failed, substituting it for itself would
+/// leave the session unthemed, so the last resort is a *different* palette.
+const FALLBACK_THEME: &str = "kanagawa-wave";
+
+/// The theme to start on, and the substitution to announce if the selected one
+/// did not load.
+///
+/// A theme is cosmetic, so no selection is fatal: refusing to start over a
+/// `[theme] name` typed months ago is disproportionate, and the failure the
+/// user most needs to fix — an unreadable `--theme-file` — would otherwise
+/// abort before the terminal exists to report it in. The fallback is never
+/// silent: it reaches the session as a notice as well as the log.
+///
+/// Argument *syntax* still aborts. `--theme-file` with no path, or given twice,
+/// is a malformed command line rather than an unavailable theme, and it is
+/// reported the way every other argument error here is.
 fn resolve_initial_theme(
     args: &[String],
     config: &CliConfig,
     catalog: &ThemeCatalog,
     config_path: &Path,
-) -> Result<(Theme, ThemeSelection, Option<String>)> {
+) -> Result<(Theme, ThemeSelection, Option<ThemeFallback>)> {
     let selection = match theme_file_arg(args)? {
         Some(path) => ThemeSelection::File(path),
         None => selection_from_config(&config.theme, config_path),
     };
-    match catalog.resolve(selection.clone()) {
-        Ok(loaded) => Ok((loaded.theme, selection, None)),
-        Err(error) => {
-            let warning = format!("⚠ {error}; using kanagawa-wave.");
-            tracing::warn!(%error, "selected theme unavailable; falling back to kanagawa-wave");
-            let fallback = ThemeSelection::Bundled("kanagawa-wave".into());
-            let theme = match catalog.resolve(fallback.clone()) {
-                Ok(loaded) => loaded.theme,
-                Err(error) => {
-                    tracing::warn!(%error, "bundled fallback unavailable; using hard-coded dark theme");
-                    Theme::dark()
-                }
-            };
-            Ok((theme, fallback, Some(warning)))
+    let error = match catalog.resolve(selection.clone()) {
+        Ok(loaded) => return Ok((loaded.theme, selection, None)),
+        Err(error) => error,
+    };
+    tracing::warn!(%error, "selected theme unavailable; falling back");
+
+    // A fixed-size candidate list, so the chain terminates by construction
+    // rather than by each arm remembering not to retry. The product default
+    // comes first, except when it is the selection that just failed; falling
+    // back to the theme that failed is not a fallback.
+    let default_name = crate::config::ThemeConfig::default_name();
+    let failed_default =
+        matches!(&selection, ThemeSelection::Bundled(slug) if *slug == default_name);
+    let candidates = [
+        (!failed_default).then_some(default_name),
+        Some(FALLBACK_THEME.to_string()),
+    ];
+    for slug in candidates.into_iter().flatten() {
+        let candidate = ThemeSelection::Bundled(slug);
+        match catalog.resolve(candidate.clone()) {
+            Ok(loaded) => {
+                return Ok((
+                    loaded.theme,
+                    candidate.clone(),
+                    Some(ThemeFallback::new(
+                        selection,
+                        error,
+                        AppliedTheme::Resolved(candidate),
+                    )),
+                ));
+            }
+            Err(fallback_error) => {
+                tracing::warn!(%fallback_error, "fallback theme unavailable");
+            }
         }
     }
+
+    // Nothing in the catalog loaded — an installation with no usable themes at
+    // all. The framework's own dark theme needs no assets, so the session still
+    // starts. The notice must say so: naming the last candidate here would
+    // report a theme that failed to load as the one in force.
+    tracing::warn!("no bundled fallback available; using the hard-coded dark theme");
+    Ok((
+        Theme::dark(),
+        // The slug the rest of the session reports for its selection. It has no
+        // catalog entry to name, and `ThemeFallback` — not this — is what tells
+        // the user which palette actually painted the screen.
+        ThemeSelection::Bundled(FALLBACK_THEME.to_string()),
+        Some(ThemeFallback::new(selection, error, AppliedTheme::BuiltIn)),
+    ))
 }
 
 /// Whether this launch *wants* a startup catalog refresh.
@@ -556,8 +609,8 @@ pub(super) fn init_tracing(
 #[cfg(test)]
 mod tests {
     use super::{
-        AgentCatalog, CliConfig, CliState, EngineConfig, Path, Theme, ThemeCatalog, ThemeSelection,
-        initial_agent, resolve_initial_theme, startup_refresh_requested,
+        AgentCatalog, AppliedTheme, CliConfig, CliState, EngineConfig, Path, Theme, ThemeCatalog,
+        ThemeSelection, initial_agent, resolve_initial_theme, startup_refresh_requested,
     };
 
     /// The scripted-session half of this rule moved to
@@ -657,51 +710,103 @@ mod tests {
         assert!(error.to_string().contains("ghost"), "{error}");
     }
 
+    /// The configured name is a typo, not a reason to refuse to start. The
+    /// session runs on the product default and says so.
     #[test]
-    fn an_unknown_theme_falls_back_with_a_warning() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        let catalog = ThemeCatalog::load(root);
+    fn an_unknown_configured_theme_starts_on_the_default_with_a_visible_notice() {
+        let root = tempfile::tempdir().expect("tempdir");
         let mut config = CliConfig::default();
         config.theme.name = Some("does-not-exist".into());
-        let (theme, selection, warning) =
-            resolve_initial_theme(&[], &config, &catalog, &root.join("pluto.toml")).unwrap();
-        assert!(warning.is_some());
-        assert_eq!(theme, Theme::dark());
-        assert_eq!(selection, ThemeSelection::Bundled("kanagawa-wave".into()));
-        assert!(warning.unwrap().contains("does-not-exist"));
+
+        let (theme, selection, fallback) = resolve_initial_theme(
+            &[],
+            &config,
+            &ThemeCatalog::bundled(),
+            &root.path().join("config.toml"),
+        )
+        .expect("unknown names do not abort startup");
+
+        let fallback = fallback.expect("a substituted theme is announced");
+        assert_eq!(
+            selection,
+            ThemeSelection::Bundled(crate::config::ThemeConfig::default_name())
+        );
+        assert_eq!(
+            fallback.applied(),
+            &AppliedTheme::Resolved(selection.clone())
+        );
+        assert_eq!(
+            fallback.requested(),
+            &ThemeSelection::Bundled("does-not-exist".into())
+        );
+        assert_ne!(theme, Theme::dark(), "fell through to the last resort");
+        let notice = fallback.notice();
+        assert!(notice.contains("does-not-exist"), "{notice}");
+        assert!(notice.contains("ember-dark"), "{notice}");
+        assert!(notice.starts_with('⚠'), "{notice}");
     }
 
+    /// The same policy through the flag. An unreadable `--theme-file` used to
+    /// abort before the terminal existed, which put the failure somewhere the
+    /// user could not act on it.
     #[test]
-    fn valid_theme_selection_is_preserved_without_warning() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        let catalog = ThemeCatalog::load(root);
-        let mut config = CliConfig::default();
-        config.theme.name = Some("kanagawa-lotus".into());
-        let (theme, selection, warning) =
-            resolve_initial_theme(&[], &config, &catalog, &root.join("pluto.toml")).unwrap();
-        assert_eq!(theme, Theme::light());
-        assert_eq!(selection, ThemeSelection::Bundled("kanagawa-lotus".into()));
-        assert!(warning.is_none());
-    }
-
-    #[test]
-    fn invalid_theme_files_fall_back_from_config_and_cli() {
-        let root = tempfile::tempdir().unwrap();
+    fn an_unloadable_theme_file_starts_on_the_default_with_a_visible_notice() {
+        let root = tempfile::tempdir().expect("tempdir");
         let path = root.path().join("invalid.json");
-        std::fs::write(&path, "{broken").unwrap();
-        let catalog = ThemeCatalog::load(root.path());
-        let mut config = CliConfig::default();
-        config.theme.file = Some("invalid.json".into());
-        for args in [
-            Vec::new(),
-            vec!["--theme-file".into(), path.display().to_string()],
+        std::fs::write(&path, "{broken").expect("write invalid theme");
+        let config_path = root.path().join("config.toml");
+
+        let mut from_config = CliConfig::default();
+        from_config.theme.name = None;
+        from_config.theme.file = Some("invalid.json".into());
+        let flag = vec!["--theme-file".to_string(), path.display().to_string()];
+
+        for (args, config) in [
+            (Vec::new(), from_config),
+            (flag, CliConfig::default()),
+            (
+                vec![format!("--theme-file={}", path.display())],
+                CliConfig::default(),
+            ),
         ] {
-            let (theme, selection, warning) =
-                resolve_initial_theme(&args, &config, &catalog, &root.path().join("config.toml"))
-                    .unwrap();
-            assert_eq!(theme, Theme::dark());
-            assert_eq!(selection, ThemeSelection::Bundled("kanagawa-wave".into()));
-            assert!(warning.unwrap().contains("failed to parse theme file"));
+            let (theme, selection, fallback) =
+                resolve_initial_theme(&args, &config, &ThemeCatalog::bundled(), &config_path)
+                    .expect("an unreadable theme file does not abort startup");
+
+            let fallback = fallback.expect("a substituted theme is announced");
+            assert_eq!(
+                selection,
+                ThemeSelection::Bundled(crate::config::ThemeConfig::default_name())
+            );
+            assert_eq!(fallback.requested(), &ThemeSelection::File(path.clone()));
+            assert_ne!(theme, Theme::dark(), "fell through to the last resort");
+            let notice = fallback.notice();
+            assert!(notice.contains("failed to parse theme file"), "{notice}");
+            assert!(notice.contains("ember-dark"), "{notice}");
+        }
+    }
+
+    /// A malformed command line is not an unavailable theme. Only the *load*
+    /// degrades; argument validation still reports and stops.
+    #[test]
+    fn theme_file_argument_errors_still_abort_rather_than_falling_back() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let config_path = root.path().join("config.toml");
+        for args in [
+            vec!["--theme-file".to_string()],
+            vec![
+                "--theme-file=one.json".to_string(),
+                "--theme-file=two.json".to_string(),
+            ],
+        ] {
+            let error = resolve_initial_theme(
+                &args,
+                &CliConfig::default(),
+                &ThemeCatalog::bundled(),
+                &config_path,
+            )
+            .expect_err("argument validation still fails");
+            assert!(error.to_string().contains("--theme-file"), "{error}");
         }
     }
 
@@ -711,12 +816,76 @@ mod tests {
         let catalog = ThemeCatalog::load(root.path());
         let config = CliConfig::default();
 
-        let (theme, selection, warning) =
-            resolve_initial_theme(&[], &config, &catalog, &root.path().join("pluto.toml"))
+        let (theme, selection, fallback) =
+            resolve_initial_theme(&[], &config, &catalog, &root.path().join("config.toml"))
                 .expect("default fallback");
-        assert!(warning.is_some());
         assert_eq!(theme, Theme::dark());
         assert_eq!(selection, ThemeSelection::Bundled("kanagawa-wave".into()));
+        let fallback = fallback.expect("the hard-coded theme is still a substitution");
+        assert_eq!(
+            fallback.requested(),
+            &ThemeSelection::Bundled(crate::config::ThemeConfig::default_name())
+        );
+        // Not `kanagawa-wave`: that candidate is exactly what failed here, so
+        // naming it as the applied theme would make the notice a false report.
+        assert_eq!(fallback.applied(), &AppliedTheme::BuiltIn);
+        let notice = fallback.notice();
+        assert!(notice.contains("the built-in dark theme"), "{notice}");
+        assert!(!notice.contains("kanagawa-wave"), "{notice}");
+    }
+
+    /// The chain is finite and each candidate is tried once: with an empty
+    /// catalog every step fails, and the call still returns.
+    #[test]
+    fn a_failed_non_default_selection_exhausts_its_candidates_and_still_starts() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let catalog = ThemeCatalog::load(root.path());
+        let mut config = CliConfig::default();
+        config.theme.name = Some("does-not-exist".into());
+
+        let (theme, selection, fallback) =
+            resolve_initial_theme(&[], &config, &catalog, &root.path().join("config.toml"))
+                .expect("an empty catalog still starts");
+        assert_eq!(theme, Theme::dark());
+        assert_eq!(selection, ThemeSelection::Bundled("kanagawa-wave".into()));
+        let fallback = fallback.expect("announced");
+        assert_eq!(fallback.applied(), &AppliedTheme::BuiltIn);
+        let notice = fallback.notice();
+        assert!(notice.contains("does-not-exist"), "{notice}");
+        assert!(
+            notice.contains("the built-in dark theme") && !notice.contains("kanagawa-wave"),
+            "every candidate failed, so no candidate may be reported as applied: {notice}"
+        );
+    }
+
+    /// What actually ships: the catalog is compiled in, so the default resolves
+    /// to real Ember rather than the empty-catalog fallback above.
+    #[test]
+    fn the_shipped_catalog_resolves_the_default_to_ember_dark() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let (theme, selection, fallback) = resolve_initial_theme(
+            &[],
+            &CliConfig::default(),
+            &ThemeCatalog::bundled(),
+            &root.path().join("config.toml"),
+        )
+        .expect("default resolves");
+
+        assert!(
+            fallback.is_none(),
+            "a resolvable default did not substitute"
+        );
+        assert_eq!(selection, ThemeSelection::Bundled("ember-dark".into()));
+        assert_ne!(theme, Theme::dark(), "fell back instead of loading Ember");
+        assert_eq!(
+            theme.status,
+            crossterm::style::Color::Rgb {
+                r: 0xE0,
+                g: 0x80,
+                b: 0x60
+            },
+            "header accent is not Ember coral"
+        );
     }
 
     /// The one-time `[ui] mode` migration: an install that sat on the cosmetic

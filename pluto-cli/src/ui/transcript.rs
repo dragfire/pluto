@@ -31,8 +31,8 @@ use pluto_engine::agent::{ToolBatchCall, ToolStatus};
 
 pub(crate) use self::content::{
     ActivityCall, ActivityDetail, ActivityState, CementedItem, LiveContent, LiveToolRow,
-    PreparingCall, Rail, ReasoningState, RunningTool, SettledTool, SpinnerDetail,
-    ToolCallPreparation, ToolGroupMember, expansion_of, paragraph_boundary,
+    PreparingCall, Rail, ReasoningState, RunningTool, SessionHeaderMeta, SettledTool,
+    SpinnerDetail, ToolCallPreparation, ToolGroupMember, expansion_of, paragraph_boundary,
 };
 use self::policy::is_promoted_call;
 use super::toolview::{GROUP_MIN, is_groupable};

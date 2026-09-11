@@ -109,13 +109,29 @@ pub enum LiveContent {
     Echo(String),
     /// The durable first record of a terminal session. It is cemented before
     /// resumed history so resize replay can retain identity and orientation.
-    SessionHeader {
-        session_id: String,
-        model: String,
-        tip: String,
-    },
+    SessionHeader(SessionHeaderMeta),
     /// A compact, append-only notification for a session preference change.
     SessionUpdate(String),
+}
+
+/// What the session header displays, resolved once before it is cemented.
+///
+/// The header is written to scrollback exactly once, so the renderer is handed
+/// finished strings and never queries the catalog, the filesystem, or the
+/// environment at paint time.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionHeaderMeta {
+    /// Readable model name, falling back to the configured id, and empty when
+    /// no model is selected yet.
+    pub model: String,
+    /// Provider label, absent when the model is not in the catalog.
+    pub provider: Option<String>,
+    /// Workspace directory, home-relative.
+    pub workspace: String,
+    /// Draw the wordmark with ASCII instead of box-drawing glyphs. A launch
+    /// choice, carried here because the header is cemented once and the
+    /// renderer must not consult the environment.
+    pub ascii: bool,
 }
 
 /// Provider/model context attached only to the in-flight LLM spinner. Elapsed

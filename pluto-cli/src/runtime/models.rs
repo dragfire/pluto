@@ -13,7 +13,7 @@ use pluto_engine::models::{
 };
 
 use crate::config::ensure_config_file;
-use crate::paths::{config_path, credentials_path, models_path};
+use crate::paths::StateLayout;
 
 /// Kept as the public hosted freshness name for callers and tests that used
 /// the old runtime constant. LM Studio uses the engine's 60-second window.
@@ -49,9 +49,10 @@ fn provider_arg(args: &[String]) -> Result<Option<String>> {
 
 async fn sync_command(args: &[String]) -> Result<()> {
     let requested = provider_arg(args)?;
-    let config = load_config()?;
-    let path = models_path()?;
-    let credentials = credentials::load(credentials_path()?);
+    let layout = StateLayout::from_home()?;
+    let config = load_config(&layout)?;
+    let path = layout.models();
+    let credentials = credentials::load(layout.credentials());
     let service = RefreshService::from_config(
         path.clone(),
         &config,
@@ -142,8 +143,9 @@ fn report_outcome(outcome: &pluto_engine::models::ProviderOutcome) {
 
 fn list_command(args: &[String]) -> Result<()> {
     let requested = provider_arg(args)?;
-    let config = load_config()?;
-    let cache = pluto_engine::models::load(models_path()?);
+    let layout = StateLayout::from_home()?;
+    let config = load_config(&layout)?;
+    let cache = pluto_engine::models::load(layout.models());
     let descriptors = config.model_descriptors_with(&cache);
 
     if let Some(age) = cache.age() {
@@ -198,8 +200,8 @@ fn humanize(age: Duration) -> String {
     }
 }
 
-fn load_config() -> Result<EngineConfig> {
-    let path = config_path()?;
+fn load_config(layout: &StateLayout) -> Result<EngineConfig> {
+    let path = layout.config();
     ensure_config_file(&path)?;
     EngineConfig::load(&path).with_context(|| format!("loading {}", path.display()))
 }

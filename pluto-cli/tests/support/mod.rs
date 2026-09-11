@@ -212,9 +212,9 @@ supports_tools = true
 
     pub fn with_config(config: &str) -> Self {
         let root = tempfile::tempdir().expect("create isolated home");
-        let pluto = root.path().join(".pluto");
-        std::fs::create_dir_all(&pluto).expect("create isolated ~/.pluto");
-        std::fs::write(pluto.join("config.toml"), config).expect("write isolated config");
+        let pluto_home = root.path().join(".pluto");
+        std::fs::create_dir_all(&pluto_home).expect("create isolated ~/.pluto");
+        std::fs::write(pluto_home.join("config.toml"), config).expect("write isolated config");
         Self {
             root: Arc::new(root),
         }

@@ -20,7 +20,11 @@ TRANSIENT_EXCEPTIONS = (
 
 
 def load_manifest(path: Path) -> dict[str, Any]:
-    manifest = json.loads(path.read_text())
+    # A manifest that is a list or a bare string is a malformed manifest, not a
+    # programming error: emptying it here routes it into the `schema_version`
+    # rejection below, rather than letting it reach `.get` as an AttributeError.
+    loaded = json.loads(path.read_text())
+    manifest: dict[str, Any] = loaded if isinstance(loaded, dict) else {}
     if manifest.get("schema_version") != "pluto.evaluation/v1":
         raise ValueError("unsupported evaluation manifest")
     if manifest.get("harbor_commit") != ("97e65926410ba6b9cef15cd5d9bf9a0c700cef26"):

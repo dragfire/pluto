@@ -133,11 +133,11 @@ impl ProviderReloader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::sync::mpsc;
     use pluto_engine::agent::{Agent, AgentSpec, PromptTurnBudget, ToolFilter};
     use pluto_engine::history::History;
     use pluto_engine::registry::Registry;
     use pluto_engine::tools::ExecutionContext;
+    use tokio::sync::mpsc;
 
     /// A runner in the state a first run leaves behind: no providers, and a
     /// resolver that can name a model nothing can dial yet.

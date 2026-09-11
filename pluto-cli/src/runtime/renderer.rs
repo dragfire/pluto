@@ -265,8 +265,8 @@ impl ActiveRenderer {
 #[cfg(test)]
 mod resize_state_tests {
     use super::{RESIZE_QUIET_PERIOD, TranscriptReflowState};
-    use std::time::{Duration, Instant};
     use pluto_tui::geometry::Size;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn trailing_deadline_moves_and_observed_is_not_reflowed() {

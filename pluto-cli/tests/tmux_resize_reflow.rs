@@ -41,6 +41,22 @@ fn borders_balanced(capture: &str) -> bool {
         })
 }
 
+/// Everything below the session header.
+///
+/// The wordmark is lettering, not a box: its P row closes with a lone `╯`,
+/// which `borders_balanced` would read as a half-drawn border. The header is
+/// cemented first and ends at the command hint.
+fn below_session_header(capture: &str) -> &str {
+    match capture.find(HEADER_HINT) {
+        Some(index) => &capture[index + HEADER_HINT.len()..],
+        None => capture,
+    }
+}
+
+/// The header's last row, and the only part of it whose text is stable
+/// across widths and glyph modes.
+const HEADER_HINT: &str = "/ for commands";
+
 fn occurrences(haystack: &str, needle: &str) -> usize {
     haystack.match_indices(needle).count()
 }
@@ -105,7 +121,7 @@ fn rapid_resize_while_streaming_rebuilds_native_tmux_history() {
         "expected one live status footer:\n{capture}"
     );
     assert!(
-        borders_balanced(&capture),
+        borders_balanced(below_session_header(&capture)),
         "partial border from an intermediate width:\n{capture}"
     );
 }
@@ -252,11 +268,11 @@ fn theme_switch_repaints_cemented_native_history() {
     // Observe a role owned by the cemented transcript itself. `tool_call` used
     // to appear in the status line too, which let this assertion pass without
     // proving that native history had been repainted.
-    let wave = role_sequence("kanagawa-wave", |theme| theme.tool_result);
+    let default_palette = role_sequence("ember-dark", |theme| theme.tool_result);
     let solarized = role_sequence("solarized-dark", |theme| theme.tool_result);
     assert!(
-        before.contains(&wave),
-        "expected the default palette's tool-result color ({wave}) before the switch"
+        before.contains(&default_palette),
+        "expected the default palette's tool-result color ({default_palette}) before the switch"
     );
 
     server
@@ -271,7 +287,9 @@ fn theme_switch_repaints_cemented_native_history() {
         .expect("submit the theme command and immediately start typing");
 
     let after = server.capture_pane_until(true, Duration::from_secs(10), |capture| {
-        capture.contains(&solarized) && !capture.contains(&wave) && capture.contains("│ ❯ x")
+        capture.contains(&solarized)
+            && !capture.contains(&default_palette)
+            && capture.contains("│ ❯ x")
     });
     assert!(
         after.contains(&solarized),
@@ -279,12 +297,12 @@ fn theme_switch_repaints_cemented_native_history() {
          cemented rows were never repainted:\n{after}"
     );
     assert!(
-        !after.contains(&wave),
+        !after.contains(&default_palette),
         "part of the transcript is still painted in the previous palette:\n{after}"
     );
 
     assert_eq!(
-        occurrences(&after, "PLUTO"),
+        occurrences(&after, HEADER_HINT),
         1,
         "session header was duplicated by input immediately after the theme switch:\n{after}"
     );
@@ -300,7 +318,7 @@ fn theme_switch_repaints_cemented_native_history() {
         );
     }
     assert!(
-        borders_balanced(&plain),
+        borders_balanced(below_session_header(&plain)),
         "partial border after the theme repaint:\n{plain}"
     );
 }

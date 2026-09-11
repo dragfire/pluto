@@ -18,7 +18,6 @@ use crate::ui::state::UiState;
 use crate::ui::test_utils::norm;
 use crate::ui::transcript::ActivityDetail;
 use crate::ui::view;
-use unicode_width::UnicodeWidthStr;
 use pluto_engine::agent::{AgentEvent, ApprovalCall, ToolBatchCall, ToolStatus};
 use pluto_engine::tools::ApprovalReason;
 use pluto_tui::backend::CrosstermBackend;
@@ -28,6 +27,7 @@ use pluto_tui::geometry::{Position, Size, inline_content_width};
 use pluto_tui::render::{Region, RenderFrame, RenderIntent};
 use pluto_tui::term::{TermOp, VirtualTerminal};
 use pluto_tui::theme::Theme;
+use unicode_width::UnicodeWidthStr;
 
 fn assert_frame_fits_terminal(screen: &Screen, terminal_width: u16) {
     let content_width =
@@ -349,7 +349,7 @@ fn filtering_an_overflowing_palette_uses_an_absolute_repaint() {
     let size = Size::new(120, 24);
     let registry = test_registry();
     let mut state = UiState::new(registry);
-    state.start_session("palette-filter").unwrap();
+    state.start_session("palette-filter");
 
     let compiler = FrameCompiler::new(Theme::dark());
     let mut driver = FrameDriver::with_viewport(
@@ -581,8 +581,8 @@ fn phased_live_never_double_renders_the_thought() {
 /// Guards the widths, not the strings: the action labels will change again.
 #[test]
 fn the_approval_palette_fits_every_narrow_pane() {
-    use unicode_width::UnicodeWidthStr;
     use pluto_tui::geometry::inline_content_width;
+    use unicode_width::UnicodeWidthStr;
 
     let call = |id: &str| pluto_engine::agent::ApprovalCall {
         id: id.to_string(),
@@ -1110,7 +1110,7 @@ impl Write for SharedWriter {
 fn theme_reflow_of_a_fresh_session_does_not_append_the_header_on_typing() {
     let size = Size::new(100, 24);
     let mut screen = Screen::new();
-    screen.start_session("session", "tip");
+    screen.start_session("session");
     let mut compiler = FrameCompiler::new(Theme::dark());
     let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
 
@@ -1158,7 +1158,7 @@ fn theme_reflow_of_a_fresh_session_does_not_append_the_header_on_typing() {
         .collect::<Vec<_>>()
         .join("\n");
     assert_eq!(
-        terminal.matches("PLUTO").count(),
+        terminal.matches("/ for commands").count(),
         1,
         "typing after a theme reflow appended the root header: {terminal:?}"
     );
@@ -1205,7 +1205,7 @@ fn durable_model_change_stays_adjacent_to_the_composer() {
     let size = Size::new(80, 12);
     let mut screen = Screen::new();
     screen.set_model("before".to_string());
-    screen.start_session("session", "tip");
+    screen.start_session("session");
     for index in 0..12 {
         screen.set_input(format!("history {index}"));
         screen.submit_input();
@@ -1254,7 +1254,7 @@ fn durable_model_change_stays_adjacent_to_the_composer() {
 fn palette_close_does_not_leave_a_gap_before_the_composer() {
     let size = Size::new(80, 16);
     let mut screen = Screen::new();
-    screen.start_session("session", "tip");
+    screen.start_session("session");
     screen.set_input("/");
     let compiler = FrameCompiler::new(Theme::dark());
     let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
@@ -3050,7 +3050,7 @@ fn a_long_model_id_does_not_push_the_status_line_onto_a_second_row() {
 
     let status_rows = |model: &str, width: u16| {
         let mut screen = Screen::new();
-        screen.start_session("s-1", "tip");
+        screen.start_session("s-1");
         screen.set_model(model.to_string());
         view::layout(&screen, width, 24, &Theme::dark())
             .lines
@@ -3103,7 +3103,7 @@ fn a_long_model_id_does_not_push_the_status_line_onto_a_second_row() {
 #[test]
 fn a_wide_terminal_keeps_the_whole_model_id() {
     let mut screen = Screen::new();
-    screen.start_session("s-1", "tip");
+    screen.start_session("s-1");
     screen.set_model("openrouter/inclusionai/ling-3.0-flash-sante:free".to_string());
 
     let status = view::layout(&screen, 120, 24, &Theme::dark())
@@ -3139,7 +3139,7 @@ fn transcript_rows(screen: &Screen) -> Vec<String> {
 #[test]
 fn an_unrequested_refresh_failure_stays_out_of_the_transcript() {
     let mut screen = Screen::new();
-    screen.start_session("s-1", "tip");
+    screen.start_session("s-1");
     // A configured provider gets a picker tab whether or not it ever
     // enumerated — which is the whole case here.
     screen.set_model_provider_names(vec!["mock".to_string()]);
@@ -3173,7 +3173,7 @@ fn an_unrequested_refresh_failure_stays_out_of_the_transcript() {
 #[test]
 fn a_requested_refresh_failure_is_still_narrated() {
     let mut screen = Screen::new();
-    screen.start_session("s-1", "tip");
+    screen.start_session("s-1");
     let mut cache = pluto_engine::models::ModelsFile::default();
     publish_refresh(
         &mut screen,

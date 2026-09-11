@@ -16,7 +16,6 @@ use crate::ui::screen::test_api::ScreenTestExt;
 use crate::ui::toolview::MAX_TOOL_BODY_LINES;
 use crate::ui::transcript::{ActivityDetail, CementedItem, LiveContent, ToolGroupMember};
 use crossterm::style::Color;
-use unicode_width::UnicodeWidthStr;
 use pluto_engine::agent::{
     AgentEvent, ApprovalCall, BudgetKind, BudgetUsage, ToolBatchCall, ToolStatus,
 };
@@ -26,6 +25,7 @@ use pluto_tui::render::{Span, encode_line};
 use pluto_tui::text::row_text;
 use pluto_tui::text::{strip_ansi, wrap_text};
 use pluto_tui::theme::Theme;
+use unicode_width::UnicodeWidthStr;
 
 fn lines_in(frame: &Frame, region: Region) -> Vec<String> {
     frame
@@ -100,7 +100,7 @@ fn history_tail_keeps_exact_newest_rows_and_separator_ownership() {
 #[test]
 fn history_tail_keeps_the_initial_header_before_a_bounded_suffix() {
     let mut screen = Screen::new();
-    screen.start_session("7c57b6cb-7783-4f2e-a6f6-99d04e4afbaa", "stable tip");
+    screen.start_session("7c57b6cb-7783-4f2e-a6f6-99d04e4afbaa");
     screen
         .transcript_mut()
         .push_cemented_for_test(CementedItem::new(
@@ -119,15 +119,20 @@ fn history_tail_keeps_the_initial_header_before_a_bounded_suffix() {
         .map(|line| line.plain_text())
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(text.contains("PLUTO"));
+    assert!(
+        text.contains("/ for commands"),
+        "the session header is missing"
+    );
     assert!(text.contains("new transcript"));
     assert!(!text.contains("old transcript"));
+    // Four wordmark rows plus the block separator. Pinned so a header that
+    // silently loses a row still fails here.
     assert_eq!(
         lines
             .iter()
             .filter(|line| line.cement_id == Some(1))
             .count(),
-        6
+        5
     );
 }
 
@@ -137,7 +142,7 @@ fn initial_header_renders_in_both_layouts_while_zen_keeps_no_footer() {
         let mut screen = Screen::new();
         screen.set_layout(layout_kind);
         screen.set_model("provider/model".to_string());
-        screen.start_session("session-id", "stable tip");
+        screen.start_session("session-id");
         let frame = layout(&screen, 80, 24, &Theme::dark());
         let text = frame
             .lines
@@ -145,9 +150,12 @@ fn initial_header_renders_in_both_layouts_while_zen_keeps_no_footer() {
             .map(|line| line.plain_text())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(text.contains("PLUTO"));
+        assert!(
+            text.contains("/ for commands"),
+            "the session header is missing"
+        );
         assert!(text.contains("provider/model"));
-        assert!(text.contains("stable tip"));
+
         assert_eq!(
             frame.lines.iter().any(|line| line.region == Region::Status),
             layout_kind.shows_status()
@@ -184,7 +192,7 @@ fn golden_auto_approve_status_segment_is_visible() {
 #[test]
 fn durable_model_change_has_one_separator_after_the_previous_response() {
     let mut screen = Screen::new();
-    screen.start_session("session-id", "stable tip");
+    screen.start_session("session-id");
     screen.on_text_chunk("Hello! How can I assist you today?".to_string());
     screen.on_event(pluto_engine::agent::AgentEvent::PromptTurnComplete {
         response: String::new(),
@@ -211,7 +219,7 @@ fn durable_model_change_has_one_separator_after_the_previous_response() {
 #[test]
 fn palette_spacing_keeps_the_zen_composer_attached_to_an_open_palette() {
     let mut screen = Screen::new();
-    screen.start_session("session-id", "stable tip");
+    screen.start_session("session-id");
     screen.set_input("/");
     let frame = layout(&screen, 80, 24, &Theme::dark());
     let last_cement = frame
@@ -3124,7 +3132,7 @@ fn golden_agent_picker_and_queued_switch() {
 
     for width in [20u16, 80u16] {
         let mut screen = Screen::new();
-        screen.start_session("session-id", "tip");
+        screen.start_session("session-id");
         screen.queue_agent_switch("plan".to_string());
         let frame = layout(&screen, width, 40, &Theme::dark());
         let text: Vec<String> = frame.lines.iter().map(|l| l.plain_text()).collect();
@@ -3139,7 +3147,7 @@ fn golden_agent_picker_and_queued_switch() {
 fn golden_budget_exhausted_after_partial_work() {
     for width in [40u16, 80u16] {
         let mut screen = Screen::new();
-        screen.start_session("session-id", "tip");
+        screen.start_session("session-id");
         screen.set_input("refactor the budget");
         screen.submit_input();
         screen.on_event(AgentEvent::ToolStarted {
@@ -3210,8 +3218,12 @@ fn golden_onboarding_states() {
                 ..Default::default()
             },
         )]));
-        screen.start_session("7c57b6cb-7783-4f2e-a6f6-99d04e4afbaa", "stable tip");
-        for notice in state.notices() {
+        screen.start_session("7c57b6cb-7783-4f2e-a6f6-99d04e4afbaa");
+        // From the real `HOME` so the notice renders home-relative and the
+        // golden does not bake in a developer path.
+        let config_path = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+            .join(".pluto/config.toml");
+        for notice in state.notices(&config_path) {
             screen.cement_session_update(notice);
         }
         screen
@@ -3282,7 +3294,7 @@ fn golden_onboarding_refusals() {
             true,
             false,
         )]);
-        screen.start_session("7c57b6cb-7783-4f2e-a6f6-99d04e4afbaa", "stable tip");
+        screen.start_session("7c57b6cb-7783-4f2e-a6f6-99d04e4afbaa");
         if open {
             screen.begin_provider_onboarding();
         } else {
@@ -3385,7 +3397,7 @@ fn golden_session_picker() {
     };
 
     let mut screen = Screen::new();
-    screen.start_session("s-2", "tip");
+    screen.start_session("s-2");
     screen.open_resume_picker(vec![
         crate::ui::session_picker::SessionChoice::new("s-1", "fix the build", 12),
         // The running session: marked, and still selectable.
@@ -3480,7 +3492,7 @@ fn agent_picker_fixture() -> Screen {
 
 fn session_picker_fixture() -> Screen {
     let mut screen = Screen::new();
-    screen.start_session("s-2", "tip");
+    screen.start_session("s-2");
     screen.open_resume_picker(vec![
         crate::ui::session_picker::SessionChoice::new("s-1", "fix the build", 12),
         crate::ui::session_picker::SessionChoice::new("s-2", "write the parser", 3),
@@ -3768,8 +3780,8 @@ fn every_approval_action_can_be_selected_and_marks_exactly_one_row() {
 /// that limit is exactly how it would first be broken here.
 #[test]
 fn approval_lines_never_reach_the_wrap_pending_column() {
-    use unicode_width::UnicodeWidthStr;
     use pluto_tui::geometry::inline_content_width;
+    use unicode_width::UnicodeWidthStr;
 
     let screen = prompt_for(vec![
         approval_call(

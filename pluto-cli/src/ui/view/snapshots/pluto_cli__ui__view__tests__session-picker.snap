@@ -1,12 +1,12 @@
 ---
 source: pluto-cli/src/ui/view/tests.rs
+assertion_line: 3409
 expression: render(&screen)
 ---
-╭───────────┬──────────────────────────────────────────────────────────────────╮
-│ ◉  >_  ◉  │ model    not set                                                 │
-│   PLUTO   │ session  s-2                                                     │
-╰───────────┴──────────────────────────────────────────────────────────────────╯
-Tip: tip
+  ╭────╮  ╷       ╷    ╷  ──┬───  ╭────╮    not set
+  │    │  │       │    │    │     │ >_ │    / for commands
+  ├────╯  │       │    │    │     │    │
+  ╵       ╰─────  ╰────╯    ╵     ╰────╯
 ────────────────────────────────────────────────────────────────────────────────
 Resume a past session (type to search)
 ↑↓ navigate • Enter resume • Esc cancel

@@ -1,15 +1,15 @@
+use pluto_tui::input::translate_key;
 use std::sync::Arc;
 use std::time::Duration;
-use pluto_tui::input::translate_key;
 
 use anyhow::{Context, Result};
 use futures::StreamExt;
-use tokio::sync::{mpsc, watch};
 use pluto_engine::agent::{AgentEvent, AgentRunner};
 use pluto_engine::config::ModelDescriptor;
 use pluto_engine::history::{History, HistoryEntry, SessionSummary};
+use tokio::sync::{mpsc, watch};
 
-use super::effects::{EffectDeps, ExecutionOutcome, HostState};
+use super::effects::{EffectDeps, EffectParts, ExecutionOutcome, HostState};
 use super::renderer::ActiveRenderer;
 use super::session::RuntimeSession;
 use crate::config::CliConfig;
@@ -18,7 +18,7 @@ use crate::theme::ThemeSelection;
 use crate::ui::agent_picker::AgentChoice;
 use crate::ui::command::builtin_registry_with_providers;
 use crate::ui::contract::{
-    PromptDispatch, Reducer, SessionLaunch, TICK_INTERVAL, UiCommand, UiEffect, UiEvent, PlutoEvent,
+    PlutoEvent, PromptDispatch, Reducer, SessionLaunch, TICK_INTERVAL, UiCommand, UiEffect, UiEvent,
 };
 use crate::ui::experiments::ExperimentNotice;
 use crate::ui::provider_setup::ProviderOption;
@@ -82,7 +82,14 @@ pub(super) struct RunAppArgs<'a> {
     /// Unknown labels are shown once below the session header, in addition to
     /// the bootstrap log warning that is useful outside the interactive TUI.
     pub(super) experiment_notices: &'a [ExperimentNotice],
-    pub(super) theme_warning: Option<&'a str>,
+    /// The startup theme that did not load, if one did not. Shown for every
+    /// session in a `/resume` chain: the substitution is still in force, and a
+    /// notice only the first session saw would leave the rest unexplained.
+    pub(super) theme_fallback: Option<&'a crate::theme::ThemeFallback>,
+    /// The state root bootstrap resolved.
+    pub(super) layout: crate::paths::StateLayout,
+    /// Draw the session header with ASCII lettering.
+    pub(super) ascii_glyphs: bool,
 }
 
 enum UiMessage {
@@ -130,7 +137,9 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
         startup_refresh,
         initial_prompt,
         experiment_notices,
-        theme_warning,
+        theme_fallback,
+        layout,
+        ascii_glyphs,
     } = args;
     let mut configured_provider_names = configured_provider_names;
     let runner = Arc::clone(runtime_session.runner());
@@ -175,14 +184,15 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
     state.set_reasoning_effort(reasoning_effort);
     state.set_auto_approve(auto_approve);
     state.set_context_limit(context_limit);
-    state.start_session(session_id)?;
-    if let Some(warning) = theme_warning {
-        state.note_session(warning);
+    state.set_ascii_glyphs(ascii_glyphs);
+    state.start_session(session_id);
+    if let Some(fallback) = theme_fallback {
+        state.note_session(&fallback.notice());
     }
     for problem in experiment_notices {
         state.note_session(&problem.notice());
     }
-    for notice in provider_state.notices() {
+    for notice in provider_state.notices(&layout.config()) {
         state.note_session(&notice);
     }
     if let Some(notice) = sandbox_notice(
@@ -252,15 +262,16 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
     let mocked = mock_mode.is_some();
     let (ui_tx, mut ui_rx) = mpsc::channel::<UiMessage>(128);
     let (control_tx, control_rx) = mpsc::channel::<UiCommand>(16);
-    let deps = EffectDeps::new(
-        Arc::clone(&runner),
-        session_id,
+    let deps = EffectDeps::new(EffectParts {
+        runner: Arc::clone(&runner),
+        session_id: session_id.to_string(),
         catalog,
         workspace,
-        control_tx.clone(),
-        runtime_session.task_registrar(),
-        refresh_service,
-    );
+        control: control_tx.clone(),
+        tasks: runtime_session.task_registrar(),
+        refresh: refresh_service,
+        layout,
+    });
     if startup_refresh && live_discovery {
         state.begin_model_refresh();
         if let Some(service) = deps.refresh_service() {
@@ -1187,8 +1198,8 @@ mod tests {
     }
 
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use std::time::Duration;
     use pluto_engine::history::SessionSummary;
+    use std::time::Duration;
 
     fn session(id: &str, messages: usize) -> SessionSummary {
         SessionSummary {

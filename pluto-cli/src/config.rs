@@ -116,7 +116,7 @@ enabled = true
 #                                # limit; "off" disables. Toggle with /compact.
 
 # [theme]
-# name = "dark"                  # built-in theme name
+# name = "ember-dark"            # built-in theme name; this is the default
 # file = "~/.pluto/my-theme.json"  # example: custom theme file; wins over
 #                                  # `name`. Unset by default.
 
@@ -278,8 +278,10 @@ impl Default for ThemeConfig {
 }
 
 impl ThemeConfig {
-    fn default_name() -> String {
-        "dark".to_string()
+    /// The application's default theme slug. The only place it is spelled;
+    /// `theme::selection_from_config` reads it rather than repeating a literal.
+    pub fn default_name() -> String {
+        "ember-dark".to_string()
     }
 }
 
@@ -713,7 +715,7 @@ model = \"inclusionai/ling-3.0-tiny:free\"
     fn persist_ui_preserves_unrelated_keys() {
         let dir = std::env::temp_dir().join(format!("pluto-config-test-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("pluto.toml");
+        let path = dir.join("config.toml");
         fs::write(
             &path,
             "[theme]\nname = \"dark\"\nfile = \"/tmp/custom-theme.json\"\n\n[ui]\nresize_reflow_max_rows = 321\n\n[engine]\nactive_provider = \"openrouter\"\n",
@@ -764,7 +766,7 @@ model = \"inclusionai/ling-3.0-tiny:free\"
     fn persist_ui_preserves_the_model_catalog() {
         let dir = std::env::temp_dir().join(format!("pluto-config-models-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("pluto.toml");
+        let path = dir.join("config.toml");
         fs::write(
             &path,
             r#"default_model = "opencode/deepseek-v4-flash-free"
@@ -816,7 +818,7 @@ max_context_size = 262144
         let dir =
             std::env::temp_dir().join(format!("pluto-config-defaultmodel-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("pluto.toml");
+        let path = dir.join("config.toml");
         fs::write(
             &path,
             r#"default_model = "opencode/deepseek-v4-flash-free"
@@ -861,7 +863,7 @@ max_context_size = 200000
     fn ui_config_defaults_to_build_classic() {
         let dir = std::env::temp_dir().join(format!("pluto-config-default-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("pluto.toml");
+        let path = dir.join("config.toml");
         fs::write(&path, "").unwrap();
 
         let parsed: CliConfig = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
@@ -878,7 +880,7 @@ max_context_size = 200000
         let dir =
             std::env::temp_dir().join(format!("pluto-config-statusline-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("pluto.toml");
+        let path = dir.join("config.toml");
         fs::write(&path, "[ui]\n").unwrap();
         let visible = ["layout", "mode"];
         let order = ["context", "layout", "mode", "input", "output", "model"];
@@ -945,7 +947,7 @@ max_context_size = 200000
     fn persist_ui_writes_and_clears_reasoning_effort() {
         let dir = std::env::temp_dir().join(format!("pluto-config-effort-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("pluto.toml");
+        let path = dir.join("config.toml");
         fs::write(&path, "default_reasoning_effort = \"low\"\n").unwrap();
 
         CliConfig::persist_ui_with_effort(
