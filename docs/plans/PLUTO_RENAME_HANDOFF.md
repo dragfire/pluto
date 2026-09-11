@@ -728,7 +728,157 @@ value before the `schema_version` check.
 3. Capture the actual 116-column Ember dark header and narrow/light variants. Compare them directly to the locked preview; do not accept goldens blindly.
 4. Report implementation, upgrade behavior, test evidence, exact failures/skipped gates, residual legacy names and external release tasks. The release notes must say in plain words that this version does not read `~/.visor` and that users re-onboard. Use scoped conventional commits with concise durable-context bullets. Move this plan to `done/` only when implementation is shipped.
 
-### Phase F½ — Integration onto master — planned 2026-09-11, nothing merged
+### Phase F½ — Integration — **executed 2026-09-11 on `integration/pluto-rename-and-security`**
+
+Both merges are done and every gate is green on the result. **`master` has not
+been moved**: it is still `ac58823`. The work sits on
+`integration/pluto-rename-and-security`, ready to fast-forward.
+
+**Why not on `master` directly.** The target checkout `~/dev/visor` was
+**occupied** — a running `pluto`/`visor` process (pid 53936), a `tmux` server and
+a shell all held a working directory inside it, and `master` is the branch
+checked out there. Per the instruction to prepare the integration in an isolated
+checkout when the target is busy, a new worktree was created at
+`~/dev/worktrees/pluto-integration`. This is also the first hard evidence for
+Phase G's session-quiescence precondition: something is live in that checkout.
+
+To land it, in the main checkout once it is idle:
+
+```sh
+git -C ~/dev/visor merge --ff-only integration/pluto-rename-and-security
+```
+
+#### The commits
+
+| Commit | What |
+|---|---|
+| `07f27d1` | `merge(rename): integrate the Pluto rename and its follow-up fixes` |
+| `39478d7` | `merge(security): integrate the release-readiness review onto the rename` |
+| `b8d2430` | `fix(cli): clear two lints the integration surfaced` |
+| `6532812` | `test(tmux): report the pane when the task-panel exit status is wrong` |
+
+#### Step 1 — the rename, 3 conflicts, as priced
+
+All three against master's `ac588232f`, all in the theme startup path, all
+resolved to this branch's side: `Option<ThemeFallback>` over `Option<String>`,
+the default-first candidate chain over master's flat `kanagawa-wave`, and
+`AppliedTheme::BuiltIn` for the exhausted case that master reported as
+`using kanagawa-wave` — the theme that had just failed.
+
+One thing was carried over from master rather than dropped: its tmux case used
+a **missing** `--theme-file`, which fails in resolution with `ThemeError::Io`,
+where this branch's case uses an unparseable file and fails in the parser with
+`Parse`. Both are now cases in
+`an_unusable_startup_theme_warns_and_leaves_the_session_usable`, which is why
+`tmux_interrupts` is 19 tests rather than 18.
+
+#### Step 2 — the security review, 25 conflicts, as priced
+
+Taken, renamed: the sandbox write-narrowing; `persist`, `log_capture`,
+`toml_diagnostic`, `sanitize`; log rotation with a 7-day cap and
+`DEFAULT_LOG_FILTER` at `info` rather than `debug`; owner-only config creation;
+`record_cli_state`; the bash runner request moved under the deadline and cleanup
+guard.
+
+Dropped, deliberately: `legacy_workspace_config`, `import_workspace_config`,
+`config_is_pristine_default`, `pluto config migrate`, and
+`tests/{config_migrate,relative_config_paths}.rs`.
+
+**Three resolutions that the conflict list did not surface, and that a
+count-based review would have shipped broken.**
+
+1. **`sandbox.rs` auto-merged into code that would not compile, and whose
+   *intent* was worse than the compile error.** It was never reported as a
+   conflict. The incoming deny-write block named their single `visor_home`,
+   while this tree passes `state_roots: &[PathBuf]`. Had the variable happened
+   to exist, the result would have denied writes to one root and silently left
+   the legacy root writable. It now iterates every root: a credential that
+   cannot be *read* can still be truncated or replaced.
+2. **`ensure_config_file` won the auto-merge in its pre-hardening form**, so
+   the config was created with the umask's mode. Nothing in the conflict list
+   said so; `an_installation_is_private_under_a_permissive_umask` caught it,
+   failing with `left: 438 right: 384` — `0o666` where `0o600` was required.
+   The incoming version is now in place, and `StateLayout::ensure_root` routes
+   through `create_private_dir`, so all three entry points — interactive,
+   headless and ACP — get the mode right in one place.
+3. **A leftover `report_legacy_workspace_config` call survived in `acp.rs` and
+   `headless.rs`** after the migration was dropped, because those call sites
+   merged cleanly. Removed with the function.
+
+**Verified as behaviour, not as a merge result.** From the shipped musl binary,
+in a container, against an isolated `HOME`: `~/.pluto` is `700` and
+`~/.pluto/config.toml` is `600`. That is the hardening actually taking effect,
+not merely compiling.
+
+**`R06` kept, adapted.** `a_repository_config_file_does_not_become_global_configuration`
+plants **both** `visor.toml` and `pluto.toml` and asserts neither reaches global
+config nor grants `auto_approve`. Pluto reads no workspace-local config, so the
+property holds by construction — which is precisely why the test earns its
+place: nothing would fail today if someone added such a reader tomorrow.
+
+**Three `mutation-*` goldens moved.** A raw tab in tool output now expands to
+spaces. That is `sanitize` doing what it was added for, confirmed against
+`TAB_INDENT` in `pluto-tui/src/sanitize.rs` rather than accepted blind.
+
+**The preserve list is intact**, re-counted after the rename sweep:
+`sandbox.rs` 13 (12 + one new assertion from the review), `paths.rs` 4,
+`headless.rs` 1. Every load-bearing literal is verbatim, including
+`vec![home.join(".pluto"), home.join(".visor")]` and
+`root.ends_with(".visor")`. The sweep used the identifier-aware rule — `visor`
+not preceded by a letter — and excluded those three files and the two rename
+documents. It initially rewrote the two rename documents, which was caught and
+reverted; that is exactly the failure mode the Phase G preserve list warns about,
+observed here at small scale.
+
+#### Gates on the integrated tree
+
+| Gate | Result |
+|---|---|
+| `cargo test --workspace --locked` | **1591 passed / 0 failed / 2 ignored** (1504 + 87) |
+| `cargo fmt --check` | clean |
+| `cargo clippy --workspace --all-targets --features pluto-cli/bench -- -D warnings` | clean |
+| `cargo clippy -p pluto-tui --all-targets -- -D warnings` | clean |
+| `cargo check -p pluto-cli --all-targets --features bench` | clean |
+| `cargo test -p pluto-tui --all-features --all-targets` | 111 passed |
+| `pluto-tui` boundary scan | clean |
+| `mock_headless` | 17 passed |
+| `tmux_interrupts` / `resize_reflow` / `task_panel` / `plan_handoff` | 19 / 4 / 1 / 2 passed |
+| `PROPTEST_CASES=1024 … repaint_invariants` | 1 passed, 16.23 s |
+| Harbor: pytest / ruff / ruff format / mypy | 52 passed; all clean |
+| **Strict Harbor gate, `--task-sandbox`** | **passed** |
+| Linux release packaging | passed |
+
+**The strict gate on the integrated tree.** Binary `132acfaf…`, built from the
+integrated tree with clean provenance — `source_commit 6532812…`, no `-dirty`.
+All six tool results `ok`, both `bash` calls confined, `result-ok` and
+`credential-unavailable` from the same command, `terminal: completed`. Same
+pinned profile `4246c717…`, same `SYS_ADMIN` + `pivot_root`, nothing broadened.
+A reproducibility datum fell out of it: rebuilding after a test-only commit
+produced a byte-identical binary.
+
+**Linux packaging, refreshed against `132acfaf…`.** Members exactly `pluto` plus
+the two metadata files, `0/0`, `0555`, mtime `1970-01-01`, no `visor` in any
+name; archive checksum `OK` from the parent of `dist/` and failing from inside
+it; `pluto: OK` after extraction; `cmp` byte-identical; statically linked;
+`pluto 0.1.0` and a correct first-run state root from an unrelated directory.
+
+#### The tmux failure — still unresolved
+
+An intermittent failure of `tmux_task_panel` was seen **once**, on 2026-09-11,
+during a full-workspace run: 771 passed / 1 failed. It has not recurred in
+**six** subsequent full-workspace runs (three before the integration, three
+after) or in ten isolated runs of that target. No diagnostics were captured,
+so there is no evidence for any explanation, and an earlier note here calling it
+load-sensitive and unrelated to the changes was **withdrawn — that was a guess,
+not a finding**.
+
+What was done instead of explaining it: the one assertion in that test carrying
+no diagnostics now carries them. `wait_for_exit`'s timeout branch already
+reports the pane, but a *non-zero exit* printed only the two integers, which is
+why the failure could not be diagnosed. The assertion is unchanged; only its
+failure message is. The test was not weakened, and the failure remains open.
+
+### Phase F½ — the plan, as priced before execution
 
 Every number below comes from `git merge-tree --write-tree`, which computes a
 merge and writes no ref and no commit. Nothing has been merged, rebased or
@@ -882,10 +1032,11 @@ Decided 2026-09-10: the user is the only user, nothing is published, and `visor`
 Preconditions, all of them. **Restated 2026-09-11** — Phase G does not start
 until every one is true, and as of that date none of 1, 2, 5 or 6 is:
 
-1. **`master` is integrated and validated.** Phase F½'s two merges are done, on
-   `master`, with every gate in section 8 green on the integrated result. A
-   rewrite of a history that does not yet contain the work is a rewrite that has
-   to be repeated.
+1. **`master` is integrated and validated.** Phase F½'s two merges are **done
+   and green**, but on `integration/pluto-rename-and-security`, not on `master`.
+   This precondition is met the moment that branch is fast-forwarded into
+   `master`; until then a rewrite would rewrite a history that does not contain
+   the work.
 2. **The user has explicitly decided each retained ref and worktree.** See the
    recommendation table above; as of 2026-09-11 it is a proposal, not a
    decision, and nothing has been dropped. A rewrite changes every commit
@@ -901,6 +1052,12 @@ until every one is true, and as of that date none of 1, 2, 5 or 6 is:
 5. **An isolated rehearsal has succeeded.** `git clone --mirror` into a scratch
    directory, rewrite *that*, and run every check in "Verification" below
    against it. Only a clean rehearsal authorises the real run.
+
+   **Status 2026-09-11: the rehearsal clone is prepared and the rewrite has not
+   been run.** A mirror of the integrated branch is in place (20 refs, 947
+   commits, `git-filter-repo` available), and re-running the mandated
+   point-in-time scan against it found that **the substitution rule is wrong** —
+   see below. The rehearsal is blocked on fixing the rule, not on the clone.
 6. `~/dev/visor-history-rewrite/preserved/` is not touched, moved, or cleaned. It is the only copy of three stashes, five dropped branch commits, and the `feat/slash_export` uncommitted work, whose base commit no longer exists in the repo. `--rollback` does not restore any of it. These are the **2026-08-15** stashes and are not the same three entries as today's `refs/stash`.
 
 #### Inventory and branch decisions, read-only, taken 2026-09-10
@@ -1452,6 +1609,51 @@ Rewrite rules:
   `divisor` joins them (`pluto-engine/src/context.rs`), found during the Phase E sweep and missed by the 2026-09-10 scan because that scan searched for `advisor|supervisor|improvisor` by name instead of for the pattern. Scan for `visor` preceded by a letter, not for a list of words you thought of.
 
   The `supervisor` half of that list appears **only in history** — those types were deleted before the current tree. A pattern validated against a working-copy grep would therefore look correct and still corrupt `MutationSupervisor` into `MutationSuperpluto` in a hundred old commits, where nothing compiles it and no gate would ever notice. Anchor the pattern on `visor` not preceded by a letter, and re-run this scan immediately before the rewrite rather than trusting this list — it is a point-in-time result.
+
+#### The substitution rule is wrong, found in the rehearsal — 2026-09-11
+
+**Do not run Phase G with the rule as written above.** The rehearsal clone was
+created and the point-in-time scan re-run across every blob of every ref, as
+this document instructs. Scanning for `visor` *preceded by a letter* — the rule
+meant to protect `advisory`, `divisor` and `supervisor` — returns this:
+
+| Match | Count | What it actually is |
+|---|---|---|
+| `mvisor` | 461 | `…;121m` + `visor-cli/src/ui/` — the `m` **terminating an ANSI SGR escape** |
+| `supervisor` | 352 | genuinely protected |
+| `advisory` | 207 | genuinely protected |
+| `nvisor` | 94 | `\n` **as two characters in a JSON string** + `visor` — `"…argo.toml\nvisor…"` |
+| `MutationSupervisor` | 86 | genuinely protected |
+| `divisor` | 77 | genuinely protected |
+| `StartupSupervisor` | 50 | genuinely protected |
+| `mvisor_cli__ui__view__tests__palette` | 28 | a **snapshot filename** inside styled output, behind `[0m` |
+| `Dvisor` | 2 | `[24D` + `visor` — an ANSI **cursor-back** |
+| `bkvisor` | 3 | same class |
+
+So the rule has a false-positive class it was never tested against: **`visor`
+preceded by a letter that belongs to an escape sequence or a JSON escape, not to
+a word.** Roughly 590 occurrences across styled `.snap` goldens and
+`docs/assets/visor-demo.cast` would be *protected* and left as `visor` — and the
+exception audit in this document would then correctly flag every one of them as
+a miss. The rewrite would fail its own verification.
+
+The earlier note that the pattern should be anchored on "not preceded by a
+letter" rather than on a word list was right about the *failure* it was avoiding
+and wrong about the *fix*. Anchor on the protected words themselves:
+
+```
+replace `visor` unless the match is part of one of:
+  advisor advisory advisories advisory_reserve divisor
+  supervisor improvisor
+checked case-insensitively against the preceding characters,
+for each of the three case variants (visor / Visor / VISOR)
+```
+
+That is testable, and it must be tested against the three classes above before
+the rewrite runs: an SGR-terminated path, a `\n`-escaped path in JSON, and a
+`MutationSupervisor`. A rule validated only against a working-copy grep would
+look correct and still be wrong here, because **`mvisor` does not occur in the
+current tree at all** — it lives in history and in committed goldens.
 
 #### Rehearse in an isolated clone first
 
