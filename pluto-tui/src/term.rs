@@ -45,8 +45,8 @@ pub struct VirtualTerminal {
     width: u16,
     height: u16,
     cursor: (u16, u16),
-    screen: Vec<Vec<char>>,
-    scrollback: Vec<Vec<char>>,
+    screen: Vec<Vec<Cell>>,
+    scrollback: Vec<Vec<Cell>>,
     cursor_hidden: bool,
     scroll_region: (u16, u16),
     /// Optional operation log used by the profiling/assertion harness. It is
@@ -55,18 +55,57 @@ pub struct VirtualTerminal {
     last_ops: Option<Vec<TermOp>>,
 }
 
+/// One screen cell: a base character and whatever combines onto it.
+///
+/// A `char` per cell was not enough. A combining mark is zero columns wide and
+/// belongs to the character before it, so storing one per cell made `e` +
+/// U+0301 occupy two columns — this emulator disagreed with `vt100`, and with
+/// the width helpers used by the layout it was meant to check, about ordinary
+/// decomposed text.
+///
+/// `marks` is an empty `String` in almost every cell and does not allocate
+/// until something is pushed onto it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Cell {
+    /// `None` is the second column of a double-width character: part of the
+    /// character before it, never a cell of its own.
+    base: Option<char>,
+    marks: String,
+}
+
+impl Cell {
+    fn blank() -> Self {
+        Self {
+            base: Some(' '),
+            marks: String::new(),
+        }
+    }
+
+    fn continuation() -> Self {
+        Self {
+            base: None,
+            marks: String::new(),
+        }
+    }
+
+    fn of(base: char) -> Self {
+        Self {
+            base: Some(base),
+            marks: String::new(),
+        }
+    }
+}
+
 /// Readable text of one cell row. Matches real-terminal semantics: a
 /// double-width character occupies two cells, and the trailing (continuation)
-/// cell is part of that character — it is never emitted as its own blank. So
-/// we append the wide char once and skip its continuation cell.
-fn row_to_text(row: &[char]) -> String {
+/// cell is part of that character — it is never emitted as its own blank.
+fn row_to_text(row: &[Cell]) -> String {
     let mut out = String::with_capacity(row.len());
-    let mut i = 0;
-    while i < row.len() {
-        let c = row[i];
-        let width = UnicodeWidthChar::width(c).unwrap_or(0);
-        out.push(c);
-        i += width.max(1);
+    for cell in row {
+        if let Some(base) = cell.base {
+            out.push(base);
+            out.push_str(&cell.marks);
+        }
     }
     out
 }
@@ -79,7 +118,7 @@ impl VirtualTerminal {
             width,
             height,
             cursor: (0, 0),
-            screen: vec![vec![' '; width as usize]; height as usize],
+            screen: vec![vec![Cell::blank(); width as usize]; height as usize],
             scrollback: Vec::new(),
             cursor_hidden: false,
             scroll_region: (0, height),
@@ -132,9 +171,9 @@ impl VirtualTerminal {
         self.height = height.max(1);
         let width = self.width;
         let height = self.height;
-        let resize_row = |row: &mut Vec<char>| {
+        let resize_row = |row: &mut Vec<Cell>| {
             row.truncate(width as usize);
-            row.resize(width as usize, ' ');
+            row.resize(width as usize, Cell::blank());
         };
         for row in &mut self.scrollback {
             resize_row(row);
@@ -144,7 +183,7 @@ impl VirtualTerminal {
         }
         self.screen.truncate(height as usize);
         self.screen
-            .resize_with(height as usize, || vec![' '; width as usize]);
+            .resize_with(height as usize, || vec![Cell::blank(); width as usize]);
         self.cursor.0 = self.cursor.0.min(width - 1);
         self.cursor.1 = self.cursor.1.min(height - 1);
         self.scroll_region = (0, height);
@@ -161,7 +200,7 @@ impl VirtualTerminal {
             let removed = self.screen.remove(top as usize);
             self.screen.insert(
                 bottom.saturating_sub(1) as usize,
-                vec![' '; self.width as usize],
+                vec![Cell::blank(); self.width as usize],
             );
             if top == 0 {
                 self.scrollback.push(removed);
@@ -169,6 +208,34 @@ impl VirtualTerminal {
             self.cursor.1 = bottom.saturating_sub(1);
         } else {
             self.cursor.1 = self.cursor.1.saturating_add(1).min(self.height - 1);
+        }
+    }
+
+    /// Append a zero-width mark to the cell the cursor sits after.
+    ///
+    /// Walks back over a double-width character's continuation column so the
+    /// mark lands on the base it belongs to.
+    ///
+    /// With nothing before it — the cursor at column zero, or freshly moved
+    /// there — the mark is discarded, which is what `vt100` does: a combining
+    /// mark is a modification of a base, and there is no base to modify.
+    ///
+    /// It used to be given a column of its own, on the grounds that keeping
+    /// the text mattered more than placing it. That put every later column on
+    /// the row one to the right of where the terminal puts it, and no fixture
+    /// could see it because they all wrote a base before the mark. An oracle
+    /// whose whole job is to certify a column model cannot buy text
+    /// preservation with a column that does not exist — where this emulator
+    /// and the terminal differ, this one is wrong by definition.
+    fn attach_mark(&mut self, mark: char) {
+        let row = self.cursor.1 as usize;
+        let mut column = self.cursor.0;
+        while column > 0 {
+            column -= 1;
+            if self.screen[row][column as usize].base.is_some() {
+                self.screen[row][column as usize].marks.push(mark);
+                return;
+            }
         }
     }
 
@@ -188,6 +255,17 @@ impl VirtualTerminal {
             match character {
                 '\r' => self.cursor.0 = 0,
                 '\n' => self.newline(),
+                // A control character that reached here draws nothing and
+                // moves nothing; treating it as zero-width would attach it to
+                // the previous cell as if it were a combining mark.
+                _ if character.is_control() => {}
+                _ if UnicodeWidthChar::width(character) == Some(0) => {
+                    // Combines onto the character before it rather than
+                    // occupying a cell. The cursor does not advance, which is
+                    // what a real terminal does and what makes the column
+                    // count agree with `str_width`.
+                    self.attach_mark(character);
+                }
                 _ => {
                     let character_width = crate::geometry::capped_u16(
                         UnicodeWidthChar::width(character).unwrap_or(0),
@@ -206,11 +284,13 @@ impl VirtualTerminal {
                         self.screen.len(),
                         self.height
                     );
-                    self.screen[self.cursor.1 as usize][self.cursor.0 as usize] = character;
+                    self.screen[self.cursor.1 as usize][self.cursor.0 as usize] =
+                        Cell::of(character);
                     for offset in 1..character_width {
                         let column = self.cursor.0 + offset;
                         if column < self.width {
-                            self.screen[self.cursor.1 as usize][column as usize] = ' ';
+                            self.screen[self.cursor.1 as usize][column as usize] =
+                                Cell::continuation();
                         }
                     }
                     self.cursor.0 = self.cursor.0.saturating_add(character_width.max(1));
@@ -248,13 +328,13 @@ impl VirtualTerminal {
             }
             TermOp::ClearVisible => {
                 for row in &mut self.screen {
-                    row.fill(' ');
+                    row.fill(Cell::blank());
                 }
                 self.cursor = (0, 0);
             }
             TermOp::ClearVisibleAndScrollback => {
                 for row in &mut self.screen {
-                    row.fill(' ');
+                    row.fill(Cell::blank());
                 }
                 self.scrollback.clear();
                 self.cursor = (0, 0);
@@ -263,16 +343,16 @@ impl VirtualTerminal {
             TermOp::Newline => self.newline(),
             TermOp::ClearFromCursorDown => {
                 for cell in &mut self.screen[self.cursor.1 as usize][self.cursor.0 as usize..] {
-                    *cell = ' ';
+                    *cell = Cell::blank();
                 }
                 for row in self.screen.iter_mut().skip(self.cursor.1 as usize + 1) {
-                    row.fill(' ');
+                    row.fill(Cell::blank());
                 }
             }
             TermOp::ClearLine => {
                 // `ClearType::CurrentLine` erases the ENTIRE row (`ESC[2K`),
                 // not just the cells from the cursor right.
-                self.screen[self.cursor.1 as usize].fill(' ');
+                self.screen[self.cursor.1 as usize].fill(Cell::blank());
             }
             TermOp::Write(text) => self.write_text(text),
         }
@@ -323,6 +403,112 @@ mod tests {
     use super::{TermOp, VirtualTerminal};
     use crate::backend::{Backend, TerminalCommand};
     use crate::render::{Region, RenderLine};
+
+    /// R21. This emulator is used as an oracle for geometry, so where it
+    /// disagrees with a real terminal it certifies the wrong answer. It stored
+    /// one scalar per cell and advanced by `width.max(1)`, so a combining mark
+    /// took a column of its own: `e` + U+0301 left the cursor at column 3
+    /// where `vt100` leaves it at 2, and where `str_width` says 1.
+    ///
+    /// Checked against `vt100` rather than against a number written here —
+    /// an independent emulator is the only thing that makes this an oracle
+    /// test rather than a restatement.
+    #[test]
+    fn combining_marks_agree_with_an_independent_emulator() {
+        let cases = [
+            ("e\u{301}x", "a combining acute"),
+            ("a\u{300}\u{301}b", "two marks on one base"),
+            ("界\u{301}x", "a mark on a double-width base"),
+            ("plain", "no marks at all"),
+            ("界界", "double-width only"),
+            // F07. Every case above puts a base before the mark, so all of
+            // them take the walk-back branch and none reaches the one where
+            // there is nothing to combine with. That branch invented a column.
+            ("\u{301}x", "a leading mark"),
+            ("\u{301}\u{300}x", "two leading marks"),
+            ("\u{301}", "a leading mark and nothing else"),
+            (
+                "ab\r\u{301}x",
+                "a mark after a carriage return to column zero",
+            ),
+            ("ab\r\n\u{301}x", "a mark at the start of the next row"),
+            // `\r\n`, not a bare `\n`: this emulator moves to column zero on a
+            // line feed, where `vt100` moves down and stays in place. That
+            // divergence is real but unreachable — `TerminalCommand::NewLine`
+            // writes `\r\n` (see `backend.rs`), so nothing Pluto renders
+            // produces a bare line feed. Stated here so the next reader can
+            // tell a deliberate limit from an untested branch.
+        ];
+
+        for (text, label) in cases {
+            let mut ours = VirtualTerminal::new(20, 3);
+            ours.write_text(text);
+
+            let mut parser = vt100::Parser::new(3, 20, 0);
+            parser.process(text.as_bytes());
+
+            assert_eq!(
+                ours.cursor().0,
+                parser.screen().cursor_position().1,
+                "{label}: column disagrees with vt100 for {text:?}"
+            );
+            assert_eq!(
+                ours.visible_lines()[0].trim_end(),
+                parser
+                    .screen()
+                    .contents()
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .trim_end(),
+                "{label}: contents disagree with vt100 for {text:?}"
+            );
+        }
+    }
+
+    /// And the same number the layout uses: an oracle that disagrees with the
+    /// width function the code under test consults is measuring something
+    /// else.
+    #[test]
+    fn a_written_row_is_as_wide_as_str_width_says() {
+        for text in [
+            "e\u{301}x",
+            "a\u{300}\u{301}b",
+            "界x",
+            "plain",
+            // The leading-mark branch, where the invented cell put the cursor
+            // a column past what `str_width` reports.
+            "\u{301}x",
+            "\u{301}\u{300}x",
+        ] {
+            let mut terminal = VirtualTerminal::new(20, 3);
+            terminal.write_text(text);
+
+            assert_eq!(
+                terminal.cursor().0 as usize,
+                crate::geometry::str_width(text) as usize,
+                "{text:?}"
+            );
+        }
+    }
+
+    /// F07. A mark with nothing before it is discarded, and the text after it
+    /// starts at column zero.
+    ///
+    /// This test previously asserted the opposite — that the mark was kept in
+    /// a cell of its own — on the grounds that losing text is worse than
+    /// misplacing it. For an oracle it is not: the invented cell shifted every
+    /// later column on the row, so the emulator certified a column model no
+    /// terminal implements. `vt100` drops the mark; so does this.
+    #[test]
+    fn a_leading_combining_mark_is_discarded_rather_than_given_a_column() {
+        let mut terminal = VirtualTerminal::new(20, 3);
+
+        terminal.write_text("\u{301}a");
+
+        assert_eq!(terminal.visible_lines()[0].trim_end(), "a");
+        assert_eq!(terminal.cursor().0, 1);
+    }
 
     #[test]
     fn virtual_terminal_clears_old_live_rows() {

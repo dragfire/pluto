@@ -2,12 +2,24 @@
 /// signature. Without it no other crate can call or implement that trait
 /// without independently depending on the same version of the crate, which is
 /// a version conflict waiting to happen.
+///
+/// Behind `wire-types` with everything else protocol-shaped: see the feature's
+/// note in `Cargo.toml`.
+#[cfg(feature = "wire-types")]
 pub use eventsource_stream;
 
 pub mod openai;
-pub mod openai_types;
 pub mod openrouter;
+
+#[cfg(feature = "wire-types")]
+pub mod openai_types;
+#[cfg(not(feature = "wire-types"))]
+pub(crate) mod openai_types;
+
+#[cfg(feature = "wire-types")]
 pub mod utils;
+#[cfg(not(feature = "wire-types"))]
+pub(crate) mod utils;
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -110,6 +122,42 @@ pub enum ProviderError {
 }
 
 pub type Result<T> = std::result::Result<T, ProviderError>;
+
+/// Whether conversation payloads may be written to the log.
+///
+/// Off unless `PLUTO_LOG_PAYLOADS` is set. Tool arguments, reasoning, assembled
+/// calls and response chunks are the conversation and the user's source; a
+/// log holding them is a second copy of both, with different access rules from
+/// the workspace and a good chance of being attached to a bug report. What
+/// stays on by default is lifecycle metadata — which provider, which model,
+/// how many bytes, which finish reason.
+///
+/// Read once: this is consulted per chunk.
+pub fn payload_logging_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("PLUTO_LOG_PAYLOADS").is_some())
+}
+
+/// Byte limits at the provider boundary.
+///
+/// Timeouts and token accounting do not cap memory: a malfunctioning or
+/// hostile endpoint can send one enormous event, one enormous argument
+/// string, or an enormous error page long before either control notices.
+/// Backpressure bounds the number of queued events, not the size of one.
+///
+/// The numbers are chosen to be far above any legitimate traffic — a tool
+/// call that writes a whole file is normal, an 8 MiB one is not — so hitting
+/// one is evidence of a fault rather than of a large request.
+pub mod limits {
+    /// Whole streamed response, across every event.
+    pub const RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+    /// Accumulated argument JSON for one tool call.
+    pub const TOOL_CALL_ARGS_BYTES: usize = 8 * 1024 * 1024;
+    /// Error body read for its message.
+    pub const ERROR_BODY_BYTES: usize = 64 * 1024;
+    /// Model catalog or metadata document.
+    pub const CATALOG_BYTES: usize = 32 * 1024 * 1024;
+}
 
 // --------- Streaming ------------
 #[derive(Debug)]
@@ -232,8 +280,21 @@ pub struct ToolCallDraft {
 
 pub type TokenStream = Pin<Box<dyn Stream<Item = Result<StreamEvent>> + Send>>;
 
+/// The adapter's own SSE plumbing. `pub` because `openai` implements it and
+/// that module is public for construction; it is not part of the
+/// provider-neutral contract, which is [`LlmProvider`] and [`StreamEvent`].
 pub trait SseStreamParser: Send + 'static {
     fn parse_event(&mut self, event: eventsource_stream::Event) -> Result<Vec<StreamEvent>>;
+
+    /// What a closed connection means, when the stream ended without a
+    /// terminal event.
+    ///
+    /// Transport EOF is not model completion, and treating it as one turned a
+    /// dropped connection into an empty successful answer. Each adapter
+    /// decides: an endpoint that legitimately omits `[DONE]` but did report a
+    /// finish reason can answer with a terminal event; anything else is an
+    /// interrupted stream and must say so.
+    fn on_eof(&mut self) -> Result<Vec<StreamEvent>>;
 }
 
 #[async_trait]
@@ -457,23 +518,41 @@ fn provider_kind_is_configured(
 /// "configured" lists (bare vs. catalog) and unioning them — iterating the
 /// exhaustive kind list once means a new `ProviderKind` variant is
 /// automatically covered here the moment `provider_kind_is_configured`
-/// handles it, and the result can never contain a duplicate, since each kind
-/// appears in `PROVIDER_KINDS` exactly once.
+/// handles it.
+///
+/// A built-in kind contributes *both* its default variable and any
+/// `api_key_env` override its section declares. Authentication reads only one
+/// of the two — [`ProviderKind::build_for_model`] takes the override when it
+/// is present — but which one it reads depends on config that can be edited
+/// and reloaded mid-session, and hiding a credential variable the process
+/// does not currently read costs nothing. Hiding only the default is what let
+/// `api_key_env = "MY_TOKEN"` authenticate the engine while leaving `MY_TOKEN`
+/// readable by `bash`.
+///
+/// The result is sorted and deduplicated: two configured routes may name the
+/// same variable, and `bash` removes each name once regardless of order.
 pub fn credential_environment(
     config: &ProvidersConfig,
     models: &BTreeMap<String, ModelDescriptor>,
 ) -> Vec<String> {
-    let mut names = PROVIDER_KINDS
+    let mut names = std::collections::BTreeSet::new();
+    for kind in PROVIDER_KINDS
         .into_iter()
         .filter(|kind| provider_kind_is_configured(config, models, *kind))
-        .map(|kind| kind.credential_env().to_string())
-        .collect::<Vec<_>>();
+    {
+        names.insert(kind.credential_env().to_string());
+        if let Some(endpoint) = endpoint_config(config, kind)
+            && let Some(override_env) = &endpoint.api_key_env
+        {
+            names.insert(override_env.clone());
+        }
+    }
     // Custom endpoints only. A retired section's variable is deliberately not
     // hidden: this list exists so a tool cannot echo back a key *this process
     // authenticates with*, and nothing dials a retired provider. Stated
     // because the omission is otherwise indistinguishable from an oversight.
     names.extend(custom_endpoints(config).map(|(name, provider)| provider_key_env(name, provider)));
-    names
+    names.into_iter().collect()
 }
 
 /// Point an OpenAI-compatible base URL at its chat-completions endpoint, so a
@@ -1469,6 +1548,266 @@ mod usable_registry_tests {
 
     use super::*;
     use crate::store::{Message, Role};
+
+    /// Drive a real HTTP response through the real provider and collect the
+    /// stream's outcome.
+    async fn stream_outcome(
+        content_type: &str,
+        body: &str,
+    ) -> (Vec<String>, std::result::Result<(), String>) {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                // `set_body_raw`, not `set_body_string`: the latter sets its
+                // own `text/plain` content type and would silently discard the
+                // one under test.
+                ResponseTemplate::new(200).set_body_raw(body, content_type),
+            )
+            .mount(&server)
+            .await;
+        let provider = openai_compatible(
+            reqwest::Client::new(),
+            &format!("{}/chat/completions", server.uri()),
+            "model".to_string(),
+            SecretString::from("key"),
+            "test",
+        );
+
+        let mut text = Vec::new();
+        let stream = provider
+            .stream(&[], &[], LlmRequestOptions::default())
+            .await;
+        let mut stream = match stream {
+            Ok(stream) => stream,
+            Err(error) => return (text, Err(error.to_string())),
+        };
+        while let Some(event) = stream.next().await {
+            match event {
+                Ok(StreamEvent::TextChunk(chunk)) => text.push(chunk),
+                Ok(_) => {}
+                Err(error) => return (text, Err(error.to_string())),
+            }
+        }
+        (text, Ok(()))
+    }
+
+    /// R15. Debug logging recorded assembled tool arguments, reasoning and
+    /// every response chunk by default, so an ordinary install kept a second
+    /// copy of the conversation and the user's source in a file with
+    /// different access rules and no retention bound.
+    ///
+    /// Driven through the real parser at TRACE with a capturing subscriber:
+    /// the question is what reaches a log, not what a predicate returns.
+    #[test]
+    fn stream_payloads_stay_out_of_the_default_log() {
+        use crate::providers::openai::OpenAiParser;
+
+        let sentinel = "REVIEW_PAYLOAD_SENTINEL";
+        let chunks = [
+            format!("{{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{sentinel}\"}}}}]}}"),
+            format!("{{\"choices\":[{{\"index\":0,\"delta\":{{\"reasoning\":\"{sentinel}\"}}}}]}}"),
+            format!(
+                "{{\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"c1\",\
+                 \"function\":{{\"name\":\"write_file\",\"arguments\":\"{sentinel}\"}}}}]}},\
+                 \"finish_reason\":\"tool_calls\"}}]}}"
+            ),
+        ];
+
+        let captured = crate::log_capture::capture(|| {
+            let mut parser = OpenAiParser::new();
+            for data in &chunks {
+                let _ = parser.parse_event(eventsource_stream::Event {
+                    event: "message".to_string(),
+                    data: data.clone(),
+                    id: String::new(),
+                    retry: None,
+                });
+            }
+            let _ = parser.parse_event(eventsource_stream::Event {
+                event: "message".to_string(),
+                data: "[DONE]".to_string(),
+                id: String::new(),
+                retry: None,
+            });
+        });
+
+        assert!(
+            !captured.contains(sentinel),
+            "the conversation reached the default log: {captured}"
+        );
+        // Still diagnosable: the lifecycle metadata a report needs survives.
+        assert!(captured.contains("write_file"), "{captured}");
+        assert!(captured.contains("assembled tool calls"), "{captured}");
+    }
+
+    /// R11. Every field of `StreamChunk` defaults, so an upstream error frame
+    /// decoded as an empty chunk and the turn ended as a successful empty
+    /// answer.
+    #[tokio::test]
+    async fn a_midstream_error_frame_fails_the_turn() {
+        let (text, outcome) = stream_outcome(
+            "text/event-stream",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n\
+             data: {\"error\":{\"message\":\"REVIEW_UPSTREAM_FAILURE\",\"code\":500}}\n\n",
+        )
+        .await;
+
+        let error = outcome.expect_err("an upstream error is not a completed turn");
+        assert!(error.contains("REVIEW_UPSTREAM_FAILURE"), "{error}");
+        // The text that did arrive is still delivered; the runner persists it
+        // on the error path.
+        assert_eq!(text, vec!["partial".to_string()]);
+    }
+
+    /// F02/R11. OpenRouter's documented mid-stream error carries a top-level
+    /// `error` *and* `choices`, with `finish_reason: "error"`. The envelope
+    /// check exempted every frame containing `choices`, so the production
+    /// shape of a supported provider's failure — the one the docs describe —
+    /// was the shape that got through, and `on_eof` then accepted the recorded
+    /// finish reason as proof of success.
+    #[tokio::test]
+    async fn the_documented_openrouter_midstream_error_shape_fails_the_turn() {
+        let (text, outcome) = stream_outcome(
+            "text/event-stream",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n\
+             data: {\"error\":{\"code\":\"server_error\",\"message\":\"REVIEW_PROVIDER_DISCONNECTED\"},\
+             \"choices\":[{\"index\":0,\"delta\":{\"content\":\"\"},\"finish_reason\":\"error\"}]}\n\n",
+        )
+        .await;
+
+        let error = outcome.expect_err("a committed-stream failure is not a completed turn");
+        assert!(error.contains("REVIEW_PROVIDER_DISCONNECTED"), "{error}");
+        assert_eq!(text, vec!["partial".to_string()]);
+    }
+
+    /// The same frame as the very first event, before any text: there is no
+    /// partial answer to lend it plausibility, and it must still fail rather
+    /// than complete empty.
+    #[tokio::test]
+    async fn the_documented_error_shape_fails_even_as_the_first_event() {
+        let (text, outcome) = stream_outcome(
+            "text/event-stream",
+            "data: {\"error\":{\"code\":\"server_error\",\"message\":\"REVIEW_PROVIDER_DISCONNECTED\"},\
+             \"choices\":[{\"index\":0,\"delta\":{\"content\":\"\"},\"finish_reason\":\"error\"}]}\n\n",
+        )
+        .await;
+
+        let error = outcome.expect_err("a committed-stream failure is not a completed turn");
+        assert!(error.contains("REVIEW_PROVIDER_DISCONNECTED"), "{error}");
+        assert!(text.is_empty(), "{text:?}");
+    }
+
+    /// A trailing `[DONE]` must not launder the failure either. The error
+    /// frame is what decides the turn; the sentinel arrives after it.
+    #[tokio::test]
+    async fn the_documented_error_shape_fails_despite_a_trailing_done() {
+        let (text, outcome) = stream_outcome(
+            "text/event-stream",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n\
+             data: {\"error\":{\"code\":\"server_error\",\"message\":\"REVIEW_PROVIDER_DISCONNECTED\"},\
+             \"choices\":[{\"index\":0,\"delta\":{\"content\":\"\"},\"finish_reason\":\"error\"}]}\n\n\
+             data: [DONE]\n\n",
+        )
+        .await;
+
+        let error = outcome.expect_err("a committed-stream failure is not a completed turn");
+        assert!(error.contains("REVIEW_PROVIDER_DISCONNECTED"), "{error}");
+        assert_eq!(text, vec!["partial".to_string()]);
+    }
+
+    /// `finish_reason: "error"` on its own, with no error envelope to catch.
+    /// The reason mapping's catch-all turned it into `EndTurn`, which is a
+    /// claim that the model finished. Text from the frames before it is still
+    /// delivered; the failing frame itself is not half-processed, exactly as
+    /// with an error envelope.
+    #[tokio::test]
+    async fn an_error_finish_reason_alone_fails_the_turn() {
+        let (text, outcome) = stream_outcome(
+            "text/event-stream",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n\
+             data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"error\"}]}\n\n",
+        )
+        .await;
+
+        let error = outcome.expect_err("an error finish reason is not a completed turn");
+        assert!(error.contains("finish_reason"), "{error}");
+        assert_eq!(text, vec!["partial".to_string()]);
+    }
+
+    /// The compatibility half of dropping the `choices` exemption: an endpoint
+    /// that stamps `"error": null` on every chunk is reporting nothing, and a
+    /// present-but-null envelope must not fail a working stream.
+    #[tokio::test]
+    async fn a_null_error_member_is_not_a_failure() {
+        let (text, outcome) = stream_outcome(
+            "text/event-stream",
+            "data: {\"error\":null,\"choices\":[{\"index\":0,\"delta\":{\"content\":\"fine\"},\"finish_reason\":\"stop\"}]}\n\n\
+             data: [DONE]\n\n",
+        )
+        .await;
+
+        outcome.expect("a null error envelope is not an error");
+        assert_eq!(text, vec!["fine".to_string()]);
+    }
+
+    /// The other compatibility half: an ordinary tool-call finish, with usage
+    /// arriving in a later chunk, still completes. Dropping the exemption must
+    /// not disturb the successful shapes that carry `choices`.
+    #[tokio::test]
+    async fn a_tool_call_finish_and_a_usage_chunk_still_complete() {
+        let (text, outcome) = stream_outcome(
+            "text/event-stream",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\
+             \"function\":{\"name\":\"read_file\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n\
+             data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3}}\n\n\
+             data: [DONE]\n\n",
+        )
+        .await;
+
+        outcome.expect("a tool-call turn is a completion");
+        assert!(text.is_empty(), "{text:?}");
+    }
+
+    /// EOF is transport, not completion. Without a finish reason the stream
+    /// was interrupted and must say so.
+    #[tokio::test]
+    async fn a_stream_that_ends_without_finishing_is_not_a_completed_turn() {
+        let (text, outcome) = stream_outcome(
+            "text/event-stream",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"half an ans\"}}]}\n\n",
+        )
+        .await;
+
+        let error = outcome.expect_err("a truncated stream is not a completed turn");
+        assert!(error.contains("ended before the model finished"), "{error}");
+        assert_eq!(text, vec!["half an ans".to_string()]);
+    }
+
+    /// The compatibility half: an endpoint that reports `finish_reason` and
+    /// then closes without `[DONE]` has said why it stopped, so that is a
+    /// completion rather than an interruption.
+    #[tokio::test]
+    async fn a_finish_reason_without_the_done_sentinel_still_completes() {
+        let (text, outcome) = stream_outcome(
+            "text/event-stream",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n",
+        )
+        .await;
+
+        outcome.expect("a reported finish reason is a completion");
+        assert_eq!(text, vec!["done".to_string()]);
+    }
+
+    /// A misdirected base URL answers 200 with HTML, which the SSE parser
+    /// reads as no events at all.
+    #[tokio::test]
+    async fn an_html_page_is_rejected_rather_than_read_as_an_empty_answer() {
+        let (_, outcome) = stream_outcome("text/html; charset=utf-8", "<html>hello</html>").await;
+
+        let error = outcome.expect_err("HTML is not a stream");
+        assert!(error.contains("check base_url"), "{error}");
+    }
 
     #[tokio::test]
     async fn every_provider_config_can_build_streams_without_panicking() {

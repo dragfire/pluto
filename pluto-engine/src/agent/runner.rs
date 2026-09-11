@@ -366,7 +366,7 @@ impl AgentRunner {
         spec: Arc<dyn Agent>,
     ) -> Self {
         let selection = AgentSelection::new(spec.name(), spec.provider_id());
-        let workspace = WorkspaceKey::new(&execution_context.workspace_root);
+        let workspace = WorkspaceKey::new(execution_context.workspace_root());
         let provider = llm_providers.get(spec.provider_id());
         Self {
             history_store,
@@ -493,7 +493,21 @@ impl AgentRunner {
     /// Publish one registry/resolver generation. In-flight resolutions retain
     /// their snapshot, and live requests retain their provider `Arc`.
     /// The frontend selects the active model through the ordinary switch path.
-    pub fn reload_providers(&self, providers: LlmProviderRegistry, resolver: SpecResolver) {
+    ///
+    /// `credential_environment` is the exclusion list the *new* registry
+    /// implies, and it is applied before the registry is swapped in. The two
+    /// used to be published separately, which meant a provider added
+    /// mid-session authenticated with a variable the tool policy — computed
+    /// once at launch — still let `bash` read.
+    pub fn reload_providers(
+        &self,
+        providers: LlmProviderRegistry,
+        resolver: SpecResolver,
+        credential_environment: Vec<String>,
+    ) {
+        self.execution_context
+            .policy()
+            .exclude_environment(credential_environment);
         *self
             .providers
             .write()
@@ -1290,6 +1304,7 @@ impl AgentRunner {
         // already coherent by the time the prompt turn is finalized
         // below.
         turn.halt("active-time budget exhausted").await;
+        self.execution_context.mutations().settle().await;
         // The completion and cancellation events those tasks just
         // produced describe a prompt turn that is already over.
         // Delivering them would emit a second terminal event or walk
@@ -1403,6 +1418,7 @@ impl AgentRunner {
             )
             .await?;
             turn.halt("shutting down").await;
+            self.execution_context.mutations().settle().await;
             if matches!(
                 state,
                 AgentState::AwaitingLlm { .. }
@@ -1426,6 +1442,11 @@ impl AgentRunner {
                 return Ok(ControlDisposition::Handled);
             }
             turn.halt("cancelling").await;
+            // Aborting a tool task says nothing about the blocking worker it
+            // spawned: `spawn_blocking` closures run to completion. Waiting
+            // here is what stops the composer coming back while a rename is
+            // still to happen.
+            self.execution_context.mutations().settle().await;
             self.reject_pending_steers(
                 &mut turn.pending_steers,
                 &mut turn.pending_steer_bytes,
@@ -2255,7 +2276,7 @@ impl AgentRunner {
                         if this.compaction_mode() == CompactionMode::Auto => {
                             let system_bytes = system_message(
                                 spec.system_prompt(),
-                                &this.execution_context.workspace_root,
+                                this.execution_context.workspace_root(),
                                 &capabilities,
                             ).len();
                             let schema_bytes = serde_json::to_vec(&schemas).map_err(|error| {
@@ -2274,7 +2295,7 @@ impl AgentRunner {
                 };
                 let assembler = ContextAssembler {
                     system_prompt: spec.system_prompt(),
-                    workspace_root: &this.execution_context.workspace_root,
+                    workspace_root: this.execution_context.workspace_root(),
                     capabilities: &capabilities,
                     budget,
                     plan: this.execution_context.plan_handle().for_prompt(),
@@ -2811,6 +2832,93 @@ mod tests {
     };
     use std::time::Duration;
     use tokio::sync::mpsc;
+
+    /// R02. Adding a provider mid-session republishes the registry; the
+    /// credential policy was computed once at launch and never moved, so the
+    /// new provider authenticated with a variable `bash` could still read.
+    ///
+    /// Driven through `reload_providers` and a real child process, because
+    /// that is the crossing: asserting on the policy's own accessor would
+    /// pass even if the exclusion never reached a spawned command.
+    #[tokio::test]
+    async fn reloading_providers_hides_the_new_credential_from_the_next_command() {
+        use crate::tools::{ExecutionContext, ExecutionGrant, Tool, bash::BashTool};
+
+        let workspace = tempfile::tempdir().unwrap();
+        let control = "PLUTO_RELOAD_CONTROL_TEST";
+        let added = "PLUTO_RELOAD_SECRET_TEST";
+        let prior = "PLUTO_RELOAD_PRIOR_TEST";
+        // SAFETY: unique test-only names avoid interference with other tests.
+        unsafe {
+            std::env::set_var(control, "control-visible");
+            std::env::set_var(added, "added-secret");
+            std::env::set_var(prior, "prior-secret");
+        }
+        let (event_tx, _event_rx) = mpsc::channel(16);
+        let (input_tx, _input_rx) = mpsc::channel(16);
+        let context = ExecutionContext::with_policy(
+            workspace.path().to_path_buf(),
+            ExecutionPolicy::new(Duration::from_secs(10), 4_096, vec![prior.to_string()]).unwrap(),
+        );
+        let runner = super::AgentRunner::new(
+            std::sync::Arc::new(crate::history::History::in_memory().await.unwrap()),
+            crate::registry::Registry::new(),
+            crate::registry::Registry::new(),
+            context,
+            event_tx,
+            input_tx,
+            std::sync::Arc::new(crate::agent::AgentSpec {
+                name: "test".to_string(),
+                provider: "mock".to_string(),
+                system_prompt: "test".to_string(),
+                tools: crate::agent::ToolFilter::All,
+                budget: crate::agent::PromptTurnBudget::default(),
+                max_history_bytes: None,
+            }),
+        );
+        let command = format!(
+            "printf '%s:%s:%s' \"${control}\" \"${{{added}-unset}}\" \"${{{prior}-unset}}\""
+        );
+        let run = async || {
+            BashTool
+                .execute(
+                    &serde_json::json!({"command": &command, "execution": "host"}).to_string(),
+                    runner.execution_context(),
+                    ExecutionGrant::host_approved(),
+                )
+                .await
+                .unwrap()
+                .content
+        };
+
+        let before = run().await;
+        runner.reload_providers(
+            crate::registry::Registry::new(),
+            std::sync::Arc::new(|_: &crate::agent::AgentSelection| unreachable!("not resolved")),
+            vec![added.to_string()],
+        );
+        let after = run().await;
+
+        unsafe {
+            std::env::remove_var(control);
+            std::env::remove_var(added);
+            std::env::remove_var(prior);
+        }
+        assert!(
+            before.contains("added-secret"),
+            "the variable was not readable to begin with, so the reload proves nothing: {before}"
+        );
+        assert!(
+            after.contains("control-visible:"),
+            "the command did not run after the reload: {after}"
+        );
+        assert!(!after.contains("added-secret"), "{after}");
+        // The union half: a reload publishes the names the *new* registry
+        // reads, and a credential from before it must not become readable
+        // because a provider was retired while its request was still live.
+        assert!(!before.contains("prior-secret"), "{before}");
+        assert!(!after.contains("prior-secret"), "{after}");
+    }
 
     #[test]
     fn diagnostic_kinds_are_stable_snake_case_and_ignore_payloads() {

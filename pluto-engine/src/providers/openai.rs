@@ -128,7 +128,59 @@ impl OpenAiParser {
     }
 }
 
+/// The message inside an upstream error frame, if this is one.
+///
+/// A *non-null* top-level `error` member is the whole test, and the presence
+/// of `choices` beside it is not an exemption. OpenRouter's documented
+/// "errors after the response is committed mid-stream" frame carries both,
+/// with `finish_reason: "error"`, so requiring the absence of `choices`
+/// handed exactly that failure back as a successful empty answer.
+///
+/// `"error": null` *is* exempt: several endpoints stamp the key on every
+/// chunk, and a present-but-null envelope is a schema artifact rather than a
+/// report of anything. Should a vendor be found that puts something
+/// meaningful under an innocuous `error` key, the exception belongs here,
+/// named and verified — not restored as a blanket pass for every chunk that
+/// happens to carry choices.
+fn stream_error_message(data: &str) -> Option<String> {
+    let value = serde_json::from_str::<serde_json::Value>(data).ok()?;
+    let error = value.as_object()?.get("error")?;
+    if error.is_null() {
+        return None;
+    }
+    let message = error
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| error.to_string());
+    Some(format!(
+        "the provider reported an error mid-stream: {message}"
+    ))
+}
+
 impl SseStreamParser for OpenAiParser {
+    /// A closed connection is a completion only when the model already said
+    /// why it stopped.
+    ///
+    /// Some endpoints legitimately omit `[DONE]`; none omit `finish_reason`
+    /// as well. Without either, the stream was interrupted, and reporting it
+    /// as a finished turn made a dropped connection indistinguishable from a
+    /// short answer.
+    fn on_eof(&mut self) -> Result<Vec<StreamEvent>> {
+        let Some(stop_reason) = self.pending_stop.take() else {
+            return Err(ProviderError::TransportMessage {
+                provider: "openai-compatible".to_string(),
+                message: "the stream ended before the model finished responding".to_string(),
+            });
+        };
+        let mut events = self.think.flush();
+        events.push(StreamEvent::Done {
+            stop_reason,
+            usage: self.last_usage.take(),
+        });
+        Ok(events)
+    }
+
     fn parse_event(&mut self, event: eventsource_stream::Event) -> Result<Vec<StreamEvent>> {
         if event.data == "[DONE]" {
             tracing::debug!("Stream finished: [DONE]");
@@ -145,6 +197,15 @@ impl SseStreamParser for OpenAiParser {
         let data = event.data;
         if data.is_empty() {
             return Ok(vec![]);
+        }
+        // Before the chunk shape: every field of `StreamChunk` defaults, so an
+        // upstream `{"error": {...}}` frame decoded as an empty chunk, produced
+        // no events, and reached the caller as a successful empty answer.
+        if let Some(message) = stream_error_message(&data) {
+            return Err(ProviderError::Protocol {
+                provider: "openai-compatible".to_string(),
+                message,
+            });
         }
         let stream_chunk: StreamChunk =
             serde_json::from_str::<StreamChunk>(&data).map_err(|error| {
@@ -166,6 +227,22 @@ impl SseStreamParser for OpenAiParser {
             return Ok(vec![]);
         };
 
+        // `error` is a reason the turn did *not* finish, but the reason mapping
+        // in step 5 has a catch-all that turned it into `EndTurn` — which
+        // `on_eof` then accepts as proof the model was done. OpenRouter sets it
+        // on a committed stream that failed, and not always beside a top-level
+        // error envelope for the check above to have caught.
+        //
+        // Ahead of the delta rather than in step 5 so it behaves like that
+        // envelope check: the failing frame is not half-processed first. Text
+        // from earlier frames has already been emitted and is unaffected.
+        if choice.finish_reason.as_deref() == Some("error") {
+            return Err(ProviderError::Protocol {
+                provider: "openai-compatible".to_string(),
+                message: "the provider ended the stream with finish_reason \"error\"".to_string(),
+            });
+        }
+
         let mut events = Vec::new();
 
         // 1. Process tool calls first
@@ -185,7 +262,7 @@ impl SseStreamParser for OpenAiParser {
 
                     if let Some(args) = &func.arguments {
                         self.tc_assembler
-                            .push_args(tc_delta.index, args.to_string());
+                            .push_args(tc_delta.index, args.to_string())?;
                         changed = true;
                     }
                 }
@@ -214,7 +291,15 @@ impl SseStreamParser for OpenAiParser {
             self.pending_stop = Some(StopReason::ToolCalls);
             let completed: Vec<ToolCall> = self.tc_assembler.assemble();
             if !completed.is_empty() {
-                tracing::debug!(assembled_tool_calls = ?completed, "Assembled tool calls");
+                if crate::providers::payload_logging_enabled() {
+                    tracing::debug!(assembled_tool_calls = ?completed, "assembled tool calls");
+                } else {
+                    tracing::debug!(
+                        count = completed.len(),
+                        names = ?completed.iter().map(|call| call.name.as_str()).collect::<Vec<_>>(),
+                        "assembled tool calls"
+                    );
+                }
                 events.push(StreamEvent::ToolCalls(completed));
             }
         }
@@ -223,7 +308,11 @@ impl SseStreamParser for OpenAiParser {
         if let Some(reasoning) = self.reasoning_text(&choice.delta)
             && !reasoning.is_empty()
         {
-            tracing::debug!(reasoning = %reasoning, "ReasoningChunk");
+            if crate::providers::payload_logging_enabled() {
+                tracing::debug!(reasoning = %reasoning, "reasoning chunk");
+            } else {
+                tracing::trace!(bytes = reasoning.len(), "reasoning chunk");
+            }
             events.push(StreamEvent::ReasoningChunk(reasoning));
         }
 
@@ -233,7 +322,11 @@ impl SseStreamParser for OpenAiParser {
         if let Some(content) = choice.delta.content.as_ref()
             && !content.is_empty()
         {
-            tracing::debug!(content = %content, "TextChunk");
+            if crate::providers::payload_logging_enabled() {
+                tracing::debug!(content = %content, "text chunk");
+            } else {
+                tracing::trace!(bytes = content.len(), "text chunk");
+            }
             events.extend(self.think.push(content));
         }
 
@@ -368,8 +461,9 @@ impl LlmProvider for OpenAiCompatibleProvider {
         let status = response.status();
 
         if !status.is_success() {
-            let error_body = response
-                .text()
+            // Bounded: the body is read for one sentence a person can act on,
+            // and a rejection page can be arbitrarily large.
+            let error_body = bounded_body(response, crate::providers::limits::ERROR_BODY_BYTES)
                 .await
                 .map_err(|source| ProviderError::Transport {
                     provider: self.name.to_string(),
@@ -378,13 +472,26 @@ impl LlmProvider for OpenAiCompatibleProvider {
             // Tagged with the provider rather than hard-coded to "OpenRouter":
             // this path runs for every OpenAI-compatible endpoint, and the log
             // line named the wrong one for all but one of them.
-            tracing::error!(
-                provider = %self.name,
-                model = %self.model,
-                status = %status,
-                body = %error_body,
-                "streaming API error"
-            );
+            // The body reaches the user through `rejection` either way; what
+            // this decides is whether the log keeps a copy of a page that may
+            // echo the request.
+            if crate::providers::payload_logging_enabled() {
+                tracing::error!(
+                    provider = %self.name,
+                    model = %self.model,
+                    status = %status,
+                    body = %error_body,
+                    "streaming API error"
+                );
+            } else {
+                tracing::error!(
+                    provider = %self.name,
+                    model = %self.model,
+                    status = %status,
+                    body_bytes = error_body.len(),
+                    "streaming API error"
+                );
+            }
             if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
                 return Err(ProviderError::RateLimited {
                     provider: self.name.to_string(),
@@ -393,11 +500,57 @@ impl LlmProvider for OpenAiCompatibleProvider {
             }
             return Err(rejection(self.name, status.as_u16(), &error_body));
         }
+        // A 200 is not proof of a stream: a misdirected base URL, a captive
+        // portal, or a proxy error page answers 200 with HTML, which the SSE
+        // parser reads as zero events.
+        //
+        // Only HTML is rejected, not everything that is not
+        // `text/event-stream`: local OpenAI-compatible servers are casual
+        // about the header, and a stream that never finishes is already caught
+        // by `OpenAiParser::on_eof`. What this adds is a message naming the
+        // actual mistake.
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        if content_type.starts_with("text/html") || content_type.starts_with("application/xhtml") {
+            return Err(ProviderError::Protocol {
+                provider: self.name.to_string(),
+                message: format!("expected an event stream and got {content_type}; check base_url"),
+            });
+        }
         Ok(stream_sse(
             response,
             OpenAiParser::new().with_reasoning_key(self.reasoning_key.clone()),
         ))
     }
+}
+
+/// Read at most `limit` bytes of a response body as text.
+///
+/// `Response::text` buffers whatever arrives; these bodies are read for a
+/// message or a catalog and must not be able to exhaust memory first. Bytes
+/// past the limit are dropped, since a message that long is already unusable.
+pub(crate) async fn bounded_body(
+    response: reqwest::Response,
+    limit: usize,
+) -> reqwest::Result<String> {
+    use futures::StreamExt;
+
+    let stream = response.bytes_stream();
+    let mut body = Vec::new();
+    futures::pin_mut!(stream);
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        let room = limit.saturating_sub(body.len());
+        if room == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..chunk.len().min(room)]);
+    }
+    Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
 /// Read a rejection body for the one sentence a person can act on.

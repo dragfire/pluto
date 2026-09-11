@@ -70,14 +70,17 @@ pub fn step_strategy() -> impl Strategy<Value = Step> {
     // `/` is in the pushable set so `Push('/')` opens the palette naturally and
     // the live-region invariants cover it — no dedicated palette-open step is
     // needed. The wide characters are what catch width accounting that uses
-    // `chars().count()` instead of display width.
+    // `chars().count()` instead of display width; the combining acute is the
+    // other direction, where a character occupies no column at all and
+    // `chars().count()` over-counts (R21).
     let characters = prop_oneof![
         Just('界'),
         Just('a'),
         Just('汉'),
         Just(' '),
         Just('x'),
-        Just('/')
+        Just('/'),
+        Just('\u{301}'),
     ];
     prop_oneof![
         characters.prop_map(Step::Push).boxed(),
@@ -87,6 +90,17 @@ pub fn step_strategy() -> impl Strategy<Value = Step> {
             .expect("literal regex")
             .prop_map(Step::Text)
             .boxed(),
+        // Text the width helpers and the terminal have to agree about:
+        // decomposed marks, a wide glyph, and an emoji with a variation
+        // selector.
+        prop_oneof![
+            Just("e\u{301}cole".to_string()),
+            Just("a\u{300}\u{301}b".to_string()),
+            Just("界 x".to_string()),
+            Just("\u{2764}\u{fe0f} ok".to_string()),
+        ]
+        .prop_map(Step::Text)
+        .boxed(),
         proptest::string::string_regex("[a-z ]{0,12}")
             .expect("literal regex")
             .prop_map(Step::Reason)

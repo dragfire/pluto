@@ -5,6 +5,30 @@
 //! the target against the workspace immediately before the rename, and the
 //! digest check that turns a stale edit into an error instead of a silent
 //! overwrite. Those live here because the invariant is shared, not per-tool.
+//!
+//! # What the path checks do not guarantee
+//!
+//! Every check here resolves a *pathname* and then acts on that pathname
+//! later. Between the two, another process can replace a directory in the
+//! path with a symlink, so a name that resolved inside the workspace can name
+//! something else by the time it is opened or renamed over. Re-validating
+//! immediately before the rename narrows that window; it does not close it,
+//! and repeated path checks are not an atomic compare-and-swap.
+//!
+//! What actually bounds the exposure today:
+//!
+//! - the per-path mutation lock, which orders Pluto's *own* concurrent calls
+//!   and says nothing about another process;
+//! - the digest check, which turns a pre-image that moved into an error
+//!   rather than a silent overwrite;
+//! - `revalidate_target`, which rejects a target whose parent has come to
+//!   resolve outside the workspace.
+//!
+//! Closing the gap needs operations anchored in opened directory handles
+//! (`openat`-style) or the tools running inside an OS confinement boundary —
+//! these tools run in the host process, outside the `bash` sandbox. Until
+//! then the honest statement is: a cooperating workspace is assumed, and a
+//! concurrent adversarial writer is not defended against.
 
 mod edit;
 #[cfg(test)]
@@ -66,6 +90,30 @@ fn mutation_report(
         );
     }
     report.to_string()
+}
+
+/// What a blocking mutation worker needs besides the request itself.
+///
+/// Bundled because every one of these travels to every mutation worker, and
+/// `cancel` was the argument that pushed the parameter lists past readable.
+pub(crate) struct MutationEnv {
+    pub(crate) limit: usize,
+    pub(crate) ledger: crate::tools::context::ReadLedgerHandle,
+    pub(crate) changes: crate::tools::session_changes::ChangeLedgerHandle,
+    /// Cancelled when the prompt turn is halted; checked immediately before
+    /// the irreversible step. See `MutationSupervisor`.
+    pub(crate) cancel: tokio_util::sync::CancellationToken,
+}
+
+impl MutationEnv {
+    pub(crate) fn from_context(ctx: &crate::tools::ExecutionContext) -> Self {
+        Self {
+            limit: ctx.policy().max_file_bytes(),
+            ledger: ctx.read_ledger_handle(),
+            changes: ctx.change_handle(),
+            cancel: ctx.mutations().token(),
+        }
+    }
 }
 
 /// Content written and fsynced beside its target, waiting to be renamed over
@@ -351,6 +399,24 @@ fn sha256_bytes(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+/// Read a file that must not exceed `limit` bytes, allocating no more than
+/// that plus one.
+///
+/// A metadata check alone is not a bound: the file can grow between the check
+/// and the read, and a mutation tool reads the pre-image of a file it does not
+/// control. The extra byte is what distinguishes "exactly at the limit" from
+/// "over it".
+fn read_within_limit(path: &Path, limit: usize) -> Result<Vec<u8>> {
+    let file = File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() <= limit,
+        "file exceeds maximum size of {limit} bytes"
+    );
+    Ok(bytes)
+}
+
 /// The exclusion one in-place file mutation holds against another on the same
 /// path. Handed out by [`MutationLocks::acquire`] and locked by the caller.
 type MutationMutex = Arc<Mutex<()>>;
@@ -432,6 +498,56 @@ pub(crate) mod tests {
             .unwrap();
         let ctx = ExecutionContext::with_policy(root.path().to_path_buf(), policy);
         (root, ctx)
+    }
+
+    /// R08. A cancelled turn must not leave a rename behind it.
+    ///
+    /// The token is cancelled before the call, so the tools reach their
+    /// pre-commit check with the same state a cancellation mid-turn leaves,
+    /// and the assertion is on the filesystem rather than on the message.
+    #[tokio::test]
+    async fn a_cancelled_turn_commits_neither_a_write_nor_an_edit() {
+        let (root, ctx) = context(4096, 4096);
+        let written = root.path().join("write.txt");
+        std::fs::write(&written, "original").unwrap();
+        let edited = root.path().join("edit.txt");
+        std::fs::write(&edited, "alpha beta").unwrap();
+        // Read first, so the edit's freshness gate is satisfied and the only
+        // thing left to stop it is the cancellation.
+        execute(
+            &crate::tools::fs::ReadFileTool,
+            serde_json::json!({"absolute_path": edited}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+        ctx.mutations().token().cancel();
+
+        let write_error = execute(
+            &crate::tools::fs::WriteFileTool,
+            serde_json::json!({"absolute_path": written, "content": "replaced"}),
+            &ctx,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        let edit_error = execute(
+            &crate::tools::fs::EditFileTool,
+            serde_json::json!({
+                "absolute_path": edited,
+                "edits": [{"old_text": "beta", "new_text": "gamma"}]
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+
+        assert!(write_error.contains("cancelled before"), "{write_error}");
+        assert!(edit_error.contains("cancelled before"), "{edit_error}");
+        assert_eq!(fs::read_to_string(&written).unwrap(), "original");
+        assert_eq!(fs::read_to_string(&edited).unwrap(), "alpha beta");
     }
 
     pub(crate) async fn execute(

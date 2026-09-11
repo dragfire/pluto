@@ -220,6 +220,17 @@ supports_tools = true
         }
     }
 
+    /// Write a file under this home, creating parents. For tests that need
+    /// something in `~/.pluto` beyond the config.
+    pub fn with_home_file(self, relative: &str, contents: &str) -> Self {
+        let path = self.root.path().join(relative);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create parent");
+        }
+        std::fs::write(path, contents).expect("write home file");
+        self
+    }
+
     pub fn path(&self) -> &Path {
         self.root.path()
     }

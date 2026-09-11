@@ -9,12 +9,12 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::registry::Named;
-use crate::tools::context::{ReadEvidence, ReadLedgerHandle, WorkspacePath};
+use crate::tools::context::{ReadEvidence, WorkspacePath};
 use crate::tools::fs::{
-    atomic_persist, check_expected_digest_preflight, mutation_lock, mutation_report,
-    revalidate_target, sha256_bytes, validate_digest,
+    MutationEnv, atomic_persist, check_expected_digest_preflight, mutation_lock, mutation_report,
+    read_within_limit, revalidate_target, sha256_bytes, validate_digest,
 };
-use crate::tools::session_changes::{ChangeKind, ChangeLedgerHandle, record_change};
+use crate::tools::session_changes::{ChangeKind, record_change};
 use crate::tools::{ExecutionContext, Tool, ToolOutput, ToolResultMetadata};
 
 #[derive(Clone, Copy, Default, Deserialize, JsonSchema)]
@@ -83,16 +83,14 @@ impl Tool for WriteFileTool {
         }
         validate_digest(args.expected_sha256.as_deref())?;
         let target = ctx.resolve_write_target(&args.absolute_path)?;
-        let workspace = ctx.workspace_root.clone();
-        let max_file_bytes = ctx.policy().max_file_bytes();
-        let ledger = ctx.read_ledger_handle();
-        let changes = ctx.change_handle();
+        let workspace = ctx.workspace_root().to_path_buf();
         let artifact_path = target.clone();
-        let report = tokio::task::spawn_blocking(move || {
-            write_file(target, workspace, args, max_file_bytes, ledger, changes)
-        })
-        .await
-        .context("write_file worker failed")??;
+        let env = MutationEnv::from_context(ctx);
+        let report = ctx
+            .mutations()
+            .spawn(move || write_file(target, workspace, args, env))
+            .await
+            .context("write_file worker failed")??;
         // Carries the artifact for the same reason `read_file` does: this call
         // touched the read ledger, so a trim that elides it must be able to
         // forget the entry.
@@ -109,10 +107,14 @@ fn write_file(
     target: WorkspacePath,
     workspace: PathBuf,
     args: WriteFileArgs,
-    limit: usize,
-    ledger: ReadLedgerHandle,
-    changes: ChangeLedgerHandle,
+    env: MutationEnv,
 ) -> Result<String> {
+    let MutationEnv {
+        limit,
+        ledger,
+        changes,
+        cancel,
+    } = env;
     let lock = mutation_lock(target.as_path());
     let _guard = lock
         .lock()
@@ -144,7 +146,8 @@ fn write_file(
             metadata.file_type().is_file(),
             "write_file supports regular files only"
         );
-        let existing_bytes = fs::read(&target)?;
+        // Bounded: a small replacement must not allocate a huge pre-image.
+        let existing_bytes = read_within_limit(&target, limit)?;
         if matches!(args.mode, WriteMode::Append) {
             append_pre_image = Some(sha256_bytes(&existing_bytes));
         }
@@ -170,6 +173,12 @@ fn write_file(
     ensure!(
         updated.len() <= limit,
         "final file exceeds maximum size of {limit} bytes"
+    );
+    // The last point before anything on disk changes. Past it the commit runs
+    // to completion: a half-applied rename is worse than a late one.
+    ensure!(
+        !cancel.is_cancelled(),
+        "cancelled before the write was committed; the file is unchanged"
     );
     atomic_persist(
         &target,

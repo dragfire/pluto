@@ -919,7 +919,7 @@ mod run_loop_integration {
 
         let mut providers: LlmProviderRegistry = Registry::new();
         providers.register("mock", Arc::new(MockProvider::new("mock", vec![])));
-        runner.reload_providers(providers, resolver);
+        runner.reload_providers(providers, resolver, Vec::new());
 
         runner
             .set_model("mock")
@@ -965,6 +965,7 @@ mod run_loop_integration {
                     .unwrap();
                 Ok(spec("old"))
             }),
+            Vec::new(),
         );
         let selecting = {
             let runner = runner.clone();
@@ -976,7 +977,7 @@ mod run_loop_integration {
             .unwrap();
         let mut new = LlmProviderRegistry::new();
         new.register("new", Arc::new(MockProvider::new("new", vec![])));
-        runner.reload_providers(new, Arc::new(move |_| Ok(spec("new"))));
+        runner.reload_providers(new, Arc::new(move |_| Ok(spec("new"))), Vec::new());
         release_tx.send(()).unwrap();
         selecting
             .await
@@ -1021,6 +1022,7 @@ mod run_loop_integration {
                     max_history_bytes: None,
                 }))
             }),
+            Vec::new(),
         );
         let running = runner.clone();
         let task = tokio::spawn(async move { running.run_loop("binding-refresh", input_rx).await });
@@ -4952,7 +4954,7 @@ tools = "maybe"
     async fn a_real_history_trim_revokes_the_evidence_a_write_established() {
         let workspace = tempfile::tempdir().unwrap();
         let context = ExecutionContext::with_test_policy(workspace.path().to_path_buf());
-        let target = context.workspace_root.join("subject.txt");
+        let target = context.workspace_root().join("subject.txt");
         let ledger = context.read_ledger_handle();
 
         // Large enough that its tool result cannot survive the budget below.
@@ -5071,7 +5073,7 @@ tools = "maybe"
     async fn a_real_history_trim_revokes_evidence_from_a_failed_edit() {
         let workspace = tempfile::tempdir().unwrap();
         let context = ExecutionContext::with_test_policy(workspace.path().to_path_buf());
-        let target = context.workspace_root.join("subject.txt");
+        let target = context.workspace_root().join("subject.txt");
         std::fs::write(&target, "anchor\n").unwrap();
         let ledger = context.read_ledger_handle();
         let noise = "x".repeat(1_024);
@@ -5080,7 +5082,7 @@ tools = "maybe"
                 id: format!("write-{index}").into(),
                 name: "write_file".to_string(),
                 args: serde_json::json!({
-                    "absolute_path": context.workspace_root.join(format!("noise-{index}.txt")),
+                    "absolute_path": context.workspace_root().join(format!("noise-{index}.txt")),
                     "content": noise.clone(),
                     "mode": "create"
                 })

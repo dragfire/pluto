@@ -2724,6 +2724,7 @@ dependencies = [
  "iai-callgrind",
  "insta",
  "jsonschema",
+ "libc",
  "pluto-acp",
  "pluto-engine",
  "pluto-tui",
@@ -2763,6 +2764,7 @@ dependencies = [
  "grep-searcher",
  "ignore",
  "libc",
+ "pluto-engine",
  "proptest",
  "rand 0.10.1",
  "reqwest",
@@ -2796,6 +2798,7 @@ dependencies = [
  "thiserror",
  "tracing",
  "two-face",
+ "unicode-segmentation",
  "unicode-width",
  "vt100",
 ]

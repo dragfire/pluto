@@ -206,6 +206,9 @@ pub struct Headless {
     workspace: tempfile::TempDir,
     output: tempfile::TempDir,
     extra_args: Vec<String>,
+    /// File-creation mask for the child, when a test needs the permissive one
+    /// that hides a missing chmod.
+    umask: Option<u32>,
     max_model_requests: usize,
 }
 
@@ -227,6 +230,7 @@ impl Headless {
             workspace: tempfile::tempdir().expect("workspace"),
             output: tempfile::tempdir().expect("output"),
             extra_args: Vec::new(),
+            umask: None,
             max_model_requests: 8,
         }
     }
@@ -245,12 +249,32 @@ impl Headless {
         self.home.path().join(".pluto/credentials.toml")
     }
 
+    /// Write a file into the run's isolated `~/.pluto`.
+    pub fn with_home_file(self, relative: &str, contents: &str) -> Self {
+        let path = self.home.path().join(relative);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create parent");
+        }
+        std::fs::write(path, contents).expect("write home file");
+        self
+    }
+
     pub fn with_file(self, relative: &str, contents: &str) -> Self {
         let path = self.workspace.path().join(relative);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).expect("create parent");
         }
         std::fs::write(path, contents).expect("write workspace file");
+        self
+    }
+
+    /// Run the child under `mask`.
+    ///
+    /// The developer's own umask is usually 022 or 077, and 077 makes every
+    /// directory owner-only whatever the code does — so a permissions test run
+    /// under it passes for the wrong reason.
+    pub fn umask(mut self, mask: u32) -> Self {
+        self.umask = Some(mask);
         self
     }
 
@@ -270,7 +294,20 @@ impl Headless {
         std::fs::write(&prompt_file, prompt).expect("write prompt");
         let events = self.output.path().join("events.jsonl");
 
-        let output = Command::new(env!("CARGO_BIN_EXE_pluto"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pluto"));
+        #[cfg(unix)]
+        if let Some(mask) = self.umask {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: runs in the forked child between fork and exec; `umask`
+            // is async-signal-safe and touches only the child.
+            unsafe {
+                command.pre_exec(move || {
+                    libc::umask(mask as libc::mode_t);
+                    Ok(())
+                })
+            };
+        }
+        let output = command
             .arg("run")
             .args(["--prompt-file".into(), path(&prompt_file)])
             .args(["--workspace".into(), path(self.workspace.path())])
@@ -293,6 +330,9 @@ impl Headless {
             // Hermetic: no reading of the developer's real config, and the
             // sandbox's HOME-relative denials point at this temp home.
             .env("HOME", self.home.path())
+            // Hermetic: the run must not depend on whatever directory the test
+            // binary happened to be launched from.
+            .current_dir(self.workspace.path())
             .env_remove("PLUTO_UI_EXPERIMENTS")
             .output()
             .expect("run pluto");
@@ -332,6 +372,11 @@ pub struct RunOutcome {
 impl RunOutcome {
     pub fn workspace(&self) -> &Path {
         self.workspace.path()
+    }
+
+    /// The isolated `HOME` the run used, for assertions about `~/.pluto`.
+    pub fn home(&self) -> &Path {
+        self._home.path()
     }
 
     pub fn kinds(&self) -> Vec<&str> {

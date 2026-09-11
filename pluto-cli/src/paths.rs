@@ -79,9 +79,14 @@ impl StateLayout {
         self.root.join("models.toml")
     }
 
-    /// Create the root if it is absent.
+    /// Create the root if it is absent, owner-only.
+    ///
+    /// Private, not `create_dir_all`'s umask-dependent default: this directory
+    /// holds credentials, transcripts and logs, and it is created once at
+    /// startup by every entry point — interactive, headless and ACP — so this
+    /// is the single place the mode can be got right for all three.
     pub fn ensure_root(&self) -> Result<()> {
-        std::fs::create_dir_all(&self.root)
+        pluto_engine::persist::create_private_dir(&self.root)
             .with_context(|| format!("failed to create {}", self.root.display()))
     }
 }

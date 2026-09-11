@@ -1,5 +1,5 @@
-use anyhow::Result;
-use std::collections::HashMap;
+use anyhow::{Context, Result};
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Duration;
@@ -26,7 +26,10 @@ pub struct ExecutionPolicy {
     command_timeout: Duration,
     max_output_bytes: usize,
     max_file_bytes: usize,
-    excluded_environment: Vec<String>,
+    /// Shared with every clone, like `approval`, because a provider added
+    /// mid-session starts reading a credential that the policy built at launch
+    /// does not hide. See [`Self::exclude_environment`].
+    excluded_environment: Arc<RwLock<BTreeSet<String>>>,
     sandbox: SandboxBackend,
     approval: Arc<RwLock<ApprovalPolicy>>,
 }
@@ -49,7 +52,7 @@ impl ExecutionPolicy {
             command_timeout,
             max_output_bytes,
             max_file_bytes: DEFAULT_MAX_FILE_BYTES,
-            excluded_environment,
+            excluded_environment: Arc::new(RwLock::new(excluded_environment.into_iter().collect())),
             sandbox: SandboxBackend::Unavailable,
             approval: Arc::new(RwLock::new(ApprovalPolicy::Ask)),
         })
@@ -73,8 +76,35 @@ impl ExecutionPolicy {
         self.max_file_bytes
     }
 
-    pub fn excluded_environment(&self) -> &[String] {
-        &self.excluded_environment
+    /// The credential variables removed from every tool environment.
+    ///
+    /// Returns owned names rather than a slice: the set is shared and can grow
+    /// while a tool is being spawned, so a borrow would either hold the lock
+    /// across the spawn or hand out a stale view of it.
+    pub fn excluded_environment(&self) -> Vec<String> {
+        self.excluded_environment
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// Hide additional credential variables from subsequent tool calls.
+    ///
+    /// Union only, deliberately: a name is never dropped. A reload can retire
+    /// a provider whose request is still streaming, and the credential that
+    /// request authenticates with must stay hidden until the process exits.
+    /// Growth is bounded by the number of providers a session configures.
+    ///
+    /// Publish this *before* the registry that reads the new credential, or
+    /// there is a window in which a provider is live and its variable is not
+    /// yet hidden.
+    pub fn exclude_environment(&self, names: impl IntoIterator<Item = String>) {
+        self.excluded_environment
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(names);
     }
 
     /// Select the boundary for sandboxed commands.
@@ -131,7 +161,7 @@ impl Default for ExecutionPolicy {
             command_timeout: Duration::from_secs(15),
             max_output_bytes: 4_096,
             max_file_bytes: DEFAULT_MAX_FILE_BYTES,
-            excluded_environment: Vec::new(),
+            excluded_environment: Arc::new(RwLock::new(BTreeSet::new())),
             sandbox: SandboxBackend::Unavailable,
             approval: Arc::new(RwLock::new(ApprovalPolicy::Ask)),
         }
@@ -274,12 +304,118 @@ type ArtifactLedger = Arc<Mutex<HashMap<String, Vec<String>>>>;
 
 #[derive(Debug)]
 pub struct ExecutionContext {
-    pub workspace_root: PathBuf,
+    /// Private: holding a `&Path` to the root is not a capability over it, and
+    /// a public field invited callers to build paths by concatenation instead
+    /// of through the resolvers. See [`Self::workspace_root`].
+    workspace_root: PathBuf,
     policy: ExecutionPolicy,
     read_ledger: ReadLedger,
     artifact_ledger: ArtifactLedger,
     changes: ChangeLedger,
     plan: PlanLedger,
+    mutations: MutationSupervisor,
+}
+
+/// Ownership of the blocking workers that change files.
+///
+/// `spawn_blocking` closures cannot be aborted — the pinned Tokio source says
+/// so — so cancelling a tool call aborted the async wrapper and left the
+/// worker running: the turn reported cancelled and the composer came back
+/// while a rename was still to come. This gives those workers a token to stop
+/// at and a place to be waited on.
+#[derive(Debug, Clone)]
+pub struct MutationSupervisor {
+    tracker: tokio_util::task::TaskTracker,
+    /// Replaced rather than reset on settle: a `CancellationToken` cannot be
+    /// un-cancelled, and the next prompt turn must not be born cancelled.
+    cancel: Arc<Mutex<tokio_util::sync::CancellationToken>>,
+}
+
+impl Default for MutationSupervisor {
+    fn default() -> Self {
+        Self {
+            tracker: tokio_util::task::TaskTracker::new(),
+            cancel: Arc::new(Mutex::new(tokio_util::sync::CancellationToken::new())),
+        }
+    }
+}
+
+impl MutationSupervisor {
+    /// The token a worker checks before an irreversible step.
+    pub fn token(&self) -> tokio_util::sync::CancellationToken {
+        self.cancel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Run a file mutation on the blocking pool, tracked so [`Self::settle`]
+    /// can wait for it.
+    pub fn spawn<F, T>(&self, work: F) -> tokio::task::JoinHandle<T>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        self.tracker.spawn_blocking(work)
+    }
+
+    /// Ask every in-flight mutation to stop and wait until none is left.
+    ///
+    /// A worker past its cancellation check finishes its commit rather than
+    /// being torn apart mid-rename; the wait is what keeps that commit ordered
+    /// before the caller reports the turn over.
+    pub async fn settle(&self) {
+        self.drain(None).await;
+    }
+
+    /// [`Self::settle`] under a deadline, reporting whether the drain actually
+    /// finished.
+    ///
+    /// The return value is the point. A `spawn_blocking` closure cannot be
+    /// aborted, so dropping the future that waits on it proves nothing about
+    /// the worker; a caller that needs a bounded shutdown has to be told that
+    /// a commit may still be in flight rather than infer completion from
+    /// having stopped waiting.
+    pub async fn settle_within(&self, deadline: Duration) -> MutationDrain {
+        self.drain(Some(deadline)).await
+    }
+
+    async fn drain(&self, deadline: Option<Duration>) -> MutationDrain {
+        self.token().cancel();
+        self.tracker.close();
+        let outcome = match deadline {
+            Some(deadline) => match tokio::time::timeout(deadline, self.tracker.wait()).await {
+                Ok(()) => MutationDrain::Settled,
+                Err(_elapsed) => MutationDrain::StillRunning,
+            },
+            None => {
+                self.tracker.wait().await;
+                MutationDrain::Settled
+            }
+        };
+        // Reopened even when the drain timed out: the straggler holds the token
+        // this cancelled, so the fresh one below cannot un-cancel it, and
+        // leaving the tracker closed would silently drop any later mutation
+        // instead of tracking it.
+        self.tracker.reopen();
+        *self
+            .cancel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            tokio_util::sync::CancellationToken::new();
+        outcome
+    }
+}
+
+/// Whether a bounded [`MutationSupervisor::settle_within`] observed every
+/// tracked mutation finish.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MutationDrain {
+    /// No tracked mutation is left; nothing can still touch the filesystem.
+    Settled,
+    /// The deadline elapsed first. At least one blocking commit may still be
+    /// running, and no amount of aborting will stop it.
+    StillRunning,
 }
 
 /// An absolute path that has been resolved against the workspace root.
@@ -353,6 +489,24 @@ impl ExecutionContext {
         Self::with_policy(workspace_root, ExecutionPolicy::default())
     }
 
+    /// Build a context whose root is known to be canonical.
+    ///
+    /// Every path check in this module compares against the root, so a root
+    /// that is not canonical silently weakens all of them — on macOS
+    /// `/var/x` and `/private/var/x` are the same directory and only one of
+    /// them shares a prefix with a resolved path. Production construction
+    /// goes through here; [`Self::with_policy`] keeps the lenient fallback for
+    /// tests, which build roots that may not exist yet.
+    pub fn new(workspace_root: PathBuf, policy: ExecutionPolicy) -> Result<Self> {
+        let workspace_root = std::fs::canonicalize(&workspace_root).with_context(|| {
+            format!(
+                "workspace root {} could not be resolved",
+                workspace_root.display()
+            )
+        })?;
+        Ok(Self::with_policy(workspace_root, policy))
+    }
+
     pub fn with_policy(workspace_root: PathBuf, policy: ExecutionPolicy) -> Self {
         // Canonicalize eagerly so the root itself is a clean absolute path.
         // If the path doesn't exist yet, fall back to the original.
@@ -364,7 +518,18 @@ impl ExecutionContext {
             artifact_ledger: ArtifactLedger::default(),
             changes: ChangeLedger::default(),
             plan: PlanLedger::default(),
+            mutations: MutationSupervisor::default(),
         }
+    }
+
+    /// The canonical workspace root every path check compares against.
+    pub fn workspace_root(&self) -> &Path {
+        &self.workspace_root
+    }
+
+    /// The supervisor owning this context's file-mutation workers.
+    pub fn mutations(&self) -> &MutationSupervisor {
+        &self.mutations
     }
 
     pub fn policy(&self) -> &ExecutionPolicy {
@@ -790,5 +955,90 @@ mod tests {
         );
         symlink("/tmp", dir.path().join("escape")).unwrap();
         assert!(ctx.resolve_write_target("escape/file").is_err());
+    }
+
+    /// R10. A root that cannot be canonicalized is not a root: every path
+    /// check compares against it, so keeping the unresolved path silently
+    /// weakens all of them.
+    #[test]
+    fn a_workspace_root_that_cannot_be_resolved_is_rejected() {
+        let missing = std::env::temp_dir().join("pluto-nonexistent-workspace-root");
+
+        let error = ExecutionContext::new(missing.clone(), ExecutionPolicy::default())
+            .expect_err("a root that does not exist cannot be canonical");
+
+        assert!(
+            error.to_string().contains("could not be resolved"),
+            "{error}"
+        );
+        // The lenient constructor is test-only and keeps the old behavior.
+        assert_eq!(
+            ExecutionContext::with_policy(missing.clone(), ExecutionPolicy::default())
+                .workspace_root(),
+            missing
+        );
+    }
+
+    /// R08. `settle` must not return while a blocking worker is still able to
+    /// touch the filesystem. Aborting the async wrapper never stopped one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn settle_waits_for_a_worker_that_has_already_started() {
+        let context = ExecutionContext::with_test_policy(std::env::temp_dir());
+        let supervisor = context.mutations().clone();
+        let token = supervisor.token();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let committed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_committed = Arc::clone(&committed);
+
+        let handle = supervisor.spawn(move || {
+            started_tx.send(()).expect("report start");
+            release_rx.recv().expect("barrier");
+            // Stands for the rename: what must not happen after the caller
+            // has been told the turn is over.
+            worker_committed.store(true, std::sync::atomic::Ordering::SeqCst);
+            token.is_cancelled()
+        });
+        started_rx.recv().expect("the worker started");
+
+        let observer = supervisor.token();
+        let mut settling = tokio::spawn(async move { supervisor.settle().await });
+        // Deterministic start: `settle` cancels before it waits, so this
+        // resolves exactly once it has begun and not before.
+        observer.cancelled().await;
+        // The worker is parked on the barrier and cannot finish, so a `settle`
+        // that waits cannot return here. One that does not wait returns
+        // immediately — the window is a formality, not a stabilization sleep.
+        let returned_early =
+            tokio::time::timeout(std::time::Duration::from_millis(250), &mut settling).await;
+        assert!(
+            returned_early.is_err(),
+            "settle returned while a mutation was still in flight"
+        );
+        assert!(!committed.load(std::sync::atomic::Ordering::SeqCst));
+
+        release_tx.send(()).expect("release");
+        settling.await.expect("settle");
+        assert!(
+            committed.load(std::sync::atomic::Ordering::SeqCst),
+            "settle returned before the worker committed"
+        );
+        assert!(
+            handle.await.expect("worker"),
+            "the worker saw the cancellation"
+        );
+    }
+
+    /// A settled supervisor is reusable: the next prompt turn must not be born
+    /// cancelled.
+    #[tokio::test]
+    async fn a_settled_supervisor_hands_out_a_fresh_token() {
+        let context = ExecutionContext::with_test_policy(std::env::temp_dir());
+
+        context.mutations().settle().await;
+
+        assert!(!context.mutations().token().is_cancelled());
+        let ran = context.mutations().spawn(|| 7).await.expect("worker");
+        assert_eq!(ran, 7);
     }
 }

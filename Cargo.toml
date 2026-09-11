@@ -20,11 +20,16 @@ default-members = [
 ]
 
 # Inherited by every member with `license.workspace = true` /
-# `rust-version.workspace = true`. `rust-version` is the floor edition 2024
-# already implies; stating it makes cargo enforce what the README promises.
+# `rust-version.workspace = true`.
+#
+# 1.94 is the dependency graph's floor, not edition 2024's: `sqlx 0.9`
+# declares `rust-version = "1.94.0"`, and the edition minimum this used to
+# state (1.85) could not build the project at all. Raising it needs a verified
+# build on the new number — see the `msrv` CI job — because a promise nobody
+# executes is how the last one drifted.
 [workspace.package]
 license = "MIT OR Apache-2.0"
-rust-version = "1.85"
+rust-version = "1.94"
 
 [profile.release]
 debug = 1

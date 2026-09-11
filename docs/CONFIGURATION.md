@@ -14,6 +14,11 @@ pluto config default > ~/.pluto/config.toml.new   # then merge by hand
 Edits survive the TUI: picking a model, theme, or layout rewrites only the key
 it owns and preserves your comments and key order.
 
+A `pluto.toml` in the working directory is from an older layout and is never
+loaded or imported automatically — a file a repository ships must not be able
+to set your approval policy, sandbox, or provider endpoints. `pluto config
+migrate` prints what such a file would grant, and imports it with `--yes`.
+
 Everything in the file is optional; this document is the reference for what
 the template summarizes.
 
@@ -91,7 +96,14 @@ With `compaction = "off"`, Pluto sends complete durable history and does not sil
 |---|---|---|
 | `default_model` | a `[models.*]` id, `"<provider>/<model>"` | unset (model picker opens) |
 | `default_reasoning_effort` | `minimal`, `low`, `medium`, `high`, `xhigh`, `max` | unset (provider default) |
-| `log_level` | e.g. `info`, `debug`, `trace` | unset |
+| `log_level` | e.g. `info`, `debug`, `trace` | `pluto=info` |
+
+Logs go to the platform data directory, rotate daily, and the last seven days
+are kept. They record lifecycle metadata — provider, model, sizes, finish
+reasons — and not conversation content. Setting `PLUTO_LOG_PAYLOADS` adds tool
+arguments, reasoning, response chunks and provider error bodies to the log:
+useful when reporting a bug, and a second copy of your conversation and your
+source while it is set.
 
 ## `[agent]`
 

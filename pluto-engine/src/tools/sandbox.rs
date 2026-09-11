@@ -18,27 +18,48 @@ use std::path::{Path, PathBuf};
 
 /// Directories a package manager must write to for a build that fetches.
 ///
-/// Relative to the user's home. Refusing these does not make the sandbox
-/// stronger in any way that matters — the credentials inside them are denied
-/// separately below — it only makes `cargo add` and `npm install` impossible,
-/// which is how a sandbox gets switched off.
+/// Relative to the user's home, and deliberately named one level down from the
+/// tool's home directory. `.cargo` as a whole was writable here once, which
+/// made `~/.cargo/credentials.toml` deletable and `~/.cargo/bin/cargo`
+/// replaceable — the second is worse than the first, because a planted binary
+/// there is executed by the *next ordinary host command*, outside any sandbox.
+/// Denying reads of a credential does nothing about either.
+///
+/// The cost of naming subdirectories is that a build which needs a directory
+/// not listed here fails inside the sandbox and the user is asked to approve
+/// it on the host. Installing a toolchain and writing a global tool config are
+/// both operations that should be asked about.
 const WRITABLE_HOME_CACHES: &[&str] = &[
-    ".cargo",
-    ".rustup",
-    ".npm",
+    ".cargo/registry",
+    ".cargo/git",
+    ".cargo/.package-cache",
+    // No `.rustup` entry: the only thing that writes there is a toolchain
+    // installation, and it would fail anyway now that `.rustup/toolchains` is
+    // read-only. Installing a compiler is a host operation to approve, not a
+    // side effect of a build.
+    ".npm/_cacache",
+    ".npm/_logs",
     ".cache",
-    ".gradle",
-    ".m2",
+    ".gradle/caches",
+    ".gradle/daemon",
+    ".gradle/native",
+    ".gradle/wrapper",
+    ".m2/repository",
     "go/pkg/mod",
     "Library/Caches",
 ];
 
-/// Paths that must stay unreadable, relative to the user's home.
+/// Paths that must stay unreadable *and* unwritable, relative to the home
+/// directory.
 ///
-/// Deliberately applied *after* the broad read allowance and *after* the cache
-/// writes above, because the most dangerous entries live inside directories
+/// Deliberately applied last, after the broad read allowance and after the
+/// cache writes, because the most dangerous entries live inside directories
 /// this policy has just opened up: `~/.cargo/credentials.toml` holds a
 /// crates.io token and sits beside the registry cache a build needs.
+///
+/// Write is denied alongside read because a credential store that a command
+/// can truncate, replace, or rename is not protected by being unreadable —
+/// and a replaced `~/.npmrc` publishes the next package somewhere else.
 const DENIED_HOME_PATHS: &[&str] = &[
     ".ssh",
     ".aws",
@@ -52,6 +73,30 @@ const DENIED_HOME_PATHS: &[&str] = &[
     ".git-credentials",
     ".cargo/credentials",
     ".cargo/credentials.toml",
+    ".m2/settings.xml",
+    ".gradle/gradle.properties",
+];
+
+/// Paths a command may read but must not modify, relative to the home
+/// directory.
+///
+/// Two kinds, and both are code that runs later on the host: installed
+/// executables and toolchains, and the configuration that decides what a
+/// build tool executes. `~/.cargo/config.toml` can set `target.*.runner` and
+/// `rustflags`, so a writable one is arbitrary code in the next `cargo test`.
+///
+/// These are already unwritable by construction — neither backend grants a
+/// write it was not asked for — so this list is what keeps them unwritable
+/// when the cache list above grows. Reads stay allowed: a build needs its
+/// registry configuration and its compiler.
+const READ_ONLY_HOME_PATHS: &[&str] = &[
+    ".cargo/bin",
+    ".cargo/config",
+    ".cargo/config.toml",
+    ".rustup/toolchains",
+    ".rustup/settings.toml",
+    ".local/bin",
+    ".gradle/init.d",
 ];
 
 /// An external process providing the boundary, speaking `pluto.external-runner/v1`.
@@ -355,12 +400,31 @@ pub fn seatbelt_profile(workspace: &Path, home: &Path, state_roots: &[PathBuf]) 
            (literal \"/dev/dtracehelper\")\n  (regex #\"^/dev/tty\")\n)\n",
     );
 
-    // Last, so it overrides both the broad read and the cache writes above.
+    // Last, so both override the broad read and the cache writes above: in
+    // SBPL the last matching rule wins.
     profile.push_str("(deny file-read*\n");
     for root in &state_roots {
         profile.push_str(&format!("  (subpath \"{}\")\n", escape_sbpl(root)));
     }
     for denied in DENIED_HOME_PATHS {
+        profile.push_str(&format!(
+            "  (subpath \"{}\")\n",
+            escape_sbpl(&home.join(denied))
+        ));
+    }
+    profile.push_str(")\n");
+
+    // Writes are denied separately, and for a different reason: an unreadable
+    // credential file can still be truncated, unlinked, or renamed, and an
+    // executable under a writable cache is code the host runs next.
+    profile.push_str("(deny file-write*\n");
+    // Every state root, not just the current one: the legacy root holds an
+    // upgraded user's old provider keys, and a credential that cannot be read
+    // can still be truncated or replaced.
+    for root in &state_roots {
+        profile.push_str(&format!("  (subpath \"{}\")\n", escape_sbpl(root)));
+    }
+    for denied in DENIED_HOME_PATHS.iter().chain(READ_ONLY_HOME_PATHS) {
         profile.push_str(&format!(
             "  (subpath \"{}\")\n",
             escape_sbpl(&home.join(denied))
@@ -474,8 +538,42 @@ mod tests {
             deny_block > write_block,
             "denials must be last or Seatbelt applies them before the writes they override"
         );
-        assert!(profile.contains(r#"(subpath "/Users/tester/.cargo")"#));
+        assert!(profile.contains(r#"(subpath "/Users/tester/.cargo/registry")"#));
         assert!(profile.contains(r#"(subpath "/Users/tester/.cargo/credentials.toml")"#));
+    }
+
+    /// R04. Denying reads of a credential leaves it deletable, and the tool
+    /// home a build writes to holds the executables the *host* runs next.
+    #[test]
+    fn credentials_and_installed_executables_are_denied_writes() {
+        let profile = profile();
+        let write_allow = profile.find("(allow file-write*").expect("a write block");
+        let write_deny = profile.find("(deny file-write*").expect("a write denial");
+        assert!(
+            write_deny > write_allow,
+            "the write denial must come last or the allowance above it wins"
+        );
+
+        let denial = &profile[write_deny..];
+        for path in DENIED_HOME_PATHS.iter().chain(READ_ONLY_HOME_PATHS) {
+            assert!(
+                denial.contains(&format!("/Users/tester/{path}\"")),
+                "{path} is writable: {profile}"
+            );
+        }
+        assert!(denial.contains("/Users/tester/.visor"));
+    }
+
+    /// The narrowing that closed the hole: a tool's home directory is not a
+    /// cache. Every writable entry names something under one.
+    #[test]
+    fn no_writable_cache_is_a_whole_tool_home() {
+        for cache in WRITABLE_HOME_CACHES {
+            assert!(
+                !matches!(*cache, ".cargo" | ".rustup" | ".npm" | ".gradle" | ".m2"),
+                "{cache} contains credentials and executables; name the cache inside it"
+            );
+        }
     }
 
     #[test]

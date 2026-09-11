@@ -101,10 +101,15 @@ impl MetadataAdapter {
                 status: status.as_u16(),
             });
         }
-        let value = response
-            .json::<Value>()
-            .await
-            .map_err(|_| MetadataError::Decode)?;
+        // Bounded: a catalog document is read whole, and a malfunctioning
+        // endpoint must not be able to make that unbounded.
+        let body = crate::providers::openai::bounded_body(
+            response,
+            crate::providers::limits::CATALOG_BYTES,
+        )
+        .await
+        .map_err(|_| MetadataError::Decode)?;
+        let value = serde_json::from_str::<Value>(&body).map_err(|_| MetadataError::Decode)?;
         parse(value)
     }
 }

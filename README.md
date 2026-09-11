@@ -1,7 +1,7 @@
 # Pluto
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
-[![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](https://www.rust-lang.org)
+[![Rust 1.94+](https://img.shields.io/badge/rust-1.94%2B-orange.svg)](https://www.rust-lang.org)
 [![Status: active development](https://img.shields.io/badge/status-active%20development-yellow.svg)](#status)
 
 A terminal-native AI coding agent, written in Rust.
@@ -20,6 +20,10 @@ binary, its checksum, and build metadata.
 ```bash
 cargo install --git https://github.com/dragfire/pluto pluto-cli
 ```
+
+Building from source needs Rust 1.94 or newer — the floor comes from the
+dependency graph (`sqlx 0.9`), not from the edition. `cargo install` places a
+single `pluto` binary on your path.
 
 From a checkout:
 

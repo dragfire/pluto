@@ -21,6 +21,7 @@
 use crossterm::style::Color;
 
 use crate::geometry;
+use crate::sanitize;
 
 /// Why a frame is being emitted. Resize preview is deliberately read-only and
 /// live-only; resize reflow replaces native history from the canonical model.
@@ -75,13 +76,21 @@ pub enum Span {
 }
 
 impl Span {
+    /// Text with no styling.
+    ///
+    /// Sanitized on the way in ([`crate::sanitize::for_layout`]): a span is
+    /// the unit the frame measures, and a caller holding a tool result or a
+    /// filename has no way to know whether it contains an escape sequence.
+    /// `raw_ansi` is the way to say the bytes are meant to reach the terminal.
     pub fn plain(text: impl Into<String>) -> Self {
-        Span::Plain(text.into())
+        Span::Plain(sanitize::for_layout(&text.into()).into_owned())
     }
 
+    /// Text with an explicit style. Sanitized like [`Self::plain`] — a style
+    /// is not a sanitization boundary.
     pub fn styled(text: impl Into<String>, style: Style) -> Self {
         Span::Styled {
-            text: text.into(),
+            text: sanitize::for_layout(&text.into()).into_owned(),
             style,
         }
     }
@@ -242,16 +251,31 @@ pub fn strip_ansi(text: &str) -> String {
     output
 }
 
+/// SGR parameters for the terminal's own default colours.
+const DEFAULT_FOREGROUND: &str = "39";
+const DEFAULT_BACKGROUND: &str = "49";
+
 /// Foreground-color SGR parameter string matching crossterm's `Colored`
 /// encoding (`38;5;N` for named/256 colors, `38;2;r;g;b` for true color), so
 /// encoded output is byte-identical to the legacy `Stylize::with(color)`.
 fn sgr_foreground(color: Color) -> String {
-    format!("38;{}", sgr_color(color))
+    match color {
+        // `39` is the standalone "default foreground" parameter, not an
+        // operand of the extended-color introducer: `38;39` is not a colour,
+        // and a terminal that cannot parse it keeps whatever colour was set
+        // before. Crossterm handles the two reset cases separately for the
+        // same reason.
+        Color::Reset => DEFAULT_FOREGROUND.to_string(),
+        color => format!("38;{}", sgr_color(color)),
+    }
 }
 
 /// Background-color SGR parameter string (`48;5;N` / `48;2;r;g;b`).
 fn sgr_background(color: Color) -> String {
-    format!("48;{}", sgr_color(color))
+    match color {
+        Color::Reset => DEFAULT_BACKGROUND.to_string(),
+        color => format!("48;{}", sgr_color(color)),
+    }
 }
 
 fn sgr_color(color: Color) -> String {
@@ -274,7 +298,10 @@ fn sgr_color(color: Color) -> String {
         Color::DarkCyan => "5;6".to_string(),
         Color::White => "5;15".to_string(),
         Color::Grey => "5;7".to_string(),
-        Color::Reset => "39".to_string(),
+        // Unreachable through `sgr_foreground`/`sgr_background`, which handle
+        // reset before they reach here. Kept exhaustive rather than given a
+        // catch-all so a new `Color` variant is a compile error at this site.
+        Color::Reset => DEFAULT_FOREGROUND.to_string(),
     }
 }
 
@@ -303,13 +330,22 @@ fn attribute_params(attributes: Attributes) -> Vec<String> {
     params
 }
 
-/// Encode one `Span` into ANSI bytes. `Plain` and `RawAnsi` pass through
-/// verbatim; `Styled` emits crossterm-compatible SGR + text + reset.
+/// Encode one `Span` into ANSI bytes. `RawAnsi` passes through verbatim;
+/// `Plain` and `Styled` are sanitized and `Styled` emits crossterm-compatible
+/// SGR + text + reset.
+///
+/// The sanitize call is the enforcement point rather than the only one: the
+/// constructors and the layout helpers sanitize before anything is measured,
+/// and this repeats it so a directly-constructed variant cannot put cursor
+/// movement on the wire. `RawAnsi` is the deliberate exception — it exists to
+/// carry styled bytes, and that decision belongs at its call site.
 pub fn encode_span(span: &Span) -> String {
     match span {
-        Span::Plain(text) => text.clone(),
+        Span::Plain(text) => sanitize::for_emission(text).into_owned(),
         Span::RawAnsi(text) => text.clone(),
         Span::Styled { text, style } => {
+            let text = sanitize::for_emission(text);
+            let text = text.as_ref();
             let style = *style;
             let mut reset_background = false;
             let mut reset_foreground = false;
@@ -332,10 +368,10 @@ pub fn encode_span(span: &Span) -> String {
                 out.push_str("\x1b[0m");
             } else {
                 if reset_background {
-                    out.push_str("\x1b[49m");
+                    out.push_str(&format!("\x1b[{DEFAULT_BACKGROUND}m"));
                 }
                 if reset_foreground {
-                    out.push_str("\x1b[39m");
+                    out.push_str(&format!("\x1b[{DEFAULT_FOREGROUND}m"));
                 }
             }
             out
@@ -369,6 +405,66 @@ mod tests {
             foreground: Some(Color::Rgb { r, g, b }),
             ..Default::default()
         }
+    }
+
+    /// R22. `39` and `49` are standalone "use the terminal default"
+    /// parameters, not operands of the `38;`/`48;` extended-colour
+    /// introducers. Encoding a reset through the introducer produced
+    /// `\x1b[38;39m`, which is not a colour — a terminal that cannot parse it
+    /// keeps whatever colour was set before, so a span asking for the default
+    /// inherited the previous one.
+    #[test]
+    fn a_reset_colour_encodes_as_the_standalone_default_parameter() {
+        let reset_both = Span::styled(
+            "x",
+            Style {
+                foreground: Some(Color::Reset),
+                background: Some(Color::Reset),
+                ..Default::default()
+            },
+        );
+
+        let encoded = encode_span(&reset_both);
+
+        assert_eq!(encoded, "\x1b[49m\x1b[39mx\x1b[49m\x1b[39m");
+        assert!(!encoded.contains("38;39"), "{encoded:?}");
+        assert!(!encoded.contains("48;39"), "{encoded:?}");
+    }
+
+    /// The case that motivates it: a reset following a real colour has to
+    /// actually return to the default, checked against `vt100`.
+    ///
+    /// Note this one does *not* discriminate — `vt100` happens to recover the
+    /// default from the malformed `38;39` too. It pins the intended end state;
+    /// the byte-level test above is what fails when the encoding regresses,
+    /// and a real terminal is where the difference showed.
+    #[test]
+    fn a_reset_after_a_colour_returns_the_terminal_default() {
+        let coloured = Span::styled(
+            "a",
+            Style {
+                foreground: Some(Color::Rgb { r: 1, g: 2, b: 3 }),
+                ..Default::default()
+            },
+        );
+        let reset = Span::styled(
+            "b",
+            Style {
+                foreground: Some(Color::Reset),
+                ..Default::default()
+            },
+        );
+
+        let mut parser = vt100::Parser::new(2, 10, 0);
+        parser.process(format!("{}{}", encode_span(&coloured), encode_span(&reset)).as_bytes());
+
+        let cell = parser.screen().cell(0, 1).expect("the second cell");
+        assert_eq!(cell.contents(), "b");
+        assert_eq!(
+            cell.fgcolor(),
+            vt100::Color::Default,
+            "the reset span did not return to the terminal default"
+        );
     }
 
     #[test]

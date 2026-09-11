@@ -1009,6 +1009,51 @@ async fn escape_at_approval_rejects_the_call_and_allows_the_turn_to_finish() {
     exit_cleanly(&session);
 }
 
+/// R20. Directory discovery propagated the first per-file error into startup,
+/// so an agent file the user never asked for could stop the session opening at
+/// all. Asserted at the terminal because that is where "the session did not
+/// start" is visible; the catalog's own tests cover which files were skipped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_corrupt_agent_file_does_not_stop_the_session_starting() {
+    if !require_tmux("tmux corrupt agent file regression") {
+        return;
+    }
+    let workspace = workspace();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/resize-reflow.jsonl");
+    let home = IsolatedHome::mock_playback()
+        .with_home_file(".pluto/agents/broken.md", "no frontmatter here\n")
+        .with_home_file(
+            ".pluto/agents/healthy.md",
+            "+++\nname = \"healthy\"\ndescription = \"d\"\n+++\nPrompt.\n",
+        );
+    let session = TmuxSession::start(
+        home,
+        LaunchSpec {
+            binary: Path::new(env!("CARGO_BIN_EXE_pluto")),
+            args: vec!["--mock-playback".into(), fixture.display().to_string()],
+            workspace,
+            width: 100,
+            height: 30,
+            linger_after_exit: false,
+        },
+    )
+    .expect("launch Pluto in tmux");
+
+    let started = session.capture_until(TIMEOUT, |pane| pane.contains("Inspect the repository"));
+    assert!(
+        started.contains("Inspect the repository"),
+        "an unused agent file stopped the session opening:\n{started}"
+    );
+    assert!(
+        !session.exit_status_exists(),
+        "Pluto exited instead of skipping the file"
+    );
+
+    session.send_ctrl_c().unwrap();
+    session.send_ctrl_c().unwrap();
+    assert_eq!(session.wait_for_exit(TIMEOUT).unwrap(), 0);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn double_ctrl_c_exits_cleanly() {
     if !require_tmux("tmux double Ctrl-C regression") {

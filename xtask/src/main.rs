@@ -12,6 +12,18 @@
 use std::process::{Command, ExitCode};
 use std::time::Instant;
 
+/// `pluto-cli` integration targets that drive a real terminal through tmux.
+///
+/// Held out of `FAST` on cost alone, not importance: these four are about 31 of
+/// the 32 seconds `-p pluto-cli` adds over `--lib`, and a gate that takes a
+/// minute gets bypassed. They run in `FULL`, as part of `cli all tests`.
+const CLI_TERMINAL_TESTS: [&str; 4] = [
+    "tmux_interrupts",
+    "tmux_resize_reflow",
+    "tmux_task_panel",
+    "tmux_plan_handoff",
+];
+
 /// One command in a stage, with the reason it is in the gate.
 struct Step {
     /// Shown while running and in the summary.
@@ -61,6 +73,31 @@ const FAST: &[Step] = &[
         "cli unit tests",
         &["test", "--locked", "-p", "pluto-cli", "--lib"],
     ),
+    // `--lib` above is the whole of what this tier used to run for `pluto-cli`,
+    // which meant no integration target reached the hook. A change that left
+    // `~/.pluto` world-readable passed it and was caught two tiers later by
+    // `mock_headless`, a suite that takes 1.3 seconds. These are the targets
+    // cheap enough to run on every commit; `CLI_TERMINAL_TESTS` holds the rest.
+    // `check_cli_test_coverage` fails if a new file lands in neither list.
+    cargo(
+        "cli process tests",
+        &[
+            "test",
+            "--locked",
+            "-p",
+            "pluto-cli",
+            "--test",
+            "mock_headless",
+            "--test",
+            "mock_llm",
+            "--test",
+            "model_refresh",
+            "--test",
+            "acp_process",
+            "--test",
+            "resume_workspace_scope",
+        ],
+    ),
     cargo(
         "tui tests",
         &[
@@ -77,6 +114,12 @@ const FAST: &[Step] = &[
 /// Everything `FAST` runs, plus the suites that need a terminal or a build of
 /// every target. The tier to run before a change lands.
 const FULL: &[Step] = &[
+    // First, and not a duplicate of the per-package steps: cargo unifies
+    // features across a workspace build, so `-p pluto-engine` and
+    // `--workspace` compile dependencies differently and a test can pass under
+    // one and fail under the other. The workspace build is the one that ships.
+    // See "Feature unification" in AGENTS.md.
+    cargo("workspace tests", &["test", "--locked", "--workspace"]),
     cargo("cli all tests", &["test", "--locked", "-p", "pluto-cli"]),
     cargo(
         "cli targets",
@@ -94,6 +137,7 @@ const FULL: &[Step] = &[
         "tui targets",
         &["check", "--locked", "-p", "pluto-tui", "--all-targets"],
     ),
+    cargo("acp tests", &["test", "--locked", "-p", "pluto-acp"]),
 ];
 
 /// The sweeps that are too slow to run per change.
@@ -130,6 +174,15 @@ fn main() -> ExitCode {
             return usage();
         }
     };
+
+    // First, unlike the boundary check: this one says whether the gate about to
+    // run covers what it claims to. Spending three minutes on a list that is
+    // missing a target reports green over something nothing ran.
+    if let Err(failure) = check_cli_test_coverage() {
+        eprintln!("✗ gate coverage");
+        eprintln!("  {failure}");
+        return ExitCode::FAILURE;
+    }
 
     let started = Instant::now();
     for step in steps {
@@ -216,6 +269,13 @@ fn merge(branch: &str) -> ExitCode {
         eprintln!("{error}");
         // A conflicted merge leaves the tree mid-merge; undo it so the failure
         // does not also cost the caller their working state.
+        abort_merge();
+        return ExitCode::FAILURE;
+    }
+
+    if let Err(failure) = check_cli_test_coverage() {
+        eprintln!("✗ gate coverage\n  {failure}");
+        eprintln!("  aborting the merge; master is unchanged");
         abort_merge();
         return ExitCode::FAILURE;
     }
@@ -344,6 +404,50 @@ fn contains_word(line: &str, word: &str) -> bool {
         let after = end == bytes.len() || !is_ident(bytes[end]);
         before && after
     })
+}
+
+/// Every `pluto-cli` integration target is named by the `FAST` step that runs
+/// it or by [`CLI_TERMINAL_TESTS`].
+///
+/// The `FAST` step lists its targets explicitly, because `Step::args` is a
+/// const and cannot be computed. That list is the kind that goes stale in
+/// silence: a new `tests/*.rs` file would simply not be in it, and the tier
+/// would keep reporting green over a target nothing runs — the same shape as
+/// the `--lib` gap that made this step necessary. So the lists are checked
+/// against the directory rather than trusted.
+fn check_cli_test_coverage() -> Result<(), String> {
+    let fast = FAST
+        .iter()
+        .find(|step| step.label == "cli process tests")
+        .ok_or("the `cli process tests` step is gone; this check needs updating")?;
+
+    let mut ungated = Vec::new();
+    let entries = std::fs::read_dir("pluto-cli/tests")
+        .map_err(|error| format!("reading pluto-cli/tests: {error}"))?;
+    for entry in entries {
+        let path = entry.map_err(|error| error.to_string())?.path();
+        // `support/` and `fixtures/` are modules and data, not targets.
+        if path.extension().is_none_or(|extension| extension != "rs") {
+            continue;
+        }
+        let Some(target) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        if fast.args.contains(&target) || CLI_TERMINAL_TESTS.contains(&target) {
+            continue;
+        }
+        ungated.push(target.to_string());
+    }
+    if ungated.is_empty() {
+        return Ok(());
+    }
+    ungated.sort();
+    Err(format!(
+        "pluto-cli integration targets no gate step names:\n    {}\n  \
+         Add each to the `cli process tests` step in FAST, or to \
+         CLI_TERMINAL_TESTS if it drives a real terminal.",
+        ungated.join("\n    ")
+    ))
 }
 
 fn walk(root: &str) -> Result<Vec<std::path::PathBuf>, String> {

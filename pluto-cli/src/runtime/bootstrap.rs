@@ -60,7 +60,7 @@ pub async fn run() -> Result<()> {
     // The only glyph choice. Unicode is the default; this exists for
     // terminals without box-drawing glyphs, not as a logo setting.
     let ascii_glyphs = args.iter().any(|arg| arg == "--ascii");
-    let log_level_filter = config.log_level.as_deref().unwrap_or("pluto=debug");
+    let log_level_filter = config.log_level.as_deref().unwrap_or(DEFAULT_LOG_FILTER);
     let _guard = init_tracing(
         project_dirs.data_dir().join("logs"),
         log_level_filter,
@@ -69,6 +69,7 @@ pub async fn run() -> Result<()> {
     if created_config {
         tracing::info!(path = %config_path.display(), "created default configuration");
     }
+    // After `init_tracing`, or the warning goes nowhere.
 
     let db = if mock_mode.is_some() {
         Arc::new(History::in_memory().await?)
@@ -312,6 +313,7 @@ pub async fn run() -> Result<()> {
 ///
 /// `--agent-file` comes last because it is the only source permitted to shadow
 /// a built-in.
+
 pub(super) fn load_agent_catalog(
     config: &EngineConfig,
     layout: &StateLayout,
@@ -324,6 +326,17 @@ pub(super) fn load_agent_catalog(
         .context("failed to load [[agents]] from config.toml")?
         .with_directory(&agents_dir)
         .with_context(|| format!("failed to load agents from {}", agents_dir.display()))?;
+    // Discovered files fail individually. Editing an unused agent must not
+    // stop the default one launching, so each is reported and the rest stay
+    // usable — a requested one that is broken still fails below.
+    for failure in builder.failures() {
+        tracing::warn!(path = %failure.path.display(), reason = %failure.reason, "skipping an agent file");
+        eprintln!(
+            "pluto: skipping agent file {}: {}",
+            failure.path.display(),
+            failure.reason
+        );
+    }
     if let Some(path) = agent_file {
         builder = builder
             .with_file(path)
@@ -576,15 +589,37 @@ fn startup_refresh_requested(first_iteration: bool, auto_refresh: bool) -> bool 
 /// warning here would have nowhere to go, and a missing log directory means the
 /// whole session's diagnostics are silently lost — the one thing a user needs
 /// when they come back to report what went wrong.
+/// Days of logs kept. Long enough to describe a problem reported the next
+/// morning, short enough that a diagnostic copy of conversations is not
+/// indefinite.
+const RETAINED_LOG_FILES: usize = 7;
+
+/// The default log filter.
+///
+/// `info`, not `debug`: the debug level is where payload-adjacent detail
+/// lives, and a default that records it makes every install keep a second
+/// copy of its conversations. `log_level = "pluto=debug"` in config, or
+/// `PLUTO_LOG_PAYLOADS` for the provider payloads themselves, are the opt-ins.
+pub(super) const DEFAULT_LOG_FILTER: &str = "pluto=info";
+
 pub(super) fn init_tracing(
     logs_dir: impl AsRef<Path>,
     filter: &str,
     enable_console: bool,
 ) -> Result<WorkerGuard> {
     let logs_dir = logs_dir.as_ref();
-    std::fs::create_dir_all(logs_dir)
+    pluto_engine::persist::create_private_dir(logs_dir)
         .with_context(|| format!("failed to create log directory {}", logs_dir.display()))?;
-    let file_appender = tracing_appender::rolling::never(logs_dir, "pluto.log");
+    // Rotated and expired. `never` grew one file for the life of the install,
+    // so a log holding conversation payloads was also a log nothing ever
+    // removed.
+    let file_appender = tracing_appender::rolling::Builder::new()
+        .rotation(tracing_appender::rolling::Rotation::DAILY)
+        .filename_prefix("pluto")
+        .filename_suffix("log")
+        .max_log_files(RETAINED_LOG_FILES)
+        .build(logs_dir)
+        .with_context(|| format!("failed to open the log in {}", logs_dir.display()))?;
     let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
     let file_layer = tracing_subscriber::fmt::layer()
         .with_writer(non_blocking)

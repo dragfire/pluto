@@ -126,7 +126,11 @@ impl ProviderReloader {
     /// Publish a prepared generation after all host-side validation has
     /// succeeded.
     pub(super) fn publish(&self, runner: &Arc<AgentRunner>, prepared: PreparedReload) {
-        runner.reload_providers(prepared.runtime.registry, prepared.runtime.resolver);
+        runner.reload_providers(
+            prepared.runtime.registry,
+            prepared.runtime.resolver,
+            prepared.runtime.credential_environment,
+        );
     }
 }
 

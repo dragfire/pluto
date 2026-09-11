@@ -15,6 +15,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::toml_diagnostic::RedactedTomlError;
+
 /// A secret that does not print itself.
 ///
 /// Exists because an API key has to travel through types that derive `Debug` —
@@ -118,11 +120,12 @@ pub fn load(path: impl AsRef<Path>) -> Credentials {
             return Credentials::default();
         }
     };
-    match toml::from_str(&content) {
+    match decode(&content) {
         Ok(credentials) => credentials,
         Err(error) => {
-            // The error is logged without the body: a parse failure names a
-            // span, and echoing the line would put the key in the log.
+            // `error` is a `RedactedTomlError`, not the parser's own: this
+            // file is entirely secrets, and `toml`'s `Display` quotes the
+            // line it stopped on.
             tracing::warn!(
                 path = %path.display(),
                 %error,
@@ -131,6 +134,93 @@ pub fn load(path: impl AsRef<Path>) -> Credentials {
             Credentials::default()
         }
     }
+}
+
+/// Decode credentials, reporting failure without echoing the file.
+///
+/// Split into the two decoding steps so the failure can be categorized
+/// without reading the parser's message, which embeds the rejected value.
+fn decode(content: &str) -> Result<Credentials, RedactedTomlError> {
+    let document: toml::Table =
+        toml::from_str(content).map_err(|error| RedactedTomlError::syntax(content, &error))?;
+    document
+        .try_into()
+        .map_err(|error| RedactedTomlError::shape(content, &error))
+}
+
+/// Why stored credentials could not be read.
+///
+/// Exists because [`load`]'s tolerance is right for starting a session and
+/// wrong for changing the file: "absent" and "unreadable" are the same value
+/// to a caller that is about to write, and adding one key to an empty
+/// `Credentials` replaced a damaged file that still held recoverable ones.
+#[derive(Debug, thiserror::Error)]
+pub enum CredentialReadError {
+    #[error("unable to read credentials {path}")]
+    Read {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("unable to parse credentials {path}")]
+    Parse {
+        path: PathBuf,
+        #[source]
+        source: RedactedTomlError,
+    },
+}
+
+/// Read stored credentials, or say why not.
+///
+/// A missing file is still `Ok`, because that is the first-run state; only a
+/// file that exists and cannot be understood is an error.
+pub fn load_strict(path: impl AsRef<Path>) -> Result<Credentials, CredentialReadError> {
+    let path = path.as_ref();
+    let content = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Credentials::default());
+        }
+        Err(source) => {
+            return Err(CredentialReadError::Read {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+    decode(&content).map_err(|source| CredentialReadError::Parse {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CredentialUpdateError {
+    #[error(transparent)]
+    Read(#[from] CredentialReadError),
+    #[error(transparent)]
+    Write(#[from] CredentialWriteError),
+}
+
+/// Change stored credentials under the file lock, refusing to write over a
+/// store that could not be read.
+///
+/// The lock is the same one `persist` uses for the rest of `~/.pluto`, so two
+/// concurrent `provider add` flows queue instead of each writing back the one
+/// key it added.
+pub fn update<T>(
+    path: impl AsRef<Path>,
+    edit: impl FnOnce(&mut Credentials) -> T,
+) -> Result<T, CredentialUpdateError> {
+    let path = path.as_ref();
+    let _guard = crate::persist::lock(path).map_err(|source| CredentialReadError::Read {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut credentials = load_strict(path)?;
+    let outcome = edit(&mut credentials);
+    store(path, &credentials)?;
+    Ok(outcome)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -147,35 +237,23 @@ pub enum CredentialWriteError {
 
 /// Write credentials with owner-only permissions.
 ///
-/// The mode is set on the temporary file *before* the secret is written to it,
-/// not on the destination afterwards: creating world-readable and chmod-ing
-/// after leaves a window in which the key is readable, and on the destination
-/// path that window is after the rename, when the file is already live.
+/// Through `persist::write_atomic`, which sets the mode on the temporary file
+/// *before* the secret is written to it rather than on the destination
+/// afterwards: creating world-readable and chmod-ing after leaves a window in
+/// which the key is readable, and on the destination that window is after the
+/// rename, when the file is already live.
 pub fn store(
     path: impl AsRef<Path>,
     credentials: &Credentials,
 ) -> Result<(), CredentialWriteError> {
     let path = path.as_ref();
     let body = toml::to_string_pretty(credentials)?;
-    let directory = path.parent().unwrap_or_else(|| Path::new("."));
     let write_error = |source| CredentialWriteError::Write {
         path: path.to_path_buf(),
         source,
     };
-
-    std::fs::create_dir_all(directory).map_err(write_error)?;
-    let temporary = tempfile::NamedTempFile::new_in(directory).map_err(write_error)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(temporary.path(), std::fs::Permissions::from_mode(0o600))
-            .map_err(write_error)?;
-    }
-    std::fs::write(temporary.path(), body).map_err(write_error)?;
-    temporary
-        .persist(path)
-        .map_err(|error| write_error(error.error))?;
-    Ok(())
+    crate::persist::write_atomic(path, body.as_bytes(), Some(crate::persist::OWNER_ONLY))
+        .map_err(write_error)
 }
 
 #[cfg(test)]
@@ -212,6 +290,112 @@ mod tests {
         std::fs::write(&path, "not [[ toml").expect("write");
 
         assert!(load(&path).is_empty());
+    }
+
+    /// Run `load` against `body` and return everything it logged.
+    ///
+    /// The assertion is on emitted log bytes rather than a returned error:
+    /// `load` degrades to `Credentials::default()`, so the `tracing` event is
+    /// the only rendering of the failure — and the only place the credential
+    /// could escape to.
+    fn log_of_loading(body: &str) -> String {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("credentials.toml");
+        std::fs::write(&path, body).expect("write");
+
+        let mut loaded = None;
+        let captured = crate::log_capture::capture(|| loaded = Some(load(&path)));
+
+        assert!(
+            loaded.expect("load ran").is_empty(),
+            "a rejected file yields no credentials"
+        );
+        captured
+    }
+
+    /// R01. A stray token next to a key made `toml`'s `Display` quote the
+    /// line, and the warning carried the credential into the log file.
+    #[test]
+    fn a_malformed_file_does_not_log_the_credential() {
+        let log = log_of_loading("[providers]\nopenrouter = \"sk-or-v1-REVIEWSECRET\" trailing\n");
+
+        assert!(!log.contains("sk-or-v1-REVIEWSECRET"), "{log}");
+        assert!(log.contains("unreadable"), "{log}");
+        assert!(
+            log.contains("line 2"),
+            "the position still has to survive: {log}"
+        );
+    }
+
+    /// The other route in: `serde`'s message embeds the rejected value, with
+    /// no source excerpt involved.
+    #[test]
+    fn a_wrongly_typed_value_does_not_log_the_credential() {
+        let log = log_of_loading("[providers]\nopenrouter = [\"sk-or-v1-REVIEWSECRET\"]\n");
+
+        assert!(!log.contains("sk-or-v1-REVIEWSECRET"), "{log}");
+        assert!(log.contains("wrong type"), "{log}");
+    }
+
+    /// R14. `load` answers a damaged file with an empty store, which is right
+    /// for starting a session and destructive when the caller is about to
+    /// write: adding one key replaced every recoverable key beside it.
+    #[test]
+    fn adding_a_credential_to_a_damaged_store_fails_and_changes_nothing() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("credentials.toml");
+        let damaged = "[providers]\nopenrouter = \"sk-or-v1-existing\" trailing\n";
+        std::fs::write(&path, damaged).expect("write");
+
+        let error = update(&path, |credentials| {
+            credentials.set("opencode", "sk-new");
+        })
+        .expect_err("a store that cannot be read must not be replaced");
+
+        assert!(matches!(error, CredentialUpdateError::Read(_)), "{error:?}");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read back"),
+            damaged,
+            "the damaged file was modified"
+        );
+        // And the failure says where, without quoting the file.
+        let rendered = format!("{error} {:?}", std::error::Error::source(&error));
+        assert!(!rendered.contains("sk-or-v1-existing"), "{rendered}");
+    }
+
+    /// An unreadable file is not an absent one either.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_store_is_an_error_rather_than_an_empty_one() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("credentials.toml");
+        std::fs::write(&path, "[providers]\n").expect("write");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+
+        let outcome = load_strict(&path);
+
+        // Running as root defeats the mode, so only assert when it took.
+        if std::fs::read_to_string(&path).is_err() {
+            assert!(matches!(outcome, Err(CredentialReadError::Read { .. })));
+        }
+    }
+
+    /// A healthy store still updates, and keeps what was already there.
+    #[test]
+    fn an_update_keeps_the_keys_it_did_not_touch() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("credentials.toml");
+        let mut seed = Credentials::default();
+        seed.set("openrouter", "sk-or-v1-existing");
+        store(&path, &seed).expect("store");
+
+        update(&path, |credentials| credentials.set("opencode", "sk-new")).expect("update");
+
+        let loaded = load(&path);
+        assert_eq!(loaded.get("openrouter"), Some("sk-or-v1-existing"));
+        assert_eq!(loaded.get("opencode"), Some("sk-new"));
     }
 
     /// The whole point of the separate file. A key written world-readable is

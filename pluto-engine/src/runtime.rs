@@ -30,6 +30,8 @@ pub enum RuntimeError {
     Provider(#[from] ProviderError),
     #[error("invalid runtime policy: {0}")]
     Policy(#[source] anyhow::Error),
+    #[error("unusable workspace: {0}")]
+    Workspace(#[source] anyhow::Error),
     #[error("unable to resolve agent catalog entry: {0}")]
     Catalog(#[from] AgentCatalogError),
     #[error("unable to resolve agent: {0}")]
@@ -415,17 +417,7 @@ pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<Run
             .and_then(|model| model.max_context_size),
     );
 
-    let mut excluded_environment = providers::credential_environment(&config.providers, &models);
-    if !offline
-        && let Some(web_search) = &config.tools.web_search
-        && web_search.enabled
-    {
-        for environment in tools::web_search::credential_environments(web_search) {
-            if !excluded_environment.contains(&environment) {
-                excluded_environment.push(environment);
-            }
-        }
-    }
+    let excluded_environment = credential_environment(config, &models);
     let mut policy = ExecutionPolicy::new(
         Duration::from_secs(config.tools.command_timeout_secs),
         config.tools.max_output_bytes,
@@ -482,7 +474,7 @@ pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<Run
             history,
             providers,
             tools,
-            ExecutionContext::with_policy(workspace, policy),
+            ExecutionContext::new(workspace, policy).map_err(RuntimeError::Workspace)?,
             event_tx,
             input_tx,
             spec,
@@ -558,11 +550,42 @@ fn sized_agent(
     }
 }
 
-/// A rebuilt provider registry and the resolver that selects from it.
+/// Every environment variable this process may authenticate with: provider
+/// credentials, including `api_key_env` overrides, and the web-search key.
+///
+/// One derivation, used by [`build`] and by [`reload_providers`], because two
+/// independent ones are exactly how a provider configured mid-session became
+/// live with its credential still visible to `bash`. Web-search names are
+/// included regardless of the driver: hiding a variable the process is not
+/// currently reading costs nothing, and the alternative is a second condition
+/// that can disagree with the first.
+pub fn credential_environment(
+    config: &EngineConfig,
+    models: &BTreeMap<String, ModelDescriptor>,
+) -> Vec<String> {
+    let mut names = providers::credential_environment(&config.providers, models);
+    if let Some(web_search) = &config.tools.web_search
+        && web_search.enabled
+    {
+        for environment in tools::web_search::credential_environments(web_search) {
+            if !names.contains(&environment) {
+                names.push(environment);
+            }
+        }
+    }
+    names
+}
+
+/// A rebuilt provider registry, the resolver that selects from it, and the
+/// credential policy that must be published with it.
 pub struct ProviderReload {
     pub registry: providers::LlmProviderRegistry,
     pub resolver: SpecResolver,
     pub failures: Vec<ProviderFailure>,
+    /// Credential variables the reloaded providers read. Handed to
+    /// [`AgentRunner::reload_providers`] with the registry, not derived
+    /// separately by the host.
+    pub credential_environment: Vec<String>,
 }
 
 /// Hand-written because [`SpecResolver`] is a boxed closure, which has no
@@ -575,6 +598,7 @@ impl fmt::Debug for ProviderReload {
             .field("registry", &self.registry)
             .field("resolver", &"<closure>")
             .field("failures", &self.failures)
+            .field("credential_environment", &self.credential_environment)
             .finish()
     }
 }
@@ -599,10 +623,12 @@ pub async fn reload_providers(
     context_tokens: u32,
 ) -> ProviderReload {
     let build = providers::build_registry(&config.providers, &models, credentials).await;
+    let credential_environment = credential_environment(config, &models);
     ProviderReload {
         registry: build.registry,
         resolver: spec_resolver(catalog, models, context_limit, context_tokens),
         failures: build.failures,
+        credential_environment,
     }
 }
 

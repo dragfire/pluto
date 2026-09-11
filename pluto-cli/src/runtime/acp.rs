@@ -42,7 +42,10 @@ pub async fn run(args: &[String]) -> Result<()> {
     let config = EngineConfig::load(&config_path).context("startup failed")?;
     let _guard = bootstrap::init_tracing(
         project_dirs.data_dir().join("logs"),
-        config.log_level.as_deref().unwrap_or("pluto=debug"),
+        config
+            .log_level
+            .as_deref()
+            .unwrap_or(bootstrap::DEFAULT_LOG_FILTER),
         parsed.verbose,
     )?;
 

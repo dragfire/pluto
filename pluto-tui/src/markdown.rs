@@ -32,7 +32,8 @@ use syntect::highlighting::{
     ThemeItem, ThemeSettings,
 };
 use syntect::parsing::{SyntaxReference, SyntaxSet};
-use unicode_width::UnicodeWidthChar;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 use crate::render::{Attributes, Span, Style};
 use crate::theme::Theme;
@@ -1002,13 +1003,14 @@ fn hard_wrap_spans(spans: &[Span], width: usize) -> Vec<Row> {
             Span::Styled { style, .. } => *style,
             _ => Style::default(),
         };
-        for character in span.text().chars() {
-            let cell = UnicodeWidthChar::width(character).unwrap_or(0);
+        // Clusters, not characters: see `str_width`.
+        for cluster in span.text().graphemes(true) {
+            let cell = str_width(cluster);
             if used + cell > width && !row.is_empty() {
                 rows.push(std::mem::take(&mut row));
                 used = 0;
             }
-            let character = Span::styled(character.to_string(), style);
+            let character = Span::styled(cluster, style);
             if let Some(Span::Styled { text, style: last }) = row.last_mut()
                 && *last == style
             {
@@ -1032,13 +1034,13 @@ fn hard_wrap(text: &str, width: usize) -> Vec<String> {
     let mut chunks = Vec::new();
     let mut current = String::new();
     let mut used = 0usize;
-    for character in text.chars() {
-        let cell = UnicodeWidthChar::width(character).unwrap_or(0);
+    for cluster in text.graphemes(true) {
+        let cell = str_width(cluster);
         if used + cell > width && !current.is_empty() {
             chunks.push(std::mem::take(&mut current));
             used = 0;
         }
-        current.push(character);
+        current.push_str(cluster);
         used += cell;
     }
     if chunks.is_empty() || !current.is_empty() {
@@ -1149,10 +1151,14 @@ fn tokenize_spans(spans: &[Span]) -> Vec<Token> {
     tokens
 }
 
+/// Display width of a whole string.
+///
+/// `UnicodeWidthStr`, not a sum of per-character widths: an emoji presentation
+/// sequence is two columns while its base and its variation selector measure
+/// 1 and 0 apart, so the summed form disagrees with what the frame — and the
+/// terminal — will do with the same text.
 fn str_width(text: &str) -> usize {
-    text.chars()
-        .map(|character| UnicodeWidthChar::width(character).unwrap_or(0))
-        .sum()
+    UnicodeWidthStr::width(text)
 }
 
 fn row_is_blank(row: &Row) -> bool {

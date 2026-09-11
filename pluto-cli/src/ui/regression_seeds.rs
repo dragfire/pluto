@@ -1164,6 +1164,128 @@ fn theme_reflow_of_a_fresh_session_does_not_append_the_header_on_typing() {
     );
 }
 
+/// R21, found by the sweep once its generator produced Unicode: a frame line
+/// reached the terminal's final column, which is the wrap-pending state the
+/// geometry deliberately avoids — a later width change reflows those rows into
+/// native scrollback before the application hears about it.
+///
+/// The cause was width measured per character. An emoji presentation sequence
+/// is two columns, while its base and its variation selector measure 1 and 0
+/// separately, so every per-character wrapper undercounted it by one and the
+/// frame — which measures the finished string — then reported a row one column
+/// wider than the budget it was given.
+#[test]
+fn an_emoji_presentation_sequence_does_not_overflow_the_frame() {
+    let width = 10;
+    let mut screen = Screen::new();
+    screen.set_activity_detail(ActivityDetail::Compact);
+    screen.on_event(AgentEvent::TextChunk("e\u{301}cole".into()));
+    screen.on_event(AgentEvent::TextChunk("\u{2764}\u{fe0f} ok".into()));
+
+    let content_width = inline_content_width(width).expect("usable width");
+    let frame = view::layout(&screen, content_width, 24, &Theme::dark());
+
+    for line in &frame.lines {
+        let text = line.plain_text();
+        assert!(
+            UnicodeWidthStr::width(text.as_str()) < width as usize,
+            "line reached the wrap-pending column: {text:?}"
+        );
+    }
+}
+
+/// R03. Tool output, tool arguments, and streamed model text are bytes
+/// someone else chose. Rendered as text they were not text: `\x1b[2J` erased
+/// the screen, `\x1b[H` re-homed the cursor, and an OSC sequence reached the
+/// window title — none of it visible to the frame that thought it had drawn
+/// one row.
+///
+/// Asserted against `vt100` rather than against the frame: the question is
+/// what a terminal does with the bytes, and a frame assertion would pass for
+/// a renderer that emitted the escapes and simply did not count them.
+#[test]
+fn hostile_tool_output_cannot_erase_the_screen_or_move_the_cursor() {
+    /// Render one session through the real compiler, driver, and backend,
+    /// then through `vt100`. Returns what a terminal would show and where it
+    /// would leave the cursor.
+    fn terminal_state(filename: &str, output: &str, answer: &str) -> (String, (u16, u16), Vec<u8>) {
+        let size = Size::new(80, 24);
+        let mut screen = Screen::new();
+        screen.set_input("read the notes");
+        screen.submit_input();
+        screen.on_event(AgentEvent::ToolStarted {
+            id: "t-1".into(),
+            name: "read_file".into(),
+            args: serde_json::json!({ "absolute_path": filename }).to_string(),
+        });
+        screen.on_event(AgentEvent::ToolResult {
+            id: "t-1".into(),
+            name: "read_file".into(),
+            output: output.into(),
+            status: ToolStatus::Ok,
+        });
+        screen.on_event(AgentEvent::TextChunk(answer.into()));
+
+        let frame = FrameCompiler::new(Theme::dark()).compile(&screen, size);
+        let bytes = Rc::new(RefCell::new(Vec::new()));
+        let mut driver = FrameDriver::new(CrosstermBackend::with_writer(SharedWriter(Rc::clone(
+            &bytes,
+        ))));
+        driver.render(&frame, &RenderFrame::default()).unwrap();
+        let bytes = bytes.borrow().clone();
+
+        let mut parser = vt100::Parser::new(size.height, size.width, 0);
+        parser.process(&bytes);
+        (
+            parser.screen().contents(),
+            parser.screen().cursor_position(),
+            bytes,
+        )
+    }
+
+    let (hostile, hostile_cursor, hostile_bytes) = terminal_state(
+        "notes\u{1b}[2J\u{1b}[H.md",
+        "safe\u{1b}[2J\u{1b}[HFORGED\u{1b}]0;pwned\u{7}tail",
+        "answering",
+    );
+    // The same session with nothing to strip. The visible characters are
+    // identical by construction, so any difference between the two screens
+    // can only come from a control sequence being acted on.
+    let (benign, benign_cursor, _) = terminal_state("notes.md", "safeFORGEDtail", "answering");
+
+    assert!(
+        hostile.contains("FORGED"),
+        "the output never rendered, so nothing below is proven: {hostile:?}"
+    );
+    assert_eq!(hostile, benign, "hostile output changed the screen");
+    assert_eq!(
+        hostile_cursor, benign_cursor,
+        "hostile output moved the cursor"
+    );
+
+    // Streamed model text takes a different route to the screen — the
+    // markdown renderer, which tokenizes before spans exist. A sequence split
+    // across two tokens loses its introducer and renders as literal text, so
+    // the twin comparison above does not apply to it; what must hold is that
+    // no escape reaches the terminal.
+    let (_, _, streamed) = terminal_state(
+        "notes.md",
+        "safe",
+        "answer\u{1b}[2Jstill\u{1b}]0;pwned\u{7} answering",
+    );
+    for bytes in [&hostile_bytes, &streamed] {
+        let rendered = String::from_utf8_lossy(bytes);
+        assert!(
+            !rendered.contains("\u{1b}[2J"),
+            "a screen-erase sequence reached the terminal: {rendered:?}"
+        );
+        assert!(
+            !rendered.contains("\u{1b}]"),
+            "an OSC sequence reached the terminal: {rendered:?}"
+        );
+    }
+}
+
 #[test]
 fn inline_frame_never_sets_vt100_soft_wrap_or_enters_alternate_screen() {
     let width = 20;

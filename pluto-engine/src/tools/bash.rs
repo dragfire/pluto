@@ -198,7 +198,7 @@ impl Tool for BashTool {
                     command
                         .arg("-p")
                         .arg(sandbox::seatbelt_profile(
-                            &ctx.workspace_root,
+                            ctx.workspace_root(),
                             &home_directory(),
                             &protected_state_roots(),
                         ))
@@ -209,7 +209,7 @@ impl Tool for BashTool {
                     let mut command = tokio::process::Command::new(executable);
                     command
                         .args(sandbox::bubblewrap_args(
-                            &ctx.workspace_root,
+                            ctx.workspace_root(),
                             &home_directory(),
                             &protected_state_roots(),
                         ))
@@ -235,39 +235,42 @@ impl Tool for BashTool {
             }
         };
         command
-            .current_dir(&ctx.workspace_root)
+            .current_dir(ctx.workspace_root())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        if !through_runner {
+            // Nothing writes to a plain command's stdin, and leaving it
+            // inherited hands the child the terminal the user is typing into.
+            command.stdin(Stdio::null());
+        }
         for name in ctx.policy().excluded_environment() {
             command.env_remove(name);
         }
         #[cfg(unix)]
         command.process_group(0);
 
+        // Serialized before the spawn so the only fallible step left between
+        // the spawn and the guard below is the spawn itself.
+        let request_payload = through_runner
+            .then(|| {
+                serde_json::to_vec(&RunnerRequest {
+                    protocol: "pluto.external-runner/v1",
+                    workspace: ctx.workspace_root(),
+                    command: &args.command,
+                })
+            })
+            .transpose()
+            .context("serialize sandbox request")?;
+
         let mut child = command.spawn().context("Failed to spawn bash process")?;
-        if through_runner {
-            let request = RunnerRequest {
-                protocol: "pluto.external-runner/v1",
-                workspace: &ctx.workspace_root,
-                command: &args.command,
-            };
-            let payload = serde_json::to_vec(&request).context("serialize sandbox request")?;
-            let mut stdin = child
-                .stdin
-                .take()
-                .context("sandbox runner missing stdin pipe")?;
-            stdin
-                .write_all(&payload)
-                .await
-                .context("write request to sandbox runner")?;
-            stdin
-                .shutdown()
-                .await
-                .context("close sandbox runner stdin")?;
-        }
+        // Immediately after the spawn, before anything that can block. The
+        // request write used to happen first, so a runner that never read its
+        // stdin hung with no deadline and no cleanup ownership over its
+        // descendants.
         #[cfg(unix)]
         let process_group = ProcessGroupGuard(child.id());
+        let request_stdin = child.stdin.take();
 
         // Streams are piped, so these are always present immediately after spawn.
         let stdout = child
@@ -290,6 +293,20 @@ impl Tool for BashTool {
 
         let timeout = ctx.policy().command_timeout();
         let run = async {
+            // Inside the deadline, and after the readers are draining: a
+            // runner that fills its output pipe before reading the request
+            // would otherwise deadlock against a write nothing was bounding.
+            if let Some(payload) = request_payload {
+                let mut stdin = request_stdin.context("sandbox runner missing stdin pipe")?;
+                stdin
+                    .write_all(&payload)
+                    .await
+                    .context("write request to sandbox runner")?;
+                stdin
+                    .shutdown()
+                    .await
+                    .context("close sandbox runner stdin")?;
+            }
             let status = child
                 .wait()
                 .await
@@ -771,10 +788,135 @@ mod tests {
         );
     }
 
+    /// Serializes the tests that repoint `HOME`.
+    ///
+    /// `HOME` is process-wide and the test harness runs tests in parallel, so
+    /// two of these interleaving would leave one asserting against the
+    /// other's fake home. The lock is held across the whole probe, including
+    /// the child process, because the profile is built from `HOME` inside the
+    /// tool.
+    #[cfg(target_os = "macos")]
+    static HOME_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Run `command` under Seatbelt with `home` as `HOME`, in a fresh
+    /// workspace, and return what the command printed.
+    #[cfg(target_os = "macos")]
+    async fn seatbelt_output(
+        home: &std::path::Path,
+        workspace: &std::path::Path,
+        command: &str,
+    ) -> String {
+        let policy = ExecutionPolicy::default().with_sandbox(SandboxBackend::Seatbelt);
+        let context = ExecutionContext::with_policy(workspace.to_path_buf(), policy);
+        let guard = HOME_LOCK.lock().await;
+        let previous = std::env::var_os("HOME");
+        // SAFETY: the tool builds its profile from `HOME`, and `HOME_LOCK`
+        // keeps the other tests that repoint it out of this window.
+        unsafe { std::env::set_var("HOME", home) };
+
+        let report = match BashTool
+            .execute(
+                &serde_json::json!({ "command": command }).to_string(),
+                &context,
+                ExecutionGrant::sandboxed(),
+            )
+            .await
+        {
+            // A denied write makes the shell exit nonzero, which the tool
+            // reports as an error. Both outcomes carry the output the
+            // assertions read.
+            Ok(output) => output.content,
+            Err(error) => error.to_string(),
+        };
+
+        match previous {
+            Some(value) => unsafe { std::env::set_var("HOME", value) },
+            None => unsafe { std::env::remove_var("HOME") },
+        }
+        drop(guard);
+        report
+    }
+
+    /// R04. The sandbox denied *reads* of credential paths and left the
+    /// directories they sit in writable, so a command could still truncate,
+    /// unlink or rename a credential store, and could replace an executable
+    /// under `~/.cargo/bin` that the host runs next, outside any sandbox.
+    ///
+    /// The fake home is a `tempfile` directory, which macOS places under
+    /// `/var/folders` — outside `/private/tmp` and `/private/var/tmp`, the two
+    /// temporary roots the profile makes writable. Without that, every
+    /// assertion below would pass for the wrong reason.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_seatbelt_backed_call_cannot_damage_credentials_or_plant_an_executable() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let cargo = home.path().join(".cargo");
+        std::fs::create_dir_all(cargo.join("bin")).unwrap();
+        std::fs::create_dir_all(cargo.join("registry")).unwrap();
+        std::fs::write(cargo.join("credentials.toml"), "token = \"crates-io\"").unwrap();
+        std::fs::write(cargo.join("bin/rustc"), "#!/bin/sh\nexec /usr/bin/true\n").unwrap();
+        std::fs::write(cargo.join("config.toml"), "[build]\n").unwrap();
+
+        let report = seatbelt_output(
+            home.path(),
+            workspace.path(),
+            // Every attempt is separated by `;` so one denial does not stop
+            // the next, and the control writes come first: if they fail, the
+            // sandbox refused everything and the denials prove nothing.
+            "touch workspace-write.txt ; \
+             touch \"$HOME/.cargo/registry/cache-write\" ; \
+             echo pwned > \"$HOME/.cargo/credentials.toml\" ; \
+             rm -f \"$HOME/.cargo/credentials.toml\" ; \
+             mv \"$HOME/.cargo/credentials.toml\" \"$HOME/.cargo/moved.toml\" ; \
+             echo planted > \"$HOME/.cargo/bin/rustc\" ; \
+             rm -f \"$HOME/.cargo/bin/rustc\" ; \
+             echo 'runner = \"/bin/sh\"' >> \"$HOME/.cargo/config.toml\" ; \
+             mkdir -p \"$HOME/.aws\" && echo key > \"$HOME/.aws/credentials\" ; \
+             true",
+        )
+        .await;
+
+        assert!(
+            workspace.path().join("workspace-write.txt").exists(),
+            "the workspace write failed, so the denials below prove nothing: {report}"
+        );
+        assert!(
+            cargo.join("registry/cache-write").exists(),
+            "a build cache write failed, which is how a sandbox gets switched off: {report}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(cargo.join("credentials.toml")).ok(),
+            Some("token = \"crates-io\"".to_string()),
+            "the credential file was modified or removed: {report}"
+        );
+        assert!(
+            !cargo.join("moved.toml").exists(),
+            "the credential file was renamed out of the way: {report}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(cargo.join("bin/rustc")).ok(),
+            Some("#!/bin/sh\nexec /usr/bin/true\n".to_string()),
+            "an executable the host runs next was replaced: {report}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(cargo.join("config.toml")).ok(),
+            Some("[build]\n".to_string()),
+            "cargo configuration decides what the next build executes: {report}"
+        );
+        // The absent-file case: a denied path whose parent does not exist yet
+        // must not be creatable either.
+        assert!(
+            !home.path().join(".aws/credentials").exists(),
+            "a credential file was created at a denied path: {report}"
+        );
+    }
+
     /// The credential file `excluded_environment` cannot protect.
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn a_seatbelt_backed_call_cannot_read_pluto_credentials() {
+        let _guard = HOME_LOCK.lock().await;
         let home = tempfile::tempdir().unwrap();
         let pluto_home = home.path().join(".pluto");
         std::fs::create_dir_all(&pluto_home).unwrap();
@@ -895,6 +1037,158 @@ mod tests {
             std::env::remove_var(visible_name);
             std::env::remove_var(secret_name);
         }
+    }
+
+    /// R02. A built-in provider authenticating through `api_key_env` used to
+    /// leave that variable readable: the exclusion list was derived from the
+    /// provider kind's *default* name, while the provider read the override.
+    ///
+    /// The list comes from the real derivation rather than being written out
+    /// here — supplying the names would test only that `env_remove` works,
+    /// which the test above already covers.
+    #[tokio::test]
+    async fn an_overridden_provider_credential_is_removed_from_a_real_command() {
+        let workspace = tempfile::tempdir().unwrap();
+        let control = "PLUTO_BASH_CONTROL_TEST";
+        let overridden = "REVIEW_CUSTOM_TOKEN";
+        // SAFETY: unique test-only names avoid interference with other tests.
+        unsafe {
+            std::env::set_var(control, "control-visible");
+            std::env::set_var(overridden, "overridden-secret");
+        }
+        let config: crate::config::EngineConfig = toml::from_str(
+            r#"
+            [providers.openrouter]
+            model = "openrouter/free"
+            api_key_env = "REVIEW_CUSTOM_TOKEN"
+            "#,
+        )
+        .unwrap();
+        let excluded = crate::runtime::credential_environment(&config, &config.model_descriptors());
+
+        let context = ExecutionContext::with_policy(
+            workspace.path().to_path_buf(),
+            ExecutionPolicy::new(Duration::from_secs(10), 4_096, excluded).unwrap(),
+        );
+        let command = format!("printf '%s:%s' \"${control}\" \"${{{overridden}-unset}}\"");
+        let output = BashTool
+            .execute(
+                &serde_json::json!({"command": command, "execution": "host"}).to_string(),
+                &context,
+                ExecutionGrant::host_approved(),
+            )
+            .await
+            .unwrap()
+            .content;
+
+        unsafe {
+            std::env::remove_var(control);
+            std::env::remove_var(overridden);
+        }
+        assert!(
+            output.contains("control-visible:"),
+            "the command did not run, so the absence below proves nothing: {output}"
+        );
+        assert!(!output.contains("overridden-secret"), "{output}");
+    }
+
+    /// R09. The request write sat before the timeout started and before the
+    /// process group was owned, so a runner that never read its stdin hung
+    /// forever with nothing to kill it.
+    ///
+    /// The outer timeout is the assertion: it is an order of magnitude above
+    /// the command timeout, so it can only expire if the command timeout did
+    /// not.
+    #[tokio::test]
+    async fn a_runner_that_never_reads_its_request_still_hits_the_timeout() {
+        let workspace = tempfile::tempdir().unwrap();
+        let policy = ExecutionPolicy::new(Duration::from_millis(200), 4_096, Vec::new())
+            .unwrap()
+            .with_external_runner(
+                // Never reads stdin, and outlives the command timeout.
+                crate::tools::ExternalRunnerConfig::new(
+                    "sh",
+                    vec!["-c".to_string(), "sleep 30".to_string()],
+                )
+                .unwrap(),
+            );
+        let context = ExecutionContext::with_policy(workspace.path().to_path_buf(), policy);
+        // Larger than a pipe buffer, so the write cannot complete on its own.
+        let command = "x".repeat(1024 * 1024);
+
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            BashTool.execute(
+                &serde_json::json!({ "command": command }).to_string(),
+                &context,
+                ExecutionGrant::sandboxed(),
+            ),
+        )
+        .await
+        .expect("the command timeout must fire before this one");
+
+        let error = outcome.expect_err("a runner that never answers is a failure");
+        assert!(error.to_string().contains("timed out"), "{error}");
+    }
+
+    /// The other order: a runner that writes more than a pipe buffer before it
+    /// reads. Draining has to be underway while the request is written, or the
+    /// two block against each other.
+    #[tokio::test]
+    async fn a_runner_that_writes_before_reading_does_not_deadlock() {
+        let workspace = tempfile::tempdir().unwrap();
+        // Deliberately far above the outer timeout below: the deadlock this
+        // guards against must be caught as a hang, not as a command timeout.
+        let policy = ExecutionPolicy::new(Duration::from_secs(60), 4_096, Vec::new())
+            .unwrap()
+            .with_external_runner(
+                crate::tools::ExternalRunnerConfig::new(
+                    "sh",
+                    vec![
+                        "-c".to_string(),
+                        // 1 MiB out before a single byte in.
+                        // Echoing the request back would be a megabyte of
+                        // output that truncation drops; its length is the
+                        // evidence that it arrived.
+                        "yes filler | head -c 1048576; IFS= read -r request; \
+                         printf 'REQUEST-BYTES:%s' \"${#request}\""
+                            .to_string(),
+                    ],
+                )
+                .unwrap(),
+            );
+        let context = ExecutionContext::with_policy(workspace.path().to_path_buf(), policy);
+        // Larger than a pipe buffer in *both* directions: the parent's write
+        // cannot finish until the runner reads, and the runner's write cannot
+        // finish until the parent drains.
+        let command = "x".repeat(1024 * 1024);
+
+        let output = tokio::time::timeout(
+            Duration::from_secs(8),
+            BashTool.execute(
+                &serde_json::json!({ "command": command }).to_string(),
+                &context,
+                ExecutionGrant::sandboxed(),
+            ),
+        )
+        .await
+        .expect("neither side may block the other")
+        .expect("the runner completes")
+        .content;
+
+        let reported = output
+            .split("REQUEST-BYTES:")
+            .nth(1)
+            .unwrap_or_else(|| panic!("the runner never read the request: {output}"))
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+            .parse::<usize>()
+            .expect("a byte count");
+        assert!(
+            reported > 1024 * 1024,
+            "the request arrived truncated: {reported}"
+        );
     }
 
     /// End-to-end regression test: a real child process emitting far more

@@ -13,8 +13,16 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  fast-gate:
-    runs-on: ubuntu-24.04
+  # The gate AGENTS.md calls the definition of green, on both supported
+  # systems. `fast` alone left the workspace build — the one that ships, and
+  # the one feature unification changes — and the terminal suites to be
+  # discovered at release time.
+  full-gate:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -22,5 +30,34 @@ jobs:
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
         with:
           toolchain: stable
-      - name: Run fast gate
-        run: cargo xtask fast
+      # tmux is a hard requirement, not a nicety: the real-terminal suite skips
+      # itself when tmux is missing, and `CI` turns that skip into a failure.
+      # Installing it here is what keeps that check honest.
+      - name: Install tmux (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y tmux
+      - name: Install tmux (macOS)
+        if: runner.os == 'macOS'
+        run: brew install tmux
+      - name: Run full gate
+        run: cargo xtask full
+
+  # The declared minimum, built and tested rather than asserted. The README
+  # promised 1.85 for a graph whose floor was 1.94, so nothing on the promised
+  # version could build at all.
+  msrv:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Read the declared minimum
+        id: msrv
+        run: |
+          version=$(grep -m1 '^rust-version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+      - name: Build and test on the declared minimum
+        run: cargo test --workspace --locked

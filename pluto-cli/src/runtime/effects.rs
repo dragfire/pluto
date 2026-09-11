@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -171,7 +171,9 @@ impl EffectDeps {
                 persist,
             } => {
                 if persist {
-                    host.cli_state.touch_model(&id);
+                    record_cli_state("model", &mut host.cli_state, &self.layout, |state, path| {
+                        state.record_model(path, &id)
+                    });
                 }
                 // The engine validates and swaps first, then announces the
                 // result on the same event channel the reducer consumes. The
@@ -196,7 +198,9 @@ impl EffectDeps {
                 // recorded here rather than on acceptance because it records
                 // what the user asked for, which is true either way.
                 if persist {
-                    host.cli_state.touch_agent(&name, &self.workspace);
+                    record_cli_state("agent", &mut host.cli_state, &self.layout, |state, path| {
+                        state.record_agent(path, &name, &self.workspace)
+                    });
                 }
                 self.runner.request_agent_switch(&name).await?;
                 ExecutionOutcome::Continue
@@ -250,7 +254,7 @@ impl EffectDeps {
             }
             UiEffect::LaunchSession(launch) => ExecutionOutcome::LaunchSession(launch),
             UiEffect::PersistPreferences => {
-                persist_ui_config(screen, &host.active_theme, &host.cli_state, &self.layout);
+                persist_ui_config(screen, &host.active_theme, &self.layout);
                 ExecutionOutcome::Continue
             }
             UiEffect::AddProvider { name, api_key } => {
@@ -534,15 +538,26 @@ fn describe_setup(outcome: &crate::runtime::providers::SetupOutcome) -> String {
     format!("Added provider {}{models}{note}", outcome.name)
 }
 
-fn persist_ui_config(
-    screen: &Screen,
-    selection: &ThemeSelection,
-    cli_state: &CliState,
+/// Persist one CLI-state selection at the moment it is made.
+///
+/// At the moment, not at the end of the session: the state file used to be
+/// written whole from `host.cli_state` when the UI config was persisted, which
+/// meant writing back a snapshot loaded at launch — and with it another
+/// project's `last_agent_by_workspace` as it stood then. Best-effort, like
+/// every other persistence in this file: a lost MRU entry must not fail the
+/// switch the user asked for.
+fn record_cli_state(
+    what: &'static str,
+    cli_state: &mut CliState,
     layout: &StateLayout,
+    apply: impl FnOnce(&mut CliState, &Path) -> anyhow::Result<()>,
 ) {
-    if let Err(error) = cli_state.store(&layout.state()) {
-        tracing::warn!(%error, "failed to persist CLI state");
+    if let Err(error) = apply(cli_state, &layout.state()) {
+        tracing::warn!(%error, what, "failed to persist CLI state");
     }
+}
+
+fn persist_ui_config(screen: &Screen, selection: &ThemeSelection, layout: &StateLayout) {
     let ThemeSelection::Bundled(theme_name) = selection else {
         return;
     };

@@ -88,7 +88,19 @@ pub fn validate_name(name: &str) -> Result<()> {
 pub fn append(path: impl AsRef<Path>, section: &ProviderSection) -> Result<()> {
     let path = path.as_ref();
     validate_name(&section.name)?;
-    let existing = read_existing(path)?;
+    // Under the same lock as every other `config.toml` writer, and re-reading
+    // inside it: this appends to the file the preference writers also rewrite,
+    // and a duplicate-section check made against a copy read before the lock
+    // is a check against a file that may already have gained the section.
+    let _guard =
+        pluto_engine::persist::lock(path).with_context(|| format!("locking {}", path.display()))?;
+    let existing = match std::fs::read_to_string(path) {
+        Ok(existing) => existing,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => {
+            return Err(anyhow::Error::new(error).context(format!("reading {}", path.display())));
+        }
+    };
     if configures(&existing, &section.name) {
         bail!(
             "`{}` is already configured; edit ~/.pluto/config.toml to change it",
@@ -105,15 +117,8 @@ pub fn append(path: impl AsRef<Path>, section: &ProviderSection) -> Result<()> {
     }
     next.push_str(&render(section));
 
-    write_atomically(path, &next).with_context(|| format!("updating {}", path.display()))
-}
-
-fn read_existing(path: &Path) -> Result<String> {
-    match std::fs::read_to_string(path) {
-        Ok(content) => Ok(content),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        Err(error) => Err(anyhow::Error::new(error).context(format!("reading {}", path.display()))),
-    }
+    pluto_engine::persist::write_atomic(path, next.as_bytes(), None)
+        .with_context(|| format!("updating {}", path.display()))
 }
 
 /// Whether the document already has a `[providers.<name>]` table.
@@ -130,41 +135,6 @@ fn configures(document: &str, name: &str) -> bool {
                 .map(|providers| providers.contains_key(name))
         })
         .unwrap_or(false)
-}
-
-/// Write through a sibling temporary file and rename over the target.
-///
-/// A partial write here would leave the user with a `config.toml` that no
-/// longer parses — the one file Pluto cannot start without. The rename is
-/// atomic within the directory, so the config is either the old one or the new
-/// one and never a truncated mixture.
-///
-/// `tempfile` is a dev-dependency of this crate, so the temporary name is
-/// built by hand rather than promoting the crate to a runtime dependency for
-/// one call. The process id keeps two concurrent Plutos off the same path.
-fn write_atomically(path: &Path, body: &str) -> Result<(), std::io::Error> {
-    let directory = path.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(directory)?;
-    let file_name = path
-        .file_name()
-        .map_or_else(|| "config.toml".into(), |name| name.to_string_lossy());
-    let temporary = directory.join(format!(".{file_name}.{}.tmp", std::process::id()));
-    std::fs::write(&temporary, body)?;
-    match std::fs::rename(&temporary, path) {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            // Do not leave the scratch file behind for the user to find and
-            // wonder about; the write already failed.
-            if let Err(cleanup_error) = std::fs::remove_file(&temporary) {
-                tracing::warn!(
-                    path = %temporary.display(),
-                    %cleanup_error,
-                    "could not remove the provider config temporary file"
-                );
-            }
-            Err(error)
-        }
-    }
 }
 
 #[cfg(test)]

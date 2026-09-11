@@ -15,7 +15,7 @@ use pluto_engine::config::{EngineConfig, ModelDescriptor};
 use pluto_engine::history::{History, WorkspaceKey};
 use pluto_engine::providers;
 use pluto_engine::runtime::HeadlessOptions;
-use pluto_engine::tools::{ApprovalPolicy, ApprovalReason};
+use pluto_engine::tools::{ApprovalPolicy, ApprovalReason, MutationDrain};
 use serde::Serialize;
 
 use super::session;
@@ -520,6 +520,14 @@ async fn record_diff(
     Ok(())
 }
 
+/// Stop the headless actor, then drain its file mutations.
+///
+/// The drain is here and not left to the actor for the same reason as in
+/// `RuntimeSession::shutdown`: the abort below cancels the actor's future, and
+/// with it the actor's own `settle()` await, but a tracked `spawn_blocking`
+/// commit cannot be aborted and keeps going. An actor that exited with an
+/// error never reached its settle at all. Draining after the join/abort is
+/// what makes "the run is over" true of the filesystem too.
 async fn shutdown_actor(
     runner: &Arc<pluto_engine::agent::AgentRunner>,
     handle: &mut tokio::task::JoinHandle<Result<(), pluto_engine::agent::AgentError>>,
@@ -532,6 +540,18 @@ async fn shutdown_actor(
         .is_err()
     {
         handle.abort();
+    }
+    if runner
+        .execution_context()
+        .mutations()
+        .settle_within(session::MUTATION_DRAIN_TIMEOUT)
+        .await
+        == MutationDrain::StillRunning
+    {
+        tracing::warn!(
+            timeout_ms = session::MUTATION_DRAIN_TIMEOUT.as_millis(),
+            "a file mutation was still running when the headless run ended"
+        );
     }
 }
 
@@ -719,6 +739,14 @@ fn configured_model(
 }
 
 fn load_optional_config(layout: &StateLayout) -> Result<EngineConfig> {
+    // Owner-only, and explicitly: the state root holds credentials,
+    // transcripts and logs, and it used to be narrowed as a side effect of
+    // `ensure_config_file` writing into it. That side effect was removed —
+    // writing a file is not authority over the directory it lands in (see
+    // `persist::ensure_directory`) — so the code that owns this root has to
+    // provision it. Interactive startup does the same in `bootstrap`; a
+    // headless run reaches none of that.
+    layout.ensure_root()?;
     let config_path = layout.config();
     ensure_config_file(&config_path)?;
     Ok(EngineConfig::load(&config_path)?)

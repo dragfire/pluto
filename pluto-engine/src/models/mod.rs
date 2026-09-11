@@ -378,6 +378,24 @@ pub enum ModelSourceError {
     Pagination { provider: String },
 }
 
+/// Read a catalog body under [`crate::providers::limits::CATALOG_BYTES`].
+///
+/// `Response::json` buffers whatever arrives; a catalog is a whole document
+/// from an endpoint the user configured, and a malfunctioning one must not be
+/// able to exhaust memory before a timeout notices.
+pub(super) async fn bounded_catalog_json(
+    provider: &str,
+    response: reqwest::Response,
+) -> Result<serde_json::Value, ModelSourceError> {
+    let body =
+        crate::providers::openai::bounded_body(response, crate::providers::limits::CATALOG_BYTES)
+            .await
+            .map_err(|error| transport_error(provider, &error))?;
+    serde_json::from_str(&body).map_err(|_| ModelSourceError::Decode {
+        provider: provider.to_string(),
+    })
+}
+
 pub(super) fn transport_error(provider: &str, error: &reqwest::Error) -> ModelSourceError {
     // Do not render the reqwest error: its nested URL can contain credentials
     // when a user configured an endpoint with query authentication.
@@ -509,10 +527,7 @@ pub(super) async fn discover_openai_compatible(
                 status: status.as_u16(),
             });
         }
-        let value = response
-            .json::<serde_json::Value>()
-            .await
-            .map_err(|error| transport_error(provider, &error))?;
+        let value = bounded_catalog_json(provider, response).await?;
         let (page, cursor) = parse_openai_page(provider, value)?;
         combined.entries.extend(page.entries);
         combined.issues.extend(page.issues);

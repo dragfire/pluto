@@ -92,6 +92,41 @@ impl AgentTransitionDto {
     }
 }
 
+/// Make the database and its WAL sidecars owner-only.
+///
+/// Transcripts hold whole files from the workspace, so the store is as
+/// sensitive as the source it quotes. SQLite creates these with the process
+/// umask, which on an ordinary system is world-readable, and the sidecars are
+/// created by SQLite rather than by us — hence naming all three.
+///
+/// A failure is logged rather than fatal: a session that cannot start because
+/// a chmod failed is worse than one whose file is as private as the directory
+/// above it, which `persist::create_private_dir` already restricts.
+fn restrict_database_files(path: &str) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        if path == ":memory:" {
+            return;
+        }
+        for suffix in ["", "-wal", "-shm"] {
+            let sidecar = format!("{path}{suffix}");
+            if !std::path::Path::new(&sidecar).exists() {
+                continue;
+            }
+            if let Err(error) = std::fs::set_permissions(
+                &sidecar,
+                std::fs::Permissions::from_mode(crate::persist::OWNER_ONLY),
+            ) {
+                tracing::warn!(path = %sidecar, %error, "could not restrict the session database");
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
 #[derive(Debug)]
 pub(crate) struct SqliteStore {
     pool: SqlitePool,
@@ -118,6 +153,7 @@ impl SqliteStore {
 
         Self::reject_legacy_database(&pool).await?;
         MIGRATOR.run(&pool).await?;
+        restrict_database_files(path);
 
         Ok(Self { pool })
     }
