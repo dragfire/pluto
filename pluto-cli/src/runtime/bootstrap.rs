@@ -313,7 +313,6 @@ pub async fn run() -> Result<()> {
 ///
 /// `--agent-file` comes last because it is the only source permitted to shadow
 /// a built-in.
-
 pub(super) fn load_agent_catalog(
     config: &EngineConfig,
     layout: &StateLayout,

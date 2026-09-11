@@ -391,10 +391,10 @@ impl UiState {
                         }
                     }
                     Key::Enter | Key::Char('y') | Key::Char('Y') => {
-                        if matches!(key, Key::Char('y') | Key::Char('Y')) {
-                            if let Some(approval) = self.model.modals_mut().approval_mut() {
-                                approval.select(ApprovalAction::AllowOnce.index());
-                            }
+                        if matches!(key, Key::Char('y') | Key::Char('Y'))
+                            && let Some(approval) = self.model.modals_mut().approval_mut()
+                        {
+                            approval.select(ApprovalAction::AllowOnce.index());
                         }
                         return confirm_approval(&mut self.model);
                     }
