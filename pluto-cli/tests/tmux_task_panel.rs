@@ -76,7 +76,17 @@ async fn an_unfinished_task_list_reaches_scrollback_when_the_session_ends() {
     session.send_ctrl_c().unwrap();
     session.capture_until(TIMEOUT, |pane| pane.contains("Press Ctrl+C again to exit"));
     session.send_ctrl_c().unwrap();
-    assert_eq!(session.wait_for_exit(TIMEOUT).unwrap(), 0);
+    // The one assertion here that carried no diagnostics: a timeout already
+    // reports the pane from inside `wait_for_exit`, but a non-zero exit printed
+    // only the two numbers. An intermittent failure of this test on 2026-09-11
+    // could not be diagnosed for exactly that reason.
+    let status = session.wait_for_exit(TIMEOUT).unwrap();
+    assert_eq!(
+        status,
+        0,
+        "Pluto exited {status}; pane:\n{}",
+        session.capture()
+    );
 
     let after = session.capture();
     assert!(
