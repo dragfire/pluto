@@ -14,6 +14,99 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 
+/// An unusable startup theme must not cost the user their session.
+///
+/// Asserted through the terminal because the contract spans three boundaries a
+/// unit test sits inside: the process must reach a terminal at all (the
+/// `--theme-file` failure used to abort before one existed, so the remedy could
+/// not be reached from the failure that required it), the notice must reach the
+/// transcript rather than only the log file, and the composer must still accept
+/// input afterwards. `resolve_initial_theme` returning a value proves none of
+/// those three.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unusable_startup_theme_warns_and_leaves_the_session_usable() {
+    if !require_tmux("tmux theme fallback regression") {
+        return;
+    }
+
+    for (label, theme_config, args) in [
+        (
+            "configured name",
+            "\n[theme]\nname = \"does-not-exist\"\n",
+            Vec::new(),
+        ),
+        (
+            "configured file",
+            "\n[theme]\nfile = \"invalid.json\"\n",
+            Vec::new(),
+        ),
+        (
+            "explicit --theme-file",
+            "",
+            vec!["--theme-file".to_string(), "invalid.json".to_string()],
+        ),
+    ] {
+        let home = IsolatedHome::mock_playback();
+        let config_path = home.path().join(".pluto/config.toml");
+        let mut config = std::fs::read_to_string(&config_path).expect("seeded config");
+        config.push_str(theme_config);
+        std::fs::write(&config_path, config).expect("write theme config");
+        // Real on disk and real garbage: the flag case must fail in the loader,
+        // not in path resolution, or it would prove only that a missing file is
+        // reported.
+        let invalid = home.path().join(".pluto/invalid.json");
+        std::fs::write(&invalid, "{broken").expect("write invalid theme");
+        let args = args
+            .into_iter()
+            .map(|arg| {
+                if arg == "invalid.json" {
+                    invalid.display().to_string()
+                } else {
+                    arg
+                }
+            })
+            .collect();
+
+        let session = TmuxSession::start(
+            home,
+            LaunchSpec {
+                binary: Path::new(env!("CARGO_BIN_EXE_pluto")),
+                args,
+                workspace: workspace(),
+                width: 120,
+                height: 32,
+                linger_after_exit: false,
+            },
+        )
+        .unwrap_or_else(|error| panic!("launch Pluto with an unusable theme ({label}): {error}"));
+
+        let pane = session.capture_until(TIMEOUT, |pane| pane.contains("using ember-dark"));
+        assert!(pane.contains('⚠'), "{label}: no warning marker:\n{pane}");
+        assert!(
+            pane.contains("using ember-dark"),
+            "{label}: the substituted theme is not named:\n{pane}"
+        );
+
+        // The session is not merely alive: it accepts input, which is what the
+        // aborting path took away.
+        session.send_text("theme fallback works").unwrap();
+        let pane = session.capture_until(TIMEOUT, |pane| pane.contains("theme fallback works"));
+        assert!(
+            pane.contains("theme fallback works"),
+            "{label}: the composer did not accept input:\n{pane}"
+        );
+
+        session.send_ctrl_c().unwrap();
+        session.capture_until(TIMEOUT, |pane| pane.contains("Press Ctrl+C again"));
+        session.send_ctrl_c().unwrap();
+        assert_eq!(
+            session.wait_for_exit(TIMEOUT).unwrap(),
+            0,
+            "{label}: did not exit cleanly"
+        );
+    }
+}
+
 /// The first run of a fresh install.
 ///
 /// The default config used to name `openrouter` with no section behind it, so

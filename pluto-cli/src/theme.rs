@@ -30,6 +30,65 @@ pub fn selection_from_config(
     )
 }
 
+/// What the session is actually painted with after a substitution.
+///
+/// The catalog can fail as a whole — an installation whose bundled assets are
+/// all unreadable — and the framework's asset-free [`Theme::dark`] is what runs
+/// then. It has no catalog entry, so a [`ThemeSelection`] cannot name it, and a
+/// notice that reported the last *candidate* instead would name a theme that
+/// failed to load as the one in use.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AppliedTheme {
+    /// A theme that resolved from the catalog.
+    Resolved(ThemeSelection),
+    /// Nothing in the catalog resolved; `Theme::dark()` is in force.
+    BuiltIn,
+}
+
+/// A startup theme selection that did not load, and what was used instead.
+///
+/// The framework reports a typed [`ThemeError`] and stops there; substituting a
+/// theme is the application's decision, so this carries the substitution back to
+/// the session as something the user can see. A fallback that only reached the
+/// log file would be a silent one.
+#[derive(Debug)]
+pub struct ThemeFallback {
+    requested: ThemeSelection,
+    error: ThemeError,
+    applied: AppliedTheme,
+}
+
+impl ThemeFallback {
+    pub(crate) fn new(requested: ThemeSelection, error: ThemeError, applied: AppliedTheme) -> Self {
+        Self {
+            requested,
+            error,
+            applied,
+        }
+    }
+
+    /// The session-visible line, in the shape `ui::experiments` already uses.
+    pub fn notice(&self) -> String {
+        format!("⚠ {}; using {}.", self.error, describe(&self.applied))
+    }
+
+    pub fn requested(&self) -> &ThemeSelection {
+        &self.requested
+    }
+
+    pub fn applied(&self) -> &AppliedTheme {
+        &self.applied
+    }
+}
+
+fn describe(applied: &AppliedTheme) -> String {
+    match applied {
+        AppliedTheme::Resolved(ThemeSelection::Bundled(slug)) => slug.clone(),
+        AppliedTheme::Resolved(ThemeSelection::File(path)) => path.display().to_string(),
+        AppliedTheme::BuiltIn => "the built-in dark theme".to_string(),
+    }
+}
+
 /// Parse `--theme-file PATH` and `--theme-file=PATH` without imposing a
 /// framework on the CLI's existing argument handling.
 pub fn theme_file_arg(args: &[String]) -> Result<Option<PathBuf>> {

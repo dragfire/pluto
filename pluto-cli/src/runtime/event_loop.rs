@@ -82,6 +82,10 @@ pub(super) struct RunAppArgs<'a> {
     /// Unknown labels are shown once below the session header, in addition to
     /// the bootstrap log warning that is useful outside the interactive TUI.
     pub(super) experiment_notices: &'a [ExperimentNotice],
+    /// The startup theme that did not load, if one did not. Shown for every
+    /// session in a `/resume` chain: the substitution is still in force, and a
+    /// notice only the first session saw would leave the rest unexplained.
+    pub(super) theme_fallback: Option<&'a crate::theme::ThemeFallback>,
     /// The state root bootstrap resolved.
     pub(super) layout: crate::paths::StateLayout,
     /// Draw the session header with ASCII lettering.
@@ -133,6 +137,7 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
         startup_refresh,
         initial_prompt,
         experiment_notices,
+        theme_fallback,
         layout,
         ascii_glyphs,
     } = args;
@@ -181,6 +186,9 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
     state.set_context_limit(context_limit);
     state.set_ascii_glyphs(ascii_glyphs);
     state.start_session(session_id);
+    if let Some(fallback) = theme_fallback {
+        state.note_session(&fallback.notice());
+    }
     for problem in experiment_notices {
         state.note_session(&problem.notice());
     }
