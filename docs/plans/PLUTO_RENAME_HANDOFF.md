@@ -1053,11 +1053,12 @@ until every one is true, and as of that date none of 1, 2, 5 or 6 is:
    directory, rewrite *that*, and run every check in "Verification" below
    against it. Only a clean rehearsal authorises the real run.
 
-   **Status 2026-09-11: the rehearsal clone is prepared and the rewrite has not
-   been run.** A mirror of the integrated branch is in place (20 refs, 947
-   commits, `git-filter-repo` available), and re-running the mandated
-   point-in-time scan against it found that **the substitution rule is wrong** —
-   see below. The rehearsal is blocked on fixing the rule, not on the clone.
+   **Status 2026-09-11: the rehearsal has been run and all eight checks pass.**
+   The rule was corrected against the corpus, three defects were found and
+   fixed in the process, and the restore recipe gained a required step. See
+   "The rehearsal" below. This precondition is met **for the branch**; it must
+   be re-run once `master` carries the work, since that changes the ref set the
+   rewrite operates on.
 6. `~/dev/visor-history-rewrite/preserved/` is not touched, moved, or cleaned. It is the only copy of three stashes, five dropped branch commits, and the `feat/slash_export` uncommitted work, whose base commit no longer exists in the repo. `--rollback` does not restore any of it. These are the **2026-08-15** stashes and are not the same three entries as today's `refs/stash`.
 
 #### Inventory and branch decisions, read-only, taken 2026-09-10
@@ -1274,6 +1275,23 @@ was not touched.
 |---|---|
 | `repo-mirror.git` | Full mirror as of the morning of 2026-09-11: **16 refs**, `refs/stash` at `4c79432c…`, `refs/original/…`, `fsck` clean. The restore verification below was run against this one. |
 | `repo-mirror-refreshed.git` | Retaken after the preservation refs and the three follow-up commits: **19 refs**, `feat/header_redesign` at `af6dbe9`, `fsck` clean, not hardlinked |
+| `repo-mirror-integrated.git` | Retaken after the integration: **20 refs**, contains `integration/pluto-rename-and-security` at `1c7f5f29`, `fsck` clean, not hardlinked |
+| `pluto_rename_filter.py`, `run_rewrite.py` | The corrected substitution and its filter-repo driver, as rehearsed |
+
+**The three snapshots are different stages and are not interchangeable.**
+
+| Snapshot | Refs | Has the preserve refs? | Has the integration? |
+|---|---|---|---|
+| `repo-mirror.git` | 16 | no | no |
+| `repo-mirror-refreshed.git` | 19 | yes | **no** |
+| `repo-mirror-integrated.git` | 20 | yes | yes |
+| the rehearsal clone | 20 | yes | yes |
+
+The 19-ref backup **does not contain the integration commits** — `1c7f5f29` is
+absent from it — so it is not the fresh backup Phase G's precondition 4 asks
+for. `repo-mirror-integrated.git` is, for the branch; the **final** backup must
+still be retaken after `master` is fast-forwarded, because until then `master`
+itself does not contain the work.
 | `stash-0/worktree-vs-base.patch` | `stash@{0}`'s WIP against its base, addressed by commit id |
 | `stash-0/index-vs-base.patch` | Its index state (second parent) |
 | `stash-0/base-tree.tar.gz` | The full tree of base `0f9382fe…`, so the patch applies even after a rewrite |
@@ -1610,9 +1628,10 @@ Rewrite rules:
 
   The `supervisor` half of that list appears **only in history** — those types were deleted before the current tree. A pattern validated against a working-copy grep would therefore look correct and still corrupt `MutationSupervisor` into `MutationSuperpluto` in a hundred old commits, where nothing compiles it and no gate would ever notice. Anchor the pattern on `visor` not preceded by a letter, and re-run this scan immediately before the rewrite rather than trusting this list — it is a point-in-time result.
 
-#### The substitution rule is wrong, found in the rehearsal — 2026-09-11
+#### The substitution rule was wrong — found and corrected 2026-09-11
 
-**Do not run Phase G with the rule as written above.** The rehearsal clone was
+**The rule written above must not be used; the corrected one is in "The
+rehearsal" below.** The rehearsal clone was
 created and the point-in-time scan re-run across every blob of every ref, as
 this document instructs. Scanning for `visor` *preceded by a letter* — the rule
 meant to protect `advisory`, `divisor` and `supervisor` — returns this:
@@ -1654,6 +1673,95 @@ the rewrite runs: an SGR-terminated path, a `\n`-escaped path in JSON, and a
 `MutationSupervisor`. A rule validated only against a working-copy grep would
 look correct and still be wrong here, because **`mvisor` does not occur in the
 current tree at all** — it lives in history and in committed goldens.
+
+#### The rehearsal — run 2026-09-11, all eight checks pass
+
+Run in a disposable mirror of `integration/pluto-rename-and-security`
+(20 refs, 948 commits) with `git-filter-repo` 2.47.0 driven through its library
+API. **No live ref, worktree or stash was touched.** The scripts are kept at
+`~/dev/pluto-phase-g-backups/2026-09-11/{pluto_rename_filter,run_rewrite}.py`.
+
+**The corrected rule, validated against the corpus rather than proposed.**
+Every legitimate word containing `visor` across all 948 commits — blobs *and*
+messages — is built on one of four stems:
+
+| Stem | Words found in the corpus |
+|---|---|
+| `ad` | `advisor`, `advisory`, `advisories`, `advisory_reserve`, `PARTIAL_READ_ADVISORY`, `a_complete_read_carries_no_advisory`, `a_tiny_budget_drops_the_advisory_rather_than_failing` |
+| `di` | `divisor` |
+| `super` | `supervisor`, `MutationSupervisor`, `StartupSupervisor`, `a_settled_supervisor_hands_out_a_fresh_token` |
+| `impro` | `improvisor` |
+
+Thirteen distinct words, nothing else. Every *other* letter prefix in the
+corpus — `m` (496), `rgo_bin_exe_` (389), `n` (94), `harbor_` (76), `local`
+(38), `build_`, `bk`, `d` and a dozen snake_case fragments — is branding that
+must be renamed. A match is protected only when the preceding bytes are one of
+the four stems, case-insensitively. Unit-tested at 26 cases including an SGR
+terminator, an ANSI cursor op, a JSON `\n`, all thirteen protected words, and
+both sides of the pre/post-rename distinction.
+
+**Three defects the rehearsal found, each of which would have damaged the
+repository.** This is what the rehearsal is for, and none was visible from a
+working-copy grep.
+
+1. **283 files vanished from the tip.** Renaming paths in history collapses the
+   rename commit's `D visor-acp/…` and `A pluto-acp/…` onto one name, and the
+   delete wins. The fix drops a delete whose path is written by the same
+   commit. Caught by check 1; the tip went from 572 files to 289.
+2. **The two rename documents were being rewritten.** They must keep naming the
+   old identifiers — the exception list says so — but a content rule cannot see
+   a path. They are exempted by blob id (13 blobs).
+3. **The preserve-list literals over-preserved.** Keyed on "the blob also
+   mentions `pluto`", they froze `.visor` in five *other* files —
+   `let pluto_home = home.path().join(".visor")` in `bash.rs`, and
+   `.visor/config.toml` in four test files — all mid-rename states where
+   `.visor` was still the real state root. The literals are now scoped by blob
+   id to the 13 blobs that ever lived at the three preserve paths, minus the
+   one that also lived at a pre-rename path.
+
+**The eight checks.**
+
+| # | Check | Result |
+|---|---|---|
+| 1 | Integrated tip tree byte-for-byte unchanged | **PASS** — `dc9b5ffe…` before and after |
+| 2 | Exception-aware audit of paths, contents and messages | **PASS** — 0 `visor` in any path; `.visor` survives only in `paths.rs` (4 blobs), `sandbox.rs` (3), `headless.rs` (1); 13 messages match, all protected words |
+| 3 | Protected words unchanged | **PASS** — all 13 present, none corrupted |
+| 4 | Both denial roots, read and write | **PASS** — `vec![home.join(".pluto"), home.join(".visor")]` intact, 13 `visor` in `sandbox.rs`, both deny blocks iterate `state_roots` |
+| 5 | Every retained ref maps | **PASS** — 20/20, each old tip resolves through `commit-map` to the new tip |
+| 6 | Stash base/index/untracked parents | **PASS** — parent counts 2/3/3 preserved, 11 commits reachable, both untracked trees intact |
+| 7 | Dirty-worktree patches restore against mapped bases | **PASS, with a required change** — see below |
+| 8 | No live ref, worktree or stash changed | **PASS** — 20 refs, `master` `ac58823`, stash unchanged, dirty counts 84/16/5 |
+
+On check 3: the raw occurrence counts *drop* (`supervisor` 361→330, `advisory`
+197→144) and that is not damage. Blobs that differed only by `visor`/`pluto`
+become identical and collapse — 6042 blob objects become 4857. No corrupted
+form exists: the only `adpluto`/`Superpluto` hits are the 11+11 inside the
+rename documents, which quote the failure mode as prose and are identical
+before and after.
+
+**Check 7 needs a step this document did not have.** Translating `head.txt`
+through `commit-map` is not sufficient: the saved patches reference
+`visor-cli/…` paths that no longer exist, so all three failed to apply with
+`No such file or directory`. **The patches must be run through the same
+substitution as the history.** With that, all three apply cleanly and restore
+84/16/5 changed files, with `docs/pluto-brand-exploration.html` byte-identical.
+Add to the restore recipe:
+
+```sh
+python3 -c "import sys;sys.path.insert(0,'<scripts>');
+from pluto_rename_filter import substitute;
+import pathlib;p=pathlib.Path('$dest/unstaged.patch');
+p.write_bytes(substitute(p.read_bytes()))"
+git -C "$wt" apply "$dest/unstaged.patch"
+```
+
+**The rewritten tip builds and passes**, which is the weakest check and is
+listed last on purpose: `pluto-engine sandbox` 25+4 passed, `pluto-cli --lib
+paths` 8 passed, and `protected_state_roots` was read from the rewritten file
+rather than inferred from a test.
+
+**`feat/acp_agents` survives the rewrite** (`739efd33` → `79136636`), so the
+deferred port is unaffected.
 
 #### Rehearse in an isolated clone first
 
