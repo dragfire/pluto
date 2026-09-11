@@ -35,6 +35,12 @@ strict = true
 module = ["harbor.*"]
 ignore_missing_imports = true
 
+# PyYAML ships no stubs and arrives transitively through Harbor. Pulling in
+# types-PyYAML would add a dependency to read one compose file in a test.
+[[tool.mypy.overrides]]
+module = ["yaml"]
+ignore_missing_imports = true
+
 [[tool.mypy.overrides]]
 module = ["harbor_pluto.agent"]
 allow_subclassing_any = true

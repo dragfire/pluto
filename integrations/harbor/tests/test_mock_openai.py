@@ -1,21 +1,28 @@
 import http.client
 import json
+import subprocess
+import sys
 import threading
 import urllib.error
 import urllib.request
+from functools import partial
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 from harbor.models.task.config import NetworkMode, TaskConfig
 
+from mock_openai import build_local, task_sandbox
 from mock_openai.run_gate import (
     CREDENTIAL,
+    OVERLAY,
     harbor_command,
     local_selection,
     release_selection,
     scenario_hash,
+    write_lock,
 )
 from mock_openai.server import (
     AUTHORIZATION,
@@ -298,6 +305,416 @@ def test_release_selection_requires_https_and_checksum() -> None:
 
 def test_scenario_hash_is_stable() -> None:
     assert scenario_hash() == scenario_hash()
+
+
+def test_the_vendored_base_is_the_pinned_upstream_profile_byte_for_byte() -> None:
+    """The load-bearing pin. Everything else about the derived policy is only
+    as good as the base being Docker's actual default at the recorded commit."""
+    provenance = json.loads(task_sandbox.PROVENANCE.read_text())
+    base = provenance["base_profile"]
+
+    assert task_sandbox.sha256(task_sandbox.BASE_PROFILE) == task_sandbox.BASE_SHA256
+    assert base["sha256"] == task_sandbox.BASE_SHA256
+    assert base["commit"] == task_sandbox.BASE_COMMIT
+    assert base["url"] == task_sandbox.BASE_URL
+    assert task_sandbox.BASE_COMMIT in task_sandbox.BASE_URL
+    assert task_sandbox.BASE_PROFILE.stat().st_size == base["bytes"]
+    # Apache-2.0 4(a): redistributing the base means shipping its license.
+    license_record = provenance["license"]
+    assert task_sandbox.sha256(task_sandbox.LICENSE) == license_record["sha256"]
+    assert "Apache License" in task_sandbox.LICENSE.read_text()
+
+
+def test_the_base_round_trips_through_render_so_the_derivation_reads_as_a_diff() -> (
+    None
+):
+    base = task_sandbox.load_base()
+    assert task_sandbox.render(base) == task_sandbox.BASE_PROFILE.read_text()
+
+
+def test_an_edited_base_is_refused_rather_than_derived_from(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tampered = tmp_path / "seccomp-base.json"
+    document = task_sandbox.load_base()
+    document["syscalls"].append(
+        {"names": ["open_by_handle_at"], "action": "SCMP_ACT_ALLOW"}
+    )
+    tampered.write_text(task_sandbox.render(document))
+    monkeypatch.setattr(task_sandbox, "BASE_PROFILE", tampered)
+    with pytest.raises(task_sandbox.ProfileError, match="expected"):
+        task_sandbox.derive()
+
+
+def test_the_derivation_adds_one_capability_gated_rule_and_nothing_else() -> None:
+    base = task_sandbox.load_base()
+    derived = task_sandbox.derive()
+
+    # Every key except `syscalls` is the base's, untouched, plus the header
+    # Apache-2.0 4(b) requires on a modified file.
+    assert set(derived) == set(base) | {"_pluto"}
+    assert all(derived[key] == base[key] for key in base if key != "syscalls")
+    assert derived["_pluto"]["source_sha256"] == task_sandbox.BASE_SHA256
+    # The rule is appended; no existing entry is reordered, edited or dropped.
+    assert derived["syscalls"][: len(base["syscalls"])] == base["syscalls"]
+    assert derived["syscalls"][len(base["syscalls"]) :] == [
+        {
+            "names": ["pivot_root"],
+            "action": "SCMP_ACT_ALLOW",
+            "includes": {"caps": ["CAP_SYS_ADMIN"]},
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        pytest.param(
+            lambda profile: profile["syscalls"].append(
+                {"names": ["open_by_handle_at"], "action": "SCMP_ACT_ALLOW"}
+            ),
+            id="an extra unrelated allow rule",
+        ),
+        pytest.param(
+            lambda profile: profile["syscalls"][-1].__setitem__("includes", {}),
+            id="the pivot_root rule ungated",
+        ),
+        pytest.param(
+            lambda profile: profile.__setitem__("defaultAction", "SCMP_ACT_ALLOW"),
+            id="deny-by-default flipped",
+        ),
+        pytest.param(
+            lambda profile: profile["syscalls"].pop(0),
+            id="a base rule removed",
+        ),
+        pytest.param(
+            lambda profile: profile["syscalls"][0]["names"].append("mount"),
+            id="a base rule widened",
+        ),
+        pytest.param(
+            lambda profile: profile.pop("archMap"),
+            id="an unrelated top-level key dropped",
+        ),
+    ],
+)
+def test_validate_refuses_any_profile_that_is_not_the_approved_derivation(
+    tmp_path: Path, mutate: Any
+) -> None:
+    document = task_sandbox.derive()
+    mutate(document)
+    path = tmp_path / "candidate.json"
+    path.write_text(task_sandbox.render(document))
+    with pytest.raises(task_sandbox.ProfileError, match="not the approved derivation"):
+        task_sandbox.validate(path)
+
+
+def test_materialize_writes_a_profile_that_validates(tmp_path: Path) -> None:
+    path = task_sandbox.materialize(tmp_path / "jobs")
+    assert path.parent == tmp_path / "jobs"
+    task_sandbox.validate(path)
+    assert json.loads(path.read_text()) == task_sandbox.derive()
+
+
+def test_the_sandbox_overlay_grants_exactly_the_three_controls() -> None:
+    document = yaml.safe_load(task_sandbox.COMPOSE_OVERLAY.read_text())
+    main = document["services"]["main"]
+    assert set(document["services"]) == {"main"}
+    assert main["cap_add"] == [task_sandbox.ADDED_CAPABILITY]
+    variable = task_sandbox.PROFILE_ENVIRONMENT_VARIABLE
+    assert main["security_opt"] == [f"seccomp=${{{variable}:?{variable} is required}}"]
+    # Without this the container has the privileges but no `bwrap` to use them.
+    assert main["build"] == {"dockerfile": task_sandbox.SANDBOX_DOCKERFILE_NAME}
+    assert "privileged" not in main
+    # Harbor pins build.context to the task's environment/ directory, so the
+    # Dockerfile named above has to live there.
+    assert task_sandbox.SANDBOX_DOCKERFILE.parent == task_sandbox.TASK_DOCKERFILE.parent
+    assert task_sandbox.SANDBOX_DOCKERFILE.is_file()
+
+
+def test_the_sandbox_image_is_the_task_image_plus_bubblewrap() -> None:
+    """The two Dockerfiles must not drift: the sandbox one exists to add a
+    package, not to become a second definition of the task environment."""
+    task_lines = task_sandbox.TASK_DOCKERFILE.read_text().splitlines()
+    sandbox = task_sandbox.SANDBOX_DOCKERFILE.read_text()
+    sandbox_lines = [
+        line for line in sandbox.splitlines() if not line.startswith("#") and line
+    ]
+
+    assert task_sandbox.SANDBOX_PACKAGE not in "\n".join(task_lines)
+    assert sandbox_lines[: len(task_lines)] == task_lines
+    added = sandbox_lines[len(task_lines) :]
+    assert any(task_sandbox.SANDBOX_PACKAGE in line for line in added)
+    # One package, not a second environment.
+    assert not any("COPY" in line or "ENTRYPOINT" in line for line in added)
+
+
+def test_the_task_sandbox_is_opt_in_and_absent_by_default(tmp_path: Path) -> None:
+    binary = tmp_path / "pluto"
+    binary.write_bytes(b"binary")
+    selection = local_selection(binary)
+
+    default = harbor_command(selection, tmp_path / "jobs", False)
+    assert default.count("--extra-docker-compose") == 1
+    assert str(task_sandbox.COMPOSE_OVERLAY) not in default
+
+    opted_in = harbor_command(
+        selection, tmp_path / "jobs", False, task_sandbox.COMPOSE_OVERLAY
+    )
+    assert opted_in.count("--extra-docker-compose") == 2
+    # Order matters: Harbor merges overlays in the order given, so the sandbox
+    # overlay must follow the scenario's own.
+    assert opted_in.index(str(task_sandbox.COMPOSE_OVERLAY)) > opted_in.index(
+        str(OVERLAY)
+    )
+    # Dropping the flag and its value recovers the default command exactly, so
+    # the opt-in adds the overlay and changes nothing else.
+    overlay_index = opted_in.index(str(task_sandbox.COMPOSE_OVERLAY))
+    assert opted_in[overlay_index - 1] == "--extra-docker-compose"
+    remainder = opted_in[: overlay_index - 1] + opted_in[overlay_index + 1 :]
+    assert remainder == default
+
+
+def test_the_lock_distinguishes_the_two_permission_sets(tmp_path: Path) -> None:
+    binary = tmp_path / "pluto"
+    binary.write_bytes(b"binary")
+    selection = local_selection(binary)
+
+    default_dir = tmp_path / "default"
+    write_lock(default_dir, selection, "sha256:sidecar")
+    default_lock = json.loads((default_dir / "gate-lock.json").read_text())
+    assert set(default_lock) == {
+        "binary_sha256",
+        "source_commit",
+        "harbor_commit",
+        "model_id",
+        "sidecar_image_digest",
+        "scenario_sha256",
+    }
+
+    sandbox_dir = tmp_path / "sandbox"
+    profile = task_sandbox.materialize(sandbox_dir)
+    write_lock(
+        sandbox_dir, selection, "sha256:sidecar", task_sandbox.lock_entry(profile)
+    )
+    sandbox_lock = json.loads((sandbox_dir / "gate-lock.json").read_text())
+
+    # The scenario hash is blind to the container's privileges, which is the
+    # whole reason the block below exists.
+    assert sandbox_lock["scenario_sha256"] == default_lock["scenario_sha256"]
+    assert sandbox_lock != default_lock
+    recorded = sandbox_lock["task_sandbox"]
+    assert recorded["mode"] == "task-sandbox"
+    assert recorded["base_commit"] == task_sandbox.BASE_COMMIT
+    assert recorded["base_sha256"] == task_sandbox.BASE_SHA256
+    assert recorded["applied_profile_sha256"] == task_sandbox.sha256(profile)
+    assert recorded["compose_overlay_sha256"] == task_sandbox.sha256(
+        task_sandbox.COMPOSE_OVERLAY
+    )
+    assert recorded["task_dockerfile_sha256"] == task_sandbox.sha256(
+        task_sandbox.SANDBOX_DOCKERFILE
+    )
+    assert recorded["added_capabilities"] == [task_sandbox.ADDED_CAPABILITY]
+
+
+def _gate_run(tmp_path: Path, base_override: Path | None) -> tuple[str, bool]:
+    """Drive `run_gate.py --task-sandbox` with a recording `docker` stand-in.
+
+    The stand-in is the only `docker` on PATH and it touches a marker instead of
+    talking to a daemon, so "did this run reach Docker?" is answerable without
+    one — and without ever launching a container.
+    """
+    binary = tmp_path / "pluto"
+    binary.write_bytes(b"binary")
+    # A `build.json` beside the binary keeps `local_selection` from shelling out
+    # to git, so `docker` is the only external command the run could reach.
+    (tmp_path / "build.json").write_text(json.dumps({"source_commit": "deadbeef"}))
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    marker = tmp_path / "docker-was-called"
+    docker = fake_bin / "docker"
+    docker.write_text(f'#!/bin/sh\necho "$@" >> "{marker}"\nexit 0\n')
+    docker.chmod(0o755)
+
+    override = (
+        f"task_sandbox.BASE_PROFILE = pathlib.Path({str(base_override)!r});"
+        if base_override is not None
+        else ""
+    )
+    script = Path(__file__).parents[1] / "mock_openai" / "run_gate.py"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys, pathlib, runpy;"
+            f"sys.path.insert(0, {str(script.parent)!r});"
+            "import task_sandbox;" + override + "sys.argv = sys.argv[1:];"
+            "runpy.run_path(sys.argv[0], run_name='__main__')",
+            str(script),
+            "--local-binary",
+            str(binary),
+            "--output",
+            str(tmp_path / "jobs"),
+            "--task-sandbox",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={"PATH": str(fake_bin), "HOME": str(tmp_path)},
+    )
+    assert result.returncode != 0
+    return result.stdout + result.stderr, marker.exists()
+
+
+def test_the_profile_is_settled_before_any_docker_command_runs(tmp_path: Path) -> None:
+    tampered = tmp_path / "seccomp-base.json"
+    document = task_sandbox.load_base()
+    document["syscalls"].append(
+        {"names": ["open_by_handle_at"], "action": "SCMP_ACT_ALLOW"}
+    )
+    tampered.write_text(task_sandbox.render(document))
+
+    output, docker_called = _gate_run(tmp_path, tampered)
+    assert "ProfileError" in output, output
+    assert not docker_called, output
+
+
+def test_the_control_that_the_same_run_would_otherwise_reach_docker(
+    tmp_path: Path,
+) -> None:
+    """The control for the test above. "Docker was not called" is also satisfied
+    by a run that failed for some unrelated reason before it could be, so the
+    identical invocation with a profile that validates must reach Docker."""
+    output, docker_called = _gate_run(tmp_path, None)
+    assert docker_called, output
+    assert "ProfileError" not in output, output
+
+
+def _gate_run_against_a_used_jobs_directory(tmp_path: Path) -> str:
+    """Drive `run_gate.py` to completion with stand-ins for `docker` and
+    `harbor`, against a jobs directory that already holds an earlier run.
+
+    Both stand-ins are the only ones on PATH. `harbor` creates a new run
+    directory the way the real one does, so the gate has to pick this run's
+    directory out of two rather than assume the jobs directory holds one.
+    """
+    binary = tmp_path / "pluto"
+    binary.write_bytes(b"binary")
+    (tmp_path / "build.json").write_text(json.dumps({"source_commit": "deadbeef"}))
+    jobs = tmp_path / "jobs"
+    # An earlier run, complete enough to be picked up by `rglob("result.json")`.
+    stale = jobs / "2026-01-01__00-00-00" / "tool-loop__stale"
+    stale.mkdir(parents=True)
+    (stale / "result.json").write_text(json.dumps({"task_name": "tool-loop"}))
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    docker = fake_bin / "docker"
+    docker.write_text(
+        "#!/bin/sh\n"
+        'case "$*" in *"image inspect"*) echo sha256:feedface ;; esac\n'
+        "exit 0\n"
+    )
+    docker.chmod(0o755)
+    harbor = fake_bin / "harbor"
+    # Mirrors Harbor: one new timestamped directory per run, siblings kept.
+    harbor.write_text(
+        "#!/bin/sh\n"
+        'while [ $# -gt 0 ]; do [ "$1" = "--jobs-dir" ] && jobs="$2"; shift; done\n'
+        'mkdir -p "$jobs/2026-09-11__11-11-11/tool-loop__fresh"\n'
+        'printf \'{"task_name":"tool-loop"}\' '
+        '> "$jobs/2026-09-11__11-11-11/tool-loop__fresh/result.json"\n'
+        "exit 0\n"
+    )
+    harbor.chmod(0o755)
+
+    script = Path(__file__).parents[1] / "mock_openai" / "run_gate.py"
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--local-binary",
+            str(binary),
+            "--output",
+            str(jobs),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        # The stand-ins come first, so they shadow any real `docker`/`harbor`;
+        # the system directories are here only so the shell scripts above have
+        # `mkdir` and `printf`.
+        env={"PATH": f"{fake_bin}:/usr/bin:/bin", "HOME": str(tmp_path)},
+    )
+    assert result.returncode != 0
+    return result.stdout + result.stderr
+
+
+def test_a_second_run_validates_its_own_run_directory_not_the_whole_jobs_dir(
+    tmp_path: Path,
+) -> None:
+    """Harbor keeps every previous run under the jobs directory, so validating
+    the jobs directory made the gate pass only on one that had never been used.
+    The real 2026-09-11 run aborted on `found 2` after Harbor had already
+    reported reward 1.0 and every tool result had succeeded."""
+    output = _gate_run_against_a_used_jobs_directory(tmp_path)
+
+    assert "found 2" not in output, output
+    assert "expected one Harbor result" not in output, output
+    # It must fail on *this* run's artifacts, which the stand-in leaves
+    # incomplete — proving validation reached the new directory rather than
+    # stopping short at the count.
+    assert "reward was not 1.0" in output, output
+
+
+def test_the_gate_script_still_runs_the_way_the_gate_invokes_it() -> None:
+    """The documented gate command is `python mock_openai/run_gate.py`, which
+    imports `task_sandbox` by the non-package path. A package-only import would
+    pass every test here and break the gate at its first line."""
+    script = Path(__file__).parents[1] / "mock_openai" / "run_gate.py"
+    result = subprocess.run(
+        [sys.executable, str(script), "--help"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "--task-sandbox" in result.stdout
+
+
+def _repository_with_one_commit(root: Path) -> str:
+    root.mkdir(parents=True, exist_ok=True)
+    run = partial(subprocess.run, cwd=root, check=True, capture_output=True, text=True)
+    run(["git", "init", "--quiet"])
+    run(["git", "config", "user.email", "gate@example.invalid"])
+    run(["git", "config", "user.name", "gate"])
+    (root / "tracked.txt").write_text("committed\n")
+    run(["git", "add", "tracked.txt"])
+    run(["git", "commit", "--quiet", "-m", "initial"])
+    return run(["git", "rev-parse", "HEAD"]).stdout.strip()
+
+
+@pytest.mark.parametrize(
+    "dirty",
+    [
+        pytest.param(
+            lambda root: (root / "tracked.txt").write_text("edited\n"), id="modified"
+        ),
+        pytest.param(
+            lambda root: (root / "extra.txt").write_text("new\n"), id="untracked"
+        ),
+    ],
+)
+def test_a_build_from_an_uncommitted_tree_is_not_attributed_to_head(
+    tmp_path: Path, dirty: Any
+) -> None:
+    """The build context is the working tree, so an unmarked SHA in the lock
+    would credit a commit that does not contain what was compiled."""
+    root = tmp_path / "repo"
+    head = _repository_with_one_commit(root)
+
+    assert build_local.source_commit(root) == head
+    dirty(root)
+    assert build_local.source_commit(root) == f"{head}-dirty"
 
 
 def test_mock_task_keeps_agent_network_public() -> None:

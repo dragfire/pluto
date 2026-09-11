@@ -1,0 +1,28 @@
+{
+  "what": "Docker's default seccomp profile, vendored so the derived profile can be reviewed as a diff against a fixed base rather than against whatever a fetch returned.",
+  "base_profile": {
+    "file": "seccomp-base.json",
+    "url": "https://raw.githubusercontent.com/moby/profiles/836ae4d37ef2ec995c77c99fc55f5b5f3af3a897/seccomp/default.json",
+    "repository": "https://github.com/moby/profiles",
+    "commit": "836ae4d37ef2ec995c77c99fc55f5b5f3af3a897",
+    "tag": "seccomp/v0.2.3",
+    "path": "seccomp/default.json",
+    "sha256": "536529b665dd0972c37bfb569f5d4ac8a53592e7b00752bc39ff063ca9864c74",
+    "bytes": 13470,
+    "unmodified": true
+  },
+  "license": {
+    "file": "LICENSE.moby-profiles",
+    "url": "https://raw.githubusercontent.com/moby/profiles/836ae4d37ef2ec995c77c99fc55f5b5f3af3a897/LICENSE",
+    "identifier": "Apache-2.0",
+    "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+    "bytes": 11358
+  },
+  "derived_profile": {
+    "file": "seccomp-pluto-bwrap.json",
+    "generated_by": "mock_openai/task_sandbox.py",
+    "modification": "adds exactly one syscall rule to the base: pivot_root allowed only when the container holds CAP_SYS_ADMIN. Nothing else is added, removed or changed.",
+    "note": "Apache-2.0 4(b): this derived file is a modified copy of the base above and says so in its own _pluto header."
+  },
+  "why_this_commit": "Docker Engine 29.6.2's go.mod requires github.com/moby/profiles/seccomp v0.2.3, whose tag is this commit. The engine version is the one the Harbor Docker gates were executed against on 2026-09-10."
+}

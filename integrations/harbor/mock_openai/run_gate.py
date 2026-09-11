@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -18,8 +19,10 @@ from urllib.parse import urlparse
 from harbor_pluto.agent import ATIF_SCHEMA, EVENT_SCHEMA, HARBOR_COMMIT, sha256_file
 
 if TYPE_CHECKING or __package__:
+    from mock_openai import task_sandbox
     from mock_openai.server import FINAL_TEXT, MODEL_ID, USAGE_BY_TURN
 else:
+    import task_sandbox
     from server import FINAL_TEXT, MODEL_ID, USAGE_BY_TURN
 
 ROOT = Path(__file__).resolve().parent
@@ -187,9 +190,14 @@ def release_selection(url: str, checksum: str) -> BinarySelection:
     )
 
 
-def write_lock(output: Path, selection: BinarySelection, sidecar_digest: str) -> None:
+def write_lock(
+    output: Path,
+    selection: BinarySelection,
+    sidecar_digest: str,
+    sandbox: dict[str, Any] | None = None,
+) -> None:
     output.mkdir(parents=True, exist_ok=True)
-    payload = {
+    payload: dict[str, Any] = {
         "binary_sha256": selection.checksum,
         "source_commit": selection.source_commit,
         "harbor_commit": HARBOR_COMMIT,
@@ -197,11 +205,23 @@ def write_lock(output: Path, selection: BinarySelection, sidecar_digest: str) ->
         "sidecar_image_digest": sidecar_digest,
         "scenario_sha256": scenario_hash(),
     }
+    # `scenario_sha256` covers the scenario, not the container's privileges.
+    # `TASK.rglob` does digest `Dockerfile.sandbox`, so adding that file moved
+    # the hash once — but it is the same hash whether or not a run selects it,
+    # because which Dockerfile is built, the overlay and the profile are all
+    # outside the digest. Two runs with different container permissions are
+    # therefore indistinguishable without the block below. Absent means the
+    # default, which is what every lock written before the opt-in also means.
+    if sandbox is not None:
+        payload["task_sandbox"] = sandbox
     (output / "gate-lock.json").write_text(json.dumps(payload, indent=2) + "\n")
 
 
 def harbor_command(
-    selection: BinarySelection, output: Path, keep_containers: bool
+    selection: BinarySelection,
+    output: Path,
+    keep_containers: bool,
+    sandbox_overlay: Path | None = None,
 ) -> list[str]:
     harbor = shutil.which("harbor")
     if harbor is None:
@@ -234,6 +254,11 @@ def harbor_command(
         "--agent-env",
         f"{CREDENTIAL_NAME}={CREDENTIAL}",
     ]
+    # Appended after the scenario's own overlay, because Harbor merges the
+    # `--extra-docker-compose` paths in the order they are given. Absent this
+    # flag the command is byte-identical to what the gate has always run.
+    if sandbox_overlay is not None:
+        command.extend(["--extra-docker-compose", str(sandbox_overlay)])
     for key, value in selection.kwargs:
         command.extend(["--agent-kwarg", f"{key}={value}"])
     if keep_containers:
@@ -256,7 +281,24 @@ def _artifact_texts(output: Path) -> list[tuple[Path, str]]:
     return texts
 
 
-def validate_output(output: Path) -> None:
+def run_directories(output: Path) -> set[Path]:
+    """Harbor's per-run directories under the jobs directory.
+
+    Harbor writes one timestamped directory per run and keeps the previous
+    ones. Every assertion below is about *this* run, so the directory has to be
+    identified rather than assumed to be the only one present.
+    """
+    return {path for path in output.glob("*") if path.is_dir()}
+
+
+def validate_output(output: Path, also_scan: Sequence[Path] = ()) -> None:
+    """Assert everything this run must have done. `output` is one run directory.
+
+    `also_scan` names files this invocation wrote *beside* the run directory —
+    the lock and the derived profile — so the leak scan at the end still covers
+    everything the gate produced, without reaching into an earlier run's
+    artifacts and reporting its contents as this run's.
+    """
     results = [
         path for path in output.rglob("result.json") if "task_name" in _read_json(path)
     ]
@@ -358,7 +400,10 @@ def validate_output(output: Path) -> None:
         raise RuntimeError("ATIF prompt-token total is incorrect")
     if metrics.get("total_completion_tokens") != EXPECTED_COMPLETION_TOKENS:
         raise RuntimeError("ATIF completion-token total is incorrect")
-    for path, text in _artifact_texts(output):
+    extra = [
+        (path, path.read_text(errors="replace")) for path in also_scan if path.is_file()
+    ]
+    for path, text in [*_artifact_texts(output), *extra]:
         if CREDENTIAL in text:
             raise RuntimeError(f"dummy credential leaked into {path}")
         if "private-turn-" in text:
@@ -373,6 +418,17 @@ def main() -> None:
     parser.add_argument("--release-sha256")
     parser.add_argument("--output", type=Path, default=ROOT / "jobs" / "mock-openai")
     parser.add_argument("--keep-containers", action="store_true")
+    # Opt-in, and deliberately a bare switch: the profile is derived here from
+    # the vendored, digest-checked base, so there is no caller-supplied policy
+    # to accept. See task_sandbox.py.
+    parser.add_argument(
+        "--task-sandbox",
+        action="store_true",
+        help=(
+            "build the task image with bubblewrap and run it with SYS_ADMIN "
+            "and the derived seccomp profile, so bash is confined in-container"
+        ),
+    )
     args = parser.parse_args()
     if args.local_binary:
         if args.release_sha256:
@@ -383,20 +439,50 @@ def main() -> None:
             parser.error("--release-sha256 is required with --release-url")
         selection = release_selection(args.release_url, args.release_sha256)
 
+    output = args.output.resolve()
+    sandbox_overlay: Path | None = None
+    sandbox_profile: Path | None = None
+    sandbox_lock: dict[str, Any] | None = None
+    if args.task_sandbox:
+        # Derived and validated before the first Docker call of any kind.
+        # Compose inlines the profile's bytes at `up` time, so a profile that
+        # is wrong would otherwise surface as bubblewrap failing — which is
+        # indistinguishable from the state the gate is already in.
+        sandbox_profile = task_sandbox.materialize(output).resolve()
+        sandbox_overlay = task_sandbox.COMPOSE_OVERLAY
+        sandbox_lock = task_sandbox.lock_entry(sandbox_profile)
+
     verify_docker()
     sidecar_digest = build_sidecar()
-    output = args.output.resolve()
-    write_lock(output, selection, sidecar_digest)
+    write_lock(output, selection, sidecar_digest, sandbox_lock)
     environment = os.environ.copy()
     environment["MOCK_OPENAI_FAILURE"] = "none"
     environment["PLUTO_MOCK_OPENAI_CONTEXT"] = str(ROOT)
     environment["PLUTO_MOCK_OPENAI_IMAGE"] = sidecar_image_name()
+    if sandbox_profile is not None:
+        # Absolute: Compose resolves a relative seccomp path against the
+        # project directory, which Harbor sets to the task's environment/ dir.
+        environment[task_sandbox.PROFILE_ENVIRONMENT_VARIABLE] = str(sandbox_profile)
+    # A jobs directory accumulates one directory per run, so the run this
+    # invocation produced is the one that was not there before it. Validating
+    # the whole jobs directory made the gate pass only on a directory that had
+    # never been used, and fail with "found 2" on the second run ever.
+    before = run_directories(output)
     run(
-        harbor_command(selection, output, args.keep_containers),
+        harbor_command(selection, output, args.keep_containers, sandbox_overlay),
         cwd=ROOT.parent,
         env=environment,
     )
-    validate_output(output)
+    created = sorted(run_directories(output) - before)
+    if len(created) != 1:
+        raise RuntimeError(
+            f"expected Harbor to create one run directory under {output}, "
+            f"found {len(created)}: {', '.join(path.name for path in created)}"
+        )
+    beside = [output / "gate-lock.json"]
+    if sandbox_profile is not None:
+        beside.append(sandbox_profile)
+    validate_output(created[0], beside)
 
 
 if __name__ == "__main__":

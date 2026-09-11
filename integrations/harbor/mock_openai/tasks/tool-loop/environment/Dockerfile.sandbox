@@ -1,0 +1,19 @@
+# The task image plus bubblewrap. Selected only by sandbox-compose.yaml, which
+# run_gate.py appends when --task-sandbox is passed; `Dockerfile` beside this
+# one is what every other run builds, unchanged.
+#
+# Capabilities and a seccomp profile are not enough on their own: the default
+# image installs only ca-certificates, so there is no `bwrap` for the engine to
+# confine `bash` with, and the calls escalate to host approval exactly as they
+# do now. Everything above the bubblewrap line is `Dockerfile` verbatim, and a
+# test holds the two in step.
+FROM ubuntu:24.04
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+RUN mkdir -p /app \
+    && printf 'deterministic mock input\n' > /app/input.txt
+WORKDIR /app
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends bubblewrap \
+    && rm -rf /var/lib/apt/lists/*
