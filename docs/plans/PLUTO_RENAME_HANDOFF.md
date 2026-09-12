@@ -1674,6 +1674,110 @@ the rewrite runs: an SGR-terminated path, a `\n`-escaped path in JSON, and a
 look correct and still be wrong here, because **`mvisor` does not occur in the
 current tree at all** — it lives in history and in committed goldens.
 
+#### Integration landed — `master` fast-forwarded 2026-09-11
+
+`master` moved `ac588232` → `b8c7f19`, 51 commits, strictly a fast-forward. The
+old tip is the rollback point and is preserved in three mirrors.
+
+**What was holding the checkout, and why closing it was safe.** The three
+processes were not the user's work: an orphaned tmux test harness on its own
+socket, `tmux -L visor-test-51028-21 … VISOR_TEST_API_KEY=test-key
+target/debug/visor`, running **3 days 2 hours** with an isolated `HOME` under
+`/var/folders/…/T/.tmppgxhbR` and a `visor-exit-status-21` drop file. A leaked
+fixture from a tmux integration test that never tore down. `~/dev/visor` was
+clean before and after, so it had dirtied nothing; only that socket's server was
+closed, and the real `ghostty` and `main` tmux sessions were untouched. Worth
+knowing for its own sake: the tmux suites can leak a server, and a leaked one
+pins a checkout indefinitely.
+
+#### The delete/add path collision — the mechanism, and the fix
+
+The rewrite renames paths in history. The commits that performed the original
+rename recorded each move as a **delete of the old path plus an add of the new
+one**. After substitution both sides name the same file, so one commit contains
+`D pluto-acp/Cargo.toml` and `A pluto-acp/Cargo.toml` — and the delete wins.
+
+Detected independently from `git diff-tree`, not from the rewrite's own logic:
+
+| Commit | Colliding paths |
+|---|---|
+| `2fde782da0 refactor(workspace): rename crates and binary to Pluto` | **342** |
+| `3657c12e1f feat(rename): rename wire formats, Harbor and delivery files` | 4 |
+| `b84ac54f4b feat(theme): add Ember, default to it, and compile the catalog` | 2 |
+
+348 in total. Unfixed, the tip lost **283 of 572 files**. The fix drops a delete
+whose destination is also written by the same commit; the surviving add carries
+the content:
+
+```python
+written = {c.filename for c in commit.file_changes if c.type != b"D"}
+commit.file_changes = [
+    c for c in commit.file_changes if c.type != b"D" or c.filename not in written
+]
+```
+
+#### Two independent verification passes — 2026-09-11
+
+Neither reuses the rewrite's commit-edit logic, and neither relies on the tip
+alone.
+
+**1. Per-commit tree equivalence (`verify_trees.py`).** For each of the 949
+original commits, the expected tree is built from that commit's own *tree
+snapshot* — every path, mode and blob transformed directly — and compared
+against the mapped rewritten tree. The rewrite instead builds trees from
+incremental `file_changes`, so a defect there cannot hide behind a verifier that
+repeats it. Blob identity is computed locally (`sha1("blob <len>\0" + data)`),
+so git is never asked to confirm its own output.
+
+> **949 commits compared, 0 discrepancies** — no missing path, no extra path, no
+> mode difference, no content difference — and **0 within-tree destination
+> collisions**.
+
+*Verified to be able to fail.* Re-running the rewrite with the collision fix
+removed and re-running the same verifier reports **4853 discrepancies**, against
+0 for the fixed run. The check is load-bearing, not decorative.
+
+**2. Worktree equivalence (`verify_worktrees.py`).** Each restored worktree is
+compared against an independently transformed copy of its *original* backup:
+reconstruct the pre-rewrite dirty worktree (original base + original patch +
+original archive), transform it directly, and compare byte for byte against the
+restore (mapped base + substituted patch + archive). Working tree, index and
+untracked files.
+
+> **All three identical, byte for byte. 0 discrepancies.** 557 / 457 / 507
+> files; indexes clean against HEAD with 556 / 457 / 506 entries. The backups
+> were only read — their aggregate checksum is unchanged.
+
+**Untracked files are restored verbatim, and that is correct.** The first pass
+flagged two, because the verifier's model transformed them. It was the model
+that was wrong. `docs/pluto-brand-exploration.html` documents the
+`visor` → `pluto` rename, so substituting it yields
+`<code>pluto</code> → <code>pluto</code> rename` — exactly the damage the two
+exempt rename documents would take. Untracked files are the user's own
+uncommitted data, not git history, and they stay as they are. One consequence
+to note rather than fix silently: `pty_capture.py` in
+`visor-feat-model_persistence` still drives `target/debug/visor` and writes
+`$HOME/.visor`, so it is stale after the rename and needs a manual touch-up if
+it is still wanted.
+
+#### The rehearsal, repeated against the integrated `master` — 2026-09-11
+
+Re-run from scratch on a disposable mirror of `~/dev/visor` after the
+fast-forward: 20 refs, **949** commits, exemption and preserve-scope blob sets
+recomputed against that state (14 and 13 blobs).
+
+| Check | Result |
+|---|---|
+| `master` tip tree unchanged | **PASS** — `01fd3ac4…` before and after |
+| Per-commit tree equivalence | **PASS** — 949 compared, 0 discrepancies |
+| Paths containing `visor` | **0** |
+| Messages containing `visor` | 13, all protected words |
+| Both denial roots | **PASS** — 13 `visor` in `sandbox.rs`, pair form intact |
+| Every ref maps | **PASS** — 20/20 |
+| Stash parents | **PASS** — 2 / 3 / 3 |
+| Worktree restores | **PASS** — 0 discrepancies |
+| Live state | unchanged — 20 refs, `master b8c7f19`, 3 stashes |
+
 #### The rehearsal — run 2026-09-11, all eight checks pass
 
 Run in a disposable mirror of `integration/pluto-rename-and-security`
@@ -1777,6 +1881,105 @@ The first three checks must not be expressed in terms of the substitution's own 
 - Confirm the commit count per ref is unchanged, and that no ref was dropped.
 - The 2026-08-15 rewrite removed three `.env` blobs containing live keys. Verify the run does not resurrect them and that no key material is present afterwards.
 - Re-create all 11 other worktrees afterwards; every one points at a SHA that no longer exists.
+
+#### The proposed live-rewrite procedure — awaiting approval
+
+Three things are being changed and they are **not** the same operation. Keeping
+them apart is what makes the recovery procedure work.
+
+| | What moves | How it is undone |
+|---|---|---|
+| **A. Git history** | every commit on all 20 refs | restore refs from the mirror |
+| **B. Worktree files** | 12 checkouts, 3 of them dirty | re-create from the mapped commit, re-apply patches |
+| **C. The stash stack** | `refs/stash` and its reflog | rebuild the reflog entry by entry |
+
+**A — history.** One command against the live repository, after the
+preconditions:
+
+```sh
+cd ~/dev/visor
+python3 ~/dev/pluto-phase-g-backups/2026-09-11-final/run_rewrite.py
+```
+
+`git-filter-repo` rewrites all 20 refs in place and writes
+`.git/filter-repo/commit-map`. **That file is the only thing that makes B and C
+possible; copy it out of the repository before anything else touches it.**
+
+Then re-run both verifiers before trusting the result:
+
+```sh
+python3 ~/dev/pluto-phase-g-backups/2026-09-11-final/verify_trees.py
+python3 ~/dev/pluto-phase-g-backups/2026-09-11-final/verify_worktrees.py
+```
+
+**B — worktree files.** A rewrite does not touch a working tree; it invalidates
+the commit each worktree's HEAD names. Every one of the 12 must be re-created
+against its mapped commit. For the three dirty ones the order matters, and the
+patch substitution is **not optional** — without it all three fail to apply:
+
+```sh
+new=$(awk -v o="$(cat "$dest/head.txt")" '$1==o {print $2}' commit-map)
+git worktree add "$wt" "$new"
+python3 - "$dest/unstaged.patch" <<'EOF'
+import sys, pathlib
+sys.path.insert(0, "/Users/devajitasem/dev/pluto-phase-g-backups/2026-09-11-final")
+from pluto_rename_filter import substitute
+p = pathlib.Path(sys.argv[1]); p.write_bytes(substitute(p.read_bytes()))
+EOF
+git -C "$wt" apply "$dest/unstaged.patch"
+tar -C "$wt" -xzf "$dest/untracked.tar.gz"     # verbatim, never substituted
+```
+
+The nine clean worktrees need only `git worktree add "$wt" "$new"`.
+
+**C — the stash stack.** `git-filter-repo` rewrites the commit `refs/stash`
+points at, but **the stash reflog is not carried**, and `stash@{1}` and
+`stash@{2}` live only in that reflog. After the rewrite the stack will hold one
+entry, not three. This is why the three `preserve/*` branches exist: they name
+the same commits, so the content survives regardless. To rebuild the stack
+itself, from oldest to newest:
+
+```sh
+git stash store -m "On master: WIP /resume overlay (stashed to merge feat/resume)" \
+  "$(git rev-parse refs/heads/preserve/stash-resume-overlay-2026-08-15)"
+git stash store -m "On master: effort-command WIP + research plan (stashed for permission_rule_grants merge)" \
+  "$(git rev-parse refs/heads/preserve/stash-effort-command-2026-08-17)"
+git stash store -m "WIP on master: 0f9382f fix(cli): preserve multiline terminal pastes" \
+  "$(git rev-parse refs/heads/preserve/stash-effort-command-2026-08-18)"
+```
+
+`git stash store` appends without touching the working tree. Rebuilding the
+stack is optional — the `preserve/*` branches are the durable copy, and the
+stack is a convenience.
+
+#### Recovery, if the live rewrite goes wrong
+
+**The mirror is the recovery path, not `--rollback`.** Nothing here depends on
+`git-filter-repo` being able to undo itself.
+
+```sh
+# A. history — restore every ref from the final backup
+cd ~/dev/visor
+git remote add recover ~/dev/pluto-phase-g-backups/2026-09-11-final/repo-mirror.git
+git fetch recover '+refs/heads/*:refs/heads/*' '+refs/original/*:refs/original/*' --force
+git update-ref refs/stash "$(git --git-dir=.../repo-mirror.git rev-parse refs/stash)"
+git remote remove recover
+```
+
+Expect 20 refs and `master` back at `b8c7f19`. A rewrite that was interrupted
+part-way is recovered the same way: the mirror is a complete repository, so
+`git clone` it to a fresh path and move the old one aside if anything about the
+in-place repository is doubtful.
+
+**B and C** are recovered from the same backup directory, which holds the
+worktree patches, the untracked archives, `head.txt` per worktree, and the
+`stash-0` patches and base tree. If recovery happens *before* the rewrite
+succeeded, use `head.txt` directly; if *after*, translate through `commit-map`.
+
+**What recovery cannot restore.** The stash *reflog* of the live repository, if
+it is lost before the `preserve/*` branches are confirmed present. Check those
+three refs resolve before starting, and keep
+`~/dev/pluto-phase-g-backups/2026-09-11-final/` until the rewrite is accepted.
 
 #### The exception audit after the rewrite
 
