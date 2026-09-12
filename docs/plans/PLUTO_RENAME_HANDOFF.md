@@ -2128,19 +2128,52 @@ bash $B/rollback.sh $B/repo-mirror.git 3f33bd2fabac68e1a2c5fb5ef9a2c2de3b1bd728 
 bash $B/rollback.sh $B/repo-mirror.git 3f33bd2fabac68e1a2c5fb5ef9a2c2de3b1bd728 --apply
 ```
 
-It refuses to run if the mirror's `master` is not the SHA passed in, stages
-under `refs/rollback/`, moves `refs/heads/*`, `refs/original/*` and
-`refs/stash`, resets and cleans every registered worktree (`clean -fd`, never
-`-x`, so ignored build output survives), removes the staging namespace, and
-fails loudly if `master` does not end on the expected SHA.
+It refuses to run if the mirror's `master` is not the SHA passed in, **refuses
+while any git operation is in progress**, takes and verifies a safety backup of
+the current state before touching anything, stages under `refs/rollback/`, moves
+`refs/heads/*`, `refs/original/*` and `refs/stash`, resets and cleans every
+registered worktree (`clean -fd`, never `-x`, so ignored build output survives),
+restores the dirty worktrees from the **original** patches, rebuilds the stash
+stack from the manifest's **original** ids, removes the staging namespace, and
+verifies all of it.
 
-**Tested 2026-09-11** against a disposable clone of the rewritten repository
-with a linked worktree: 20 refs restored identical to the frozen mirror,
-`master` tree back to `4a7c9a91…`, working tree clean, staging namespace gone.
-Steps 4 and 5 — the dirty-worktree patches and the stash stack — it prints as
-instructions rather than performing, because those use the **original**
-(unsubstituted) patches and the manifest's **original** ids, and getting that
-backwards is the failure mode the table above exists to prevent.
+**Five false-success defects were found and fixed in this script, four of them
+by testing it rather than reading it.** Each is now a regression case:
+
+1. *The documented `git fetch` could not work at all* — git refuses to fetch
+   into a branch checked out in a worktree, and here almost every branch is.
+2. *`--dry-run` was not read-only*: it fetched into the staging namespace before
+   announcing itself as a dry run.
+3. *The safety-backup check was too weak*: it only complained when **both**
+   patches were empty, so a lost unstaged patch passed while the staged one
+   still had content — and `reset --hard` then destroyed those edits.
+4. *A stale `index.lock` produced a clean false success.* `reset --hard` failed,
+   the ref had moved, the files had not, and the script printed `ROLLBACK OK`
+   over a wrong working tree. Two causes: no exit status was checked, and
+   verification covered only the worktrees named in the dirty-worktree backup,
+   so an **originally clean** checkout could be left wrong and never looked at.
+5. *Loop variables were being lost.* `| while read` runs in a subshell, so
+   failure flags set inside never reached the verdict. Failures now append to a
+   single log file.
+
+The script now rejects locks and interrupted operations up front, records the
+exit status of every reset, clean, ref update, patch application, archive
+extraction and stash store, verifies **HEAD, index and file contents for every
+worktree** — clean ones against `HEAD`, restored ones against their backup's
+exact patch bytes — and prints `ROLLBACK OK` only when the failure log is empty.
+Otherwise `PARTIAL RECOVERY`, listing each problem.
+
+**`rollback-regression-test.sh` is retained beside it** and builds its own
+disposable repositories — dirty tracked files, staged changes, unique untracked
+files, a linked worktree, three stash entries. Five cases: dry-run changes
+nothing; a clean run reaches `ROLLBACK OK`; a stale `index.lock` is refused
+before any mutation; a neutered reset is caught by verification and named
+against the *clean* worktree; and an unverifiable safety backup is refused.
+
+> **12 checks pass against the current script.** Run against the previous
+> version the same fixture fails 5, including `master moved despite the lock`
+> and `files changed despite the lock` — so the fixture demonstrably catches the
+> reproduced defect rather than merely passing.
 
 Expect 20 refs and `master` back at the frozen SHA named in the approval
 request. A rewrite interrupted part-way is recovered the same way; the mirror is
@@ -2222,6 +2255,7 @@ next person will hit them too:
 | `verify_trees.py`, `verify_worktrees.py` | The two independent verifiers |
 | `preflight.sh`, `occupancy.py`, `execute.sh` | Preflight and the gated wrapper |
 | `rollback.sh` | The tested rollback |
+| `rollback-regression-test.sh` | Its regression fixture — disposable repos, retained for reruns |
 | `blob-sets-<timestamp>/` | The exemption and preserve blob id sets a run actually used |
 
 > **Corrected 2026-09-11: the saved tools were not self-contained.** All three
