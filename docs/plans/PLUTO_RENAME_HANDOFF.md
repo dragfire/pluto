@@ -2104,15 +2104,43 @@ everything back exactly as it was before the rewrite.
 | Untracked files | **verbatim** | the same archives; identical either way |
 | Stash stack | the manifest's **original** ids | three entries, oldest first, using the 40-character ids recorded there rather than `rev-parse` |
 
+> **Corrected 2026-09-11. The command previously given here does not work.**
+> It fetched straight into `refs/heads/*`, and git refuses that for any branch
+> checked out in a worktree:
+>
+> ```
+> fatal: refusing to fetch into branch 'refs/heads/master' checked out at ...
+> ```
+>
+> With 13 worktrees almost every branch here is checked out somewhere, so the
+> rollback would have failed at its first step — in the one situation where it
+> matters. Reproduced, then fixed and tested end to end in a disposable clone.
+
+Use `rollback.sh`, which stages the refs first and moves them with
+`update-ref` — which has no checked-out restriction — then resets each
+worktree, because restoring a ref is not the same as restoring the files that
+ref describes:
+
 ```sh
-# history
 cd ~/dev/visor
-M=~/dev/pluto-phase-g-backups/2026-09-11-final/repo-mirror.git
-git remote add recover "$M"
-git fetch recover '+refs/heads/*:refs/heads/*' '+refs/original/*:refs/original/*' --force
-git update-ref refs/stash "$(git --git-dir="$M" rev-parse refs/stash)"
-git remote remove recover
+B=~/dev/pluto-phase-g-backups/2026-09-11-final
+bash $B/rollback.sh $B/repo-mirror.git 3f33bd2fabac68e1a2c5fb5ef9a2c2de3b1bd728          # dry run
+bash $B/rollback.sh $B/repo-mirror.git 3f33bd2fabac68e1a2c5fb5ef9a2c2de3b1bd728 --apply
 ```
+
+It refuses to run if the mirror's `master` is not the SHA passed in, stages
+under `refs/rollback/`, moves `refs/heads/*`, `refs/original/*` and
+`refs/stash`, resets and cleans every registered worktree (`clean -fd`, never
+`-x`, so ignored build output survives), removes the staging namespace, and
+fails loudly if `master` does not end on the expected SHA.
+
+**Tested 2026-09-11** against a disposable clone of the rewritten repository
+with a linked worktree: 20 refs restored identical to the frozen mirror,
+`master` tree back to `4a7c9a91…`, working tree clean, staging namespace gone.
+Steps 4 and 5 — the dirty-worktree patches and the stash stack — it prints as
+instructions rather than performing, because those use the **original**
+(unsubstituted) patches and the manifest's **original** ids, and getting that
+backwards is the failure mode the table above exists to prevent.
 
 Expect 20 refs and `master` back at the frozen SHA named in the approval
 request. A rewrite interrupted part-way is recovered the same way; the mirror is
@@ -2190,9 +2218,37 @@ next person will hit them too:
 | `stash-stack-manifest.txt` | Order, full ids, messages, parent roles, untracked listings |
 | `worktrees/` | Per dirty worktree: head, status, `--binary` patches, untracked archive |
 | `stash-0/` | `stash@{0}` patches and base tree |
-| `run_rewrite.py`, `pluto_rename_filter.py` | The substitution and its driver, as executed |
+| `run_rewrite.py`, `pluto_rename_filter.py` | The substitution and its driver |
 | `verify_trees.py`, `verify_worktrees.py` | The two independent verifiers |
 | `preflight.sh`, `occupancy.py`, `execute.sh` | Preflight and the gated wrapper |
+| `rollback.sh` | The tested rollback |
+| `blob-sets-<timestamp>/` | The exemption and preserve blob id sets a run actually used |
+
+> **Corrected 2026-09-11: the saved tools were not self-contained.** All three
+> Python scripts pointed at the agent session's temporary scratch directory, and
+> two of them read `doc_blobs.txt` and `preserve_scope.txt` from there — files
+> that were never copied into the backup. `verify_trees.py` also defaulted to the
+> rehearsal repositories rather than requiring the real ones. A backup whose
+> tooling cannot run from the backup is not a backup of the tooling.
+>
+> All three now resolve their imports relative to their own directory, take the
+> repositories as explicit arguments, and **derive** the blob sets from the
+> BEFORE repository instead of reading them from anywhere:
+>
+> ```sh
+> B=~/dev/pluto-phase-g-backups/2026-09-11-final
+> python3 $B/verify_trees.py     --before $B/repo-mirror.git --after ~/dev/visor/.git \
+>                                --commit-map $B/commit-map-20260911-185123/commit-map
+> python3 $B/verify_worktrees.py --before $B/repo-mirror.git --after ~/dev/visor/.git \
+>                                --commit-map $B/commit-map-20260911-185123/commit-map
+> cd <repo> && python3 $B/run_rewrite.py      # derives its own blob sets, records them
+> ```
+>
+> Re-verified after the change: `verify_trees.py` reports 951 compared / 0
+> discrepancies, `verify_worktrees.py` 0 discrepancies across all three
+> worktrees, and `run_rewrite.py` re-run on a disposable copy of the frozen
+> mirror reproduces `f024a176…` exactly — so the substitution is deterministic
+> and the tooling is genuinely replayable from the backup alone.
 
 Keep this directory until the rewrite is accepted in practice. Rolling back is
 still the mirror, not `--rollback`.
