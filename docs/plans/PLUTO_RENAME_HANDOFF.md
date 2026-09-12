@@ -1,6 +1,47 @@
 # Visor → Pluto implementation handoff
 
-## Status
+## Status — **complete, 2026-09-11**
+
+**Phases A–G are done.** The rename shipped, the security review was integrated,
+and the history rewrite ran and was verified.
+
+| | |
+|---|---|
+| `master` before the rewrite | `3f33bd2fabac68e1a2c5fb5ef9a2c2de3b1bd728` |
+| `master` after the rewrite | `f024a17623efa832a263e9c75c903355c9d02ba8` |
+| Refs | **20 retained, 20 correctly mapped, none deleted** |
+| Commits rewritten | 951 |
+| `cargo test --workspace --locked` | 1591 passed / 0 failed / 2 ignored |
+
+Verification, all against the live repository after the run:
+
+- **Per-commit tree equivalence: 951 commits, 0 discrepancies.** Expected trees
+  built from each original commit's own snapshot — paths, modes and blobs —
+  never from the rewrite's `file_changes`, with blob ids computed locally. 0
+  destination-path collisions.
+- **Worktree equivalence: 0 discrepancies.** All three dirty worktrees restored
+  byte for byte at their mapped commits (84 / 16 / 5 changed files, indexes
+  clean), compared against independently transformed copies of the untouched
+  backups.
+- **`visor` survives in exactly the intended places.** 0 paths contain it. 13
+  commit messages match, all protected words. In the tree: `sandbox.rs` 13,
+  `paths.rs` 4, `headless.rs` 1, and nothing anywhere else outside the two
+  rename documents.
+- **The legacy credential denial is intact**:
+  `vec![home.join(".pluto"), home.join(".visor")]` is unchanged and both the
+  deny-read and deny-write blocks iterate every state root.
+
+The one gate still open is the **published-release Harbor gate**, deliberately
+deferred — see Phase F. Nothing has been released and nothing should be
+published to satisfy a local gate.
+
+Follow-ups, deliberately out of scope here and tracked at the end of Phase G:
+stale tmux test sockets, `pty_capture.py`, and the `feat/acp_agents` port.
+
+The historical record below is kept as written, including the predictions this
+run disproved. Corrections are marked in place rather than edited away.
+
+## Status at the time of planning
 
 Phases A–E are shipped, on `feat/header_redesign`, starting from `3305adb` on 2026-09-10. Only Phase F (review) and Phase G (history rewrite) remain. The user approved **Pluto, the Outline wordmark with `>_` inside the O, and Ember**. Do not reopen logo exploration.
 
@@ -521,7 +562,7 @@ What the run does prove: the renamed binary builds for musl, installs into the c
   the gate would execute places `sandbox-compose.yaml` **after** the scenario's
   own `docker-compose.yaml`, which is the order Harbor merges in. What remains
   is solely the privileged run.
-- [ ] **The published-release Harbor gate**, which needs a real immutable artifact and hash. Nothing has been released, and nothing should be published to satisfy a local gate.
+- [ ] **The published-release Harbor gate — still deferred, 2026-09-11.** It needs a real immutable artifact and hash. Nothing has been released, and **nothing should be published to satisfy a local gate**. This is the only gate left open after Phase G completed, and it stays open by choice: cutting a release to turn a checkbox green would invert the point of the gate, which is to verify a release that exists for its own reasons. It unblocks itself the first time a Pluto release is cut for real.
 - [x] **Linux packaging — executed 2026-09-11.** See the round-4 section below.
 
 #### The gate run — 2026-09-11, approved, passed
@@ -1310,13 +1351,18 @@ sides). A `--no-hardlinks` clone was **not** the fix: that transfers only
 *reachable* objects, which would have dropped `stash@{1}` and `stash@{2}`
 entirely. All three stash commits are confirmed present in the mirror.
 
-**A Phase G hazard this exposed.** `refs/stash` names only `stash@{0}`.
-`stash@{1}` (`bc0d6da…`) and `stash@{2}` (`fe673dd…`) are reachable **only
-through the stash reflog**, which a history rewrite does not carry and a
-subsequent `gc` will prune. The rewrite would therefore silently destroy two of
-the three stashes even though "`refs/stash` is preserved" is true. The mirror
-above is currently the only thing standing between those two entries and a
-`gc`.
+**A Phase G hazard this exposed — and which did not materialise.**
+`refs/stash` names only `stash@{0}`; `stash@{1}` (`bc0d6da…`) and `stash@{2}`
+(`fe673dd…`) are reachable only through the stash reflog. The concern was that a
+rewrite would not carry that reflog and a subsequent `gc` would prune both,
+silently destroying two of three stashes while "`refs/stash` is preserved"
+remained technically true.
+
+> **Corrected 2026-09-11.** `git-filter-repo` 2.47.0 *did* carry the reflog —
+> all three entries survived the live run untouched in order and content. The
+> reasoning above still holds for a `gc` without a rewrite, and the mirror plus
+> the `preserve/*` branches remain the backstop, but the specific claim that a
+> rewrite drops the reflog was wrong. See Phase G's stash section.
 
 **Recoverability verified, in isolation, without touching the originals.** Each
 worktree backup was restored into a scratch directory by cloning the mirror
@@ -1981,10 +2027,31 @@ tar -C "$wt" -xzf "$dest/untracked.tar.gz"     # verbatim, never substituted
 
 The nine clean worktrees need only `git worktree add "$wt" "$new"`.
 
-**C — the stash stack.** `git-filter-repo` rewrites the commit `refs/stash`
-points at, but **the stash reflog is not carried**, and `stash@{1}` and
-`stash@{2}` live only in that reflog. After the rewrite the stack holds one
-entry, not three.
+**C — the stash stack.**
+
+> **Corrected 2026-09-11 by the actual run. The prediction below was wrong.**
+> `git-filter-repo` printed `Rewrote the stash` and **carried the whole reflog**:
+> all three entries survived automatically, in their original order, with their
+> original messages, parent counts preserved at 2 / 3 / 3, and both untracked
+> trees intact. Each entry matches its rewritten `preserve/*` ref exactly.
+>
+> | Slot | Rewritten commit | Message |
+> |---|---|---|
+> | `stash@{0}` | `80738c350e` | `WIP on master: 0f9382f fix(cli): preserve multiline terminal pastes` |
+> | `stash@{1}` | `86596351f6` | `On master: effort-command WIP + research plan (stashed for permission_rule_grants merge)` |
+> | `stash@{2}` | `874a01f34d` | `On master: WIP /resume overlay (stashed to merge feat/resume)` |
+>
+> **No reconstruction was performed, because none was necessary.** The
+> `git stash store` sequence below was not run. It is kept as the recovery path
+> if a future rewrite — a different tool, a different version — does drop the
+> reflog, and the `preserve/*` branches plus the manifest remain the durable
+> backstop that made the risk survivable either way. The lesson is narrow:
+> preparing for the loss was right, and asserting the loss as fact was not.
+
+The prediction, as written before the run: `git-filter-repo` rewrites the commit
+`refs/stash` points at, but **the stash reflog is not carried**, and `stash@{1}`
+and `stash@{2}` live only in that reflog, so the stack would hold one entry
+rather than three.
 
 The three `preserve/*` branches keep the stash **commits** alive. They do
 **not** by themselves preserve the stack's order, its reflog messages, or which
@@ -2083,6 +2150,74 @@ Scan every blob of every commit of every ref for `visor`, case-insensitively. Pe
 `github.com/dragfire/visor` is **not** on this list any more: the hosted repository was deleted on 2026-09-10 and those URLs were renamed to `/pluto` in Phase E. A surviving hit of that form is a miss, not an exception.
 
 The rewrite does not address the unrotated provider keys recorded in the leaked-keys note. Those were exposed in readable git objects before the 2026-08-15 purge, and rotation remains the only fix.
+
+#### Phase G — executed and verified, 2026-09-11
+
+`master` `3f33bd2fabac68e1a2c5fb5ef9a2c2de3b1bd728` →
+`f024a17623efa832a263e9c75c903355c9d02ba8`. 951 commits, 20 refs retained and
+mapped, none deleted. Results are in the Status block at the top of this
+document.
+
+Two things the live run hit that no rehearsal could, both recorded because the
+next person will hit them too:
+
+1. **`git-filter-repo` prompts on `already_ran`, and `--force` does not
+   suppress it.** The live repository carried `.git/filter-repo/` from the
+   2026-09-04 rewrite; `git clone --mirror` does not copy that directory, so
+   every rehearsal ran without it. The first attempt blocked for ten minutes on
+   `Treat this run as a continuation of filtering in the previous run (Y/N)?`
+   with the prompt stuck in an unflushed buffer — 0.03 s of CPU, no children, no
+   output. Resolved by backing the directory up with timestamps preserved and
+   renaming it to `.git/filter-repo.prior-2026-09-04`, reproduced and verified
+   in a disposable clone first. Note for a repro: plain `cp -R` resets the mtime
+   and the prompt will not fire; `cp -Rp` is required.
+2. **Sequencing matters more than it looks.** The first attempt chained the
+   rewrite and the commit-map copy without a failure gate, so killing the
+   stalled rewrite let the shell carry on and copy the *previous* run's
+   497-entry map into the backup as though it were this run's. A stale map
+   presented as current is worse than none: every later restore would translate
+   HEADs through it. `execute.sh` now fails fast and copies the map only after
+   validating that all 951 frozen commits are mapped, none maps to zeros, and
+   the frozen master maps to the live master.
+
+**Where everything is.** `~/dev/pluto-phase-g-backups/2026-09-11-final/`:
+
+| Path | What |
+|---|---|
+| `repo-mirror.git` | Mirror at frozen `3f33bd2…` — 20 refs, 3 stashes, fsck clean, not hardlinked. The rollback source. |
+| `commit-map-20260911-185123/commit-map` | The validated map, 952 entries, sha256 `cf36827077b6cc225c85009b5270b8705192b586f2b0c725a8f0828f61932b24` |
+| `prior-filter-repo-state-2026-09-04/` | The 2026-09-04 filter-repo state, timestamps preserved. Also still in the repo at `.git/filter-repo.prior-2026-09-04`. |
+| `stash-stack-manifest.txt` | Order, full ids, messages, parent roles, untracked listings |
+| `worktrees/` | Per dirty worktree: head, status, `--binary` patches, untracked archive |
+| `stash-0/` | `stash@{0}` patches and base tree |
+| `run_rewrite.py`, `pluto_rename_filter.py` | The substitution and its driver, as executed |
+| `verify_trees.py`, `verify_worktrees.py` | The two independent verifiers |
+| `preflight.sh`, `occupancy.py`, `execute.sh` | Preflight and the gated wrapper |
+
+Keep this directory until the rewrite is accepted in practice. Rolling back is
+still the mirror, not `--rollback`.
+
+#### Follow-ups — separate work, deliberately not done here
+
+1. **Stale tmux test sockets.** 2556 `pluto-test-*` / `visor-test-*` sockets in
+   `/tmp/tmux-501`, 0 with a live server. Harmless as files, but one *live*
+   leaked server pinned the main checkout for three days and blocked the
+   fast-forward until it was closed, so the leak is worth fixing at the source
+   in the tmux test harness — the teardown does not always kill its server.
+   Nothing was cleaned up.
+2. **`pty_capture.py`** in the `feat/model_persistence` worktree, untracked and
+   therefore restored verbatim by design. It still drives `target/debug/visor`
+   and writes `$HOME/.visor`, so it is stale after the rename. Transforming it
+   was deliberately *not* done: untracked files are the user's own data, and the
+   same rule protects `docs/pluto-brand-exploration.html`, which documents the
+   rename and would read `pluto → pluto` if substituted.
+3. **The `feat/acp_agents` port.** 20 unique commits — an external-agent ACP
+   client driver, activity-rail routing, agent-published usage/modes/commands,
+   agent-owned model selection — still unmerged and still deferred. The branch
+   survived the rewrite (`739efd33` → `79136636`). Merging it is not viable: its
+   base predates the Screen decomposition, giving 213 conflicts against plain
+   `master` before the rename adds more. Port the commits forward deliberately,
+   renaming `visor-acp-client` to `pluto-acp-client` as part of that work.
 
 ## 7. Acceptance tests
 
