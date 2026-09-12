@@ -1224,9 +1224,13 @@ None of this has been acted on. Nothing was deleted, moved, stashed or popped.
 | `stash@{1}` | **Droppable after `stash@{0}` is preserved**, except the two `.cast` recordings if those are wanted. |
 | `stash@{2}` | **Preserve until read.** Superseded in purpose, 648 lines unread. |
 
-**Status 2026-09-11: recorded, not acted on.** The user directed that no ref be
-deleted yet. Nothing above has been executed; the table is a proposal with its
-evidence, held until the backups and the full Phase G review are complete.
+**DECIDED 2026-09-11 — all 20 refs are retained and rewritten. None is
+deleted.** That includes `backup/pre-msg-rewrite`, the leftover
+`refs/original/refs/heads/fix/edit_tool`, the five refs that are ancestors of
+`master`, and the three `preserve/*` branches. The table above is kept for its
+evidence, not as an open question: it is not a decision waiting to be made, and
+nothing in Phase G is blocked on it. Any future cleanup is separate work,
+after the rewrite.
 
 #### Preservation refs — created 2026-09-11
 
@@ -1882,6 +1886,27 @@ The first three checks must not be expressed in terms of the substitution's own 
 - The 2026-08-15 rewrite removed three `.env` blobs containing live keys. Verify the run does not resurrect them and that no key material is present afterwards.
 - Re-create all 11 other worktrees afterwards; every one points at a SHA that no longer exists.
 
+#### Which commit is which — reconciled 2026-09-11
+
+Three SHAs appear in this document and they are not interchangeable.
+
+| Full SHA | What it is |
+|---|---|
+| `ac588232f8c63db77e8f88993fa99bc6d5f4379b` | `master` **before** the integration. The rollback point for the *fast-forward*, not for the rewrite. |
+| `b8c7f19e0c65c3b08721deec4e399bba93dda368` | `master` at the moment of the fast-forward, and the state the **first** rehearsal ran against. 949 commits. |
+| `caf546df776580cef79fb70ef5d1a8d8b655a08f` | one docs-only commit on top of it — the write-up of that rehearsal — which moved `master` *after* the rehearsal had run. |
+
+The mismatch was real: the backup was refreshed to `caf546d` while the recovery
+instructions still named `b8c7f19`, so the recovery target was one commit
+stale. `b8c7f19` is an ancestor of `caf546d` and the only difference is this
+file, but "the backup and the rehearsal describe the same state" has to be true
+by verification, not by argument. Both were re-taken against the frozen SHA
+named in the approval request, and that SHA — not `b8c7f19` — is the rollback
+target.
+
+The general rule this exposes: **committing to `master` invalidates the
+rehearsal.** The evidence is only about the exact commit it ran against.
+
 #### The proposed live-rewrite procedure — awaiting approval
 
 Three things are being changed and they are **not** the same operation. Keeping
@@ -1890,8 +1915,32 @@ them apart is what makes the recovery procedure work.
 | | What moves | How it is undone |
 |---|---|---|
 | **A. Git history** | every commit on all 20 refs | restore refs from the mirror |
-| **B. Worktree files** | 12 checkouts, 3 of them dirty | re-create from the mapped commit, re-apply patches |
-| **C. The stash stack** | `refs/stash` and its reflog | rebuild the reflog entry by entry |
+| **B. Worktree files** | **13** checkouts, 3 of them dirty | re-create from the mapped commit, re-apply patches |
+| **C. The stash stack** | `refs/stash` and its reflog | rebuild from the stack manifest |
+
+**The 13 worktrees, every one accounted for.** Earlier text said 12; that
+predates `pluto-integration`, which the integration created. All 13 have their
+HEAD invalidated by the rewrite and all 13 must be re-created.
+
+| # | Worktree | Branch | Dirty | After the rewrite |
+|---|---|---|---|---|
+| 1 | `~/dev/visor` | `master` | 0 | re-create — this is the main checkout |
+| 2 | `pluto-integration` | `integration/pluto-rename-and-security` | 0 | re-create; the branch is retained, merged into `master` |
+| 3 | `visor-feat-header_redesign` | `feat/header_redesign` | 0 | re-create |
+| 4 | `visor-feat-header_redesign_kimi` | `feat/header_redesign_kimi` | **84** | re-create **+ restore patches** |
+| 5 | `visor-feat-slash_new` | `feat/slash_new` | **16** | re-create **+ restore patches** |
+| 6 | `visor-feat-model_persistence` | `feat/model_persistence` | **5** | re-create **+ restore patches** |
+| 7 | `visor-feat-acp_agents` | `feat/acp_agents` | 0 | re-create; port still deferred |
+| 8 | `visor-feat-models_sync` | `feat/models_sync` | 0 | re-create |
+| 9 | `visor-feat-themes_revamp` | `feat/themes_revamp` | 0 | re-create |
+| 10 | `visor-feat-themes_v2` | `feat/themes_v2` | 0 | re-create |
+| 11 | `visor-ref-review_1` | `ref/review_1` | 0 | re-create |
+| 12 | `visor-ref-screen` | `ref/screen` | 0 | re-create |
+| 13 | `visor-review_overall` | `review_overall` | 0 | re-create |
+
+Ten are clean and need only `git worktree add "$wt" "$new"`. Three need the
+restore below. The directory names keep the old spelling; renaming them is
+cosmetic and is not part of this rewrite.
 
 **A — history.** One command against the live repository, after the
 preconditions:
@@ -1934,10 +1983,20 @@ The nine clean worktrees need only `git worktree add "$wt" "$new"`.
 
 **C — the stash stack.** `git-filter-repo` rewrites the commit `refs/stash`
 points at, but **the stash reflog is not carried**, and `stash@{1}` and
-`stash@{2}` live only in that reflog. After the rewrite the stack will hold one
-entry, not three. This is why the three `preserve/*` branches exist: they name
-the same commits, so the content survives regardless. To rebuild the stack
-itself, from oldest to newest:
+`stash@{2}` live only in that reflog. After the rewrite the stack holds one
+entry, not three.
+
+The three `preserve/*` branches keep the stash **commits** alive. They do
+**not** by themselves preserve the stack's order, its reflog messages, or which
+parent was the index and which the untracked tree. Those are recorded
+externally in
+`~/dev/pluto-phase-g-backups/2026-09-11-final/stash-stack-manifest.txt`, which
+holds, for all three entries: slot order as `git stash list` printed it, the
+full 40-character commit id, the exact reflog message, the owning `preserve/*`
+branch, every parent with its role, and the untracked file lists. That file is
+what a rebuild reads; the branches alone are not sufficient.
+
+Rebuild pushes oldest first, so the stack comes back in its original order:
 
 ```sh
 git stash store -m "On master: WIP /resume overlay (stashed to merge feat/resume)" \
@@ -1948,38 +2007,70 @@ git stash store -m "WIP on master: 0f9382f fix(cli): preserve multiline terminal
   "$(git rev-parse refs/heads/preserve/stash-effort-command-2026-08-18)"
 ```
 
-`git stash store` appends without touching the working tree. Rebuilding the
-stack is optional — the `preserve/*` branches are the durable copy, and the
-stack is a convenience.
+After the rewrite those `rev-parse` calls resolve to the **rewritten** stash
+commits, which is what completing the rewrite wants. For a rollback the
+manifest's original ids are used verbatim instead — see below.
 
-#### Recovery, if the live rewrite goes wrong
+#### Recovery — two different destinations
 
-**The mirror is the recovery path, not `--rollback`.** Nothing here depends on
-`git-filter-repo` being able to undo itself.
+These are not the same operation and must not share a checklist. **Completing**
+moves everything forward onto rewritten history. **Rolling back** puts
+everything back exactly as it was before the rewrite.
+
+##### Completing the rewrite
+
+| Layer | Source | Detail |
+|---|---|---|
+| History | the rewrite itself | 20 refs rewritten in place |
+| Worktrees | **mapped** HEADs | `new=$(awk -v o=$(cat head.txt) '$1==o{print $2}' commit-map)` |
+| Tracked changes | **transformed** patches | `unstaged.patch` and `staged.patch` through `substitute()`; without this all three fail to apply |
+| Untracked files | **verbatim** | extract the archive unchanged; never substituted |
+| Stash stack | rewritten commits | `git stash store` in the manifest's reverse order |
+
+##### Rolling back
+
+| Layer | Source | Detail |
+|---|---|---|
+| History | `2026-09-11-final/repo-mirror.git` | restore all 20 refs, `master` returns to the frozen SHA |
+| Worktrees | **original** HEADs | `head.txt` verbatim — no `commit-map`, it describes a history you are discarding |
+| Tracked changes | **original** patches | `staged.patch` and `unstaged.patch` unmodified; apply the staged one with `git apply --index` |
+| Untracked files | **verbatim** | the same archives; identical either way |
+| Stash stack | the manifest's **original** ids | three entries, oldest first, using the 40-character ids recorded there rather than `rev-parse` |
 
 ```sh
-# A. history — restore every ref from the final backup
+# history
 cd ~/dev/visor
-git remote add recover ~/dev/pluto-phase-g-backups/2026-09-11-final/repo-mirror.git
+M=~/dev/pluto-phase-g-backups/2026-09-11-final/repo-mirror.git
+git remote add recover "$M"
 git fetch recover '+refs/heads/*:refs/heads/*' '+refs/original/*:refs/original/*' --force
-git update-ref refs/stash "$(git --git-dir=.../repo-mirror.git rev-parse refs/stash)"
+git update-ref refs/stash "$(git --git-dir="$M" rev-parse refs/stash)"
 git remote remove recover
 ```
 
-Expect 20 refs and `master` back at `b8c7f19`. A rewrite that was interrupted
-part-way is recovered the same way: the mirror is a complete repository, so
-`git clone` it to a fresh path and move the old one aside if anything about the
-in-place repository is doubtful.
+Expect 20 refs and `master` back at the frozen SHA named in the approval
+request. A rewrite interrupted part-way is recovered the same way; the mirror is
+a complete repository, so if anything about the in-place one is doubtful, clone
+the mirror to a fresh path and move the old directory aside rather than
+repairing it.
 
-**B and C** are recovered from the same backup directory, which holds the
-worktree patches, the untracked archives, `head.txt` per worktree, and the
-`stash-0` patches and base tree. If recovery happens *before* the rewrite
-succeeded, use `head.txt` directly; if *after*, translate through `commit-map`.
+**What recovery cannot restore.** The live stash *reflog*, if it is lost before
+the `preserve/*` refs and the manifest are confirmed present. The preflight
+checks both. Keep `~/dev/pluto-phase-g-backups/2026-09-11-final/` until the
+rewrite is accepted.
 
-**What recovery cannot restore.** The stash *reflog* of the live repository, if
-it is lost before the `preserve/*` branches are confirmed present. Check those
-three refs resolve before starting, and keep
-`~/dev/pluto-phase-g-backups/2026-09-11-final/` until the rewrite is accepted.
+#### Preflight — repository-wide, immediately before execution
+
+`2026-09-11-final/preflight.sh <frozen-master-sha>` is read-only and terminates
+nothing. It checks the frozen master still matches, 20 refs, a three-entry stash
+stack in order, all three `preserve/*` refs resolving, and then **every
+worktree** — not just the main checkout — for existence, branch, HEAD, dirty
+count and an in-progress operation (`index.lock`, `MERGE_HEAD`, `REBASE_HEAD`,
+`CHERRY_PICK_HEAD`, `BISECT_LOG`). It lists any process holding a worktree and
+any leaked `visor-test` tmux socket.
+
+**Any difference from the frozen inventory invalidates the rehearsal evidence
+and this approval.** The response is to re-freeze, re-backup and re-rehearse —
+not to proceed and hope.
 
 #### The exception audit after the rewrite
 
