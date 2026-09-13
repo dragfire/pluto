@@ -1,1 +1,1 @@
-{"version":1,"name":"Kanagawa Lotus","colors":{"foreground":"#545464","prompt":"#BA5D00","assistant":"#545464","reasoning":"#6D5E47","tool_call":"#624C83","tool_result":"#617B40","error":"#C84053","status":"#486964","muted":"#78776E"}}
+{"version":1,"name":"Kanagawa Lotus","colors":{"foreground":"#545464","prompt":"#AB5000","assistant":"#545464","reasoning":"#61523C","tool_call":"#624C83","tool_result":"#556E34","error":"#BF384C","status":"#3D5D59","muted":"#6B6A62"}}

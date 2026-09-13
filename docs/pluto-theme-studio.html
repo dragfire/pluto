@@ -359,31 +359,31 @@
       ["muted", "Muted", true]
     ];
     const PALETTE_JSON = String.raw`[
-      {"version":1,"name":"Catppuccin Latte","colors":{"foreground":"#4C4F69","prompt":"#B16300","assistant":"#4C4F69","reasoning":"#5A5D6F","tool_call":"#8839EF","tool_result":"#268906","error":"#D20F39","status":"#00838B","muted":"#737587"}},
-      {"version":1,"name":"Catppuccin Mocha","colors":{"foreground":"#CDD6F4","prompt":"#FAB387","assistant":"#CDD6F4","reasoning":"#949BB4","tool_call":"#CBA6F7","tool_result":"#A6E3A1","error":"#F38BA8","status":"#94E2D5","muted":"#7C8197"}},
+      {"version":1,"name":"Catppuccin Latte","colors":{"foreground":"#4C4F69","prompt":"#A75A00","assistant":"#4C4F69","reasoning":"#525567","tool_call":"#8839EF","tool_result":"#197F00","error":"#D20F39","status":"#007A83","muted":"#6B6D7F"}},
+      {"version":1,"name":"Catppuccin Mocha","colors":{"foreground":"#CDD6F4","prompt":"#FAB387","assistant":"#CDD6F4","reasoning":"#98A0B9","tool_call":"#CBA6F7","tool_result":"#A6E3A1","error":"#F38BA8","status":"#94E2D5","muted":"#80869C"}},
       {"version":1,"name":"Ember Dark","colors":{"foreground":"#FBF3E8","prompt":"#EA6A3A","assistant":"#FBF3E8","reasoning":"#F8BB82","tool_call":"#FFB268","tool_result":"#F8BB82","error":"#D65B42","status":"#EA6A3A","muted":"#D9A27A"}},
       {"version":1,"name":"Ember Light","colors":{"foreground":"#282418","prompt":"#946030","assistant":"#282418","reasoning":"#7A6820","tool_call":"#524252","tool_result":"#275748","error":"#905050","status":"#9F3E27","muted":"#5E5C56"}},
-      {"version":1,"name":"Gruvbox Dark","colors":{"foreground":"#EBDBB2","prompt":"#FE8019","assistant":"#EBDBB2","reasoning":"#AC9C87","tool_call":"#D3869B","tool_result":"#B8BB26","error":"#FB4934","status":"#8EC07C","muted":"#928374"}},
-      {"version":1,"name":"Gruvbox Light","colors":{"foreground":"#3C3836","prompt":"#C95100","assistant":"#3C3836","reasoning":"#615750","tool_call":"#8F3F71","tool_result":"#79740E","error":"#9D0006","status":"#427B58","muted":"#7C6F64"}},
-      {"version":1,"name":"Kanagawa Lotus","colors":{"foreground":"#545464","prompt":"#BA5D00","assistant":"#545464","reasoning":"#6D5E47","tool_call":"#624C83","tool_result":"#617B40","error":"#C84053","status":"#486964","muted":"#78776E"}},
-      {"version":1,"name":"Kanagawa Wave","colors":{"foreground":"#DCD7BA","prompt":"#FFA066","assistant":"#DCD7BA","reasoning":"#A6936A","tool_call":"#957FB8","tool_result":"#98BB6C","error":"#F53530","status":"#7FB4CA","muted":"#838279"}},
-      {"version":1,"name":"Solarized Dark","colors":{"foreground":"#EEE8D5","prompt":"#C96724","assistant":"#EEE8D5","reasoning":"#8D9FA1","tool_call":"#757ACE","tool_result":"#859900","error":"#EC433C","status":"#2AA198","muted":"#6F868E"}},
-      {"version":1,"name":"Solarized Light","colors":{"foreground":"#657A82","prompt":"#A8410F","assistant":"#657A82","reasoning":"#4C6168","tool_call":"#6A6FC2","tool_result":"#6C7E00","error":"#DC322F","status":"#007D75","muted":"#69797B"}}
+      {"version":1,"name":"Gruvbox Dark","colors":{"foreground":"#EBDBB2","prompt":"#FE8019","assistant":"#EBDBB2","reasoning":"#B7A791","tool_call":"#D3869B","tool_result":"#B8BB26","error":"#FF4F39","status":"#8EC07C","muted":"#9B8C7C"}},
+      {"version":1,"name":"Gruvbox Light","colors":{"foreground":"#3C3836","prompt":"#BE4700","assistant":"#3C3836","reasoning":"#5D544D","tool_call":"#8F3F71","tool_result":"#767006","error":"#9D0006","status":"#417957","muted":"#786B61"}},
+      {"version":1,"name":"Kanagawa Lotus","colors":{"foreground":"#545464","prompt":"#AB5000","assistant":"#545464","reasoning":"#61523C","tool_call":"#624C83","tool_result":"#556E34","error":"#BF384C","status":"#3D5D59","muted":"#6B6A62"}},
+      {"version":1,"name":"Kanagawa Wave","colors":{"foreground":"#DCD7BA","prompt":"#FFA066","assistant":"#DCD7BA","reasoning":"#AB986E","tool_call":"#957FB8","tool_result":"#98BB6C","error":"#FB3C35","status":"#7FB4CA","muted":"#88877D"}},
+      {"version":1,"name":"Solarized Dark","colors":{"foreground":"#EEE8D5","prompt":"#D67232","assistant":"#EEE8D5","reasoning":"#98ABAD","tool_call":"#8085DB","tool_result":"#859900","error":"#FA5047","status":"#30A69C","muted":"#799199"}},
+      {"version":1,"name":"Solarized Light","colors":{"foreground":"#485C64","prompt":"#A8410F","assistant":"#485C64","reasoning":"#485C63","tool_call":"#6569BC","tool_result":"#687900","error":"#D72D2B","status":"#007770","muted":"#657476"}}
     ]`;
     const PALETTES = Object.fromEntries(JSON.parse(PALETTE_JSON).map(palette => [palette.name, palette]));
 
-    // Each upstream theme's own canonical terminal background. Preview-only:
-    // the theme file carries no background, because the terminal emulator owns
-    // it. Kept here so a palette previews against the surface its authors drew
-    // it for — Catppuccin Latte on a dark ground told you nothing true.
+    // Generated from pluto-tui/theme-backgrounds.json, shared with contrast
+    // validation. Preview-only: the runtime theme file carries no background
+    // because the terminal emulator owns it.
     const TERMINAL_BACKGROUNDS = {
-      "Ember Dark": "#000000",
-      "Kanagawa Wave": "#1F1F28",
-      "Kanagawa Lotus": "#F2ECBC",
-      "Catppuccin Mocha": "#1E1E2E",
       "Catppuccin Latte": "#EFF1F5",
+      "Catppuccin Mocha": "#1E1E2E",
+      "Ember Dark": "#000000",
+      "Ember Light": "#FBF3E8",
       "Gruvbox Dark": "#282828",
       "Gruvbox Light": "#FBF1C7",
+      "Kanagawa Lotus": "#F2ECBC",
+      "Kanagawa Wave": "#1F1F28",
       "Solarized Dark": "#002B36",
       "Solarized Light": "#FDF6E3"
     };

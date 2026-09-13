@@ -1,1 +1,1 @@
-{"version":1,"name":"Gruvbox Light","colors":{"foreground":"#3C3836","prompt":"#C95100","assistant":"#3C3836","reasoning":"#615750","tool_call":"#8F3F71","tool_result":"#79740E","error":"#9D0006","status":"#427B58","muted":"#7C6F64"}}
+{"version":1,"name":"Gruvbox Light","colors":{"foreground":"#3C3836","prompt":"#BE4700","assistant":"#3C3836","reasoning":"#5D544D","tool_call":"#8F3F71","tool_result":"#767006","error":"#9D0006","status":"#417957","muted":"#786B61"}}

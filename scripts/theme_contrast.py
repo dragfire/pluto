@@ -8,23 +8,22 @@ palettes embedded in `docs/pluto-theme-studio.html` and
 `docs/pluto-statusline-studio.html`.
 
 The Rust side has its own guards — `every_bundled_role_meets_wcag_aa` and the two
-studio-match tests in `pluto-cli/src/theme.rs` — so a contrast regression fails
+studio-match tests in `pluto-tui/src/theme.rs` — so a contrast regression fails
 `cargo test` without needing Python. This script is how you *fix* one.
 
 Method
 ------
-1.  Classify each theme by the WCAG relative luminance of its `foreground` color:
-    `< 0.35` is a light theme (reference background `#FFFFFF`), otherwise dark
-    (`#1A1A1A`). Same rule as `Theme::is_light` in `pluto-cli/src/theme.rs`.
+1.  Use the intended terminal background from `pluto-tui/theme-backgrounds.json`.
+    This metadata also generates both studio previews; it does not set the
+    terminal emulator background or change the runtime theme format.
 2.  For every role under 4.5:1, convert to OKLab and binary-search *lightness
     only*, holding `a`/`b` fixed, for the smallest change that clears the bar.
     Hue and chroma are preserved, so the palette stays recognizable.
 3.  Separation pass. A naive lift collapses `reasoning` into `muted` in several
     themes (both pinned to the same 4.5:1 floor at similar hues). `muted` is the
-    floor role and holds at 4.5:1; secondary roles within OKLab dE < 0.08 of
+    floor role and holds at 4.5:1; all other roles within OKLab dE < 0.08 of
     the final `muted` are re-lifted in 0.25 contrast-ratio steps until separated.
-    Primary `foreground` and `assistant` ink is exempt so that this heuristic cannot
-    distort the theme's body text.
+    This includes primary text, which must remain distinct from muted text.
 """
 
 from __future__ import annotations
@@ -60,15 +59,11 @@ ROLES = [
 AA = 4.5
 # Black on white; no pair of sRGB colors can exceed it.
 MAX_CONTRAST = 21.0
-LIGHT_LUMINANCE_MAX = 0.35
-LIGHT_BACKGROUND = "#FFFFFF"
-DARK_BACKGROUND = "#1A1A1A"
+BACKGROUNDS = json.loads((ROOT / "pluto-tui" / "theme-backgrounds.json").read_text())
 FLOOR_ROLE = "muted"
 MIN_SEPARATION = 0.08
 SEPARATION_STEP = 0.25
-# Primary body ink is already semantically distinct from secondary text. Do
-# not distort it merely to satisfy the muted-role separation heuristic.
-SEPARATION_EXEMPT_ROLES = {"foreground", "assistant"}
+
 
 # ---------------------------------------------------------------- color math
 
@@ -183,17 +178,12 @@ def lift(color: str, background: str, target: float) -> str:
     return "#FFFFFF" if toward_white else "#000000"
 
 
-def is_light(colors: dict[str, str]) -> bool:
-    return relative_luminance(parse_hex(colors["foreground"])) < LIGHT_LUMINANCE_MAX
-
-
-def correct(colors: dict[str, str]) -> dict[str, str]:
-    background = LIGHT_BACKGROUND if is_light(colors) else DARK_BACKGROUND
+def correct(colors: dict[str, str], background: str) -> dict[str, str]:
     fixed = {role: lift(value, background, AA) for role, value in colors.items()}
 
     floor = fixed[FLOOR_ROLE]
     for role in list(fixed):
-        if role == FLOOR_ROLE or role in SEPARATION_EXEMPT_ROLES:
+        if role == FLOOR_ROLE:
             continue
         # Always re-lift from the *original* color: lifting an already-lifted
         # value compounds 8-bit quantization error and drifts the hue.
@@ -228,7 +218,7 @@ def serialize(palette: dict) -> str:
 
 def corrected(slug: str) -> dict:
     palette = load(slug)
-    palette["colors"] = correct(palette["colors"])
+    palette["colors"] = correct(palette["colors"], BACKGROUNDS[palette["name"]])
     return palette
 
 
@@ -256,7 +246,7 @@ def color_defs_block() -> str:
 
 
 def rewrite_studio(palettes: list[dict]) -> str:
-    text = STUDIO.read_text()
+    text = rewrite_backgrounds(STUDIO.read_text(), STUDIO)
     if text.count(STUDIO_MARKER) != 1:
         raise StudioDriftError(f"{STUDIO.name}: expected exactly one {STUDIO_MARKER!r}")
     start = text.index(STUDIO_MARKER) + len(STUDIO_MARKER)
@@ -289,6 +279,19 @@ def role_label(role: str) -> str:
     return words[:1].upper() + words[1:]
 
 
+def rewrite_backgrounds(text: str, doc: Path) -> str:
+    rendered = json.dumps(BACKGROUNDS, indent=2).replace("\n", "\n    ")
+    replaced, count = re.subn(
+        r"const TERMINAL_BACKGROUNDS = \{.*?\n    };",
+        lambda _: f"const TERMINAL_BACKGROUNDS = {rendered};",
+        text,
+        flags=re.S,
+    )
+    if count != 1:
+        raise StudioDriftError(f"{doc.name}: expected one TERMINAL_BACKGROUNDS map")
+    return replaced
+
+
 def replace_js_array(text: str, name: str, values: list[str], doc: Path) -> str:
     """Rewrite `const NAME = [...]` with `values`, as a one-line JS array."""
     pattern = re.compile(rf"(const {name} = )\[[^\]]*\](;)", re.S)
@@ -309,7 +312,7 @@ def rewrite_statusline_studio(palettes: list[dict]) -> str:
     is the same width and the roles are written in one order, so the table stays
     aligned without hand-maintaining the columns.
     """
-    text = STATUSLINE_STUDIO.read_text()
+    text = rewrite_backgrounds(STATUSLINE_STUDIO.read_text(), STATUSLINE_STUDIO)
     colors = {slug: palette["colors"] for slug, palette in zip(SLUGS, palettes)}
     names = {slug: palette["name"] for slug, palette in zip(SLUGS, palettes)}
     width = max(len(name) for name in names.values())
@@ -344,7 +347,7 @@ def report(palettes: list[dict]) -> int:
     failures = 0
     for palette in palettes:
         colors = palette["colors"]
-        background = LIGHT_BACKGROUND if is_light(colors) else DARK_BACKGROUND
+        background = BACKGROUNDS[palette["name"]]
         for role in ROLES:
             ratio = contrast(colors[role], background)
             if ratio < AA:
@@ -368,6 +371,12 @@ def main() -> int:
     )
     args = parser.parse_args()
 
+    names = {load(slug)["name"] for slug in SLUGS}
+    if names != BACKGROUNDS.keys():
+        raise ValueError("background metadata must cover exactly the bundled theme names")
+    for name, color in BACKGROUNDS.items():
+        if not isinstance(color, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
+            raise ValueError(f"invalid reference background for {name}: {color!r}")
     generated = [corrected(slug) for slug in SLUGS]
 
     if args.check:
@@ -386,7 +395,7 @@ def main() -> int:
 
     for slug, palette in zip(SLUGS, generated):
         before = load(slug)["colors"]
-        background = LIGHT_BACKGROUND if is_light(palette["colors"]) else DARK_BACKGROUND
+        background = BACKGROUNDS[palette["name"]]
         for role in ROLES:
             after = palette["colors"][role]
             if before[role] != after:

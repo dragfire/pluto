@@ -160,12 +160,12 @@ impl Theme {
             foreground: rgb(0xDCD7BA),  // fuji white
             prompt: rgb(0xFFA066),      // surimi orange
             assistant: rgb(0xDCD7BA),   // fuji white
-            reasoning: rgb(0xA6936A),   // ronin yellow, dimmed
+            reasoning: rgb(0xAB986E),   // ronin yellow, dimmed
             tool_call: rgb(0x957FB8),   // spring violet
             tool_result: rgb(0x98BB6C), // spring green
-            error: rgb(0xF53530),       // samurai red, lifted to AA
+            error: rgb(0xFB3C35),       // samurai red, lifted to AA
             status: rgb(0x7FB4CA),      // wave aqua
-            muted: rgb(0x838279),       // fuji gray, lifted to AA
+            muted: rgb(0x88877D),       // fuji gray, lifted to AA
         }
     }
 
@@ -174,14 +174,14 @@ impl Theme {
     pub fn light() -> Self {
         Self {
             foreground: rgb(0x545464),  // lotus ink
-            prompt: rgb(0xBA5D00),      // lotus orange, darkened to AA
+            prompt: rgb(0xAB5000),      // lotus orange, darkened to AA
             assistant: rgb(0x545464),   // lotus ink
-            reasoning: rgb(0x6D5E47),   // lotus brown, darkened to AA
+            reasoning: rgb(0x61523C),   // lotus brown, darkened to AA
             tool_call: rgb(0x624C83),   // lotus violet
-            tool_result: rgb(0x617B40), // lotus green, darkened to AA
-            error: rgb(0xC84053),       // lotus red
-            status: rgb(0x486964),      // lotus teal, darkened to AA
-            muted: rgb(0x78776E),       // lotus gray, darkened to AA
+            tool_result: rgb(0x556E34), // lotus green, darkened to AA
+            error: rgb(0xBF384C),       // lotus red
+            status: rgb(0x3D5D59),      // lotus teal, darkened to AA
+            muted: rgb(0x6B6A62),       // lotus gray, darkened to AA
         }
     }
 
@@ -737,27 +737,33 @@ mod tests {
     }
 
     /// Every role in every bundled theme clears WCAG AA against the background
-    /// its variant implies. `scripts/theme_contrast.py --write` is what fixes a
+    /// in the shared preview metadata. `scripts/theme_contrast.py --write` is what fixes a
     /// failure here; do not hand-edit the hex.
     #[test]
     fn every_bundled_role_meets_wcag_aa() {
         const AA: f64 = 4.5;
         let catalog = ThemeCatalog::load(tui_root());
+        let backgrounds: std::collections::BTreeMap<String, String> =
+            serde_json::from_str(include_str!("../theme-backgrounds.json")).unwrap();
+        let names = catalog
+            .entries()
+            .map(|entry| entry.display_name().to_owned())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            backgrounds
+                .keys()
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>(),
+            names
+        );
         for entry in catalog.entries() {
             let theme = entry.theme();
-            let background = if theme.is_light() {
-                Color::Rgb {
-                    r: 0xFF,
-                    g: 0xFF,
-                    b: 0xFF,
-                }
-            } else {
-                Color::Rgb {
-                    r: 0x1A,
-                    g: 0x1A,
-                    b: 0x1A,
-                }
-            };
+            let background = super::parse_hex(
+                "reference background",
+                &backgrounds[entry.display_name()],
+                &tui_root().join("theme-backgrounds.json"),
+            )
+            .unwrap();
             for (role, color) in [
                 ("foreground", theme.foreground),
                 ("prompt", theme.prompt),

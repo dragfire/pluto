@@ -357,14 +357,14 @@
 
     // ---- bundled themes (verbatim copies of pluto-tui/themes/*.json, version 1) ----
     const BUNDLED = {
-      "catppuccin-latte":  { name: "Catppuccin Latte", colors: { foreground:"#4C4F69", prompt:"#B16300", assistant:"#4C4F69", reasoning:"#5A5D6F", tool_call:"#8839EF", tool_result:"#268906", error:"#D20F39", status:"#00838B", muted:"#737587" } },
-      "catppuccin-mocha":  { name: "Catppuccin Mocha", colors: { foreground:"#CDD6F4", prompt:"#FAB387", assistant:"#CDD6F4", reasoning:"#949BB4", tool_call:"#CBA6F7", tool_result:"#A6E3A1", error:"#F38BA8", status:"#94E2D5", muted:"#7C8197" } },
-      "gruvbox-dark":      { name: "Gruvbox Dark",     colors: { foreground:"#EBDBB2", prompt:"#FE8019", assistant:"#EBDBB2", reasoning:"#AC9C87", tool_call:"#D3869B", tool_result:"#B8BB26", error:"#FB4934", status:"#8EC07C", muted:"#928374" } },
-      "gruvbox-light":     { name: "Gruvbox Light",    colors: { foreground:"#3C3836", prompt:"#C95100", assistant:"#3C3836", reasoning:"#615750", tool_call:"#8F3F71", tool_result:"#79740E", error:"#9D0006", status:"#427B58", muted:"#7C6F64" } },
-      "kanagawa-lotus":    { name: "Kanagawa Lotus",   colors: { foreground:"#545464", prompt:"#BA5D00", assistant:"#545464", reasoning:"#6D5E47", tool_call:"#624C83", tool_result:"#617B40", error:"#C84053", status:"#486964", muted:"#78776E" } },
-      "kanagawa-wave":     { name: "Kanagawa Wave",    colors: { foreground:"#DCD7BA", prompt:"#FFA066", assistant:"#DCD7BA", reasoning:"#A6936A", tool_call:"#957FB8", tool_result:"#98BB6C", error:"#F53530", status:"#7FB4CA", muted:"#838279" } },
-      "solarized-dark":    { name: "Solarized Dark",   colors: { foreground:"#EEE8D5", prompt:"#C96724", assistant:"#EEE8D5", reasoning:"#8D9FA1", tool_call:"#757ACE", tool_result:"#859900", error:"#EC433C", status:"#2AA198", muted:"#6F868E" } },
-      "solarized-light":   { name: "Solarized Light",  colors: { foreground:"#657A82", prompt:"#A8410F", assistant:"#657A82", reasoning:"#4C6168", tool_call:"#6A6FC2", tool_result:"#6C7E00", error:"#DC322F", status:"#007D75", muted:"#69797B" } },
+      "catppuccin-latte":  { name: "Catppuccin Latte", colors: { foreground:"#4C4F69", prompt:"#A75A00", assistant:"#4C4F69", reasoning:"#525567", tool_call:"#8839EF", tool_result:"#197F00", error:"#D20F39", status:"#007A83", muted:"#6B6D7F" } },
+      "catppuccin-mocha":  { name: "Catppuccin Mocha", colors: { foreground:"#CDD6F4", prompt:"#FAB387", assistant:"#CDD6F4", reasoning:"#98A0B9", tool_call:"#CBA6F7", tool_result:"#A6E3A1", error:"#F38BA8", status:"#94E2D5", muted:"#80869C" } },
+      "gruvbox-dark":      { name: "Gruvbox Dark",     colors: { foreground:"#EBDBB2", prompt:"#FE8019", assistant:"#EBDBB2", reasoning:"#B7A791", tool_call:"#D3869B", tool_result:"#B8BB26", error:"#FF4F39", status:"#8EC07C", muted:"#9B8C7C" } },
+      "gruvbox-light":     { name: "Gruvbox Light",    colors: { foreground:"#3C3836", prompt:"#BE4700", assistant:"#3C3836", reasoning:"#5D544D", tool_call:"#8F3F71", tool_result:"#767006", error:"#9D0006", status:"#417957", muted:"#786B61" } },
+      "kanagawa-lotus":    { name: "Kanagawa Lotus",   colors: { foreground:"#545464", prompt:"#AB5000", assistant:"#545464", reasoning:"#61523C", tool_call:"#624C83", tool_result:"#556E34", error:"#BF384C", status:"#3D5D59", muted:"#6B6A62" } },
+      "kanagawa-wave":     { name: "Kanagawa Wave",    colors: { foreground:"#DCD7BA", prompt:"#FFA066", assistant:"#DCD7BA", reasoning:"#AB986E", tool_call:"#957FB8", tool_result:"#98BB6C", error:"#FB3C35", status:"#7FB4CA", muted:"#88877D" } },
+      "solarized-dark":    { name: "Solarized Dark",   colors: { foreground:"#EEE8D5", prompt:"#D67232", assistant:"#EEE8D5", reasoning:"#98ABAD", tool_call:"#8085DB", tool_result:"#859900", error:"#FA5047", status:"#30A69C", muted:"#799199" } },
+      "solarized-light":   { name: "Solarized Light",  colors: { foreground:"#485C64", prompt:"#A8410F", assistant:"#485C64", reasoning:"#485C63", tool_call:"#6569BC", tool_result:"#687900", error:"#D72D2B", status:"#007770", muted:"#657476" } },
       "ember-dark":        { name: "Ember Dark",       colors: { foreground:"#FBF3E8", prompt:"#EA6A3A", assistant:"#FBF3E8", reasoning:"#F8BB82", tool_call:"#FFB268", tool_result:"#F8BB82", error:"#D65B42", status:"#EA6A3A", muted:"#D9A27A" } },
       "ember-light":       { name: "Ember Light",      colors: { foreground:"#282418", prompt:"#946030", assistant:"#282418", reasoning:"#7A6820", tool_call:"#524252", tool_result:"#275748", error:"#905050", status:"#9F3E27", muted:"#5E5C56" } },
     };
@@ -410,7 +410,21 @@
       model: "muted", git: "tool_result", time: "muted",
     };
 
+    const TERMINAL_BACKGROUNDS = {
+      "Catppuccin Latte": "#EFF1F5",
+      "Catppuccin Mocha": "#1E1E2E",
+      "Ember Dark": "#000000",
+      "Ember Light": "#FBF3E8",
+      "Gruvbox Dark": "#282828",
+      "Gruvbox Light": "#FBF1C7",
+      "Kanagawa Lotus": "#F2ECBC",
+      "Kanagawa Wave": "#1F1F28",
+      "Solarized Dark": "#002B36",
+      "Solarized Light": "#FDF6E3"
+    };
+
     const state = {
+      background: TERMINAL_BACKGROUNDS["Catppuccin Mocha"],
       themeName: "My Statusline Theme",
       colors: { ...BUNDLED["catppuccin-mocha"].colors },
       format: PRESETS[0].format,
@@ -465,11 +479,19 @@
       return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
     }
 
+    function backgroundIsLight(color) {
+      const linear = [1, 3, 5].map(offset => {
+        const value = parseInt(color.slice(offset, offset + 2), 16) / 255;
+        return value <= .04045 ? value / 12.92 : ((value + .055) / 1.055) ** 2.4;
+      });
+      return linear[0] * .2126 + linear[1] * .7152 + linear[2] * .0722 > .35;
+    }
+
     function renderPreview() {
       const c = state.colors;
       const body = $("termBody");
       const light = state.pv.light;
-      $("term").style.background = light ? "#f2f0e8" : "#16161e";
+      $("term").style.background = state.background;
       $("term").style.color = light ? "#343b58" : "#c0caf5";
 
       const lines = [];
@@ -640,6 +662,9 @@
         const t = BUNDLED[$("bundled").value];
         state.colors = { ...t.colors };
         state.themeName = t.name;
+        state.background = TERMINAL_BACKGROUNDS[t.name];
+        state.pv.light = backgroundIsLight(state.background);
+        $("pvBg").checked = state.pv.light;
         $("themeName").value = t.name;
         renderSlots();
         refresh();
@@ -657,7 +682,7 @@
       bind("pvOut", "out", (v) => Math.max(0, parseInt(v) || 0));
       bind("pvModel", "model");
       $("pvCols").addEventListener("input", () => { pv.cols = parseInt($("pvCols").value); $("pvColsOut").textContent = pv.cols; refresh(); });
-      $("pvBg").addEventListener("change", () => { pv.light = $("pvBg").checked; refresh(); });
+      $("pvBg").addEventListener("change", () => { pv.light = $("pvBg").checked; state.background = pv.light ? "#f2f0e8" : "#16161e"; refresh(); });
 
       document.querySelectorAll("[data-exp]").forEach((btn) => {
         btn.addEventListener("click", () => {
@@ -686,6 +711,9 @@
         state.multiColor = false;
         state.segmap = { ...DEFAULT_SEGMAP };
         state.themeName = "My Statusline Theme";
+        state.background = TERMINAL_BACKGROUNDS["Catppuccin Mocha"];
+        state.pv.light = false;
+        $("pvBg").checked = false;
         $("themeName").value = state.themeName;
         $("format").value = state.format;
         $("multiColor").checked = false;
