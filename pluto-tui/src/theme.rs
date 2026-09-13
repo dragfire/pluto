@@ -148,7 +148,7 @@ const fn rgb(hex: u32) -> Color {
 impl Theme {
     /// Kanagawa wave (default dark theme).
     ///
-    /// Must stay byte-equal to `themes/kanagawa-wave.json` — this is the
+    /// Must stay byte-equal to `pluto-tui/themes/kanagawa-wave.json` — this is the
     /// startup fallback when the catalog cannot resolve a theme, so any drift
     /// shows a palette no `/theme` selection can reproduce.
     /// `fallbacks_match_the_bundled_kanagawa_assets` enforces it.
@@ -169,7 +169,7 @@ impl Theme {
         }
     }
 
-    /// Kanagawa lotus (light theme). Mirrors `themes/kanagawa-lotus.json`; see
+    /// Kanagawa lotus (light theme). Mirrors `pluto-tui/themes/kanagawa-lotus.json`; see
     /// [`Theme::dark`] for why the duplication is test-enforced.
     pub fn light() -> Self {
         Self {
@@ -249,47 +249,12 @@ impl Theme {
     }
 }
 
-/// Every bundled theme, compiled in.
-///
-/// [`ThemeCatalog::load`] reads `themes/` beside a root, which an installed
-/// binary does not have; without this the shipped catalog is empty and every
-/// `/theme` selection falls back to [`Theme::dark`].
-const EMBEDDED_THEMES: &[(&str, &str)] = &[
-    (
-        "kanagawa-wave",
-        include_str!("../../themes/kanagawa-wave.json"),
-    ),
-    (
-        "kanagawa-lotus",
-        include_str!("../../themes/kanagawa-lotus.json"),
-    ),
-    (
-        "catppuccin-mocha",
-        include_str!("../../themes/catppuccin-mocha.json"),
-    ),
-    (
-        "catppuccin-latte",
-        include_str!("../../themes/catppuccin-latte.json"),
-    ),
-    (
-        "gruvbox-dark",
-        include_str!("../../themes/gruvbox-dark.json"),
-    ),
-    (
-        "gruvbox-light",
-        include_str!("../../themes/gruvbox-light.json"),
-    ),
-    (
-        "solarized-dark",
-        include_str!("../../themes/solarized-dark.json"),
-    ),
-    (
-        "solarized-light",
-        include_str!("../../themes/solarized-light.json"),
-    ),
-    ("ember-dark", include_str!("../../themes/ember-dark.json")),
-    ("ember-light", include_str!("../../themes/ember-light.json")),
-];
+// Every bundled theme is compiled in. `ThemeCatalog::load` reads `themes/`
+// beside a root, which an installed binary does not have; without this the
+// shipped catalog is empty and every `/theme` selection falls back to
+// `Theme::dark`. The build script scans the package's theme directory so
+// adding an asset updates both the embedded sources and public slug list.
+include!(concat!(env!("OUT_DIR"), "/embedded_themes.rs"));
 
 impl ThemeCatalog {
     /// The catalog a shipped binary uses. Compiled in, so it does not depend
@@ -373,19 +338,6 @@ impl ThemeCatalogEntry<'_> {
     }
 }
 
-pub const BUNDLED_THEME_SLUGS: &[&str] = &[
-    "kanagawa-wave",
-    "kanagawa-lotus",
-    "catppuccin-mocha",
-    "catppuccin-latte",
-    "gruvbox-dark",
-    "gruvbox-light",
-    "solarized-dark",
-    "solarized-light",
-    "ember-dark",
-    "ember-light",
-];
-
 fn canonical_slug(slug: &str) -> String {
     match slug {
         "dark" => "kanagawa-wave".into(),
@@ -419,11 +371,15 @@ mod tests {
     use crossterm::style::Color;
     use std::fs;
 
-    /// The workspace root, which is where `themes/` and `docs/` live.
+    /// The workspace root, which is where `docs/` lives beside `pluto-tui/`.
     fn repo_root() -> &'static std::path::Path {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .expect("crate manifest dir always has a workspace parent")
+    }
+
+    fn tui_root() -> &'static std::path::Path {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
     }
 
     fn temp_theme_path(label: &str) -> std::path::PathBuf {
@@ -619,7 +575,7 @@ mod tests {
 
     #[test]
     fn all_bundled_assets_are_valid_and_catalogued() {
-        let root = repo_root();
+        let root = tui_root();
         let catalog = ThemeCatalog::load(root);
         assert_eq!(catalog.slugs().count(), BUNDLED_THEME_SLUGS.len());
         for slug in BUNDLED_THEME_SLUGS {
@@ -638,7 +594,7 @@ mod tests {
     /// enforced, so this test is what makes the hardcoding acceptable.
     #[test]
     fn fallbacks_match_the_bundled_kanagawa_assets() {
-        let catalog = ThemeCatalog::load(repo_root());
+        let catalog = ThemeCatalog::load(tui_root());
         for (slug, fallback) in [
             ("kanagawa-wave", Theme::dark()),
             ("kanagawa-lotus", Theme::light()),
@@ -652,7 +608,7 @@ mod tests {
 
     #[test]
     fn an_unknown_bundled_slug_is_rejected() {
-        let catalog = ThemeCatalog::load(repo_root());
+        let catalog = ThemeCatalog::load(tui_root());
         let error = catalog
             .resolve(ThemeSelection::Bundled("does-not-exist".into()))
             .unwrap_err();
@@ -670,7 +626,7 @@ mod tests {
     fn studio_role_lists_cover_every_shipped_role() {
         let root = repo_root();
         let asset: serde_json::Value = serde_json::from_str(
-            &fs::read_to_string(root.join("themes").join("kanagawa-wave.json")).unwrap(),
+            &fs::read_to_string(tui_root().join("themes").join("kanagawa-wave.json")).unwrap(),
         )
         .unwrap();
         // Do not rely on `serde_json` map order for the role set. The map is a
@@ -723,13 +679,13 @@ mod tests {
         }
     }
 
-    /// The embedded copies are what ships; `themes/` is what the contrast
+    /// The embedded copies are what ships; `pluto-tui/themes/` is what the contrast
     /// tooling and the studios regenerate. Drift means a released binary
     /// renders a palette no asset in the repo describes.
     #[test]
     fn the_embedded_catalog_matches_the_shipped_assets() {
         let embedded = ThemeCatalog::bundled();
-        let on_disk = ThemeCatalog::load(repo_root());
+        let on_disk = ThemeCatalog::load(tui_root());
 
         let mut expected = BUNDLED_THEME_SLUGS.to_vec();
         expected.sort_unstable();
@@ -739,14 +695,14 @@ mod tests {
             assert_eq!(
                 embedded.resolve(selection.clone()).unwrap(),
                 on_disk.resolve(selection).unwrap(),
-                "embedded {slug} differs from themes/{slug}.json"
+                "embedded {slug} differs from pluto-tui/themes/{slug}.json"
             );
         }
     }
 
     #[test]
     fn variant_classification_splits_the_catalog_with_margin() {
-        let catalog = ThemeCatalog::load(repo_root());
+        let catalog = ThemeCatalog::load(tui_root());
         let light = catalog
             .entries()
             .filter(|entry| entry.theme().is_light())
@@ -786,7 +742,7 @@ mod tests {
     #[test]
     fn every_bundled_role_meets_wcag_aa() {
         const AA: f64 = 4.5;
-        let catalog = ThemeCatalog::load(repo_root());
+        let catalog = ThemeCatalog::load(tui_root());
         for entry in catalog.entries() {
             let theme = entry.theme();
             let background = if theme.is_light() {
@@ -846,7 +802,7 @@ mod tests {
                 .iter()
                 .find(|slug| {
                     let asset: serde_json::Value = serde_json::from_str(
-                        &fs::read_to_string(root.join("themes").join(format!("{slug}.json")))
+                        &fs::read_to_string(tui_root().join("themes").join(format!("{slug}.json")))
                             .unwrap(),
                     )
                     .unwrap();
@@ -854,7 +810,8 @@ mod tests {
                 })
                 .unwrap();
             let asset: serde_json::Value = serde_json::from_str(
-                &fs::read_to_string(root.join("themes").join(format!("{slug}.json"))).unwrap(),
+                &fs::read_to_string(tui_root().join("themes").join(format!("{slug}.json")))
+                    .unwrap(),
             )
             .unwrap();
             assert_eq!(palette, asset);
@@ -872,7 +829,8 @@ mod tests {
             fs::read_to_string(root.join("docs").join("pluto-statusline-studio.html")).unwrap();
         for slug in BUNDLED_THEME_SLUGS {
             let asset: serde_json::Value = serde_json::from_str(
-                &fs::read_to_string(root.join("themes").join(format!("{slug}.json"))).unwrap(),
+                &fs::read_to_string(tui_root().join("themes").join(format!("{slug}.json")))
+                    .unwrap(),
             )
             .unwrap();
             let line = studio

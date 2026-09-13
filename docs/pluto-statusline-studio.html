@@ -326,7 +326,7 @@
           <button id="loadBundled">Load</button>
         </div>
         <div class="slots" id="slots"></div>
-        <p class="hint">The nine slots are the pluto theme format (<code>themes/*.json</code>, version 1). The shipped status line uses <code>status</code>, <code>foreground</code>, and <code>muted</code>.</p>
+        <p class="hint">The nine slots are the pluto theme format (bundled assets live in <code>pluto-tui/themes/*.json</code>, version 1). The shipped status line uses <code>status</code>, <code>foreground</code>, and <code>muted</code>.</p>
       </div>
 
       <div class="panel">
@@ -355,7 +355,7 @@
   <script>
     "use strict";
 
-    // ---- bundled themes (verbatim copies of themes/*.json, version 1) ----
+    // ---- bundled themes (verbatim copies of pluto-tui/themes/*.json, version 1) ----
     const BUNDLED = {
       "catppuccin-latte":  { name: "Catppuccin Latte", colors: { foreground:"#4C4F69", prompt:"#B16300", assistant:"#4C4F69", reasoning:"#5A5D6F", tool_call:"#8839EF", tool_result:"#268906", error:"#D20F39", status:"#00838B", muted:"#737587" } },
       "catppuccin-mocha":  { name: "Catppuccin Mocha", colors: { foreground:"#CDD6F4", prompt:"#FAB387", assistant:"#CDD6F4", reasoning:"#949BB4", tool_call:"#CBA6F7", tool_result:"#A6E3A1", error:"#F38BA8", status:"#94E2D5", muted:"#7C8197" } },

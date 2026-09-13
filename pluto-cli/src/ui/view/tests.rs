@@ -743,11 +743,12 @@ fn a_cemented_prompt_uses_the_prompt_role() {
 /// person-controlled *options* with that role.
 #[test]
 fn the_prompt_role_is_distinct_from_the_roles_it_sits_between() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+    let theme_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
+        .join("pluto-tui")
         .to_path_buf();
-    let catalog = pluto_tui::theme::ThemeCatalog::load(&root);
+    let catalog = pluto_tui::theme::ThemeCatalog::load(&theme_root);
     for slug in pluto_tui::theme::BUNDLED_THEME_SLUGS {
         let loaded = catalog
             .resolve(pluto_tui::theme::ThemeSelection::Bundled(

@@ -637,10 +637,11 @@ mod tests {
 
     #[test]
     fn dispatch_model_requests_switch_without_mutating_screen() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        let theme_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
-            .expect("workspace root");
-        let catalog = ThemeCatalog::load(root);
+            .expect("workspace root")
+            .join("pluto-tui");
+        let catalog = ThemeCatalog::load(theme_root);
         let mut models = std::collections::BTreeMap::new();
         models.insert(
             "opencode/deepseek-v4-flash-free".to_string(),

@@ -43,8 +43,8 @@ fn set_input_with_registry(
 /// Build the process snapshot used by standalone benchmark binaries.
 ///
 /// Benchmarks may be launched from any working directory, so their fixture
-/// registry must resolve themes relative to the package rather than the
-/// caller's current directory.
+/// registry must resolve the repository's `pluto-tui/themes` fixtures relative
+/// to the package rather than the caller's current directory.
 /// Representative agents for the fixture registry.
 ///
 /// Not empty: `/agent` carries an enum schema sized by the catalog, and a
@@ -63,7 +63,12 @@ pub fn benchmark_registry() -> Arc<CommandRegistry> {
     let package_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     Arc::new(
         builtin_registry(
-            &ThemeCatalog::load(package_root.parent().unwrap_or(package_root)),
+            &ThemeCatalog::load(
+                package_root
+                    .parent()
+                    .unwrap_or(package_root)
+                    .join("pluto-tui"),
+            ),
             &std::collections::BTreeMap::new(),
             &bench_agents(),
         )

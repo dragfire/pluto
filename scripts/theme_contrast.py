@@ -3,7 +3,7 @@
 
 Hand-edited hex cannot be re-derived or defended later, so the corrected
 palettes are generated. Run with `--check` to assert the shipped assets are what
-this algorithm produces; run with `--write` to regenerate `themes/*.json` and the
+this algorithm produces; run with `--write` to regenerate `pluto-tui/themes/*.json` and the
 palettes embedded in `docs/pluto-theme-studio.html` and
 `docs/pluto-statusline-studio.html`.
 
@@ -36,24 +36,14 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-THEMES = ROOT / "themes"
+THEMES = ROOT / "pluto-tui" / "themes"
 STUDIO = ROOT / "docs" / "pluto-theme-studio.html"
 STATUSLINE_STUDIO = ROOT / "docs" / "pluto-statusline-studio.html"
 
-# Mirrors BUNDLED_THEME_SLUGS in pluto-cli/src/theme.rs, in the same order --
-# the studio's embedded palette list is written in this order.
-SLUGS = [
-    "kanagawa-wave",
-    "kanagawa-lotus",
-    "catppuccin-mocha",
-    "catppuccin-latte",
-    "gruvbox-dark",
-    "gruvbox-light",
-    "solarized-dark",
-    "solarized-light",
-    "ember-dark",
-    "ember-light",
-]
+# Match the build script's filename order so generated docs and the embedded
+# registry expose new JSON assets consistently without a second slug list.
+THEME_PATHS = sorted(THEMES.glob("*.json"), key=lambda path: path.name)
+SLUGS = [path.stem for path in THEME_PATHS]
 
 ROLES = [
     "foreground",
@@ -367,7 +357,9 @@ def report(palettes: list[dict]) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--write", action="store_true", help="rewrite themes/*.json and the studio doc"
+        "--write",
+        action="store_true",
+        help="rewrite pluto-tui/themes/*.json and the studio docs",
     )
     parser.add_argument(
         "--check",

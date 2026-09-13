@@ -1080,7 +1080,8 @@ pub fn test_registry() -> Arc<CommandRegistry> {
             &ThemeCatalog::load(
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                     .parent()
-                    .expect("workspace root"),
+                    .expect("workspace root")
+                    .join("pluto-tui"),
             ),
             // Models stay empty because an install with no `[models]` is a
             // real state. Agents do not: the two built-ins always exist, so a
@@ -1279,7 +1280,8 @@ mod tests {
         let catalog = ThemeCatalog::load(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .parent()
-                .expect("workspace root"),
+                .expect("workspace root")
+                .join("pluto-tui"),
         );
         let registry = builtin_registry(&catalog, &models, &[]).unwrap();
 

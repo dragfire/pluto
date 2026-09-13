@@ -30,7 +30,12 @@ fn production_registry() -> Arc<CommandRegistry> {
     let package_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     Arc::new(
         builtin_registry(
-            &pluto_tui::theme::ThemeCatalog::load(package_root.parent().unwrap_or(package_root)),
+            &pluto_tui::theme::ThemeCatalog::load(
+                package_root
+                    .parent()
+                    .unwrap_or(package_root)
+                    .join("pluto-tui"),
+            ),
             &std::collections::BTreeMap::new(),
             // Seeded rather than empty: `/agent` carries an enum schema sized
             // by the catalog, so a zero-entry one would benchmark a palette

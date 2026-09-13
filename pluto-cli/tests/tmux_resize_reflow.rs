@@ -221,10 +221,11 @@ fn role_sequence(
     slug: &str,
     role: fn(&pluto_cli::theme::Theme) -> crossterm::style::Color,
 ) -> String {
-    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let theme_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
-        .expect("pluto-cli package has a workspace parent");
-    let catalog = pluto_cli::theme::ThemeCatalog::load(workspace);
+        .expect("pluto-cli package has a workspace parent")
+        .join("pluto-tui");
+    let catalog = pluto_cli::theme::ThemeCatalog::load(theme_root);
     let loaded = catalog
         .resolve(pluto_cli::theme::ThemeSelection::Bundled(slug.into()))
         .unwrap_or_else(|error| panic!("bundled theme {slug} must resolve: {error}"));

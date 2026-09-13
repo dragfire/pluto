@@ -4,8 +4,8 @@ RUN apk add --no-cache build-base musl-dev
 RUN rustup target add x86_64-unknown-linux-musl
 WORKDIR /workspace
 # Every workspace member, because cargo loads the whole workspace manifest
-# before it builds one package. `themes/` is here because pluto-tui compiles
-# the bundled palettes in with include_str!.
+# before it builds one package. `pluto-tui/themes/` is copied with its crate
+# because pluto-tui compiles those bundled palettes into the binary.
 COPY Cargo.toml Cargo.lock ./
 COPY repomap/ repomap/
 COPY xtask/ xtask/
@@ -13,7 +13,6 @@ COPY pluto-engine/ pluto-engine/
 COPY pluto-acp/ pluto-acp/
 COPY pluto-tui/ pluto-tui/
 COPY pluto-cli/ pluto-cli/
-COPY themes/ themes/
 ARG SOURCE_COMMIT
 ENV SOURCE_DATE_EPOCH=0
 ENV RUSTFLAGS="--remap-path-prefix=/workspace=/workspace -C link-arg=-Wl,--build-id=none"

@@ -135,7 +135,7 @@ Paths here name the current checkout. Update references as directories move.
 | Header | `pluto-cli/src/ui/components/transcript/header.rs` | Replace boxed eyes/VISOR with approved wordmark and compact fallback |
 | Header data | `ui/transcript/content.rs`, `ui/screen/session.rs`, `ui/components/transcript/render.rs`, `ui/state.rs` | Resolve model/provider/workspace at session start; render immutable presentation data |
 | Header lifecycle | `ui/transcript.rs`, `ui/view/history.rs`, `ui/screen/tests.rs`, `ui/regression_seeds.rs`, `ui/header_tips.rs`, `assets/header-tips.json` | Preserve cement/reflow/clear semantics; replace random header tip with approved command hint; remove obsolete producers only once unused |
-| Themes | `pluto-cli/src/theme.rs`, `src/config.rs`, `runtime/bootstrap.rs`; `pluto-tui/src/theme.rs`; `themes/*.json` | Add Ember, app default selection, theme registry/studio parity and contrast verification |
+| Themes | `pluto-cli/src/theme.rs`, `src/config.rs`, `runtime/bootstrap.rs`; `pluto-tui/src/theme.rs`; `pluto-tui/themes/*.json` | Add Ember, app default selection, theme registry/studio parity and contrast verification |
 | Persistent paths | `pluto-cli/src/paths.rs` and all callers | Resolve `~/.pluto` and its layout once; `~/.visor` is never consulted; see section 4 |
 | Alternate entry points | `runtime/bootstrap.rs`, `acp.rs`, `headless.rs`, `providers.rs`, `models.rs`, `config.rs`; `src/bin/mock_llm.rs` | Same global path policy; preserve explicit state/database CLI overrides |
 | Logs | `runtime/bootstrap.rs`, `runtime/acp.rs` | `ProjectDirs::from("", "", "pluto")`, `pluto.log`; update module-target tracing defaults |
@@ -295,7 +295,7 @@ No file name contains `visor`. The `.git` hit is the worktree's gitdir pointer i
 
 1. `builder.Dockerfile` copied only `repomap/`, `visor-engine/` and `visor-cli/` into the build context, while the workspace manifest has always also listed `visor-acp`, `visor-tui` and `xtask`. Cargo loads the whole workspace before building one package, so the build failed with `failed to load manifest for workspace member /workspace/pluto-acp`. **Pre-existing**: the same omission is present at `3305adb`, so this gate cannot have passed since those crates joined the workspace.
 2. The same file built `--bin visor-cli` and installed `release/visor-cli`, but the binary target has always been named `visor`. Also **pre-existing**, and carried forward faithfully by the rename as `--bin pluto-cli`.
-3. `themes/` was not in the build context. This one **is** new: Phase D compiles the bundled palettes in with `include_str!`, so the container build now needs that directory.
+3. `themes/` was not in the build context. This one **is** new: Phase D compiles the bundled palettes in with `include_str!`, so the container build now needs that directory. The assets have since moved to `pluto-tui/themes/` and are copied with the crate.
 
 All three are fixed in `builder.Dockerfile`, after which `build_local.py` produces a working `x86_64-unknown-linux-musl` binary.
 
