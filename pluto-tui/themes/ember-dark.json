@@ -1,1 +1,1 @@
-{"version":1,"name":"Ember Dark","colors":{"foreground":"#D8D0C0","prompt":"#C09058","assistant":"#D8D0C0","reasoning":"#C8B468","tool_call":"#988090","tool_result":"#A8CAB9","error":"#B07878","status":"#E08060","muted":"#AAA9A6"}}
+{"version":1,"name":"Ember Dark","colors":{"foreground":"#FBF3E8","prompt":"#EA6A3A","assistant":"#FBF3E8","reasoning":"#F8BB82","tool_call":"#FFB268","tool_result":"#F8BB82","error":"#D65B42","status":"#EA6A3A","muted":"#D9A27A"}}

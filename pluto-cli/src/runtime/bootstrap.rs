@@ -914,9 +914,9 @@ mod tests {
         assert_eq!(
             theme.status,
             crossterm::style::Color::Rgb {
-                r: 0xE0,
-                g: 0x80,
-                b: 0x60
+                r: 0xEA,
+                g: 0x6A,
+                b: 0x3A
             },
             "header accent is not Ember coral"
         );
