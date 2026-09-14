@@ -610,9 +610,9 @@ fn default_provider_type() -> String {
 /// Limits applied when tools execute.
 ///
 /// The limits live here rather than only on `[runtime]` because every entry
-/// point needs them: the interactive TUI previously fell back to
-/// `ExecutionPolicy::default()`, whose 4 KiB output budget is sized for tests
-/// and truncated ordinary source files mid-read.
+/// point needs them. An entry point that does not read this section falls back
+/// to `ExecutionPolicy::default()`, whose 4 KiB output budget is sized for tests
+/// and truncates ordinary source files mid-read.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ToolsConfig {
     /// Ceiling on a single tool's returned output.
@@ -1659,9 +1659,8 @@ mod tests {
     /// A provider named *only* through the `[models.*]` catalog — no bare
     /// `[providers.opencode]` section at all — still gets its provider built
     /// by `register_catalog`, so its credential must still land in the
-    /// exclusion list. This is the reproduction for the credential-exposure
-    /// bug: `credential_environment` used to inspect only the bare sections,
-    /// so a catalog-only provider's key stayed readable by `bash`.
+    /// exclusion list. A `credential_environment` that inspects only the bare
+    /// sections leaves a catalog-only provider's key readable by `bash`.
     #[test]
     fn catalog_only_provider_credential_is_excluded_from_the_tool_environment() {
         let config: EngineConfig = toml::from_str(

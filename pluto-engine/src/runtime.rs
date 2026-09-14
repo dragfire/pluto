@@ -206,6 +206,7 @@ pub struct HeadlessOptions {
     sandbox_runner: Option<ExternalRunnerConfig>,
     sandbox_mode: crate::config::SandboxMode,
     web_search: Option<(crate::config::WebSearchConfig, Credentials)>,
+    model_context: ModelContext,
 }
 
 impl HeadlessOptions {
@@ -234,7 +235,19 @@ impl HeadlessOptions {
             sandbox_runner: None,
             sandbox_mode: crate::config::SandboxMode::Auto,
             web_search: None,
+            model_context: ModelContext::default(),
         }
+    }
+
+    /// Size the history budget against the selected model rather than against
+    /// the default window.
+    ///
+    /// Without this a headless run assumes [`DEFAULT_CONTEXT_TOKENS`] and
+    /// discards the model's output reservation, so a small model is handed a
+    /// history it cannot accept.
+    pub fn with_model_context(mut self, model_context: ModelContext) -> Self {
+        self.model_context = model_context;
+        self
     }
 
     /// Per-prompt-turn resource limits.
@@ -242,8 +255,8 @@ impl HeadlessOptions {
     /// Deliberately separate from [`with_tool_limits`](Self::with_tool_limits):
     /// prompt turn policy ("how much work may this prompt cause") and per-command
     /// resource caps ("how long may one shell command run") are set by
-    /// different people for different reasons, and the single `with_limits`
-    /// they used to share invited passing one when you meant the other.
+    /// different people for different reasons, and one `with_limits` covering
+    /// both invites passing one when you meant the other.
     pub fn with_prompt_turn_budget(mut self, budget: PromptTurnBudget) -> Self {
         self.budget = budget;
         self
@@ -354,7 +367,8 @@ pub fn build_headless(options: HeadlessOptions) -> Result<RuntimeParts> {
         budget: options.budget,
         max_history_bytes: None,
     };
-    let spec: Arc<dyn Agent> = Arc::new(sized_agent(spec, DEFAULT_CONTEXT_TOKENS, None));
+    let (context_tokens, max_output_tokens) = options.model_context.resolve();
+    let spec: Arc<dyn Agent> = Arc::new(sized_agent(spec, context_tokens, max_output_tokens));
     let (event_tx, event_rx) = mpsc::channel(1_024);
     let (input_tx, input_rx) = mpsc::channel(256);
     let runner = Arc::new(AgentRunner::new(
@@ -370,7 +384,7 @@ pub fn build_headless(options: HeadlessOptions) -> Result<RuntimeParts> {
         runner,
         event_rx,
         input_rx,
-        context_tokens: DEFAULT_CONTEXT_TOKENS,
+        context_tokens,
         reasoning_effort: None,
         auto_approve: options.approval == ApprovalPolicy::AutoApprove,
         compaction_mode: CompactionMode::Auto,
@@ -410,12 +424,8 @@ pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<Run
     // `offline` is the mock driver, which answers prompts without a registry;
     // reporting it as provider-less would send the mock UI into onboarding.
 
-    let context_tokens = choose_context_tokens(
-        context_limit,
-        models
-            .get(&active_model)
-            .and_then(|model| model.max_context_size),
-    );
+    let (context_tokens, max_output_tokens) =
+        ModelContext::for_model(context_limit, models.get(&active_model)).resolve();
 
     let excluded_environment = credential_environment(config, &models);
     let mut policy = ExecutionPolicy::new(
@@ -447,9 +457,7 @@ pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<Run
     let spec: Arc<dyn Agent> = Arc::new(sized_agent(
         catalog.resolve(&active_agent, &active_model)?,
         context_tokens,
-        models
-            .get(&active_model)
-            .and_then(|model| model.max_output_size),
+        max_output_tokens,
     ));
     let readiness = ProviderReadiness::resolve(offline, &providers, spec.provider_id());
     let resolver = spec_resolver(
@@ -654,18 +662,54 @@ fn spec_resolver(
     })
 }
 
+/// What a history budget is sized from, resolved identically for every
+/// frontend.
+///
+/// Exists so the interactive and headless paths cannot drift: a frontend that
+/// skips this and hardcodes [`DEFAULT_CONTEXT_TOKENS`] sends a 32k model the
+/// history a 200k model can hold, and the overflow surfaces as a provider error
+/// rather than as trimming.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ModelContext {
+    /// The `[ui] context_limit` a person set, which outranks the catalog.
+    configured_limit: Option<u32>,
+    /// The window the catalog publishes for this model.
+    max_context_size: Option<u32>,
+    /// The model's output reservation, subtracted from the window before the
+    /// history budget is computed.
+    max_output_size: Option<u32>,
+}
+
+impl ModelContext {
+    /// The one place a [`ModelDescriptor`] is read for sizing.
+    pub fn for_model(configured_limit: Option<u32>, model: Option<&ModelDescriptor>) -> Self {
+        Self {
+            configured_limit,
+            max_context_size: model.and_then(|model| model.max_context_size),
+            max_output_size: model.and_then(|model| model.max_output_size),
+        }
+    }
+
+    /// The window to size against, and the output reservation to hold back.
+    fn resolve(self) -> (u32, Option<u32>) {
+        (
+            choose_context_tokens(self.configured_limit, self.max_context_size),
+            self.max_output_size,
+        )
+    }
+}
+
 /// The context window to size the history budget against.
 ///
 /// The `[ui] context_limit` a person set wins over what the catalog says,
 /// because it is the only one of the two that expresses an intent.
 ///
-/// There is no live lookup here any more. This used to `GET {base}/models`
-/// under a three-second timeout on **every launch**, uncached, purely to learn
-/// a number the endpoint publishes and never changes within a release — three
-/// seconds of startup latency, and a hard dependency on the network for a
-/// context meter. `models.toml` holds that number now, and unlike the probe it
-/// also covers a mid-session switch: the probe only ever ran for the model
-/// that happened to be active at launch.
+/// Deliberately no live lookup. A `GET {base}/models` on every launch buys a
+/// number the endpoint publishes and never changes within a release, and costs
+/// startup latency plus a hard network dependency for a context meter. It is
+/// also narrower than it looks: a launch-time probe only covers the model that
+/// happened to be active then, while `models.toml` covers a mid-session switch
+/// too.
 fn choose_context_tokens(configured: Option<u32>, catalog: Option<u32>) -> u32 {
     configured
         .or(catalog)

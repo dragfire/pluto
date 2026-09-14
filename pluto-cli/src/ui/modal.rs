@@ -6,18 +6,18 @@
 //! and a `/resume` listing can arrive from the runtime while an approval is
 //! already pending. Both orders are reachable.
 //!
-//! They used to live as two independent `Option` fields on `Screen`, with the
-//! precedence between them written out twice — `view/layout.rs` rendered
-//! approval-before-overlay while `state.rs` routed keys overlay-before-approval.
-//! The two disagreed, so an approval landing over an open picker rendered the
-//! approval prompt and delivered Enter to the invisible picker, resuming a
-//! session instead of answering the prompt. See
+//! Held as two independent `Option` fields on `Screen`, precedence gets written
+//! out twice — once where `view/layout.rs` decides what to render, once where
+//! `state.rs` decides what a key reaches. The two can then disagree, and an
+//! approval landing over an open picker renders the approval prompt while
+//! delivering Enter to the invisible picker, resuming a session instead of
+//! answering the prompt. See
 //! `an_approval_over_an_open_picker_renders_and_routes_to_the_same_modal`.
 //!
-//! The fix is structural rather than a corrected comparison: precedence is
-//! stated once, as [`ModalStack::top`], and both the renderer and the key
-//! router read it. A third modal class is a new [`Priority`] row, not two more
-//! branches that can drift apart.
+//! So precedence is structural rather than compared at each site: it is stated
+//! once, as [`ModalStack::top`], and both the renderer and the key router read
+//! it. A third modal class is a new [`Priority`] row, not two more branches that
+//! can drift apart.
 
 use crate::ui::overlay::OverlayState;
 pub(crate) mod approval;

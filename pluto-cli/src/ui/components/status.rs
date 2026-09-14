@@ -236,9 +236,8 @@ impl StatusLine {
 /// so no `f64` rounding for counts near 2^53, and the millon branch keeps
 /// `200000 → "200k"` from escalating to `0.2M`.
 /// `u64` for the same reason the counters are: a session's cumulative input
-/// tokens are a running sum, and the incident this widening came from reported
-/// 53.8M in a single prompt turn. The arithmetic below is unchanged — none of
-/// it can overflow at this width.
+/// tokens are a running sum, and a single prompt turn can reach tens of
+/// millions. None of the arithmetic below can overflow at this width.
 fn compact(count: u64) -> String {
     if count >= 1_000_000 {
         let (whole, fraction, digits) = if count < 10_000_000 {

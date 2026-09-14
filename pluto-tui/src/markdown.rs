@@ -836,13 +836,13 @@ fn syntax_color(color: TerminalColor) -> syntect::highlighting::Color {
 /// the boundary means syntax highlighting remains semantic and custom Pluto
 /// themes still control the resulting terminal colors.
 fn syntax_theme(theme: &Theme) -> SyntectTheme {
-    // Four inks, deliberately. An earlier version colored six scopes and left
-    // the *default* foreground on the accent, so every token matching none of
-    // them — punctuation, operators, identifiers, every variable and property
-    // name — came out in the accent too. That is most of the characters in real
-    // code, which is how a code block became a wall of one color that no theme
-    // switch could fix: every theme defines an accent, so the switch only
-    // changed which color flooded the block.
+    // Four inks, deliberately, and the *default* foreground must be body text
+    // rather than the accent. Leaving the default on the accent colors every
+    // token that matches no scope — punctuation, operators, identifiers, every
+    // variable and property name, which is most of the characters in real code —
+    // turning the block into a wall of one color. No theme switch fixes that:
+    // every theme defines an accent, so switching only changes which color
+    // floods the block.
     //
     // Functions and types are deliberately absent: they render as body text,
     // like the identifiers they sit among. Distinguishing them cost two more

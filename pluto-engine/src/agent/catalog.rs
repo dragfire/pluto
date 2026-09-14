@@ -556,10 +556,10 @@ mod tests {
 
     /// The built-ins must follow the active model like everything else.
     ///
-    /// They used to carry a literal `"openrouter"` placeholder that only worked
-    /// because the old `resolve_agent` overwrote it. Reaching the provider
-    /// registry, it failed every session with `unknown provider: openrouter`,
-    /// and no test caught it because none resolved a built-in against a model.
+    /// The case no other test covers: resolving a *built-in* against a model.
+    /// A built-in carrying a literal provider placeholder resolves to that
+    /// placeholder, which reaches the provider registry and fails every session
+    /// with `unknown provider: <placeholder>`.
     #[test]
     fn a_built_in_resolves_onto_the_active_model_rather_than_a_placeholder() {
         let catalog = AgentCatalog::builder().with_builtins().build();

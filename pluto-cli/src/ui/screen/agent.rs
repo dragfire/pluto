@@ -72,10 +72,10 @@ impl Screen {
                 input_tokens,
                 output_tokens,
                 // The status line reports how full the window is and what the
-                // session spent; the cached share changes neither. It is bound
-                // and dropped here rather than stored, because a field kept
-                // "for later" is how `UiIntent` came to sit behind
-                // `#[allow(dead_code)]` until it was deleted unused.
+                // session spent; the cached share changes neither. Bound and
+                // dropped here rather than stored: a field kept "for later" is
+                // a field no producer consumes, which is dead code behind an
+                // `#[allow]` waiting to happen.
                 cached_input_tokens: _,
                 cache_write_tokens: _,
             } => self.tokens.record_usage(input_tokens, output_tokens),
@@ -121,6 +121,7 @@ impl Screen {
                 .cement(LiveContent::Notice(warning.message().to_string())),
             AgentEvent::Error(message) => self.on_error(message),
             AgentEvent::Notice(message) => self.on_notice(message),
+            AgentEvent::Progress(message) => self.on_progress(message),
         }
     }
 
@@ -254,6 +255,14 @@ impl Screen {
     /// as running under a turn that is over.
     pub fn on_notice(&mut self, message: String) {
         self.cement_terminal(LiveContent::Notice(message));
+    }
+
+    /// Deliberately not `cement_terminal`: a progress message belongs to a turn
+    /// that is still running, so clearing the live region here would report the
+    /// turn as over and hand the composer back mid-stream.
+    pub fn on_progress(&mut self, message: String) {
+        self.transcript.settle_and_cement();
+        self.transcript.cement(LiveContent::Notice(message));
     }
 
     /// The one path every terminal turn-status event takes. Extracted so a

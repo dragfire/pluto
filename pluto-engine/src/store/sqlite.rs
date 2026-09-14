@@ -9,8 +9,8 @@ use sqlx::{
 use std::time::{Duration, SystemTime};
 
 use crate::{
-    agent::{AgentCapabilitySnapshot, AgentState, AgentTransition, BudgetKind},
-    providers::ToolCallId,
+    agent::{AgentCapabilitySnapshot, AgentState, AgentTransition},
+    providers::{ToolCall, ToolCallId},
     store::{
         GrantId, HistoryEntry, HistoryError, HistoryStore, InterruptionCause, Message, Result,
         Role, SessionSummary, StoredGrant, ToolOutcome, WorkspaceKey,
@@ -223,22 +223,16 @@ impl HistoryStore for SqliteStore {
                     interruption_cause,
                     agent_transition_json,
                 )| {
-                    let cause = || match interruption_cause.as_deref() {
-                        Some("user_cancellation") => Ok(InterruptionCause::UserCancellation),
-                        Some("process_ended") => Ok(InterruptionCause::ProcessEnded),
-                        Some("budget_round_trips") => Ok(InterruptionCause::BudgetExhausted(
-                            BudgetKind::ModelRequests,
-                        )),
-                        Some("budget_active_time") => {
-                            Ok(InterruptionCause::BudgetExhausted(BudgetKind::ActiveTime))
-                        }
-                        Some("budget_total_tokens") => {
-                            Ok(InterruptionCause::BudgetExhausted(BudgetKind::TotalTokens))
-                        }
-                        other => Err(HistoryError::InvalidEntry {
-                            session_id: session_id.to_string(),
-                            detail: format!("unknown interruption cause {other:?}"),
-                        }),
+                    let cause = || {
+                        interruption_cause
+                            .as_deref()
+                            .and_then(InterruptionCause::from_db_str)
+                            .ok_or_else(|| HistoryError::InvalidEntry {
+                                session_id: session_id.to_string(),
+                                detail: format!(
+                                    "unknown interruption cause {interruption_cause:?}"
+                                ),
+                            })
                     };
                     if entry_kind == "turn_interrupted" {
                         return Ok(HistoryEntry::TurnInterrupted { cause: cause()? });
@@ -450,25 +444,60 @@ impl HistoryStore for SqliteStore {
             return Ok(Vec::new());
         }
 
-        // These strings are on-disk data, not display text. The column is TEXT
-        // and unconstrained, so new variants need no migration — but a rename
-        // would orphan every row already written with the old spelling.
-        let cause_text = match cause {
-            InterruptionCause::UserCancellation => "user_cancellation",
-            InterruptionCause::ProcessEnded => "process_ended",
-            InterruptionCause::BudgetExhausted(BudgetKind::ModelRequests) => "budget_round_trips",
-            InterruptionCause::BudgetExhausted(BudgetKind::ActiveTime) => "budget_active_time",
-            InterruptionCause::BudgetExhausted(BudgetKind::TotalTokens) => "budget_total_tokens",
-            InterruptionCause::BudgetExhausted(BudgetKind::NoProgress) => "budget_no_progress",
+        // Provider call ids are request-local in practice. A model may reuse
+        // `call_1` on a later request, so a session-wide existence check would
+        // mistake the earlier result for the current occurrence and leave the
+        // later assistant tool call without a reply. Locate the newest
+        // assistant message that issued the unresolved calls and only inspect
+        // results written after that row.
+        let issuing_assistant_id = if unresolved.is_empty() {
+            0
+        } else {
+            let assistant_rows: Vec<(i64, String)> = sqlx::query_as(
+                "SELECT id, tool_calls_json
+                   FROM messages
+                  WHERE session_id = ? AND role = 'assistant' AND entry_kind = 'message'
+                    AND tool_calls_json IS NOT NULL
+                  ORDER BY id DESC",
+            )
+            .bind(session_id)
+            .fetch_all(&mut *tx)
+            .await?;
+            assistant_rows
+                .into_iter()
+                .find_map(|(id, tool_calls_json)| {
+                    let calls = serde_json::from_str::<Vec<ToolCall>>(&tool_calls_json).ok()?;
+                    calls
+                        .iter()
+                        .any(|call| unresolved.contains(&call.id))
+                        .then_some(id)
+                })
+                .unwrap_or_else(|| {
+                    // Zero admits every row, so the search stays session-wide.
+                    // That is the safe direction of the two: a stale match only
+                    // suppresses a cancellation record, where too narrow a
+                    // window writes a second reply for a call that already has
+                    // one.
+                    tracing::warn!(
+                        session_id,
+                        unresolved = unresolved.len(),
+                        "no assistant message issues the unresolved tool calls; \
+                         falling back to a session-wide result search"
+                    );
+                    0
+                })
         };
+
+        let cause_text = cause.as_db_str();
         let mut cancelled = Vec::new();
         for id in unresolved {
             let has_result: bool = sqlx::query_scalar(
                 "SELECT COUNT(*) > 0 FROM messages
-                 WHERE session_id = ? AND tool_call_id = ?
+                 WHERE session_id = ? AND id > ? AND tool_call_id = ?
                    AND (role = 'tool' OR entry_kind = 'tool_cancelled')",
             )
             .bind(session_id)
+            .bind(issuing_assistant_id)
             .bind(id.as_str())
             .fetch_one(&mut *tx)
             .await?;
@@ -1291,6 +1320,119 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(marked, vec![ToolCallId::new("pending".into())]);
+    }
+
+    /// Provider call ids are unique within a request, not within a session. A
+    /// session-wide existence check accepts the first occurrence's result as a
+    /// reply to the second, so the assistant tool call that is genuinely
+    /// unanswered keeps no reply and every later request carries a transcript
+    /// the provider will reject.
+    #[tokio::test]
+    async fn a_reused_provider_call_id_gets_its_own_cancellation_record() {
+        use crate::providers::{ToolCall, ToolCallId};
+        use crate::store::{HistoryEntry, InterruptionCause, Message, Role, ToolOutcome};
+
+        let store = SqliteStore::connect(":memory:").await.unwrap();
+        let issues_call_1 = || Message {
+            role: Role::Assistant,
+            content: String::new(),
+            tool_call_id: None,
+            tool_calls: vec![ToolCall {
+                id: ToolCallId::new("call_1".to_string()),
+                name: "read".to_string(),
+                args: "{}".to_string(),
+            }],
+            reasoning: None,
+            tool_status: None,
+        };
+
+        store
+            .save_message("session", issues_call_1())
+            .await
+            .unwrap();
+        store
+            .save_message(
+                "session",
+                Message {
+                    role: Role::Tool,
+                    content: "the first occurrence's output".into(),
+                    tool_call_id: Some("call_1".into()),
+                    tool_calls: Vec::new(),
+                    reasoning: None,
+                    tool_status: Some(ToolOutcome::Ok),
+                },
+            )
+            .await
+            .unwrap();
+        // The model reuses the id on a later request, and this occurrence is
+        // interrupted before it produces anything.
+        store
+            .save_message("session", issues_call_1())
+            .await
+            .unwrap();
+
+        let marked = store
+            .finalize_interruption(
+                "session",
+                &[ToolCallId::new("call_1".into())],
+                InterruptionCause::UserCancellation,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(marked, vec![ToolCallId::new("call_1".into())]);
+        let entries = store.load_entries("session").await.unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|entry| matches!(entry, HistoryEntry::ToolCancelled { .. }))
+                .count(),
+            1,
+            "the second occurrence must get its own reply: {entries:#?}"
+        );
+    }
+
+    /// Every cause must be readable back. A spelling `as_db_str` can write and
+    /// `from_db_str` cannot parse fails `load_entries` for the entire session,
+    /// so the write half on its own is not the contract. A new variant needs a
+    /// line here.
+    #[tokio::test]
+    async fn every_interruption_cause_survives_the_database_round_trip() {
+        use crate::agent::BudgetKind;
+        use crate::providers::ToolCallId;
+        use crate::store::{HistoryEntry, InterruptionCause};
+
+        let store = SqliteStore::connect(":memory:").await.unwrap();
+        for (index, cause) in [
+            InterruptionCause::UserCancellation,
+            InterruptionCause::ProcessEnded,
+            InterruptionCause::AgentFault,
+            InterruptionCause::BudgetExhausted(BudgetKind::ModelRequests),
+            InterruptionCause::BudgetExhausted(BudgetKind::ActiveTime),
+            InterruptionCause::BudgetExhausted(BudgetKind::TotalTokens),
+            InterruptionCause::BudgetExhausted(BudgetKind::NoProgress),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let session = format!("session-{index}");
+            let call = ToolCallId::new("pending".to_string());
+            store
+                .finalize_interruption(&session, std::slice::from_ref(&call), cause)
+                .await
+                .unwrap();
+            assert_eq!(
+                store.load_entries(&session).await.unwrap(),
+                vec![
+                    HistoryEntry::ToolCancelled {
+                        tool_call_id: call,
+                        cause,
+                    },
+                    HistoryEntry::TurnInterrupted { cause },
+                ],
+                "{cause:?} did not round trip"
+            );
+        }
     }
 
     /// Every role a conversation uses must survive the round trip it will

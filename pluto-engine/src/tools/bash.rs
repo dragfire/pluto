@@ -264,10 +264,9 @@ impl Tool for BashTool {
             .context("serialize sandbox request")?;
 
         let mut child = command.spawn().context("Failed to spawn bash process")?;
-        // Immediately after the spawn, before anything that can block. The
-        // request write used to happen first, so a runner that never read its
-        // stdin hung with no deadline and no cleanup ownership over its
-        // descendants.
+        // Immediately after the spawn, before anything that can block. With the
+        // request write first, a runner that never reads its stdin hangs with no
+        // deadline and no cleanup ownership over its descendants.
         #[cfg(unix)]
         let process_group = ProcessGroupGuard(child.id());
         let request_stdin = child.stdin.take();
@@ -672,13 +671,13 @@ mod tests {
     #[test]
     fn description_explains_sandbox_default_and_host_approval() {
         let description = BashTool.description();
-        // Deliberately no `contains("external sandbox runner")` here. That
-        // assertion used to be this test's first line, and it passed against
-        // the old wording — "Executes a command in the configured external
-        // sandbox runner by default" — which was false on every install
-        // without `[tools.sandbox_runner]`. A substring is present in a true
-        // sentence and a false one alike, so it pinned vocabulary rather than
-        // meaning. Whether the sandbox claim is honest is checked by
+        // Deliberately no `contains("external sandbox runner")` here. A
+        // substring is present in a true sentence and a false one alike, so it
+        // pins vocabulary rather than meaning: it passes just as well against
+        // "Executes a command in the configured external sandbox runner by
+        // default", which is false on every install without
+        // `[tools.sandbox_runner]`. Whether the sandbox claim is honest is
+        // checked by
         // `the_bash_description_does_not_promise_a_sandbox_it_may_not_have`,
         // which asserts the conditional survives.
         assert!(description.contains("approve that exact call"));

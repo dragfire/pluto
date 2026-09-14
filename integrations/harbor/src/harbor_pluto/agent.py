@@ -29,7 +29,7 @@ from harbor.models.trajectories import (
 )
 
 HARBOR_COMMIT = "97e65926410ba6b9cef15cd5d9bf9a0c700cef26"
-EVENT_SCHEMA = "pluto.events/v2"
+EVENT_SCHEMA = "pluto.events/v3"
 ATIF_SCHEMA = "ATIF-v1.7"
 
 

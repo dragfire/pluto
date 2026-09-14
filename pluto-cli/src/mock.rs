@@ -579,8 +579,8 @@ pub enum MockScript {
     ToolCall,
     /// A tool ran and the model then closed without answering:
     /// `ToolStarted` → `ToolResult` → `ReasoningChunk` → `Notice`. Exercises
-    /// the notice terminating a turn that has cemented tool rails above it —
-    /// the shape that used to end silently and read as a hung UI.
+    /// the notice terminating a turn that has cemented tool rails above it. Left
+    /// unannounced, this shape ends silently and reads as a hung UI.
     ToolCallThenNoReply,
     /// Mid-stream failure: `TextChunk`*few → `Error`. Exercises the
     /// discard-and-show-error path.

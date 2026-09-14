@@ -43,6 +43,9 @@ pub enum Step {
     /// multi-row block — the shape the append-only and watermark properties
     /// exist to guard.
     BudgetExhausted,
+    /// A mid-turn diagnostic. Distinct from every terminal step: it cements a
+    /// block while the turn stays live, so the live region has to survive it.
+    Progress,
     Tick,
     /// Expand the most recent truncated tool output.
     Expand,
@@ -123,6 +126,7 @@ pub fn step_strategy() -> impl Strategy<Value = Step> {
             .boxed(),
         Just(Step::Error("boom".to_string())).boxed(),
         Just(Step::BudgetExhausted).boxed(),
+        Just(Step::Progress).boxed(),
         Just(Step::Tick).boxed(),
         Just(Step::Expand).boxed(),
         Just(Step::PaletteUp).boxed(),
@@ -298,6 +302,12 @@ pub fn apply(screen: &mut Screen, step: &Step, seq: usize, fixture: &mut Fixture
             cache_write_tokens: 0,
         }),
         Step::Error(message) => screen.on_event(AgentEvent::Error(message.clone())),
+        // Deliberately no `fixture.end_turn()`: a progress message is not a
+        // turn boundary, and treating it as one here would hide the very
+        // confusion this step exists to sweep.
+        Step::Progress => screen.on_event(AgentEvent::Progress(
+            "elided 2 earlier tool results to fit the context window".to_string(),
+        )),
         Step::BudgetExhausted => {
             screen.on_event(AgentEvent::BudgetExhausted {
                 kind: BudgetKind::ModelRequests,

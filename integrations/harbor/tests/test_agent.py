@@ -16,7 +16,7 @@ from harbor_pluto.agent import (
 
 def write_events(path: Path) -> None:
     common: dict[str, Any] = {
-        "schema_version": "pluto.events/v2",
+        "schema_version": "pluto.events/v3",
         "session_id": "session-1",
         "pluto_version": "0.1.0",
         "provider_id": "openai-compatible",
@@ -211,7 +211,7 @@ def test_budget_exhaustion_becomes_a_system_step(tmp_path: Path) -> None:
     """
     path = tmp_path / "pluto-events.jsonl"
     common: dict[str, Any] = {
-        "schema_version": "pluto.events/v2",
+        "schema_version": "pluto.events/v3",
         "session_id": "session-1",
         "pluto_version": "0.1.0",
         "provider_id": "openai-compatible",

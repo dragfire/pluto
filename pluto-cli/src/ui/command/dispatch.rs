@@ -225,9 +225,9 @@ pub(crate) fn dispatch(
             descriptor.origin().clone(),
         ));
     }
-    // Classified once. This used to route `&str` into a `BuiltInCommand` whose
-    // thirteen variants mirrored `DispatchPlan`'s name for name and order,
-    // carrying nothing the string did not, purely to reach the arm below.
+    // Classified once, straight from `&str` to `DispatchPlan`. An intermediate
+    // `BuiltInCommand` enum would mirror `DispatchPlan` name for name and order
+    // while carrying nothing the string does not.
     let plan = match invocation.command().as_str() {
         LAYOUT_COMMAND => {
             let value = one_value(&invocation, "layout requires one value")?;

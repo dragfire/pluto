@@ -26,7 +26,8 @@ pub fn transition(state: AgentState, input: &AgentInput) -> AgentState {
             | AgentInput::LlmFailed(_)
             | AgentInput::LlmCancelled
             | AgentInput::ToolCompleted { .. }
-            | AgentInput::ToolFailed { .. } => AgentState::Idle,
+            | AgentInput::ToolFailed { .. }
+            | AgentInput::ToolTaskFailed { .. } => AgentState::Idle,
         },
         AgentState::AwaitingLlm { phase } => match input {
             AgentInput::StreamingStarted => AgentState::AwaitingLlm {
@@ -49,7 +50,8 @@ pub fn transition(state: AgentState, input: &AgentInput) -> AgentState {
             | AgentInput::AgentSwitchRequested { .. }
             | AgentInput::Steer(_)
             | AgentInput::ToolCompleted { .. }
-            | AgentInput::ToolFailed { .. } => AgentState::AwaitingLlm { phase },
+            | AgentInput::ToolFailed { .. }
+            | AgentInput::ToolTaskFailed { .. } => AgentState::AwaitingLlm { phase },
         },
         AgentState::AwaitingApproval {
             request_id,
@@ -77,7 +79,8 @@ pub fn transition(state: AgentState, input: &AgentInput) -> AgentState {
             | AgentInput::LlmFailed(_)
             | AgentInput::LlmCancelled
             | AgentInput::ToolCompleted { .. }
-            | AgentInput::ToolFailed { .. } => AgentState::AwaitingApproval {
+            | AgentInput::ToolFailed { .. }
+            | AgentInput::ToolTaskFailed { .. } => AgentState::AwaitingApproval {
                 request_id,
                 calls,
                 approval_reasons,
@@ -100,8 +103,15 @@ pub fn transition(state: AgentState, input: &AgentInput) -> AgentState {
             AgentInput::CancelRequested => AgentState::Idle,
             // A report for an id outside `pending` belongs to a cancelled batch;
             // removing nothing is correct, and it must not empty the set.
+            //
+            // `ToolTaskFailed` is unchanged in every state: the runner
+            // intercepts it ahead of this function because the fault needs
+            // sibling tasks halted and history reconciled, and the resulting
+            // `Faulted` message describes that recovery rather than the bare
+            // task error.
             AgentInput::ToolCompleted { .. }
             | AgentInput::ToolFailed { .. }
+            | AgentInput::ToolTaskFailed { .. }
             | AgentInput::Prompt(_)
             | AgentInput::ShutdownRequested
             | AgentInput::ApprovalResolved { .. }
@@ -132,7 +142,8 @@ pub fn transition(state: AgentState, input: &AgentInput) -> AgentState {
             | AgentInput::LlmFailed(_)
             | AgentInput::LlmCancelled
             | AgentInput::ToolCompleted { .. }
-            | AgentInput::ToolFailed { .. } => AgentState::Faulted(message),
+            | AgentInput::ToolFailed { .. }
+            | AgentInput::ToolTaskFailed { .. } => AgentState::Faulted(message),
         },
     }
 }

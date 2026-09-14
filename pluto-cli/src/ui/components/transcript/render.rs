@@ -3366,8 +3366,8 @@ mod tests {
     }
 
     /// A promoted edit shows its diff, however long it is. The diff *is* the
-    /// result of a mutation, and the budget that used to collapse it meant a
-    /// large edit reached the transcript as a line count and nothing else.
+    /// result of a mutation, so a row budget that collapses it lets a large edit
+    /// reach the transcript as a line count and nothing else.
     #[test]
     fn promoted_edits_show_their_whole_diff() {
         let theme = Theme::dark();

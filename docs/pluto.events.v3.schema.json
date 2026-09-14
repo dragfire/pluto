@@ -1,0 +1,152 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pluto.dev/schemas/pluto.events.v3.schema.json",
+  "title": "Pluto event stream record",
+  "description": "Adds the progress and session_diff kinds. v2 closed `kind` to a fixed enum, so neither is additive to it; v2 remains the historical contract and is no longer emitted. `progress` reports work inside a turn that is still running and is never a terminal outcome — a consumer must keep waiting for `terminal` after one. `session_diff` was emitted under the v2 discriminator without being listed in its enum; v3 is where the published contract and the binary agree again.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "sequence",
+    "timestamp",
+    "session_id",
+    "pluto_version",
+    "provider_id",
+    "model_id",
+    "kind"
+  ],
+  "properties": {
+    "schema_version": { "const": "pluto.events/v3" },
+    "sequence": { "type": "integer", "minimum": 1 },
+    "timestamp": { "type": "string", "format": "date-time" },
+    "session_id": { "type": "string", "minLength": 1 },
+    "pluto_version": { "type": "string", "minLength": 1 },
+    "provider_id": { "type": "string", "minLength": 1 },
+    "model_id": { "type": "string", "minLength": 1 },
+    "kind": {
+      "enum": [
+        "session_started",
+        "user_prompt",
+        "assistant_delta",
+        "tool_started",
+        "tool_result",
+        "approval_denied",
+        "usage",
+        "progress",
+        "session_diff",
+        "warning",
+        "budget_exhausted",
+        "error",
+        "terminal"
+      ]
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "kind": { "const": "budget_exhausted" } }, "required": ["kind"] },
+      "then": {
+        "required": ["budget", "limit", "usage"],
+        "properties": {
+          "budget": {
+            "enum": ["round_trips", "active_time", "total_tokens", "no_progress"]
+          },
+          "limit": { "type": "integer", "minimum": 1 },
+          "usage": {
+            "type": "object",
+            "required": [
+              "round_trips",
+              "active_millis",
+              "tool_calls",
+              "reported_input_tokens",
+              "reported_output_tokens"
+            ],
+            "properties": {
+              "round_trips": { "type": "integer", "minimum": 0 },
+              "active_millis": { "type": "integer", "minimum": 0 },
+              "tool_calls": { "type": "integer", "minimum": 0 },
+              "reported_input_tokens": { "type": "integer", "minimum": 0 },
+              "reported_output_tokens": { "type": "integer", "minimum": 0 },
+              "cached_input_tokens": { "type": "integer", "minimum": 0 },
+              "cache_write_tokens": { "type": "integer", "minimum": 0 }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "warning" } }, "required": ["kind"] },
+      "then": {
+        "required": ["warning", "message"],
+        "properties": {
+          "warning": {
+            "enum": ["token_usage_unavailable", "no_progress_suspected"]
+          },
+          "message": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "progress" } }, "required": ["kind"] },
+      "then": {
+        "required": ["message"],
+        "properties": {
+          "message": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "session_diff" } }, "required": ["kind"] },
+      "then": {
+        "required": ["path", "files"],
+        "properties": {
+          "path": { "type": ["string", "null"] },
+          "files": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["path", "operation", "lines_added", "lines_removed", "diff"],
+              "properties": {
+                "path": { "type": "string", "minLength": 1 },
+                "operation": { "type": "string", "minLength": 1 },
+                "lines_added": { "type": "integer", "minimum": 0 },
+                "lines_removed": { "type": "integer", "minimum": 0 },
+                "diff": { "type": "string" }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "tool_result" } }, "required": ["kind"] },
+      "then": {
+        "required": ["id", "name", "output", "status"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "name": { "type": "string", "minLength": 1 },
+          "output": { "type": "string" },
+          "status": {
+            "enum": ["ok", "error", "cancelled"]
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "terminal" } }, "required": ["kind"] },
+      "then": {
+        "required": ["status"],
+        "properties": {
+          "status": {
+            "enum": [
+              "completed",
+              "cancelled",
+              "faulted",
+              "budget_exhausted",
+              "infrastructure_failure"
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "additionalProperties": true
+}

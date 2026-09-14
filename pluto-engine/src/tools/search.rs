@@ -10,6 +10,7 @@
 //! deterministic order, "resume after this position" would name a place that
 //! moves between calls.
 
+use std::cmp::Ordering;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -151,8 +152,20 @@ impl Cursor {
     }
 
     /// Whether `candidate` has already been reported, in sorted-walk order.
+    ///
+    /// Compared the way the walk is sorted — `Path::cmp`, which is
+    /// component-wise — and not as strings. The two disagree wherever a
+    /// separator meets a character below it in byte order: the walk yields
+    /// `a/hits` before `a.txt` because `a` sorts before `a.txt`, while as
+    /// strings `a.txt` sorts before `a/hits` (`.` is 0x2E, `/` is 0x2F). A
+    /// cursor at `a/hits` then reads `a.txt` as already reported and the page
+    /// after it silently omits the file.
     fn covers(&self, path: &str, line: usize) -> bool {
-        (path, line) <= (self.path.as_str(), self.line)
+        match Path::new(path).cmp(Path::new(&self.path)) {
+            Ordering::Less => true,
+            Ordering::Greater => false,
+            Ordering::Equal => line <= self.line,
+        }
     }
 }
 
@@ -668,6 +681,71 @@ mod tests {
             after = Some(result["next_after"].as_str().unwrap().to_owned());
         }
         assert_eq!(reported.len(), 32);
+    }
+
+    /// Paths where a separator meets a character below it in byte order.
+    ///
+    /// The walk is sorted with `Path::cmp` (component-wise) while a cursor is a
+    /// string, so `a/hits` and `a.txt` order differently under the two: the walk
+    /// yields `a/hits` first, but as strings `a.txt` is smaller. Resuming after
+    /// `a/hits` then treats `a.txt` as already reported and drops it — with
+    /// `truncated: false`, so nothing tells the caller a file went missing.
+    #[tokio::test]
+    async fn pagination_reports_every_file_when_a_directory_sorts_against_a_sibling() {
+        let root = TempDir::new().unwrap();
+        let dir = "a".repeat(60);
+        std::fs::create_dir_all(root.path().join(&dir)).unwrap();
+        // Long enough that one path fills a page, so the walk actually has to
+        // resume across the boundary that matters rather than returning
+        // everything in a single uncursored response.
+        let names = [
+            format!("{dir}/hits"),
+            format!("{dir}.txt"),
+            format!("{dir}0.txt"),
+        ];
+        for name in &names {
+            std::fs::write(root.path().join(name), "needle\n").unwrap();
+        }
+        let policy = ExecutionPolicy::new(Duration::from_secs(5), 300, Vec::new())
+            .unwrap()
+            .with_max_file_bytes(1024 * 1024)
+            .unwrap();
+        let ctx = ExecutionContext::with_policy(root.path().to_path_buf(), policy);
+
+        let mut after: Option<String> = None;
+        let mut reported = std::collections::BTreeSet::new();
+        let mut pages = 0;
+        let mut terminated = false;
+        // Bounded rather than `loop`, so a cursor that fails to advance is a
+        // reported failure instead of a hung test.
+        for _ in 0..10 {
+            let mut args = serde_json::json!({"pattern": "needle", "files_only": true});
+            if let Some(cursor) = &after {
+                args["after"] = serde_json::Value::String(cursor.clone());
+            }
+            let output = search(&ctx, args).await.unwrap();
+            let result = parsed(&output);
+            pages += 1;
+            for path in result["matches"].as_array().unwrap() {
+                reported.insert(path.as_str().unwrap().to_owned());
+            }
+            if !result["truncated"].as_bool().unwrap() {
+                terminated = true;
+                break;
+            }
+            after = Some(result["next_after"].as_str().unwrap().to_owned());
+        }
+
+        assert!(
+            pages > 1,
+            "the budget must force a resume, or the cursor is never exercised"
+        );
+        assert_eq!(
+            reported,
+            names.into_iter().collect::<std::collections::BTreeSet<_>>(),
+            "pagination silently omitted a file"
+        );
+        assert!(terminated, "pagination did not terminate");
     }
 
     #[tokio::test]

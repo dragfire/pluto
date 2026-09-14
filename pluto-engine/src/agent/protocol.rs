@@ -225,6 +225,12 @@ pub enum AgentInput {
     ToolCompleted { id: ToolCallId, result: String },
     /// A background tool task failed.
     ToolFailed { id: ToolCallId, error: String },
+    /// A tool task failed before it could report a normal tool result, most
+    /// commonly because persisting that result failed. The actor owns this
+    /// failure so it can stop sibling tasks, reconcile their calls, and expose
+    /// one terminal fault to every frontend instead of waiting forever for a
+    /// completion input that will never arrive.
+    ToolTaskFailed { id: ToolCallId, error: String },
 }
 
 // ---------------------------------------------------------------------------
@@ -448,8 +454,15 @@ pub enum AgentEvent {
     Error(String),
     /// A model request completed but produced no reply: the model hit its token limit
     /// before emitting text (`StopReason::MaxTokens`) or simply ended without
-    /// text (`StopReason::EndTurn`). Muted, not an error — the stream done,
+    /// text (`StopReason::EndTurn`). This is terminal: the stream is done,
     /// there is just nothing to show, and an empty live region would otherwise
-    /// be indistinguishable from a hung UI.
+    /// be indistinguishable from a hung UI. Informational messages emitted while
+    /// a turn is still running use [`AgentEvent::Progress`] instead.
     Notice(String),
+    /// Informational progress from an active prompt turn. A progress event is
+    /// never a lifecycle boundary; consumers must continue waiting for a
+    /// terminal event such as [`AgentEvent::PromptTurnComplete`]. Keeping this
+    /// distinct from [`AgentEvent::Notice`] prevents a context-trim message
+    /// from being mistaken for the end of a request by a frontend.
+    Progress(String),
 }

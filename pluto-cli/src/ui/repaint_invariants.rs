@@ -3,12 +3,14 @@
 //! These are the properties `regression_seeds` cannot express: each named seed
 //! there guards one failure that was already found, while this searches the
 //! (step sequence × width × height × layout × activity detail × experiment) space
-//! that produced them. The
-//! sweep was lost in "remove legacy UI pipeline" because it was written against
-//! the deleted `Renderer::with_sink`; the invariants themselves were never
-//! legacy, and three of them each corresponded to a bug that shipped afterwards
-//! (an over-tall live block duplicating its body into scrollback, a stuck
-//! watermark re-emitting the session header, and unbounded headline width).
+//! that produced them.
+//!
+//! The properties are independent of the harness they happen to be driven
+//! through. Replacing the renderer is a reason to port this file, never a reason
+//! to delete it with the pipeline it was written against: three of these
+//! invariants each correspond to a defect that reaches the terminal and no unit
+//! test sees — an over-tall live block duplicating its body into scrollback, a
+//! stuck watermark re-emitting the session header, and unbounded headline width.
 //!
 //! Any failure found here gets distilled into a named `regression_seeds` test:
 //! the seed documents *what* it guards, this documents *how* it was found.
@@ -141,8 +143,8 @@ proptest! {
             // (6) Only cement reaches scrollback. A live row that scrolls
             // into native history can never be reclaimed by the next
             // frame's rewind, so the block is repainted below its own
-            // leaked rows — this is what `7c2249e` fixed, and the reason
-            // an over-tall live block must route to the clipping path.
+            // leaked rows. That is why an over-tall live block has to route
+            // to the clipping path.
             for row in driver.backend().scrollback_lines() {
                 let row = norm(&row);
                 if row.is_empty() {

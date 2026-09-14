@@ -1,11 +1,10 @@
 //! Every way an edit is refused, and the one action that fixes each.
 //!
-//! These used to be invented at three separate sites — the freshness gate, the
-//! resolve loop, and the missing-anchor probes — each formatting its own
-//! English at the throw site. One classification spread across three places
-//! is three chances to forget one,
-//! and it is how the tool ended up telling a model "the file may have changed"
-//! about a file it had just proven unchanged.
+//! Classified here rather than formatted at each throw site — the freshness
+//! gate, the resolve loop, and the missing-anchor probes. One classification
+//! spread across three places is three chances to forget one, and the way the
+//! tool comes to tell a model "the file may have changed" about a file it has
+//! just proven unchanged.
 //!
 //! Two closed enums, both matched exhaustively and neither with a `_` arm, so a
 //! new rejection cannot compile without stating what the caller should do about
@@ -38,10 +37,9 @@ pub(super) enum Recovery {
     /// `read_file` suppresses the content of a file this session has already
     /// read and that has not changed, telling the caller to pass `force: true`.
     /// [`Rejection::Absent`] fires precisely when the file is unchanged, so
-    /// "call read_file on it" sent the model into a loop against our own
-    /// deduplication — three reads in one observed session before it worked out
-    /// `force` for itself. The rejection knows the file is unchanged; it should
-    /// spend that knowledge here.
+    /// "call read_file on it" loops the model against our own deduplication
+    /// until it works out `force` for itself. The rejection already knows the
+    /// file is unchanged; it should spend that knowledge here.
     ReReadForce,
     /// The anchor is close but not exact.
     ReAnchor,

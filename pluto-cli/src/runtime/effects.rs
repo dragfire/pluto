@@ -520,10 +520,9 @@ pub(super) enum ExecutionOutcome {
 /// config, `~/.pluto/config.toml`.
 /// One line for the transcript: what was added.
 ///
-/// No restart is mentioned any more. The registry used to be built once at
-/// launch, which made the provider the user had just configured unusable until
-/// they quit; `apply_provider_reload` rebuilds it in place, so the next line
-/// the user sees is the model picker rather than an instruction to start over.
+/// Deliberately mentions no restart. `apply_provider_reload` rebuilds the
+/// registry in place, so the next thing the user sees is the model picker rather
+/// than an instruction to quit and start over.
 fn describe_setup(outcome: &crate::runtime::providers::SetupOutcome) -> String {
     let models = match outcome.synced_models {
         Some(count) => format!(", synced {count} models"),
@@ -540,12 +539,11 @@ fn describe_setup(outcome: &crate::runtime::providers::SetupOutcome) -> String {
 
 /// Persist one CLI-state selection at the moment it is made.
 ///
-/// At the moment, not at the end of the session: the state file used to be
-/// written whole from `host.cli_state` when the UI config was persisted, which
-/// meant writing back a snapshot loaded at launch — and with it another
-/// project's `last_agent_by_workspace` as it stood then. Best-effort, like
-/// every other persistence in this file: a lost MRU entry must not fail the
-/// switch the user asked for.
+/// At the moment, not at the end of the session. Writing the file whole from
+/// `host.cli_state` writes back a snapshot loaded at launch, and with it another
+/// project's `last_agent_by_workspace` as it stood then. Best-effort, like every
+/// other persistence in this file: a lost MRU entry must not fail the switch the
+/// user asked for.
 fn record_cli_state(
     what: &'static str,
     cli_state: &mut CliState,

@@ -220,13 +220,13 @@ impl VirtualTerminal {
     /// there — the mark is discarded, which is what `vt100` does: a combining
     /// mark is a modification of a base, and there is no base to modify.
     ///
-    /// It used to be given a column of its own, on the grounds that keeping
-    /// the text mattered more than placing it. That put every later column on
-    /// the row one to the right of where the terminal puts it, and no fixture
-    /// could see it because they all wrote a base before the mark. An oracle
-    /// whose whole job is to certify a column model cannot buy text
-    /// preservation with a column that does not exist — where this emulator
-    /// and the terminal differ, this one is wrong by definition.
+    /// Giving it a column of its own — on the grounds that keeping the text
+    /// matters more than placing it — puts every later column on the row one to
+    /// the right of where the terminal puts it, and no fixture that writes a base
+    /// before the mark can see the difference. An oracle whose whole job is to
+    /// certify a column model cannot buy text preservation with a column that
+    /// does not exist: where this emulator and the terminal differ, this one is
+    /// wrong by definition.
     fn attach_mark(&mut self, mark: char) {
         let row = self.cursor.1 as usize;
         let mut column = self.cursor.0;
@@ -495,10 +495,9 @@ mod tests {
     /// F07. A mark with nothing before it is discarded, and the text after it
     /// starts at column zero.
     ///
-    /// This test previously asserted the opposite — that the mark was kept in
-    /// a cell of its own — on the grounds that losing text is worse than
-    /// misplacing it. For an oracle it is not: the invented cell shifted every
-    /// later column on the row, so the emulator certified a column model no
+    /// Keeping the mark in a cell of its own — on the grounds that losing text
+    /// is worse than misplacing it — is wrong for an oracle: the invented cell
+    /// shifts every later column on the row, certifying a column model no
     /// terminal implements. `vt100` drops the mark; so does this.
     #[test]
     fn a_leading_combining_mark_is_discarded_rather_than_given_a_column() {
