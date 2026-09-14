@@ -22,12 +22,17 @@ use super::session;
 use crate::config::ensure_config_file;
 use crate::paths::StateLayout;
 
-/// v2 adds the `budget_exhausted` and `warning` kinds. v1 closed `kind` to a
-/// fixed enum so those were not an additive change to it — a v1 consumer
-/// validating against the published schema would reject the stream. The v1
-/// schema file stays on disk unchanged as the historical contract; the binary
-/// emits v2 only.
-const EVENT_SCHEMA: &str = "pluto.events/v2";
+/// v3 adds the `progress` and `session_diff` kinds. Every version closes `kind`
+/// to a fixed enum, so adding one is never additive — a consumer validating
+/// against the older published schema rejects the stream. Older schema files
+/// stay on disk unchanged as the historical contract; the binary emits the
+/// newest only.
+///
+/// `session_diff` predates v3 and was emitted under the v2 discriminator
+/// without ever appearing in its enum, so v2 streams from that period do not
+/// validate against v2. Listing it here is what makes the published contract
+/// and the binary agree.
+const EVENT_SCHEMA: &str = "pluto.events/v3";
 
 /// One rendered `/diff` file in a `SessionDone` payload: the workspace-relative
 /// path, what the session did to it, and the unified diff against the session
@@ -74,7 +79,15 @@ struct RunArgs {
 #[derive(Debug, Clone)]
 struct ResolvedRuntime {
     provider_id: String,
+    /// The wire model name the endpoint is called with.
     model: String,
+    /// The catalog key `model` was resolved from, when it came from the shared
+    /// model selection rather than from endpoint flags.
+    ///
+    /// Kept separate because only this one indexes `[models]`: the wire name is
+    /// what the provider answers to, and looking the descriptor up by it finds
+    /// nothing, which is how a run silently falls back to the default window.
+    catalog_id: Option<String>,
     base_url: String,
     api_key_env: String,
     budget: PromptTurnBudget,
@@ -284,7 +297,16 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
         runtime.max_output_bytes,
         runtime.max_file_bytes,
     )
-    .with_approval(approval);
+    .with_approval(approval)
+    // `[ui] context_limit` is interactive-frontend configuration and headless
+    // never loads it, so the catalog is the only source here.
+    .with_model_context(pluto_engine::runtime::ModelContext::for_model(
+        None,
+        runtime
+            .catalog_id
+            .as_deref()
+            .and_then(|id| model_descriptors.get(id)),
+    ));
     if let Some(web_search) = &config.tools.web_search {
         runtime_options = runtime_options.with_web_search(web_search.clone(), credentials.clone());
     }
@@ -645,7 +667,7 @@ fn resolve_runtime(
         || args.base_url.is_some()
         || args.provider_id.is_some()
         || args.api_key_env.is_some();
-    let (provider_id, model, base_url, api_key_env) = if !direct_runtime {
+    let (provider_id, model, base_url, api_key_env, catalog_id) = if !direct_runtime {
         if let Some(model_id) = configured_model(config, models) {
             let endpoint = providers::resolve_configured_endpoint(config, models, &model_id)?;
             (
@@ -653,6 +675,7 @@ fn resolve_runtime(
                 endpoint.model,
                 endpoint.base_url,
                 endpoint.api_key_env,
+                Some(model_id),
             )
         } else {
             (
@@ -666,6 +689,7 @@ fn resolve_runtime(
                 args.api_key_env
                     .clone()
                     .unwrap_or(runtime_config.api_key_env.clone()),
+                None,
             )
         }
     } else {
@@ -680,11 +704,13 @@ fn resolve_runtime(
             args.api_key_env
                 .clone()
                 .unwrap_or(runtime_config.api_key_env.clone()),
+            None,
         )
     };
     let resolved = ResolvedRuntime {
         provider_id,
         model,
+        catalog_id,
         base_url,
         api_key_env,
         budget: PromptTurnBudget {
@@ -850,22 +876,27 @@ mod tests {
     /// (`BudgetKind::as_str`, `BudgetUsage`, `BudgetWarning`), so a renamed
     /// field or a new terminal status fails here instead of silently shipping
     /// a stream the schema rejects.
+    ///
+    /// The sample list below is checked against the schema's `kind` enum in
+    /// both directions, and `kind_of` matches `EventData` exhaustively. A
+    /// hand-maintained list alone is what let `session_diff` ship for releases
+    /// under a discriminator whose enum never listed it.
     #[test]
-    fn every_emitted_event_kind_conforms_to_the_v2_schema() {
+    fn every_emitted_event_kind_conforms_to_the_published_schema() {
         let schema_source = fs::read_to_string(
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .parent()
                 .expect("workspace root")
-                .join("docs/pluto.events.v2.schema.json"),
+                .join("docs/pluto.events.v3.schema.json"),
         )
-        .expect("read the published v2 schema");
+        .expect("read the published v3 schema");
         let schema: serde_json::Value =
             serde_json::from_str(&schema_source).expect("the published schema is valid JSON");
         assert_eq!(
             schema["properties"]["schema_version"]["const"], EVENT_SCHEMA,
             "the schema file and the emitted discriminator disagree"
         );
-        let validator = jsonschema::validator_for(&schema).expect("compile the v2 schema");
+        let validator = jsonschema::validator_for(&schema).expect("compile the v3 schema");
 
         let usage = pluto_engine::agent::BudgetUsage {
             model_requests: 800,
@@ -923,6 +954,19 @@ mod tests {
             EventData::Error {
                 message: "boom".to_string(),
             },
+            EventData::Progress {
+                message: "elided 2 earlier tool results".to_string(),
+            },
+            EventData::SessionDiff {
+                path: Some("src/main.rs".to_string()),
+                files: vec![DiffBlock {
+                    path: "src/main.rs".to_string(),
+                    operation: "modified".to_string(),
+                    lines_added: 3,
+                    lines_removed: 1,
+                    diff: "@@ -1 +1 @@\n-a\n+b\n".to_string(),
+                }],
+            },
         ];
         for status in ["error", "cancelled"] {
             events.push(EventData::ToolResult {
@@ -960,6 +1004,7 @@ mod tests {
             ResolvedRuntime {
                 provider_id: "openai-compatible".to_string(),
                 model: "provider/model".to_string(),
+                catalog_id: None,
                 base_url: "https://example.test/v1".to_string(),
                 api_key_env: "OPENAI_API_KEY".to_string(),
                 budget: PromptTurnBudget::default(),
@@ -971,6 +1016,42 @@ mod tests {
             },
         )
         .expect("create recorder");
+
+        // Exhaustive: a new `EventData` variant does not compile until it is
+        // named here, and it is then missing from `events` until it is sampled
+        // above and from the schema until the enum lists it.
+        fn kind_of(event: &EventData) -> &'static str {
+            match event {
+                EventData::SessionStarted => "session_started",
+                EventData::UserPrompt { .. } => "user_prompt",
+                EventData::AssistantDelta { .. } => "assistant_delta",
+                EventData::ToolStarted { .. } => "tool_started",
+                EventData::ToolResult { .. } => "tool_result",
+                EventData::ApprovalDenied { .. } => "approval_denied",
+                EventData::Usage { .. } => "usage",
+                EventData::Error { .. } => "error",
+                EventData::Progress { .. } => "progress",
+                EventData::SessionDiff { .. } => "session_diff",
+                EventData::Warning { .. } => "warning",
+                EventData::BudgetExhausted { .. } => "budget_exhausted",
+                EventData::Terminal { .. } => "terminal",
+            }
+        }
+        let sampled: std::collections::BTreeSet<&str> = events.iter().map(kind_of).collect();
+        let published: std::collections::BTreeSet<&str> = schema["properties"]["kind"]["enum"]
+            .as_array()
+            .expect("the schema closes `kind` to an enum")
+            .iter()
+            .map(|kind| kind.as_str().expect("each kind is a string"))
+            .collect();
+        assert_eq!(
+            sampled, published,
+            "the sampled kinds and the published enum must match exactly: \
+             a kind the binary emits and the schema omits is a stream no \
+             validating consumer accepts, and one the schema lists and the \
+             binary never emits is a promise nothing keeps"
+        );
+
         let expected = events.len();
         for event in events {
             recorder.record(event).expect("record event");
@@ -984,7 +1065,7 @@ mod tests {
             let record: serde_json::Value =
                 serde_json::from_str(line).expect("each line is one JSON object");
             if let Err(error) = validator.validate(&record) {
-                panic!("emitted record violates the published v2 schema: {error}\n{line}");
+                panic!("emitted record violates the published schema: {error}\n{line}");
             }
         }
     }
@@ -1187,6 +1268,134 @@ api_key_env = "STALE_PROVIDER_KEY"
         unsafe { std::env::remove_var(key_name) };
     }
 
+    /// Headless sizes the history budget against the selected model.
+    ///
+    /// Assuming the default window hands a small model the history a large one
+    /// can hold: the tool result below is far past what an 8k window carries,
+    /// and nothing trims it, so the overflow reaches the user as a provider
+    /// error instead of as a trim.
+    #[tokio::test]
+    async fn headless_trims_against_the_configured_model_window() {
+        let _home = isolated_home();
+        let server = MockServer::start().await;
+        let tool_call = concat!(
+            "data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"wire-model\",",
+            "\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"read-big\",",
+            "\"type\":\"function\",\"function\":{\"name\":\"read_file\",",
+            "\"arguments\":\"{\\\"absolute_path\\\":\\\"BIG_PATH\\\"}\"}}]},",
+            "\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let finish = concat!(
+            "data: {\"id\":\"2\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"wire-model\",",
+            "\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        let output = root.path().join("output");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&output).unwrap();
+        // Past the ~71 KB of history a 32k window leaves, and well inside the
+        // ~476 KB the default 200k window leaves, so the two sizings produce
+        // visibly different follow-up requests.
+        let big = workspace.join("big.txt");
+        let body: String = (0..12_000)
+            .map(|n| format!("line {n} of filler\n"))
+            .collect();
+        assert!(
+            body.len() > 200_000,
+            "the fixture must exceed what a 32k window carries"
+        );
+        std::fs::write(&big, &body).unwrap();
+
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(tool_call.replace("BIG_PATH", &big.display().to_string())),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(finish),
+            )
+            .mount(&server)
+            .await;
+
+        let home = _home.path();
+        std::fs::create_dir_all(home.join(".pluto")).unwrap();
+        let config = format!(
+            r#"
+default_model = "acme/small-window"
+
+[agent]
+active_provider = "acme"
+
+[tools]
+max_output_bytes = 400000
+max_file_bytes = 400000
+approval = "auto_approve"
+
+[providers.acme]
+base_url = "{}/v1"
+api_key_env = "PLUTO_SMALL_WINDOW_KEY"
+
+[models."acme/small-window"]
+provider = "acme"
+model = "wire-model"
+supports_tools = true
+max_context_size = 32000
+max_output_size = 4000
+"#,
+            server.uri()
+        );
+        std::fs::write(home.join(".pluto/config.toml"), config).unwrap();
+        let key_name = "PLUTO_SMALL_WINDOW_KEY";
+        // SAFETY: this test owns a unique credential name and holds HOME_LOCK.
+        unsafe { std::env::set_var(key_name, "test-key") };
+
+        let prompt = root.path().join("prompt.md");
+        std::fs::write(&prompt, "read the file").unwrap();
+        let events = output.join("events.jsonl");
+        let args = vec![
+            "--prompt-file".to_string(),
+            prompt.display().to_string(),
+            "--workspace".to_string(),
+            workspace.display().to_string(),
+            "--state-dir".to_string(),
+            output.join("state").display().to_string(),
+            "--events".to_string(),
+            events.display().to_string(),
+        ];
+
+        let code = run_inner(&args).await;
+        unsafe { std::env::remove_var(key_name) };
+        assert_eq!(code.unwrap(), 0);
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2, "expected a tool round trip");
+        let follow_up = requests[1].body.len();
+        assert!(
+            follow_up < body.len() / 2,
+            "the follow-up carried {follow_up} bytes of a {} byte file: the window \
+             was not applied",
+            body.len()
+        );
+        let recorded = std::fs::read_to_string(&events).unwrap();
+        assert!(
+            recorded.contains("\"kind\":\"progress\""),
+            "a trim must be reported: {recorded}"
+        );
+    }
+
     /// `--max-turns` was removed, not renamed. The unknown-argument path is
     /// what makes a stale wrapper script fail loudly rather than silently run
     /// under a default budget nobody chose.
@@ -1274,7 +1483,7 @@ api_key_env = "STALE_PROVIDER_KEY"
 
         assert_eq!(run_inner(&args).await.unwrap(), 0);
         let recorded = fs::read_to_string(events).unwrap();
-        assert!(recorded.contains("\"schema_version\":\"pluto.events/v2\""));
+        assert!(recorded.contains("\"schema_version\":\"pluto.events/v3\""));
         assert!(recorded.contains("\"status\":\"completed\""));
         assert!(recorded.contains("\"content\":\"done\""));
         assert!(!recorded.contains("private"));

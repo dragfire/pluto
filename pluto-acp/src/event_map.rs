@@ -29,7 +29,6 @@ pub struct EventForwarder {
     session: Arc<SessionRuntime>,
     assistant_message_id: MessageId,
     thought_message_id: MessageId,
-    used_tokens: u64,
     announced_tools: HashSet<String>,
 }
 
@@ -39,7 +38,6 @@ impl EventForwarder {
             session,
             assistant_message_id: fresh_message_id(),
             thought_message_id: fresh_message_id(),
-            used_tokens: 0,
             announced_tools: HashSet::new(),
         }
     }
@@ -161,12 +159,16 @@ impl EventForwarder {
                 cached_input_tokens: _,
                 cache_write_tokens: _,
             } => {
-                self.used_tokens = self
-                    .used_tokens
-                    .saturating_add(input_tokens)
-                    .saturating_add(output_tokens);
+                // `UsageUpdate::used` is occupancy — "tokens currently in
+                // context" — not a running total. Accumulating makes the meter
+                // read past the window size after a few requests and never
+                // falls after a compaction. Occupancy right after a response is
+                // the prompt that was sent plus the completion now appended to
+                // it, which is what the next request carries. Cumulative
+                // accounting has its own field on this message (`cost`) and is
+                // not a token count.
                 self.send_update(SessionUpdate::UsageUpdate(UsageUpdate::new(
-                    self.used_tokens,
+                    input_tokens.saturating_add(output_tokens),
                     u64::from(self.session.context_tokens()),
                 )))
                 .await

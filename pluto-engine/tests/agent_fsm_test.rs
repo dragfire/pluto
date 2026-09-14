@@ -5334,4 +5334,133 @@ tools = "maybe"
             .unwrap()
             .unwrap();
     }
+
+    /// A fault whose cancellation records also fail to write must leave the
+    /// session recoverable.
+    ///
+    /// `History::resume` reconciles `ExecutingTools` and skips `Faulted`, so
+    /// recording the fault before the records land is what makes the unanswered
+    /// tool call permanent: the storage comes back, the session restarts, and
+    /// nothing ever closes the call.
+    #[tokio::test]
+    async fn a_fault_that_cannot_reconcile_is_recovered_by_the_next_resume() {
+        use pluto_engine::history::{
+            HistoryEntry, InterruptionCause, SessionSelector, WorkspaceKey,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pluto.db");
+        let store = Arc::new(History::connect(&path).await.unwrap());
+        store
+            .register_session("unreconciled", &WorkspaceKey::new(dir.path()))
+            .await
+            .unwrap();
+
+        // Rejects every reply to a tool call — the result *and* the
+        // `tool_cancelled` record reconciliation depends on — so the fault
+        // handler cannot close the turn either.
+        let injector = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER reject_tool_replies BEFORE INSERT ON messages
+               WHEN NEW.tool_call_id IS NOT NULL
+               BEGIN SELECT RAISE(ABORT, 'simulated disk failure'); END",
+        )
+        .execute(&injector)
+        .await
+        .unwrap();
+
+        let provider = MockProvider::new(
+            "mock",
+            vec![
+                StreamEvent::ToolCalls(vec![ToolCall {
+                    id: "stranded".into(),
+                    name: "mock".to_string(),
+                    args: "{}".to_string(),
+                }]),
+                StreamEvent::Done {
+                    stop_reason: pluto_engine::providers::StopReason::ToolCalls,
+                    usage: None,
+                },
+            ],
+        );
+        let (runner, input_tx, input_rx, mut event_rx) = build_runner_with_store(
+            "mock",
+            Arc::new(provider),
+            vec![Arc::new(MockTool::success("mock", "output"))],
+            ExecutionContext::with_test_policy(dir.path().to_path_buf()),
+            Arc::clone(&store),
+        )
+        .await;
+        let loop_runner = Arc::clone(&runner);
+        let loop_handle =
+            tokio::spawn(async move { loop_runner.run_loop("unreconciled", input_rx).await });
+
+        input_tx
+            .send(AgentInput::Prompt("run the tool".to_string()))
+            .await
+            .unwrap();
+
+        let error = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let AgentEvent::Error(message) = event_rx.recv().await.unwrap() {
+                    break message;
+                }
+            }
+        })
+        .await
+        .expect("the actor never reported the fault");
+        assert!(
+            error.contains("unable to reconcile"),
+            "the fault must say the records could not be written: {error}"
+        );
+
+        // A prompt now would persist a new state over the one recovery needs,
+        // so it is refused rather than accepted onto a broken transcript.
+        input_tx
+            .send(AgentInput::Prompt("try again".to_string()))
+            .await
+            .unwrap();
+        let refusal = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let AgentEvent::Error(message) = event_rx.recv().await.unwrap() {
+                    break message;
+                }
+            }
+        })
+        .await
+        .expect("the refused prompt produced no terminal event");
+        assert!(
+            refusal.contains("cannot start a new prompt turn"),
+            "{refusal}"
+        );
+
+        input_tx.send(AgentInput::ShutdownRequested).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), loop_handle)
+            .await
+            .expect("the actor did not shut down")
+            .unwrap()
+            .unwrap();
+
+        // The storage recovers, and a later process resumes the session.
+        sqlx::query("DROP TRIGGER reject_tool_replies")
+            .execute(&injector)
+            .await
+            .unwrap();
+        let restarted = Arc::new(History::connect(&path).await.unwrap());
+        let resumed = restarted
+            .resume(SessionSelector::Id("unreconciled".to_string()))
+            .await
+            .unwrap();
+
+        assert!(
+            resumed.entries.contains(&HistoryEntry::ToolCancelled {
+                tool_call_id: ToolCallId::new("stranded".to_string()),
+                cause: InterruptionCause::ProcessEnded,
+            }),
+            "resume must close the call the fault could not: {:#?}",
+            resumed.entries
+        );
+    }
 }

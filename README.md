@@ -105,7 +105,7 @@ promise yet for the config schema, the session database, or any Rust API.
 Expect breaking changes between commits, and read the commit log before
 upgrading a checkout you rely on. The headless JSONL event stream is the one
 exception: it carries an explicit schema version
-([`docs/pluto.events.v2.schema.json`](docs/pluto.events.v2.schema.json)).
+([`docs/pluto.events.v3.schema.json`](docs/pluto.events.v3.schema.json)).
 
 See [`docs/ROADMAP.md`](docs/ROADMAP.md) for what is planned and
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for how it fits together.

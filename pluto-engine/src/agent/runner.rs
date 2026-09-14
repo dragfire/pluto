@@ -161,6 +161,15 @@ struct TurnState {
     steer_ids: HashSet<super::protocol::SteerId>,
     pending_steer_bytes: usize,
     deferred: VecDeque<AgentInput>,
+    /// Calls whose cancellation records could not be written, and which the
+    /// durable state therefore still lists as pending.
+    ///
+    /// Non-empty means the persisted state is deliberately *not* `Faulted`:
+    /// `History::resume` reconciles `ExecutingTools` and skips `Faulted`, so
+    /// recording the fault before the records land is what makes an unanswered
+    /// tool call permanent. Retried before this session does anything else that
+    /// would overwrite the state it is relying on.
+    unreconciled: Vec<ToolCallId>,
 }
 
 impl TurnState {
@@ -175,6 +184,7 @@ impl TurnState {
             steer_ids: HashSet::new(),
             pending_steer_bytes: 0,
             deferred: VecDeque::new(),
+            unreconciled: Vec::new(),
         };
         turn.set_phase(state);
         turn
@@ -1142,6 +1152,20 @@ impl AgentRunner {
         mut input: AgentInput,
     ) -> Result<()> {
         let previous = state.clone();
+        // Ahead of the transition, because accepting the prompt persists a new
+        // state over the `ExecutingTools` the outstanding records depend on.
+        if matches!(input, AgentInput::Prompt(_))
+            && !turn.unreconciled.is_empty()
+            && let Err(error) = self.settle_unreconciled(session_id, turn).await
+        {
+            self.emit(AgentEvent::Error(format!(
+                "cannot start a new prompt turn: the previous turn left tool calls \
+                 unanswered and they still cannot be closed ({error}). Restarting \
+                 pluto will reconcile them."
+            )))
+            .await?;
+            return Ok(());
+        }
         if let AgentInput::Prompt(text) = &input
             && matches!(state, AgentState::Idle | AgentState::Faulted(_))
         {
@@ -1294,6 +1318,36 @@ impl AgentRunner {
         Ok(())
     }
 
+    /// Retries the cancellation records a fault could not write.
+    ///
+    /// Called before anything that would overwrite the persisted
+    /// `ExecutingTools` state those records depend on. A successful
+    /// `finalize_interruption` leaves the session `Idle`, so the caller may
+    /// proceed; while it keeps failing the session takes no new work rather than
+    /// building on a transcript whose assistant tool call has no reply, which is
+    /// a shape providers reject outright.
+    async fn settle_unreconciled(&self, session_id: &str, turn: &mut TurnState) -> Result<()> {
+        let unresolved = std::mem::take(&mut turn.unreconciled);
+        if let Err(error) = self
+            .finalize_interrupted_prompt_turn(
+                session_id,
+                &unresolved,
+                InterruptionCause::AgentFault,
+                false,
+            )
+            .await
+        {
+            turn.unreconciled = unresolved;
+            return Err(error);
+        }
+        tracing::info!(
+            session_id,
+            calls = unresolved.len(),
+            "closed the tool calls an earlier fault could not reconcile"
+        );
+        Ok(())
+    }
+
     /// Terminates the prompt turn a tool task could not finish.
     ///
     /// A tool task that fails before reporting a result — a tool result that
@@ -1352,7 +1406,7 @@ impl AgentRunner {
         // handled — most likely the same unavailable store — so it is folded
         // into the message rather than returned. Returning would abort the
         // actor loop and leave the frontend with no terminal event at all.
-        if let Err(reconciliation) = self
+        match self
             .finalize_interrupted_prompt_turn(
                 session_id,
                 &unresolved,
@@ -1361,25 +1415,35 @@ impl AgentRunner {
             )
             .await
         {
-            message.push_str(&format!(
-                "; unable to reconcile the interrupted tool calls: {reconciliation}"
-            ));
-            tracing::error!(
-                session_id,
-                %reconciliation,
-                "tool task failure could not be fully reconciled"
-            );
-        }
-        if let Err(error) = self
-            .history_store
-            .update_state(session_id, AgentState::Faulted(message.clone()))
-            .await
-        {
-            tracing::error!(
-                session_id,
-                %error,
-                "the faulted state could not be persisted; the next load will reconcile it"
-            );
+            Ok(()) => {
+                if let Err(error) = self
+                    .history_store
+                    .update_state(session_id, AgentState::Faulted(message.clone()))
+                    .await
+                {
+                    tracing::error!(
+                        session_id,
+                        %error,
+                        "the faulted state could not be persisted; the next load will reconcile it"
+                    );
+                }
+            }
+            Err(reconciliation) => {
+                message.push_str(&format!(
+                    "; unable to reconcile the interrupted tool calls: {reconciliation}"
+                ));
+                tracing::error!(
+                    session_id,
+                    %reconciliation,
+                    "tool task failure could not be fully reconciled; \
+                     leaving the persisted state recoverable"
+                );
+                // Deliberately no `update_state`. The persisted state is still
+                // `ExecutingTools`, which `History::resume` reconciles;
+                // `Faulted` is a state it skips, so writing it here would make
+                // the unanswered call permanent.
+                turn.unreconciled = unresolved;
+            }
         }
         // `Error`, not `Notice`: this is the terminal event for the turn, and
         // every frontend routes it to a failed outcome.
@@ -1528,6 +1592,19 @@ impl AgentRunner {
             .await?;
             turn.halt("shutting down").await;
             self.execution_context.mutations().settle().await;
+            // One more attempt while the process is still alive. Failing again
+            // is not fatal: the persisted state is still `ExecutingTools`, so
+            // the next `History::resume` reconciles it.
+            if !turn.unreconciled.is_empty()
+                && let Err(error) = self.settle_unreconciled(session_id, turn).await
+            {
+                tracing::warn!(
+                    session_id,
+                    %error,
+                    "shutting down with tool calls still unreconciled; \
+                     the next resume will close them"
+                );
+            }
             if matches!(
                 state,
                 AgentState::AwaitingLlm { .. }
