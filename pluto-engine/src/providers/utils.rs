@@ -370,8 +370,8 @@ mod tests {
         );
     }
 
-    /// The bug this exists for: a tag split across deltas used to pass through
-    /// as prose, which is how a bare `</think` reached the transcript.
+    /// A tag arriving split across deltas must still be recognized. Treating the
+    /// fragments as prose puts a bare `</think` in the transcript.
     #[test]
     fn a_tag_split_across_deltas_is_still_recognized() {
         assert_eq!(

@@ -573,10 +573,9 @@ fn phased_live_never_double_renders_the_thought() {
 ///
 /// The hint line is 41 columns at five actions, so **every pane narrower
 /// than 42** wrote the terminal's final column — the wrap-pending state a
-/// later resize turns into volatile rows reflowed into native scrollback,
-/// which is the failure `7c2249e` and `51b87bf` were about. The repaint
-/// sweep asserts this property, but its step strategy never opens an
-/// approval, so the palette was outside everything that checked it.
+/// later resize turns into volatile rows reflowed into native scrollback. The
+/// repaint sweep asserts that property, but its step strategy never opens an
+/// approval, so the palette sits outside everything that checks it.
 ///
 /// Guards the widths, not the strings: the action labels will change again.
 #[test]
@@ -1635,8 +1634,8 @@ fn rapid_resize_stream_then_finish_replays_each_logical_block_once() {
 /// streaming answer (~21 live rows) cements at `PromptTurnComplete`, the live
 /// block shrinks back to composer + status, and the new live top lands
 /// far below the old one. The append loop's scroll-region evictions must
-/// emit genuine cement only — previously the cleared old-live rows fell
-/// inside the new region and blank runs of ~the old live height leaked
+/// emit genuine cement only: otherwise the cleared old-live rows fall
+/// inside the new region and blank runs of ~the old live height leak
 /// into native scrollback (see `driver::cement_inline_rows`).
 ///
 /// Asserts the leak's signature — blank *runs* and duplicated/non-cement
@@ -1833,7 +1832,7 @@ fn assert_no_duplicate_scrollback(scrollback: &[String]) {
 /// A live block that overflows the terminal and cannot be split at a
 /// paragraph boundary (no blank lines) is never cemented mid-stream, so
 /// every frame re-emits the whole block. The relative repaint path advances
-/// with `NewLine` outside any scroll region, so each frame used to scroll
+/// with `NewLine` outside any scroll region, so an unclipped frame scrolls
 /// the block's own head into native scrollback — unreclaimable, and
 /// repainted below itself on the next frame, duplicating the transcript
 /// (~n²/2 leaked rows). Live rows must never reach scrollback: the viewport
@@ -2080,9 +2079,9 @@ fn compact_rows_show_paths_relative_to_the_workspace() {
     );
 }
 
-/// A promoted call used to be cemented the moment its result arrived, which
-/// put it *above* the live rail that was still counting it: the same write
-/// rendered twice, and out of order. Found by replaying a real session.
+/// A promoted call cemented the moment its result arrives lands *above* the live
+/// rail that is still counting it, so the same write renders twice and out of
+/// order.
 #[test]
 fn compact_promoted_calls_render_once_and_below_their_receipt() {
     let mut screen = Screen::new();
@@ -2144,11 +2143,10 @@ fn compact_promoted_calls_render_once_and_below_their_receipt() {
     assert!(!lines.iter().any(|line| line.contains("/abs/root")));
 }
 
-/// A turn that ran tools and then closed on reasoning alone used to end in
-/// silence, leaving a settled rail of successful calls as the last thing on
-/// screen — indistinguishable from a turn still working. Recorded from
-/// session cf5eb268, where the model announced its next tool call in
-/// reasoning and then emitted nothing.
+/// A turn that ran tools and then closed on reasoning alone must not end in
+/// silence: a settled rail of successful calls as the last thing on screen is
+/// indistinguishable from a turn still working. The shape comes from a model
+/// announcing its next tool call in reasoning and then emitting nothing.
 #[test]
 fn compact_notice_closes_a_turn_that_ran_tools_without_replying() {
     let mut screen = Screen::new();
@@ -2603,8 +2601,8 @@ fn state_band_activity_diamond_pulses_without_changing_status_copy() {
 }
 
 /// A long-running turn can receive a fresh reasoning chunk after its earlier
-/// work. Rendering the turn age as reasoning time made that update look like
-/// the model had been continuously thinking for 27 minutes. Once the provider
+/// work. Rendering the turn age as reasoning time makes that update claim the
+/// model has been thinking continuously for the whole turn. Once the provider
 /// stops updating, it must change to the less assertive `Still thinking`
 /// status rather than treating the whole turn age as active thinking. This
 /// drives the provider event and repaint clock through the same screen boundary
@@ -2675,11 +2673,11 @@ fn state_band_separates_fresh_reasoning_from_a_quiet_model_wait() {
     }
 }
 
-/// Hidden tool-argument traffic is a provider update, but the tick that
-/// records it used to sit behind the phased-live experiment. With only the
-/// state band enabled, a provider streaming a long tool call went quiet in the
-/// UI and crossed the 15-second threshold mid-stream. Drive the real event
-/// entrypoint with the band's own repaint clock.
+/// Hidden tool-argument traffic is a provider update, so the tick that records it
+/// must not sit behind an experiment the state band does not require. With only
+/// the band enabled, a provider streaming a long tool call otherwise goes quiet
+/// in the UI and crosses the 15-second threshold mid-stream. Driven through the
+/// real event entrypoint with the band's own repaint clock.
 #[test]
 fn state_band_counts_streaming_tool_arguments_as_model_activity() {
     let mut screen = Screen::new();
@@ -2747,9 +2745,9 @@ fn a_blank_text_chunk_does_not_close_the_reasoning_window() {
     );
 }
 
-/// A provider can stall before it emits the first chunk, which used to leave
-/// the state band saying `contacting` forever. Drive the submitted prompt and
-/// repaint clock through the real screen boundary: after the quiet threshold,
+/// A provider can stall before it emits the first chunk, which leaves the state
+/// band saying `contacting` indefinitely unless the quiet threshold moves it on.
+/// Driven through the real screen boundary: past that threshold,
 /// the user needs an understated long-wait signal and the cancellation
 /// affordance, not a connectivity spinner that suggests work is progressing.
 #[test]
@@ -2967,10 +2965,11 @@ fn state_band_reports_active_and_completed_tool_work_without_fraction_only_copy(
     );
 }
 
-/// A compact activity remains live after a completed read while the agent
-/// waits for the model's next event. It used to produce the vague "working"
-/// fallback, then an equally technical model-wait label. Drive that real
-/// lifecycle rather than constructing a live enum by hand.
+/// A compact activity remains live after a completed read while the agent waits
+/// for the model's next event. That gap is thinking, and naming it anything
+/// vaguer — "working", or a model-wait label in the code's own vocabulary —
+/// tells the user nothing. Driven through the real lifecycle rather than by
+/// constructing a live enum by hand.
 #[test]
 fn state_band_calls_the_post_tool_gap_thinking() {
     let mut screen = Screen::new();
@@ -3435,9 +3434,9 @@ fn model_picker_ages_the_catalog_instead_of_replaying_just_now() {
     );
 }
 
-/// A refresh that changed nothing used to spend a permanent line saying
-/// `0 added, 0 changed, 0 removed`, directly under a fixed key hint it was
-/// indistinguishable from. Silence is the correct report.
+/// A refresh that changed nothing must not spend a permanent line on
+/// `0 added, 0 changed, 0 removed`, directly under a fixed key hint it reads
+/// identically to. Silence is the correct report.
 #[test]
 fn model_picker_reports_nothing_when_a_refresh_changed_nothing() {
     let mut screen = Screen::new();

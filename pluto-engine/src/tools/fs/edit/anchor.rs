@@ -75,8 +75,8 @@ pub(super) fn explain_missing_anchor(
     // Drift is probed first, ahead of the already-applied probe below, because
     // when both would fire it is the strictly more informative answer: it names
     // an exact span and echoes real file text to re-anchor on, where
-    // already-applied only asserts a conclusion. A deletion hunk that had
-    // merely been reindented used to be reported as applied.
+    // already-applied only asserts a conclusion. Probing the other way round
+    // reports a merely reindented deletion hunk as applied.
     if let Some(DriftedMatch { from, to }) = locate_drifted_anchor(text, old_text) {
         // Counted from the matched span rather than probed at `to - 1`,
         // which is an arbitrary byte and lands inside a multi-byte

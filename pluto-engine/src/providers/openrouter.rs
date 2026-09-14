@@ -8,13 +8,13 @@ use crate::providers::{ProviderKind, openai_compatible};
 ///
 /// `base_url` is normalized through [`openai_compatible`]'s call to
 /// `chat_completions_url`, the same way `opencode` and `lmstudio` normalize
-/// theirs. It used to be taken verbatim, which made the natural config —
+/// theirs. Taken verbatim it would not be: the natural config —
 /// `base_url = "https://openrouter.ai/api/v1"`, the form every
-/// OpenAI-compatible client documents — post the chat request to
-/// OpenRouter's index page. That returns 200 and an HTML document, so the SSE
-/// parser saw no events and the turn produced nothing at all: no error, no
-/// output. Only the `None` case worked, because its default already spelled out
-/// the full endpoint.
+/// OpenAI-compatible client documents — posts the chat request to OpenRouter's
+/// index page, which answers 200 with an HTML document. The SSE parser then
+/// sees no events and the turn produces nothing at all: no error, no output.
+/// Only the `None` case escapes it, because its default already spells out the
+/// full endpoint.
 pub fn new_openrouter(
     client: Client,
     model: String,

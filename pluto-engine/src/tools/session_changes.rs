@@ -223,8 +223,8 @@ pub fn render_changes(handle: ChangeLedgerHandle) -> Vec<DiffOutcome> {
 /// when the name does not resolve to a path the session touched.
 /// `key` is the caller's already-resolved path, or `None` when `raw` did not
 /// resolve inside the workspace at all. Resolution belongs to
-/// `ExecutionContext::resolve_lookup` — this module used to reimplement it,
-/// which meant two copies of the confinement rules that had to agree.
+/// `ExecutionContext::resolve_lookup`; reimplementing it here would be a second
+/// copy of the confinement rules that has to agree with the first.
 pub fn render_change(
     handle: ChangeLedgerHandle,
     raw: &str,

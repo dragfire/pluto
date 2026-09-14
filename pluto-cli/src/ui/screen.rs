@@ -3,7 +3,7 @@
 //! Named for the type rather than "model", which in this crate already means an
 //! LLM: `model_picker` chooses one, `Screen::model` holds the active id, and
 //! `MODEL_SELECT_COMMAND` selects it. A file called `model.rs` whose `self.model`
-//! referred to something else cost a beat on every read.
+//! referred to something else costs a beat on every read.
 //!
 //! Agent-event transitions and cross-owner workflows live in named child
 //! modules. This file composes those owners and exposes the few borrowed views

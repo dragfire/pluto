@@ -1323,11 +1323,10 @@ mod tests {
     /// already holds, is an authoring mistake that must name itself rather than
     /// leaving whichever entry lost the race silently missing from the palette.
     ///
-    /// These four errors lost their coverage when
-    /// `validates_duplicates_collisions_and_namespaces` was deleted for
-    /// asserting scaffolding. Half of it was — identifier *format* checks over
-    /// constructors that no longer validate — but the collision half is live
-    /// behavior in `build`, and deleting it wholesale took a real guard with it.
+    /// Worth separating from the scaffolding it resembles: identifier *format*
+    /// checks over constructors that no longer validate assert nothing, but
+    /// collision detection is live behavior in `build`, so these four errors
+    /// need coverage of their own.
     #[test]
     fn build_reports_what_collided_and_with_what() {
         let path = |segments: &[&str]| CommandPath::new(segments.iter().copied()).unwrap();

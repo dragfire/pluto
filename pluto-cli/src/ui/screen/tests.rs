@@ -627,10 +627,9 @@ fn on_notice_cements_above_the_partial_stream_and_clears_busy() {
 }
 
 /// A notice ends the turn, so it must leave no tool rendering as running.
-/// Regression: notices used to be reachable only on a first-call empty
-/// reply, where nothing had started; a notice can now close a turn that
-/// dispatched tools, and a call aborted without a result would otherwise
-/// spin forever under a finished turn.
+/// A notice can close a turn that dispatched tools — a model that ran tools and
+/// then answered with reasoning alone — and a call aborted without a result then
+/// spins forever under a finished turn.
 #[test]
 fn on_notice_clears_a_tool_left_running() {
     let mut screen = Screen::new();
@@ -672,10 +671,10 @@ fn assert_one_row_per_call(screen: &Screen, ids: &[&str]) {
     }
 }
 
-/// Escape used to cement the in-flight rail before swapping in the
-/// cancelling spinner. The frozen rows could never be revised, so each
-/// arriving result was re-pushed into a fresh rail and the same call
-/// rendered twice — once as `•`, once as `✓`.
+/// Escape must not cement the in-flight rail before swapping in the cancelling
+/// spinner. Cemented rows are never revised, so each arriving result is
+/// re-pushed into a fresh rail and the same call renders twice — once as `•`,
+/// once as `✓`.
 #[test]
 fn cancelling_mid_flight_does_not_duplicate_the_rail() {
     let mut screen = Screen::new();
@@ -700,10 +699,10 @@ fn cancelling_mid_flight_does_not_duplicate_the_rail() {
     assert_one_row_per_call(&screen, &["t-1", "t-2"]);
 }
 
-/// The live-overflow cement fires whenever the rail outgrows the viewport,
-/// and on a short terminal it fires repeatedly within one turn. Each firing
-/// used to cement the unresolved rail and re-arm the re-push, which is how
-/// a single call reached three copies.
+/// The live-overflow cement fires whenever the rail outgrows the viewport, and
+/// on a short terminal it fires repeatedly within one turn. A firing that cements
+/// the unresolved rail and re-arms the re-push costs one copy of the call each
+/// time it happens.
 #[test]
 fn repeated_overflow_cement_does_not_triplicate_the_rail() {
     let mut screen = Screen::new();

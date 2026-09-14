@@ -238,11 +238,10 @@ impl AgentSpec {
     ///
     /// Unpinned (`provider` empty), like any other agent that did not name one:
     /// [`AgentCatalog::resolve`](super::AgentCatalog::resolve) substitutes the
-    /// active model. It used to carry the literal string `"openrouter"`, which
-    /// worked only because `resolve_agent` overwrote it unconditionally for
-    /// reserved names — the catalog substitutes on emptiness instead, so the
-    /// placeholder reached the provider registry as a real lookup and every
-    /// session failed with `unknown provider: openrouter`.
+    /// active model, and it substitutes on *emptiness*. A literal placeholder
+    /// such as `"openrouter"` here is therefore not a placeholder at all — it
+    /// survives resolution and reaches the provider registry as a real lookup,
+    /// failing every session with `unknown provider: openrouter`.
     pub fn build() -> Self {
         Self {
             name: "build".to_string(),

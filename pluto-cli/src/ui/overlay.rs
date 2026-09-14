@@ -275,8 +275,8 @@ impl OverlayState {
             // move, printable characters filter, Backspace unfilters, Escape
             // closes, and Enter acts on the highlighted row. Only that last
             // step differs, so only that last step is written out per picker.
-            // The three arms were previously identical for thirty-five lines
-            // each, which is three places for a key to be handled in two ways.
+            // Spelling the shared thirty-five lines out three times would be
+            // three places for a key to be handled in two ways.
             Self::AgentPicker(picker) => filtered_list_key(key, picker, |picker| {
                 picker.selection().map(|name| {
                     OverlayAction::CloseAndEmit(UiEffect::RequestAgentSwitch {

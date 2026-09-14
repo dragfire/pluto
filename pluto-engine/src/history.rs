@@ -369,8 +369,8 @@ mod tests {
         let main = key("/projects/pluto");
         let worktree = key("/projects/worktrees/pluto-feat");
         session_in(&history, "in-worktree", &worktree).await;
-        // Written second, so it is the globally most recent session — the exact
-        // shape that used to win regardless of where the user was standing.
+        // Written second, so it is the globally most recent session — the shape
+        // an unscoped "latest" returns regardless of where the user is standing.
         session_in(&history, "in-main", &main).await;
 
         let resumed = history

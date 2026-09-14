@@ -72,10 +72,10 @@ impl Screen {
                 input_tokens,
                 output_tokens,
                 // The status line reports how full the window is and what the
-                // session spent; the cached share changes neither. It is bound
-                // and dropped here rather than stored, because a field kept
-                // "for later" is how `UiIntent` came to sit behind
-                // `#[allow(dead_code)]` until it was deleted unused.
+                // session spent; the cached share changes neither. Bound and
+                // dropped here rather than stored: a field kept "for later" is
+                // a field no producer consumes, which is dead code behind an
+                // `#[allow]` waiting to happen.
                 cached_input_tokens: _,
                 cache_write_tokens: _,
             } => self.tokens.record_usage(input_tokens, output_tokens),

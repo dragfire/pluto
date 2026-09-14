@@ -503,11 +503,10 @@ fn statusline_draft_order_renders_live() {
     assert!(status.find("transcript") < status.find("[build]"));
 }
 
-/// The status line uses one uniform `·` gap between every visible
-/// segment and never opens with whitespace. Previously the gap was baked
-/// into each segment's text, so reordering (or hiding the leading `agent`
-/// segment) left a stray leading gap and a missing gap once `agent` was no
-/// longer first.
+/// The status line uses one uniform `·` gap between every visible segment and
+/// never opens with whitespace. Baking the gap into each segment's text couples
+/// the separators to the order: reordering, or hiding the leading `agent`
+/// segment, then leaves a stray leading gap and a missing one where `agent` was.
 #[test]
 fn status_line_uses_a_uniform_gap_between_segments() {
     let screen = Screen::new();
@@ -636,9 +635,8 @@ fn echo_chrome_varies_by_layout() {
 
 /// Every row of a wrapped prompt is marked, not just the first.
 ///
-/// The marker used to live inside the wrapped text, so continuation rows
-/// came out flush left in body ink — identical to the reply printed right
-/// below them.
+/// A marker that lives inside the wrapped text leaves continuation rows flush
+/// left in body ink — identical to the reply printed right below them.
 #[test]
 fn a_wrapped_prompt_keeps_every_row_under_its_marker() {
     let theme = Theme::dark();
@@ -1369,8 +1367,9 @@ fn a_multi_call_turn_is_drawn_inside_one_rail() {
         });
         for (index, name) in names.iter().enumerate() {
             // Each tool keyed the way it actually declares its arguments:
-            // `bash` takes a command, not a path. The shared serde aliases
-            // this used to rely on let one key stand in for all of them.
+            // `bash` takes a command, not a path. Leaning on the shared serde
+            // aliases lets one key stand in for all of them and proves nothing
+            // about the per-tool rendering.
             let args = if *name == "bash" {
                 format!(r#"{{"command":"cat src/f{index}.rs"}}"#)
             } else {

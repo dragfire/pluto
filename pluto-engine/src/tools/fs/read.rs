@@ -165,9 +165,9 @@ impl Tool for ReadFileTool {
             && previous.visible
             && previous.digest == identity.digest
         {
-            // The bytes are already in the conversation. Resending them is how
-            // half of a session's read volume came to be re-reads of files it
-            // had been shown and lost to a trim.
+            // The bytes are already in the conversation. Resending them turns a
+            // large share of a session's read volume into re-reads of files it
+            // was shown and then lost to a trim.
             return Ok(ToolOutput {
                 content: format!(
                     "{} is unchanged since this session last read it \
@@ -539,9 +539,9 @@ mod tests {
         assert!(page.contains("\"next_line\":3"));
     }
 
-    /// Half of every byte `read_file` returned across a real session database
-    /// re-read a path the session had already read. The second read costs the
-    /// same tokens as the first and tells the model nothing new.
+    /// Re-reads of paths already read account for about half of every byte
+    /// `read_file` returns over a long session. The second read costs the same
+    /// tokens as the first and tells the model nothing new.
     #[tokio::test]
     async fn an_unchanged_file_is_not_resent() {
         let (root, ctx) = context(64 * 1024, 64 * 1024);

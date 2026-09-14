@@ -752,10 +752,10 @@ impl RenderCase {
                 // Sized and shaped like a synced catalog, not a hand-written
                 // one. `pluto models sync` returns 342 discovered models
                 // from OpenRouter alone, under ids of the form
-                // `provider/vendor/model` — an order of magnitude past the 32
-                // flat ids this used to build, across every path the picker
-                // runs per keystroke: provider tabs, search filtering, and the
-                // visible window.
+                // `provider/vendor/model`. A few dozen flat ids are an order of
+                // magnitude short of that, across every path the picker runs per
+                // keystroke: provider tabs, search filtering, and the visible
+                // window.
                 let models = bench_model_catalog(0);
                 screen.set_model("openrouter/vendor-00/model-000".into());
                 screen.set_model_catalog(&models);
@@ -860,9 +860,9 @@ impl RenderCase {
                 screen.on_event(AgentEvent::ToolResult {
                     id: "bench-long-command".into(),
                     name: "bash".into(),
-                    // Two lines: inside the body budget, so the row is
-                    // truncated by the headline alone — the case the body-only
-                    // predicate used to miss.
+                    // Two lines: inside the body budget, so the row is truncated
+                    // by the headline alone — the case a body-only predicate
+                    // misses.
                     output: "src/ui/view.rs:60\nsrc/ui/model.rs:212".into(),
                     status: ToolStatus::Ok,
                 });

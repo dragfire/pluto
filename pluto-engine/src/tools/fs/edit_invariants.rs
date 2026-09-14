@@ -228,8 +228,8 @@ proptest! {
     ///
     /// The outcome must be *inspected*, not discarded. A panic inside
     /// `spawn_blocking` surfaces as an ordinary `Err` carrying the worker's
-    /// join failure, so `let _ = run_edit(...)` — which is how this was first
-    /// written — passes while the worker panics on every case.
+    /// join failure, so `let _ = run_edit(...)` passes while the worker panics
+    /// on every case.
     #[test]
     fn arbitrary_anchors_never_panic(
         (text, _ids) in file_with_tokens(),

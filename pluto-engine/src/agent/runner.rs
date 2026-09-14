@@ -495,10 +495,9 @@ impl AgentRunner {
     /// The frontend selects the active model through the ordinary switch path.
     ///
     /// `credential_environment` is the exclusion list the *new* registry
-    /// implies, and it is applied before the registry is swapped in. The two
-    /// used to be published separately, which meant a provider added
-    /// mid-session authenticated with a variable the tool policy — computed
-    /// once at launch — still let `bash` read.
+    /// implies, and it is applied before the registry is swapped in. Publishing
+    /// the two separately leaves a provider added mid-session authenticating with
+    /// a variable that a tool policy computed at launch still lets `bash` read.
     pub fn reload_providers(
         &self,
         providers: LlmProviderRegistry,

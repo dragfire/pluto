@@ -790,10 +790,10 @@ mod tests {
             }
         }
 
-        /// The regression this whole change exists for. A session answered "hey"
-        /// mid-exploration; that interjection became the pinned "task", the real
-        /// brief was evicted, and the agent asked what to work on — then spent a
-        /// hundred more turns re-reading files it had already read.
+        /// A short interjection mid-exploration — "hey" — must not become the
+        /// pinned task. Pinning the most recent user message instead of the
+        /// opening one evicts the real brief, so the agent asks what to work on
+        /// and then re-reads files it has already read.
         #[test]
         fn an_interjection_does_not_displace_the_opening_task() {
             let mut history = vec![message(Role::User, "add a /clear built-in command")];
@@ -1136,11 +1136,9 @@ mod tests {
         /// The window that cannot hold a request reports so rather than
         /// substituting a default.
         ///
-        /// `DEFAULT_MAX_HISTORY_BYTES` used to be that substitute, reached
-        /// through a `history_budget_bytes` helper with no callers. Falling
-        /// back there is worse than the failure it hid: 128 KB is *larger* than
-        /// what a 2k-token window can carry, so the "safe" default overflowed
-        /// the very window it was protecting.
+        /// `DEFAULT_MAX_HISTORY_BYTES` is not a safe substitute: 128 KB is
+        /// *larger* than what a 2k-token window can carry, so falling back to it
+        /// overflows the very window it would be protecting.
         #[test]
         fn an_irreducible_window_reports_rather_than_substituting_a_default() {
             assert_eq!(

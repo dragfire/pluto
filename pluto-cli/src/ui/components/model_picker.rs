@@ -222,9 +222,9 @@ fn refresh_status(picker: &ModelPickerState, screen: &Screen) -> String {
 /// The one line the picker still spends on the last refresh — and only for
 /// what a row cannot show. Additions and updates mark their own rows; a
 /// removal has no row left, a rejected entry never got one, and a failure has
-/// to be stated. A refresh that changed nothing says nothing, which is the
-/// common case and used to cost a permanent line reading `0 added, 0 changed,
-/// 0 removed`.
+/// to be stated. A refresh that changed nothing says nothing: that is the
+/// common case, and spending a permanent line on `0 added, 0 changed, 0 removed`
+/// buys the reader nothing.
 fn refresh_news(refresh: &RefreshSnapshot) -> Option<String> {
     let mut parts = Vec::new();
     for (provider, freshness) in refresh.failures() {

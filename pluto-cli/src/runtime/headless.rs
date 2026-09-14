@@ -750,13 +750,12 @@ fn configured_model(
 }
 
 fn load_optional_config(layout: &StateLayout) -> Result<EngineConfig> {
-    // Owner-only, and explicitly: the state root holds credentials,
-    // transcripts and logs, and it used to be narrowed as a side effect of
-    // `ensure_config_file` writing into it. That side effect was removed —
-    // writing a file is not authority over the directory it lands in (see
-    // `persist::ensure_directory`) — so the code that owns this root has to
-    // provision it. Interactive startup does the same in `bootstrap`; a
-    // headless run reaches none of that.
+    // Owner-only, and explicitly: the state root holds credentials, transcripts
+    // and logs. Narrowing it as a side effect of `ensure_config_file` writing
+    // into it is not an option — writing a file is not authority over the
+    // directory it lands in (see `persist::ensure_directory`) — so the code that
+    // owns this root has to provision it. Interactive startup does the same in
+    // `bootstrap`; a headless run reaches none of that.
     layout.ensure_root()?;
     let config_path = layout.config();
     ensure_config_file(&config_path)?;
@@ -1107,8 +1106,8 @@ mod tests {
 
     /// A headless invocation with no endpoint flags must use the same selected
     /// catalog entry as the TUI. The stale `[runtime]` block is deliberately
-    /// present: it is the split-brain configuration that used to keep running
-    /// an old model after the picker persisted a new `default_model`.
+    /// present: it is the split-brain configuration in which a headless run keeps
+    /// using an old model after the picker persisted a new `default_model`.
     #[tokio::test]
     async fn headless_uses_the_shared_model_selection_before_legacy_runtime_values() {
         let _home = isolated_home();
@@ -1286,10 +1285,10 @@ api_key_env = "STALE_PROVIDER_KEY"
     /// Headless has no trusted approval channel, so a call that needs host
     /// approval is denied and the reason recorded.
     ///
-    /// `--no-sandbox` states the premise instead of relying on the machine
-    /// having no sandbox. The test previously depended on that being true, and
-    /// broke the moment a platform backend was built in — it was asserting
-    /// "this laptop cannot confine commands", which was never the contract.
+    /// `--no-sandbox` states the premise rather than relying on the machine
+    /// having no sandbox. Inferring it from the host asserts "this laptop cannot
+    /// confine commands", which is not the contract and stops holding the moment
+    /// a platform backend is built in.
     #[tokio::test]
     async fn headless_denies_missing_sandbox_and_records_the_reason() {
         let _home = isolated_home();

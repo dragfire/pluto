@@ -1,10 +1,9 @@
 //! Rebuilding the provider registry of a running session.
 //!
 //! `/provider add` writes `credentials.toml`, the `[providers.*]` section and
-//! the synced model cache, and then used to end with "restart pluto to use
-//! it": the registry is built once at launch, so the provider the user had
-//! just configured was unusable until the process was restarted. On a fresh
-//! install that made quitting the first thing a new user had to do.
+//! the synced model cache. Without this the flow can only end with "restart
+//! pluto to use it", because the registry is built once at launch — which on a
+//! fresh install makes quitting the first thing a new user has to do.
 //!
 //! Everything needed to rebuild is already on disk by the time the flow
 //! finishes, so this re-reads it and hands the result to

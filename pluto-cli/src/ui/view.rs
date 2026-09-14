@@ -1,11 +1,9 @@
 //! Render-frame facade over `view/layout.rs` and `view/history.rs`.
 //!
-//! Re-exports only what this module *produces*. It used to pass `Caret`,
-//! `RenderLine`, `Region`, `strip_ansi` and `wrap_text` through as well, which
-//! made framework types read as Pluto types and gave `Region` two paths to one
-//! type — reached directly from `pluto_tui` five times as often as through
-//! here. Those are named at their own crate now, including by this module's own
-//! submodules, which were routing back up through the parent to reach them.
+//! Re-exports only what this module *produces*. Forwarding framework types —
+//! `Caret`, `RenderLine`, `Region`, `strip_ansi`, `wrap_text` — makes them read
+//! as Pluto types and gives each one two import paths that drift in popularity.
+//! They are named at `pluto_tui` instead, by this module's own submodules too.
 //!
 //! `Frame` stays: it is what `layout` returns, so naming it here says something
 //! about this module rather than merely forwarding.

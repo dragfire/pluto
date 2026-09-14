@@ -171,8 +171,8 @@ mod tests {
         assert_eq!(remaining, 20 - PAGE);
     }
 
-    /// The selection stays on screen when it walks past the bottom, which is
-    /// the arithmetic each picker used to carry its own copy of.
+    /// The selection stays on screen when it walks past the bottom. This is the
+    /// arithmetic every picker would otherwise carry its own copy of.
     #[test]
     fn scrolling_follows_the_selection_past_the_page_boundary() {
         let mut list = list();

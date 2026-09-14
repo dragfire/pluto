@@ -909,12 +909,11 @@ mod tests {
     /// The name claims the prompt *explains*, so the body has to read the
     /// prompt.
     ///
-    /// It previously asserted only that the `ApprovalReason` round-tripped onto
-    /// the reducer, which is true of any wording at all — including the
-    /// "no sandbox runner is configured" line that said nothing about the
-    /// command and appeared identically on every prompt in the default setup.
-    /// A test named for a rendered explanation must fail when the explanation
-    /// is useless, and this one could not.
+    /// Asserting that the `ApprovalReason` round-tripped onto the reducer is not
+    /// enough: that holds for any wording at all, including a bare "no sandbox
+    /// runner is configured" that says nothing about the command and reads
+    /// identically on every prompt in the default setup. A test named for a
+    /// rendered explanation has to fail when the explanation is useless.
     #[test]
     fn approval_prompt_explains_when_the_sandbox_backend_is_missing() {
         let mut state = UiState::new(test_registry());
@@ -1888,8 +1887,8 @@ mod tests {
         assert_eq!(state.screen().model_picker().unwrap().providers()[0], "All");
         state.reduce(UiEvent::Key(Key::Right));
         // Enter saves the selection as the new default; Alt+S applies it for
-        // this session only. The pair used to be the other way round, which
-        // made every experiment rewrite the user's hand-authored
+        // this session only. That way round and not the other: on the default
+        // key, trying a model out would rewrite the user's hand-authored
         // `config.toml`.
         assert_eq!(
             state.reduce(UiEvent::Key(Key::Enter)),
@@ -2110,13 +2109,11 @@ mod tests {
     /// The approval is in front of the picker, so it is the approval that
     /// answers.
     ///
-    /// This previously asserted the opposite — that `n` typed over a rendered
-    /// approval prompt went into the picker's *search box* while the approval
-    /// stayed pending. That was the bug, recorded as an expectation: the test
-    /// only ever consulted the key router, never what was on screen, so the
-    /// disagreement with `view::layout` was invisible to it. Asserting the
-    /// rendered frame here is what makes it a guard rather than a restatement
-    /// of the routing code.
+    /// Asserted on the rendered frame, not on the key router. A test that only
+    /// consults the router restates the routing code: the router can be
+    /// perfectly self-consistent while disagreeing with `view::layout` about
+    /// which surface is in front, and then `n` typed over a rendered approval
+    /// prompt lands in the picker's search box with the approval still pending.
     #[test]
     fn an_approval_answers_ahead_of_the_picker_it_covers() {
         let mut state = UiState::new(test_registry());
@@ -2529,8 +2526,8 @@ mod tests {
     ///
     /// Driven through the real key path rather than `Screen::palette_step`,
     /// because the wrap is only observable as what the next Enter selects.
-    /// Untested until now — swapping the wrap for a clamp passed all 522 tests,
-    /// which is how it was found.
+    /// Substituting a clamp for the wrap is invisible to every test that calls
+    /// `palette_step` directly.
     #[test]
     fn palette_selection_wraps_at_both_ends() {
         let selected = |state: &UiState| {

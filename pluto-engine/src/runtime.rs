@@ -242,8 +242,8 @@ impl HeadlessOptions {
     /// Deliberately separate from [`with_tool_limits`](Self::with_tool_limits):
     /// prompt turn policy ("how much work may this prompt cause") and per-command
     /// resource caps ("how long may one shell command run") are set by
-    /// different people for different reasons, and the single `with_limits`
-    /// they used to share invited passing one when you meant the other.
+    /// different people for different reasons, and one `with_limits` covering
+    /// both invites passing one when you meant the other.
     pub fn with_prompt_turn_budget(mut self, budget: PromptTurnBudget) -> Self {
         self.budget = budget;
         self
@@ -659,13 +659,12 @@ fn spec_resolver(
 /// The `[ui] context_limit` a person set wins over what the catalog says,
 /// because it is the only one of the two that expresses an intent.
 ///
-/// There is no live lookup here any more. This used to `GET {base}/models`
-/// under a three-second timeout on **every launch**, uncached, purely to learn
-/// a number the endpoint publishes and never changes within a release — three
-/// seconds of startup latency, and a hard dependency on the network for a
-/// context meter. `models.toml` holds that number now, and unlike the probe it
-/// also covers a mid-session switch: the probe only ever ran for the model
-/// that happened to be active at launch.
+/// Deliberately no live lookup. A `GET {base}/models` on every launch buys a
+/// number the endpoint publishes and never changes within a release, and costs
+/// startup latency plus a hard network dependency for a context meter. It is
+/// also narrower than it looks: a launch-time probe only covers the model that
+/// happened to be active then, while `models.toml` covers a mid-session switch
+/// too.
 fn choose_context_tokens(configured: Option<u32>, catalog: Option<u32>) -> u32 {
     configured
         .or(catalog)

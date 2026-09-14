@@ -639,13 +639,13 @@ fn hint_for(status: u16, message: &str) -> Option<&'static str> {
 /// Add the reasoning parameter, in the spelling this model accepts — or add
 /// nothing at all.
 ///
-/// Two rules, each of which was a 400 in the field:
+/// Two rules, each of which is a 400 from a real endpoint when broken:
 ///
-/// * A model with [`ReasoningStyle::None`] gets no reasoning key. Switching to
-///   a non-reasoning model mid-session used to keep sending one, because the
-///   decision was made from the provider name and every OpenRouter model
-///   looked alike. 87 of OpenRouter's 342 tool-capable models take no
-///   reasoning parameter at all.
+/// * A model with [`ReasoningStyle::None`] gets no reasoning key. The decision
+///   has to come from the model, not the provider name: a large minority of
+///   OpenRouter's tool-capable models take no reasoning parameter at all, so
+///   deciding per provider keeps sending one after a mid-session switch to a
+///   non-reasoning model.
 /// * No selected effort means the key is *omitted*, never sent as the string
 ///   `"none"`. Endpoints that accept only `low|medium|high` reject `"none"`
 ///   outright, and "no preference" is not a level — it is the absence of one.

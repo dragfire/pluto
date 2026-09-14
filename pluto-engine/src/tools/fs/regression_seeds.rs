@@ -27,10 +27,10 @@ async fn seed(ctx: &ExecutionContext, path: &Path, body: &str) {
 /// A ranged read with `include_metadata` walks the file to EOF, so the session
 /// knows the revision and `edit_file` has everything it needs.
 ///
-/// This is the read-ledger tax that produced six of the incident's fifteen tool
-/// failures: a plan naming a dozen paths starts with an empty ledger, and every
-/// first edit was rejected until the agent re-read the whole file — a resend of
-/// the entire context each time.
+/// Without this, the read ledger charges a tax on every first edit: a plan
+/// naming a dozen paths starts with an empty ledger, so each initial edit is
+/// rejected until the agent re-reads the whole file — a resend of the entire
+/// context per path.
 #[tokio::test]
 async fn a_ranged_read_with_metadata_licenses_an_edit_without_a_whole_file_reread() {
     let (root, ctx) = context(64 * 1024, 64 * 1024);
@@ -298,9 +298,9 @@ async fn a_revision_only_read_carries_its_artifact_so_a_trim_can_undo_it() {
     );
 }
 
-/// `oldText` cost the incident two failures and a full context resend each.
-/// `deny_unknown_fields` is what made them hard errors, so the alias is what
-/// removes the tax without loosening the schema.
+/// A model that writes `oldText` pays a hard error and a full context resend,
+/// because `deny_unknown_fields` refuses the key outright. The alias removes
+/// that cost without loosening the schema for keys that mean nothing.
 #[tokio::test]
 async fn camel_case_spellings_are_accepted_but_unrelated_keys_are_not() {
     let (root, ctx) = context(64 * 1024, 64 * 1024);
@@ -342,9 +342,9 @@ async fn camel_case_spellings_are_accepted_but_unrelated_keys_are_not() {
     assert!(wrong.is_err(), "an unrelated key must be refused");
 }
 
-/// Both of the incident's digest failures were single adjacent transpositions
-/// of a *correct* digest. The file had not changed; the message said it had,
-/// and the agent went looking for a concurrent writer that did not exist.
+/// A mistyped digest is overwhelmingly a single adjacent transposition of a
+/// *correct* one. Reporting that as a concurrent edit sends the agent looking
+/// for a writer that does not exist, when the file never changed.
 #[tokio::test]
 async fn a_mistyped_digest_is_not_reported_as_a_concurrent_edit() {
     let (root, ctx) = context(64 * 1024, 64 * 1024);
@@ -352,8 +352,8 @@ async fn a_mistyped_digest_is_not_reported_as_a_concurrent_edit() {
     seed(&ctx, &path, "alpha\nbravo\n").await;
 
     let actual = crate::tools::fs::sha256_bytes(b"alpha\nbravo\n");
-    // The exact shape observed in the incident: two adjacent hex characters
-    // swapped, so it is still 64 valid hex and passes `validate_digest`.
+    // Two adjacent hex characters swapped: still 64 valid hex, so it passes
+    // `validate_digest` and only the comparison can catch it.
     let mut transposed: Vec<char> = actual.chars().collect();
     transposed.swap(57, 58);
     let transposed: String = transposed.into_iter().collect();

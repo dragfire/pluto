@@ -55,12 +55,12 @@ pub const DEFAULT_MAX_MODEL_SILENCE_SECS: NonZeroU64 = NonZeroU64::new(120).unwr
 
 /// Default consecutive model requests allowed without observable progress.
 ///
-/// Sized against what a legitimate run looks like, not against the incident.
-/// Novelty is per *call*, so exploration stays free: every `read_file` of a
-/// path not yet read this prompt turn counts, as does every distinct `bash`.
+/// Sized against what a legitimate run looks like, not against the worst run
+/// seen. Novelty is per *call*, so exploration stays free: every `read_file` of
+/// a path not yet read this prompt turn counts, as does every distinct `bash`.
 /// Reaching twelve consecutive model requests where nothing new succeeded means
-/// the run is re-issuing calls it has already made — the incident's shape, and
-/// not a shape correct work takes for long.
+/// the run is re-issuing calls it has already made, which is not a shape
+/// correct work takes for long.
 ///
 /// Deliberately generous. A false stop in the middle of correct work is a real
 /// cost too, and the failure this guards against is measured in hours, so
@@ -78,10 +78,10 @@ pub enum BudgetKind {
     /// Model requests kept arriving without the run doing anything new.
     ///
     /// The other three dimensions bound *spend*. This one bounds *futility*,
-    /// and it is the only one that would have caught the incident this came
-    /// from: 24M tokens between two checkpoints, no budget exceeded, nothing
-    /// accomplished. A flat token ceiling fires identically on a run that is
-    /// converging perfectly, which is why it is not a substitute.
+    /// and it is the only one that catches a run spending tens of millions of
+    /// tokens while exceeding no spend limit and accomplishing nothing. A flat
+    /// token ceiling fires identically on a run that is converging perfectly,
+    /// which is why it is not a substitute.
     NoProgress,
 }
 
@@ -407,7 +407,7 @@ pub(super) struct PromptTurnBudgetTracker {
 /// The *outcome* is deliberately not part of this. It is tempting, and wrong:
 /// re-reading a file between two edits returns different bytes each time, so an
 /// outcome-sensitive fingerprint would call a read/edit/read cycle novel
-/// forever — and that cycle is exactly the shape the incident took.
+/// forever — and that cycle is exactly what this limit exists to stop.
 fn fingerprint(name: &str, args: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
     name.hash(&mut hasher);
@@ -920,8 +920,8 @@ mod tests {
         }
     }
 
-    /// The incident's shape: the same call, made over and over, succeeding
-    /// every time and accomplishing nothing.
+    /// The same call, made over and over, succeeding every time and
+    /// accomplishing nothing.
     #[tokio::test]
     async fn repeating_one_successful_call_exhausts_the_no_progress_budget() {
         let mut tracker = convergence_tracker(3);

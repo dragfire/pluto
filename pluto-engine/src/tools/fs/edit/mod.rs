@@ -330,9 +330,9 @@ fn plan_file(
     let previous = ledger.previous_read(&target);
     let recorded = previous.as_ref().map(|record| record.digest.clone());
     // `visible` is the ledger's own record of whether the bytes were ever shown
-    // to the model. Discarding it here is what silently let a ranged read
-    // authorize an edit as though the whole file had been seen; the trust table
-    // still allows it, but now as a named state rather than by omission.
+    // to the model. Discarding it lets a ranged read authorize an edit as though
+    // the whole file had been seen; the trust table still allows that case, but
+    // as a named state rather than by omission.
     let visible = previous.as_ref().is_some_and(|record| record.visible);
     check_expected_digest_preflight(&target, expected_sha256, recorded.as_deref())?;
     let bytes = read_within_limit(&target, limit)?;
@@ -502,9 +502,9 @@ fn plan_file(
             .map(|rejection| rejection.render(&target, window_only))
             .collect::<Vec<_>>()
             .join("\n");
-        // Which hunks *did* resolve is already known here and used to be
-        // thrown away, so a five-hunk batch with one bad anchor came back
-        // naming one failure and the model re-derived the other four. This is
+        // Which hunks *did* resolve is already known here. Throwing it away
+        // sends a five-hunk batch with one bad anchor back naming one failure,
+        // leaving the model to re-derive the other four. This is
         // not a `Rejection`: it refuses nothing and has no recovery sentence,
         // so putting it in that enum would need a variant that breaks its
         // invariant. Nothing was written — the batch is still atomic — so the
@@ -764,8 +764,8 @@ mod tests {
     }
 
     /// The hole the freshness gate closes: an anchor is a claim about bytes on
-    /// disk, and an unread file makes that claim pure invention. This used to
-    /// succeed, silently editing a file nothing had ever looked at.
+    /// disk, and an unread file makes that claim pure invention. Without the
+    /// gate this succeeds, silently editing a file nothing has ever looked at.
     #[tokio::test]
     async fn editing_a_file_never_read_is_refused() {
         let (root, ctx) = context(1024, 1024);
@@ -792,13 +792,13 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), "alpha");
     }
 
-    /// Session 70f847b7, reduced: a 3,000-line file is read twelve times in
-    /// ranges, every read succeeds and shows content, and the edit is refused
-    /// as never read. Ranged reads stop at `end_line` and so never compute a
-    /// digest — deliberate — but the refusal used to claim the content "has not
-    /// been shown" and to prescribe another `read_file`, which for this caller
-    /// is the same ranged read and the same refusal. Assert the message names
-    /// the real cause and the route out, and that the route out works.
+    /// A 3,000-line file is read twelve times in ranges, every read succeeds and
+    /// shows content, and the edit is still refused as never read. Ranged reads
+    /// stop at `end_line` and so never compute a digest — deliberate — but a
+    /// refusal that says the content "has not been shown" and prescribes another
+    /// `read_file` sends this caller back to the same ranged read and the same
+    /// refusal. The message has to name the real cause and a route out that
+    /// actually works.
     #[tokio::test]
     async fn ranged_reads_do_not_authorize_an_edit_and_the_refusal_says_why() {
         let (root, ctx) = context(65536, 1 << 20);
@@ -964,15 +964,15 @@ impl Runner {
 }
 ";
 
-    /// The incident this whole module was reworked for, driven end to end.
+    /// The recovery path for a re-sent batch, driven end to end.
     ///
     /// A batch is re-sent after one of its hunks already landed. The tool must
     /// refuse the whole batch without touching the file, name *which* hunk is
     /// already applied, and say to drop it — and the caller following that
     /// instruction must then succeed, on the same ledger entry, with no re-read.
     ///
-    /// Every earlier multi-edit test here applies a batch that was correct on
-    /// the first try, which is not the case that cost the turns.
+    /// The other multi-edit tests here apply a batch that is correct on the
+    /// first try, which never exercises this path.
     #[tokio::test]
     async fn a_resent_batch_recovers_by_dropping_the_applied_hunk() {
         let (root, ctx) = context(4096, 8192);
@@ -1122,10 +1122,10 @@ impl Runner {
         );
     }
 
-    /// A CRLF file used to defeat every multi-line anchor a model writes, and
-    /// the near-miss probe with it, leaving the least useful message the tool
-    /// has. Line endings are canonicalized toward the file, not the anchor, so
-    /// the edit lands without rewriting the file's convention.
+    /// Without canonicalization a CRLF file defeats every multi-line anchor a
+    /// model writes, and the near-miss probe with it, leaving the least useful
+    /// message the tool has. Line endings are canonicalized toward the file, not
+    /// the anchor, so the edit lands without rewriting the file's convention.
     #[tokio::test]
     async fn a_crlf_file_accepts_lf_anchors_and_stays_crlf() {
         let (root, ctx) = context(1024, 4096);
@@ -1154,9 +1154,9 @@ impl Runner {
         );
     }
 
-    /// The incident this module's near-miss probes were written for: a batch is
-    /// re-sent after part of it already landed, and the bare "not found" sends
-    /// the model looking for a file change that never happened.
+    /// What the near-miss probes exist for: a batch is re-sent after part of it
+    /// already landed, and a bare "not found" sends the model looking for a file
+    /// change that never happened.
     #[tokio::test]
     async fn already_applied_hunk_is_named_as_such() {
         let (root, ctx) = context(1024, 1024);
@@ -1307,12 +1307,11 @@ impl Runner {
         );
     }
 
-    /// The reported defect. A deletion hunk's `new_text` is a substring of its
-    /// `old_text`, so it is still sitting in the *unedited* file — the
-    /// already-applied probe used to see one occurrence of it and tell the
-    /// model its work had landed and to drop the hunk. It had not: nothing was
-    /// written, and a model acting on that advice overwrote a file from a stale
-    /// read.
+    /// A deletion hunk's `new_text` is a substring of its `old_text`, so it is
+    /// still sitting in the *unedited* file. An already-applied probe that counts
+    /// occurrences therefore finds one and tells the model its work landed and to
+    /// drop the hunk — when nothing was written, and a model acting on that
+    /// advice overwrites the file from a stale read.
     #[tokio::test]
     async fn a_deletion_hunk_is_never_reported_as_already_applied() {
         let (root, ctx) = context(1024, 1024);
@@ -1403,8 +1402,8 @@ impl Runner {
     }
 
     /// A batch is only worth retrying if the model knows which parts to retry.
-    /// The resolved hunks are known here and used to be discarded, so a model
-    /// re-derived them one call at a time.
+    /// The resolved hunks are known at the point of refusal; discarding them
+    /// leaves the model to re-derive them one call at a time.
     #[tokio::test]
     async fn a_failed_batch_names_the_hunks_that_resolved() {
         let (root, ctx) = context(1024, 1024);
@@ -1717,9 +1716,9 @@ impl Runner {
         assert!(elided.contains("marker, not file text"), "{elided}");
     }
 
-    /// The limit is a byte count and the cut is a slice, which is how one `é`
-    /// in an echoed span panicked this worker before. Both cut paths must walk
-    /// back to a boundary.
+    /// The limit is a byte count and the cut is a slice, so a single `é` in an
+    /// echoed span is enough to panic the worker. Both cut paths must walk back
+    /// to a character boundary.
     #[test]
     fn cutting_an_oversized_span_never_splits_a_character() {
         for pad in 380..412 {
@@ -1986,7 +1985,7 @@ impl Runner {
     }
 
     /// A model that sends one edit as an object instead of a one-element array
-    /// used to get `invalid type: map, expected a sequence` — a hard parse
+    /// otherwise gets `invalid type: map, expected a sequence` — a hard parse
     /// failure costing a full resend, for a request whose meaning is not in
     /// doubt.
     #[tokio::test]
@@ -2650,9 +2649,9 @@ impl Runner {
     }
 
     /// The advice a `Confusable` gives has to be advice `read_file` will
-    /// honour. It fires only on an unchanged file, which is exactly when a
-    /// plain read returns no content — a live session followed the old wording,
-    /// was told the file was unchanged, and abandoned edit_file for write_file.
+    /// honour. It fires only on an unchanged file, which is exactly when a plain
+    /// read returns no content — so advising one tells the model the file is
+    /// unchanged and pushes it off `edit_file` onto `write_file`.
     #[tokio::test]
     async fn a_confusable_recovery_asks_for_the_read_that_returns_content() {
         let (root, ctx) = context(1024, 1024);
@@ -3452,11 +3451,10 @@ impl Runner {
 
     /// Trimming a *preview* must not revoke the caller's own read evidence.
     ///
-    /// A preview refreshes nothing, so it has no artifact to carry. It used to
-    /// carry one anyway, which made a trim call `forget_read` on a path whose
-    /// evidence came from the caller's earlier `read_file` — turning "a preview
-    /// leaves the following real edit unaffected" into the opposite: a preview
-    /// that later cost the model its authorization.
+    /// A preview refreshes nothing, so it must carry no artifact. One that does
+    /// makes a trim call `forget_read` on a path whose evidence came from the
+    /// caller's earlier `read_file`, so the preview silently revokes the
+    /// authorization for the real edit that follows it.
     ///
     /// Asserted through the gate rather than on the metadata: what matters is
     /// that the edit after the trim still works.
