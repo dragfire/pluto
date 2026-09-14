@@ -5168,8 +5168,11 @@ tools = "maybe"
                         assert_eq!(status, pluto_engine::agent::ToolStatus::Err);
                         saw_failure = true;
                     }
-                    AgentEvent::Notice(message) if message.contains("elided") => {
+                    AgentEvent::Progress(message) if message.contains("elided") => {
                         saw_trim = true;
+                    }
+                    AgentEvent::Notice(message) => {
+                        panic!("a trim must not end the turn: {message}")
                     }
                     AgentEvent::PromptTurnComplete { .. } => break (saw_failure, saw_trim),
                     AgentEvent::Error(message) => panic!("unexpected runner error: {message}"),
@@ -5211,5 +5214,124 @@ tools = "maybe"
         );
 
         loop_handle.abort();
+    }
+
+    /// A tool result that cannot be persisted must end the turn.
+    ///
+    /// The spawned tool task is the only thing that observes its own save
+    /// failure. Returning the error from it ends the task and leaves the actor
+    /// in `ExecutingTools` waiting for a completion input that no longer has a
+    /// sender: no terminal event ever reaches a frontend, and the assistant
+    /// tool call keeps no reply on disk.
+    ///
+    /// The failure is injected as a trigger scoped to tool-result inserts, so
+    /// the `tool_cancelled` and `turn_interrupted` writes the recovery depends
+    /// on still succeed — the store is degraded, not dead.
+    #[tokio::test]
+    async fn a_tool_result_that_cannot_be_persisted_faults_the_turn() {
+        use pluto_engine::history::{HistoryEntry, InterruptionCause};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pluto.db");
+        let store = Arc::new(History::connect(&path).await.unwrap());
+
+        let injector = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER reject_tool_results BEFORE INSERT ON messages
+               WHEN NEW.role = 'tool' AND NEW.entry_kind = 'message'
+               BEGIN SELECT RAISE(ABORT, 'simulated disk failure'); END",
+        )
+        .execute(&injector)
+        .await
+        .unwrap();
+
+        let provider = MockProvider::new(
+            "mock",
+            vec![
+                StreamEvent::ToolCalls(vec![ToolCall {
+                    id: "unsaveable".into(),
+                    name: "mock".to_string(),
+                    args: "{}".to_string(),
+                }]),
+                StreamEvent::Done {
+                    stop_reason: pluto_engine::providers::StopReason::ToolCalls,
+                    usage: None,
+                },
+            ],
+        );
+        let (runner, input_tx, input_rx, mut event_rx) = build_runner_with_store(
+            "mock",
+            Arc::new(provider),
+            vec![Arc::new(MockTool::success("mock", "output"))],
+            ExecutionContext::with_test_policy(dir.path().to_path_buf()),
+            Arc::clone(&store),
+        )
+        .await;
+        let loop_runner = Arc::clone(&runner);
+        let loop_handle =
+            tokio::spawn(async move { loop_runner.run_loop("lost-result", input_rx).await });
+
+        input_tx
+            .send(AgentInput::Prompt("run the tool".to_string()))
+            .await
+            .unwrap();
+
+        let (error, results) = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut results = Vec::new();
+            loop {
+                match event_rx.recv().await.unwrap() {
+                    AgentEvent::ToolResult { id, status, .. } => results.push((id, status)),
+                    AgentEvent::Error(message) => break (message, results),
+                    AgentEvent::PromptTurnComplete { .. } => {
+                        panic!("a turn whose tool result was lost must not report completion")
+                    }
+                    AgentEvent::Notice(message) => {
+                        panic!("a lost tool result is a fault, not a quiet end: {message}")
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("the actor never reported the lost tool result");
+
+        assert!(
+            error.contains("unsaveable") && error.contains("could not be persisted"),
+            "the fault must name the call and the reason: {error}"
+        );
+        assert_eq!(
+            results,
+            vec![(
+                "unsaveable".to_string(),
+                pluto_engine::agent::ToolStatus::Cancelled
+            )],
+            "the unanswered call must be reported cancelled, never successful"
+        );
+
+        let entries = store.load_entries("lost-result").await.unwrap();
+        assert!(
+            entries.contains(&HistoryEntry::ToolCancelled {
+                tool_call_id: ToolCallId::new("unsaveable".to_string()),
+                cause: InterruptionCause::AgentFault,
+            }),
+            "the assistant tool call must keep a reply on disk: {entries:#?}"
+        );
+        assert!(
+            entries.contains(&HistoryEntry::TurnInterrupted {
+                cause: InterruptionCause::AgentFault,
+            }),
+            "{entries:#?}"
+        );
+
+        // The actor has to still be running: a fault ends the turn, not the
+        // session.
+        input_tx.send(AgentInput::ShutdownRequested).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), loop_handle)
+            .await
+            .expect("the actor did not shut down after the fault")
+            .unwrap()
+            .unwrap();
     }
 }

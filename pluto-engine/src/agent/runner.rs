@@ -874,7 +874,9 @@ impl AgentRunner {
             // `detail`, not `message`: tracing reserves `message` for the
             // event's own text, so recording it under that name replaces
             // "emitting agent event" instead of adding a greppable field.
-            AgentEvent::Notice(detail) | AgentEvent::Error(detail) => {
+            AgentEvent::Notice(detail)
+            | AgentEvent::Progress(detail)
+            | AgentEvent::Error(detail) => {
                 tracing::debug!(event_kind, detail = %detail, "emitting agent event");
             }
             AgentEvent::StreamUsage {
@@ -1257,7 +1259,8 @@ impl AgentRunner {
             | AgentInput::ApprovalCallResolved { .. }
             | AgentInput::AgentSwitchRequested { .. }
             | AgentInput::StreamingStarted
-            | AgentInput::ReasoningStarted => {}
+            | AgentInput::ReasoningStarted
+            | AgentInput::ToolTaskFailed { .. } => {}
         }
 
         turn.set_phase(next.clone());
@@ -1290,6 +1293,103 @@ impl AgentRunner {
                 .await?;
         }
         Ok(())
+    }
+
+    /// Terminates the prompt turn a tool task could not finish.
+    ///
+    /// A tool task that fails before reporting a result — a tool result that
+    /// cannot be persisted is the case this exists for — leaves an assistant
+    /// tool call with no reply and the actor waiting on a completion that will
+    /// never arrive. Owning the recovery here rather than in the detached task
+    /// is what makes the fault observable: the task cannot halt its siblings,
+    /// write their cancellation records, or reach a frontend.
+    async fn fault_prompt_turn(
+        &self,
+        session_id: &str,
+        turn: &mut TurnState,
+        state: &AgentState,
+        id: &ToolCallId,
+        error: &str,
+        input_rx: &mut mpsc::Receiver<AgentInput>,
+    ) -> Result<()> {
+        let current = matches!(
+            state,
+            AgentState::ExecutingTools { pending } if pending.contains(id)
+        );
+        if !current {
+            // A task can report just after cancellation or a budget stop has
+            // already reconciled the turn. Its failure belongs to that
+            // finished work and must not fault a later prompt.
+            tracing::debug!(
+                session_id,
+                tool_call_id = %id.as_str(),
+                error,
+                "ignored a tool task failure for a call the turn no longer owns"
+            );
+            return Ok(());
+        }
+
+        // Stop every sibling before reconciling the batch, otherwise a late
+        // sibling result could make the durable history look partially
+        // successful while the frontend has already been told the turn
+        // faulted.
+        turn.halt("tool task failed").await;
+        // Aborting a tool task says nothing about the blocking worker it
+        // spawned: `spawn_blocking` closures run to completion.
+        self.execution_context.mutations().settle().await;
+        self.reject_pending_steers(
+            &mut turn.pending_steers,
+            &mut turn.pending_steer_bytes,
+            SteerRejection::PromptTurnTerminated,
+        )
+        .await?;
+        // The results and cancellations those tasks just produced describe a
+        // prompt turn that is already over; delivering them would walk the FSM
+        // back out of `Faulted`.
+        drain_prompt_turn_inputs(input_rx, &mut turn.deferred, "tool task failure");
+        let unresolved = unresolved_calls(state);
+        let mut message = format!("tool call {} could not complete: {error}", id.as_str());
+        // Reconciliation failing is the same class of fault as the one being
+        // handled — most likely the same unavailable store — so it is folded
+        // into the message rather than returned. Returning would abort the
+        // actor loop and leave the frontend with no terminal event at all.
+        if let Err(reconciliation) = self
+            .finalize_interrupted_prompt_turn(
+                session_id,
+                &unresolved,
+                InterruptionCause::AgentFault,
+                false,
+            )
+            .await
+        {
+            message.push_str(&format!(
+                "; unable to reconcile the interrupted tool calls: {reconciliation}"
+            ));
+            tracing::error!(
+                session_id,
+                %reconciliation,
+                "tool task failure could not be fully reconciled"
+            );
+        }
+        if let Err(error) = self
+            .history_store
+            .update_state(session_id, AgentState::Faulted(message.clone()))
+            .await
+        {
+            tracing::error!(
+                session_id,
+                %error,
+                "the faulted state could not be persisted; the next load will reconcile it"
+            );
+        }
+        // `Error`, not `Notice`: this is the terminal event for the turn, and
+        // every frontend routes it to a failed outcome.
+        self.emit(AgentEvent::Error(message.clone())).await?;
+        turn.set_phase(AgentState::Faulted(message));
+        turn.tracker = None;
+        turn.approval_decisions.clear();
+        self.apply_pending_agent(session_id, &mut turn.pending_agent)
+            .await
     }
 
     async fn expire_active_time(
@@ -1340,6 +1440,16 @@ impl AgentRunner {
         input: &AgentInput,
         input_rx: &mut mpsc::Receiver<AgentInput>,
     ) -> Result<ControlDisposition> {
+        // Intercepted ahead of the FSM for the same reason cancellation is:
+        // the recovery is a whole sequence of side effects — halt siblings,
+        // reconcile history, fault the turn — and the FSM only names the
+        // resulting state.
+        if let AgentInput::ToolTaskFailed { id, error } = input {
+            self.fault_prompt_turn(session_id, turn, state, id, error, input_rx)
+                .await?;
+            return Ok(ControlDisposition::Handled);
+        }
+
         // Intercepted ahead of the FSM: a switch is not a protocol input,
         // it changes no state, and it must not be able to interrupt a turn.
         if let AgentInput::AgentSwitchRequested { agent } = input {
@@ -2310,14 +2420,16 @@ impl AgentRunner {
                 for call_id in &prepared.invalidated_calls {
                     this.execution_context.forget_call(call_id);
                 }
-                if prepared.touched() > this.trim_reported.swap(prepared.touched(), Ordering::Relaxed)
+                if let Some(budget) = budget
+                    && prepared.touched()
+                        > this.trim_reported.swap(prepared.touched(), Ordering::Relaxed)
                 {
                     // Silent trimming is what made a runaway session look like a
                     // model problem: the agent kept re-reading files it had
                     // already read, because the evidence had been dropped out
                     // from under it and nothing said so.
                     this.event_tx
-                        .send(AgentEvent::Notice(prepared.notice(budget.expect("trimmed context has a budget"))))
+                        .send(AgentEvent::Progress(prepared.notice(budget)))
                         .await?;
                 }
                 let history = prepared.messages;
@@ -2577,76 +2689,100 @@ impl AgentRunner {
         tokio::spawn(async move {
             let id = call.id.clone();
             let name = call.name.clone();
-            this.emit(AgentEvent::ToolStarted {
-                id: id.as_str().to_string(),
-                name: name.clone(),
-                args: call.args.clone(),
-            })
-            .await?;
-
-            let result = this
-                .tools
-                .execute_call(&call, &this.execution_context, grant)
-                .await;
-            let (output, status, input) = match result {
-                Ok(output) => {
-                    // Recorded before the content is unpacked below: the
-                    // artifact ledger is keyed by call id, not by anything
-                    // the runner derives from `call` itself, so a tool that
-                    // never sets metadata costs nothing here.
-                    if let Some(metadata) = &output.metadata {
-                        this.execution_context
-                            .record_artifacts(id.as_str(), metadata.artifact_paths.iter().cloned());
-                    }
-                    (
-                        output.content.clone(),
-                        ToolStatus::Ok,
-                        AgentInput::ToolCompleted {
-                            id: id.clone(),
-                            result: output.content,
-                        },
-                    )
-                }
-                Err(error) => {
-                    if let Some(path) = error.artifact_path() {
-                        this.execution_context.record_artifact(id.as_str(), path);
-                    }
-                    let error = error.to_string();
-                    (
-                        error.clone(),
-                        ToolStatus::Err,
-                        AgentInput::ToolFailed {
-                            id: id.clone(),
-                            error,
-                        },
-                    )
-                }
-            };
-            this.history_store
-                .save_message(
-                    &session_id,
-                    Message {
-                        role: Role::Tool,
-                        content: output.clone(),
-                        tool_call_id: Some(id.as_str().to_string()),
-                        tool_calls: Vec::new(),
-                        reasoning: None,
-                        tool_status: Some(match status {
-                            ToolStatus::Ok => ToolOutcome::Ok,
-                            ToolStatus::Err => ToolOutcome::Err,
-                            ToolStatus::Cancelled => ToolOutcome::Cancelled,
-                        }),
-                    },
-                )
+            let failure_tx = input_tx.clone();
+            let result: Result<()> = async {
+                this.emit(AgentEvent::ToolStarted {
+                    id: id.as_str().to_string(),
+                    name: name.clone(),
+                    args: call.args.clone(),
+                })
                 .await?;
-            this.emit(AgentEvent::ToolResult {
-                id: id.as_str().to_string(),
-                name,
-                output: output.clone(),
-                status,
-            })
-            .await?;
-            input_tx.send(input).await?;
+
+                let result = this
+                    .tools
+                    .execute_call(&call, &this.execution_context, grant)
+                    .await;
+                let (output, status, input) = match result {
+                    Ok(output) => {
+                        // Recorded before the content is unpacked below: the
+                        // artifact ledger is keyed by call id, not by anything
+                        // the runner derives from `call` itself, so a tool that
+                        // never sets metadata costs nothing here.
+                        if let Some(metadata) = &output.metadata {
+                            this.execution_context.record_artifacts(
+                                id.as_str(),
+                                metadata.artifact_paths.iter().cloned(),
+                            );
+                        }
+                        (
+                            output.content.clone(),
+                            ToolStatus::Ok,
+                            AgentInput::ToolCompleted {
+                                id: id.clone(),
+                                result: output.content,
+                            },
+                        )
+                    }
+                    Err(error) => {
+                        if let Some(path) = error.artifact_path() {
+                            this.execution_context.record_artifact(id.as_str(), path);
+                        }
+                        let error = error.to_string();
+                        (
+                            error.clone(),
+                            ToolStatus::Err,
+                            AgentInput::ToolFailed {
+                                id: id.clone(),
+                                error,
+                            },
+                        )
+                    }
+                };
+                this.history_store
+                    .save_message(
+                        &session_id,
+                        Message {
+                            role: Role::Tool,
+                            content: output.clone(),
+                            tool_call_id: Some(id.as_str().to_string()),
+                            tool_calls: Vec::new(),
+                            reasoning: None,
+                            tool_status: Some(match status {
+                                ToolStatus::Ok => ToolOutcome::Ok,
+                                ToolStatus::Err => ToolOutcome::Err,
+                                ToolStatus::Cancelled => ToolOutcome::Cancelled,
+                            }),
+                        },
+                    )
+                    .await
+                    .map_err(|error| {
+                        AgentError::Failure(format!(
+                            "tool result for {} could not be persisted: {error}",
+                            id.as_str()
+                        ))
+                    })?;
+                this.emit(AgentEvent::ToolResult {
+                    id: id.as_str().to_string(),
+                    name,
+                    output: output.clone(),
+                    status,
+                })
+                .await?;
+                input_tx.send(input).await?;
+                Ok(())
+            }
+            .await;
+            if let Err(error) = result {
+                // Reported rather than dropped: nothing else observes this
+                // task, so a silent return leaves the actor waiting in
+                // `ExecutingTools` for a completion that will never come.
+                failure_tx
+                    .send(AgentInput::ToolTaskFailed {
+                        id,
+                        error: error.to_string(),
+                    })
+                    .await?;
+            }
             Ok(())
         })
     }

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -12,10 +12,53 @@ use tokio_util::sync::CancellationToken;
 use crate::AcpServeOptions;
 use crate::session::SessionRuntime;
 
+/// A session id is reserved before any asynchronous history or runtime work
+/// begins. Keeping the reservation in the same map as ready sessions makes
+/// concurrent `new_session`/`load_session` requests share one ownership
+/// boundary, while the `Loading` state prevents a shutdown or failed load from
+/// accidentally publishing an orphaned runtime.
+#[derive(Debug)]
+enum SessionSlot {
+    Loading,
+    Ready(Arc<SessionRuntime>),
+}
+
+/// Owns one `Loading` entry until the runtime is published. The guard uses a
+/// short synchronous lock only in `Drop`, so an aborted request cannot strand
+/// an id in the reservation map and make every later load look like a
+/// duplicate.
+#[derive(Debug)]
+struct SessionReservation {
+    session_id: String,
+    sessions: Arc<std::sync::Mutex<HashMap<String, SessionSlot>>>,
+    committed: bool,
+}
+
+impl SessionReservation {
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for SessionReservation {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(sessions.get(&self.session_id), Some(SessionSlot::Loading)) {
+            sessions.remove(&self.session_id);
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct AcpState {
     options: AcpServeOptions,
-    sessions: tokio::sync::Mutex<HashMap<String, Arc<SessionRuntime>>>,
+    sessions: Arc<std::sync::Mutex<HashMap<String, SessionSlot>>>,
     client_capabilities: tokio::sync::Mutex<Option<ClientCapabilities>>,
     shutdown: CancellationToken,
 }
@@ -24,7 +67,7 @@ impl AcpState {
     pub fn new(options: AcpServeOptions) -> Self {
         Self {
             options,
-            sessions: tokio::sync::Mutex::new(HashMap::new()),
+            sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),
             client_capabilities: tokio::sync::Mutex::new(None),
             shutdown: CancellationToken::new(),
         }
@@ -35,7 +78,14 @@ impl AcpState {
     }
 
     pub async fn get_session(&self, session_id: &str) -> Option<Arc<SessionRuntime>> {
-        self.sessions.lock().await.get(session_id).cloned()
+        let sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match sessions.get(session_id) {
+            Some(SessionSlot::Ready(session)) => Some(Arc::clone(session)),
+            Some(SessionSlot::Loading) | None => None,
+        }
     }
 
     pub async fn create_session(
@@ -44,7 +94,7 @@ impl AcpState {
         cwd: PathBuf,
         connection: ConnectionTo<agent_client_protocol::Client>,
     ) -> Result<Arc<SessionRuntime>, AcpError> {
-        self.ensure_open()?;
+        let mut reservation = self.reserve_session(&session_id)?;
         // ACP takes the workspace from the client's request rather than the
         // process cwd, so the binding is recorded from `cwd` here for the same
         // reason it is recorded from `current_dir` in the TUI: a session must
@@ -65,13 +115,10 @@ impl AcpState {
         )
         .await;
 
-        let mut sessions = self.sessions.lock().await;
-        if sessions.contains_key(&session_id) {
-            drop(sessions);
+        if let Err(error) = self.publish_session(&mut reservation, Arc::clone(&session)) {
             session.shutdown().await;
-            return Err(duplicate_session_error(&session_id));
+            return Err(error);
         }
-        sessions.insert(session_id, Arc::clone(&session));
         Ok(session)
     }
 
@@ -81,7 +128,10 @@ impl AcpState {
         cwd: PathBuf,
         connection: ConnectionTo<agent_client_protocol::Client>,
     ) -> Result<(Arc<SessionRuntime>, Vec<HistoryEntry>), AcpError> {
-        self.ensure_open()?;
+        // Reserve first. `History::resume` reconciles stale active state, so
+        // performing it before this check lets a rejected duplicate load write
+        // cancellation records into the live session it was trying to load.
+        let mut reservation = self.reserve_session(&session_id)?;
         let resumed = self
             .options
             .history
@@ -108,21 +158,31 @@ impl AcpState {
         )
         .await;
 
-        let mut sessions = self.sessions.lock().await;
-        if sessions.contains_key(&session_id) {
-            drop(sessions);
+        if let Err(error) = self.publish_session(&mut reservation, Arc::clone(&session)) {
             session.shutdown().await;
-            return Err(duplicate_session_error(&session_id));
+            return Err(error);
         }
-        sessions.insert(session_id, Arc::clone(&session));
         Ok((session, resumed.entries))
     }
 
     pub async fn shutdown(&self) {
         self.shutdown.cancel();
         let sessions: Vec<Arc<SessionRuntime>> = {
-            let mut guard = self.sessions.lock().await;
-            guard.drain().map(|(_, session)| session).collect()
+            let mut guard = self
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // A load that is awaiting history/provider I/O cannot be joined
+            // here, but removing its reservation ensures it cannot publish a
+            // runtime after shutdown. Its caller will shut that runtime down
+            // when `publish_session` rejects it.
+            guard
+                .drain()
+                .filter_map(|(_, slot)| match slot {
+                    SessionSlot::Ready(session) => Some(session),
+                    SessionSlot::Loading => None,
+                })
+                .collect()
         };
         join_all(sessions.into_iter().map(|session| async move {
             session.shutdown().await;
@@ -135,6 +195,66 @@ impl AcpState {
             return Err(AcpError::internal_error().data("ACP server is shutting down"));
         }
         Ok(())
+    }
+
+    /// Claims `session_id` before any history or runtime work runs.
+    ///
+    /// The shutdown check happens under the same lock as the claim: checking it
+    /// first and inserting afterwards is a window in which `shutdown` drains
+    /// the map and the reservation reappears behind it.
+    fn reserve_session(&self, session_id: &str) -> Result<SessionReservation, AcpError> {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.ensure_open()?;
+        match sessions.entry(session_id.to_owned()) {
+            Entry::Vacant(entry) => {
+                entry.insert(SessionSlot::Loading);
+                Ok(SessionReservation {
+                    session_id: session_id.to_owned(),
+                    sessions: Arc::clone(&self.sessions),
+                    committed: false,
+                })
+            }
+            Entry::Occupied(_) => Err(duplicate_session_error(session_id)),
+        }
+    }
+
+    /// Turns a reservation into a session other requests can find.
+    ///
+    /// Rejecting here rather than committing blindly is what lets `shutdown`
+    /// drain a `Loading` slot: the caller learns its runtime is unwanted and
+    /// shuts it down instead of leaking an actor no one can reach.
+    fn publish_session(
+        &self,
+        reservation: &mut SessionReservation,
+        session: Arc<SessionRuntime>,
+    ) -> Result<(), AcpError> {
+        let session_id = reservation.session_id.clone();
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Err(error) = self.ensure_open() {
+            sessions.remove(&session_id);
+            return Err(error);
+        }
+        match sessions.get_mut(&session_id) {
+            Some(slot) => match slot {
+                SessionSlot::Loading => {
+                    *slot = SessionSlot::Ready(session);
+                    reservation.commit();
+                    Ok(())
+                }
+                // Only reachable if something published over this id without
+                // holding the reservation, which the map is meant to prevent.
+                // The live session wins; do not let the guard remove it.
+                SessionSlot::Ready(_) => Err(duplicate_session_error(&session_id)),
+            },
+            None => Err(AcpError::internal_error()
+                .data("session reservation was lost before runtime startup completed")),
+        }
     }
 
     async fn build_runtime(

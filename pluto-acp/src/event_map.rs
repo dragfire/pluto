@@ -181,28 +181,21 @@ impl EventForwarder {
                     kind.label()
                 ))
                 .await?;
-                self.session
-                    .complete_turn(TurnEnd::Stop(budget_stop_reason(kind)))
-                    .await;
-                self.reset_turn_ids();
+                self.end_turn(TurnEnd::Stop(budget_stop_reason(kind))).await;
                 Ok(())
             }
             AgentEvent::PromptTurnComplete { response: _ } => {
-                self.session
-                    .complete_turn(TurnEnd::Stop(
-                        agent_client_protocol::schema::v1::StopReason::EndTurn,
-                    ))
-                    .await;
-                self.reset_turn_ids();
+                self.end_turn(TurnEnd::Stop(
+                    agent_client_protocol::schema::v1::StopReason::EndTurn,
+                ))
+                .await;
                 Ok(())
             }
             AgentEvent::PromptTurnCancelled => {
-                self.session
-                    .complete_turn(TurnEnd::Stop(
-                        agent_client_protocol::schema::v1::StopReason::Cancelled,
-                    ))
-                    .await;
-                self.reset_turn_ids();
+                self.end_turn(TurnEnd::Stop(
+                    agent_client_protocol::schema::v1::StopReason::Cancelled,
+                ))
+                .await;
                 Ok(())
             }
             AgentEvent::SteerQueued { id } => {
@@ -248,10 +241,19 @@ impl EventForwarder {
                 self.send_notice(format!("Agent switch to {agent} rejected: {reason}"))
                     .await
             }
-            AgentEvent::Notice(notice) => self.send_notice(notice).await,
+            // `Notice` is the terminal, reply-less outcome; a progress
+            // message has its own variant and must leave the prompt slot live.
+            AgentEvent::Notice(notice) => {
+                self.send_notice(notice).await?;
+                self.end_turn(TurnEnd::Stop(
+                    agent_client_protocol::schema::v1::StopReason::EndTurn,
+                ))
+                .await;
+                Ok(())
+            }
+            AgentEvent::Progress(progress) => self.send_notice(progress).await,
             AgentEvent::Error(error) => {
-                self.session.fail_active_turn(error).await;
-                self.reset_turn_ids();
+                self.end_turn(TurnEnd::Fault(error)).await;
                 Ok(())
             }
         }
@@ -259,6 +261,17 @@ impl EventForwarder {
 
     fn chunk(&self, text: String, message_id: MessageId) -> ContentChunk {
         ContentChunk::new(ContentBlock::Text(TextContent::new(text))).message_id(message_id)
+    }
+
+    /// The one path every terminal outcome takes.
+    ///
+    /// Completing the turn and resetting the per-turn ids are one step: a turn
+    /// that ends without releasing the prompt slot makes every later prompt
+    /// fail as "already in progress", and one that keeps its message ids
+    /// attributes the next turn's chunks to the finished one.
+    async fn end_turn(&mut self, end: TurnEnd) {
+        self.session.complete_turn(end).await;
+        self.reset_turn_ids();
     }
 
     fn reset_turn_ids(&mut self) {

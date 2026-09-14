@@ -13,6 +13,25 @@ use pluto_engine::history::{HistoryEntry, InterruptionCause, Role, ToolOutcome};
 use super::content::{ActivityCall, ActivityDetail, ActivityState, LiveContent};
 use super::reports::format_agent_transition;
 
+/// Notice text for a restored `TurnInterrupted` record. One function for both
+/// the full and compact replay paths: duplicating the match is a second place
+/// to forget a cause.
+fn interruption_notice(cause: &InterruptionCause) -> String {
+    match cause {
+        InterruptionCause::UserCancellation => "Interrupted by user".to_string(),
+        InterruptionCause::ProcessEnded => "Interrupted because Pluto exited".to_string(),
+        InterruptionCause::AgentFault => {
+            "Interrupted: a tool result could not be saved".to_string()
+        }
+        // Restored from history, so the usage numbers the live notice carried
+        // are gone. The dimension is what a reader of an old transcript needs
+        // anyway.
+        InterruptionCause::BudgetExhausted(kind) => {
+            format!("Stopped: reached the {} limit", kind.label())
+        }
+    }
+}
+
 pub(crate) fn restore_entries(
     entries: &[HistoryEntry],
     limit: usize,
@@ -45,18 +64,7 @@ pub(crate) fn restore_entries(
                 continue;
             }
             HistoryEntry::TurnInterrupted { cause } => {
-                blocks.push(LiveContent::Notice(match cause {
-                    InterruptionCause::UserCancellation => "Interrupted by user".to_string(),
-                    InterruptionCause::ProcessEnded => {
-                        "Interrupted because Pluto exited".to_string()
-                    }
-                    // Restored from history, so the usage numbers the live
-                    // notice carried are gone. The dimension is what a
-                    // reader of an old transcript needs anyway.
-                    InterruptionCause::BudgetExhausted(kind) => {
-                        format!("Stopped: reached the {} limit", kind.label())
-                    }
-                }));
+                blocks.push(LiveContent::Notice(interruption_notice(cause)));
                 continue;
             }
             HistoryEntry::AgentTransition { transition } => {
@@ -191,18 +199,7 @@ fn restore_compact_entries(
             }
             HistoryEntry::TurnInterrupted { cause } => {
                 flush(&mut activity, &mut blocks);
-                blocks.push(LiveContent::Notice(match cause {
-                    InterruptionCause::UserCancellation => "Interrupted by user".to_string(),
-                    InterruptionCause::ProcessEnded => {
-                        "Interrupted because Pluto exited".to_string()
-                    }
-                    // Restored from history, so the usage numbers the live
-                    // notice carried are gone. The dimension is what a
-                    // reader of an old transcript needs anyway.
-                    InterruptionCause::BudgetExhausted(kind) => {
-                        format!("Stopped: reached the {} limit", kind.label())
-                    }
-                }));
+                blocks.push(LiveContent::Notice(interruption_notice(cause)));
             }
             HistoryEntry::AgentTransition { transition } => {
                 flush(&mut activity, &mut blocks);

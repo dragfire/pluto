@@ -141,6 +141,9 @@ enum EventData {
     Error {
         message: String,
     },
+    Progress {
+        message: String,
+    },
     SessionDiff {
         path: Option<String>,
         files: Vec<DiffBlock>,
@@ -452,9 +455,10 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
                     | AgentEvent::SteerQueued { .. }
                     | AgentEvent::SteerApplied { .. }
                     | AgentEvent::SteerRejected { .. } => {}
-                    // An empty reply is still a completed turn in headless
-                    // terms (nothing to write), but it must not vanish without
-                    // a trace — surface the reason on stderr, then finish.
+                    // A terminal, reply-less outcome is still a completed turn
+                    // in headless terms — there is simply nothing to write to
+                    // stdout. The reason goes to stderr so the run does not
+                    // exit 0 with no explanation anywhere.
                     AgentEvent::Notice(message) => {
                         eprintln!("pluto: {message}");
                         recorder.record(EventData::Terminal { status: "completed" })?;
@@ -463,6 +467,13 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
                         stdout.write_all(final_text.as_bytes())?;
                         stdout.flush()?;
                         return Ok(0);
+                    }
+                    // Context trimming and similar diagnostics are progress
+                    // from an active turn. They must not terminate a
+                    // headless run before the model's actual response.
+                    AgentEvent::Progress(message) => {
+                        eprintln!("pluto: {message}");
+                        recorder.record(EventData::Progress { message })?;
                     }
                     AgentEvent::Error(message) => {
                         eprintln!("pluto agent: {message}");

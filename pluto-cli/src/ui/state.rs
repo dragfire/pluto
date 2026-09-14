@@ -682,7 +682,8 @@ fn reduce_agent(model: &mut Screen, event: AgentEvent) -> Effects {
         | AgentEvent::SteerApplied { .. }
         | AgentEvent::SteerRejected { .. }
         | AgentEvent::Error(_)
-        | AgentEvent::Notice(_)) => {
+        | AgentEvent::Notice(_)
+        | AgentEvent::Progress(_)) => {
             model.on_event(event);
             Vec::new()
         }
@@ -1556,6 +1557,67 @@ mod tests {
         assert!(
             answer < steer,
             "the completed response must precede its steer"
+        );
+    }
+
+    /// Progress and terminal outcomes are routed by variant, so the reducer is
+    /// where the difference has to hold: a mid-turn diagnostic that clears
+    /// `busy` hands the composer back while the model is still streaming, and
+    /// the answer that arrives afterwards lands on a turn the UI thinks ended.
+    #[test]
+    fn progress_keeps_the_turn_busy_where_a_notice_ends_it() {
+        let mut state = UiState::new(test_registry());
+        state.screen_mut().set_input("summarize the file");
+        state.screen_mut().submit_input();
+        assert!(state.screen().turn().is_busy());
+
+        state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::Progress(
+            "elided 3 earlier tool results".to_string(),
+        ))));
+        assert!(
+            state.screen().turn().is_busy(),
+            "a trim is not the end of the turn"
+        );
+
+        state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::Notice(
+            "the model request ended without a reply".to_string(),
+        ))));
+        assert!(
+            !state.screen().turn().is_busy(),
+            "a reply-less outcome is terminal and must release the composer"
+        );
+    }
+
+    /// A progress message must settle what the turn has already produced before
+    /// cementing itself.
+    ///
+    /// Cementing straight into scrollback leaves the streamed answer live and
+    /// any held tool batch unflushed, so the diagnostic lands above work that
+    /// happened before it and the durable transcript reads out of order.
+    #[test]
+    fn progress_cements_below_the_work_that_preceded_it() {
+        let mut state = UiState::new(test_registry());
+        state.screen_mut().set_input("read the file");
+        state.screen_mut().submit_input();
+        state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::TextChunk(
+            "before the trim".to_string(),
+        ))));
+        state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::Progress(
+            "elided 2 earlier tool results".to_string(),
+        ))));
+
+        let cemented = state.screen().transcript().cemented();
+        let answer = cemented
+            .iter()
+            .position(|item| matches!(&item.content, LiveContent::Markdown(text) if text == "before the trim"))
+            .expect("the streamed text must be settled into scrollback");
+        let progress = cemented
+            .iter()
+            .position(|item| matches!(&item.content, LiveContent::Notice(text) if text.contains("elided")))
+            .expect("the progress message must reach scrollback");
+        assert!(
+            answer < progress,
+            "the trim notice must follow the text that preceded it: {cemented:#?}"
         );
     }
 

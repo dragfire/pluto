@@ -128,9 +128,53 @@ pub enum InterruptionCause {
     /// call for different behavior from it, and a single generic string would
     /// throw that away.
     BudgetExhausted(BudgetKind),
+    /// The agent itself could not continue the turn — a tool result that could
+    /// not be persisted, say.
+    ///
+    /// Distinct from [`Self::ProcessEnded`] because the annotation is what the
+    /// model reads on the next turn, and "the process ended" is both untrue
+    /// here and unactionable: the session is still live, and the missing tool
+    /// replies are the part the model has to work around.
+    AgentFault,
 }
 
 impl InterruptionCause {
+    /// Stable on-disk spelling. These strings are data, not display text: the
+    /// column is unconstrained TEXT, so a new variant needs no migration — but
+    /// a rename orphans every row already written with the old spelling.
+    ///
+    /// Every arm here needs its inverse in [`Self::from_db_str`]: a spelling
+    /// that can be written and not read back makes the sessions it annotates
+    /// fail to load. Keeping the two adjacent and exhaustive is what makes a
+    /// half-added variant a compile error rather than a corrupt session.
+    pub fn as_db_str(self) -> &'static str {
+        match self {
+            Self::UserCancellation => "user_cancellation",
+            Self::ProcessEnded => "process_ended",
+            Self::AgentFault => "agent_fault",
+            Self::BudgetExhausted(BudgetKind::ModelRequests) => "budget_round_trips",
+            Self::BudgetExhausted(BudgetKind::ActiveTime) => "budget_active_time",
+            Self::BudgetExhausted(BudgetKind::TotalTokens) => "budget_total_tokens",
+            Self::BudgetExhausted(BudgetKind::NoProgress) => "budget_no_progress",
+        }
+    }
+
+    /// Inverse of [`Self::as_db_str`]. `None` is an unknown spelling — a row
+    /// written by a newer build, or corruption — and the caller turns it into a
+    /// typed error rather than guessing a cause.
+    pub fn from_db_str(text: &str) -> Option<Self> {
+        match text {
+            "user_cancellation" => Some(Self::UserCancellation),
+            "process_ended" => Some(Self::ProcessEnded),
+            "agent_fault" => Some(Self::AgentFault),
+            "budget_round_trips" => Some(Self::BudgetExhausted(BudgetKind::ModelRequests)),
+            "budget_active_time" => Some(Self::BudgetExhausted(BudgetKind::ActiveTime)),
+            "budget_total_tokens" => Some(Self::BudgetExhausted(BudgetKind::TotalTokens)),
+            "budget_no_progress" => Some(Self::BudgetExhausted(BudgetKind::NoProgress)),
+            _ => None,
+        }
+    }
+
     pub fn annotation(self) -> &'static str {
         match self {
             Self::UserCancellation => {
@@ -138,6 +182,9 @@ impl InterruptionCause {
             }
             Self::ProcessEnded => {
                 "The preceding assistant reasoning, content, and tool activity was interrupted because the process ended and may be incomplete."
+            }
+            Self::AgentFault => {
+                "The preceding assistant reasoning, content, and tool activity was interrupted because the agent could not record a tool result, and may be incomplete. The results of those tool calls are unavailable; re-run any whose output you still need rather than assuming what it was."
             }
             Self::BudgetExhausted(BudgetKind::ModelRequests) => {
                 "The preceding assistant reasoning, content, and tool activity was interrupted because the prompt turn reached its model-request limit and may be incomplete. Continue from here if asked, and prefer batching independent tool calls into a single response."
@@ -161,6 +208,9 @@ impl InterruptionCause {
         match self {
             Self::UserCancellation => "Tool call cancelled because the user interrupted the turn.",
             Self::ProcessEnded => "Tool call cancelled because the agent process ended.",
+            Self::AgentFault => {
+                "Tool call cancelled because the agent could not record its result."
+            }
             Self::BudgetExhausted(_) => {
                 "Tool call cancelled because the prompt turn exhausted its budget."
             }
