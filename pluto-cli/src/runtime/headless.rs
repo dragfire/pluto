@@ -111,7 +111,13 @@ struct EventRecord<'a> {
     event: EventData,
 }
 
-#[derive(Serialize)]
+/// `EnumDiscriminants` exists for the schema conformance test, which needs the
+/// *complete* variant set rather than whatever a hand-written sample list
+/// happens to contain. Matching on an instance forces a new variant to be
+/// named; only iterating the discriminants forces it to be sampled and
+/// published as well.
+#[derive(Serialize, strum::EnumDiscriminants)]
+#[strum_discriminants(name(EventKind), derive(strum::EnumIter))]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum EventData {
     SessionStarted,
@@ -1017,27 +1023,36 @@ mod tests {
         )
         .expect("create recorder");
 
-        // Exhaustive: a new `EventData` variant does not compile until it is
-        // named here, and it is then missing from `events` until it is sampled
-        // above and from the schema until the enum lists it.
-        fn kind_of(event: &EventData) -> &'static str {
-            match event {
-                EventData::SessionStarted => "session_started",
-                EventData::UserPrompt { .. } => "user_prompt",
-                EventData::AssistantDelta { .. } => "assistant_delta",
-                EventData::ToolStarted { .. } => "tool_started",
-                EventData::ToolResult { .. } => "tool_result",
-                EventData::ApprovalDenied { .. } => "approval_denied",
-                EventData::Usage { .. } => "usage",
-                EventData::Error { .. } => "error",
-                EventData::Progress { .. } => "progress",
-                EventData::SessionDiff { .. } => "session_diff",
-                EventData::Warning { .. } => "warning",
-                EventData::BudgetExhausted { .. } => "budget_exhausted",
-                EventData::Terminal { .. } => "terminal",
+        // The discriminant for each `EventData` variant, named exhaustively.
+        // A new variant fails to compile here.
+        fn kind_of(kind: EventKind) -> &'static str {
+            match kind {
+                EventKind::SessionStarted => "session_started",
+                EventKind::UserPrompt => "user_prompt",
+                EventKind::AssistantDelta => "assistant_delta",
+                EventKind::ToolStarted => "tool_started",
+                EventKind::ToolResult => "tool_result",
+                EventKind::ApprovalDenied => "approval_denied",
+                EventKind::Usage => "usage",
+                EventKind::Error => "error",
+                EventKind::Progress => "progress",
+                EventKind::SessionDiff => "session_diff",
+                EventKind::Warning => "warning",
+                EventKind::BudgetExhausted => "budget_exhausted",
+                EventKind::Terminal => "terminal",
             }
         }
-        let sampled: std::collections::BTreeSet<&str> = events.iter().map(kind_of).collect();
+        // `required` comes from the type, not from the list above it, which is
+        // the whole point: a variant added without a sample and without a
+        // schema entry leaves both of the other sets short and fails here.
+        let required: std::collections::BTreeSet<&str> =
+            <EventKind as strum::IntoEnumIterator>::iter()
+                .map(kind_of)
+                .collect();
+        let sampled: std::collections::BTreeSet<&str> = events
+            .iter()
+            .map(|event| kind_of(EventKind::from(event)))
+            .collect();
         let published: std::collections::BTreeSet<&str> = schema["properties"]["kind"]["enum"]
             .as_array()
             .expect("the schema closes `kind` to an enum")
@@ -1045,9 +1060,14 @@ mod tests {
             .map(|kind| kind.as_str().expect("each kind is a string"))
             .collect();
         assert_eq!(
-            sampled, published,
-            "the sampled kinds and the published enum must match exactly: \
-             a kind the binary emits and the schema omits is a stream no \
+            required, sampled,
+            "every `EventData` variant needs a sample, or the kinds it omits \
+             are validated by nothing"
+        );
+        assert_eq!(
+            required, published,
+            "the kinds the binary emits and the published enum must match \
+             exactly: one the binary emits and the schema omits is a stream no \
              validating consumer accepts, and one the schema lists and the \
              binary never emits is a promise nothing keeps"
         );
