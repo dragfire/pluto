@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use pluto_engine::agent::ToolStatus;
-use pluto_engine::history::{HistoryEntry, InterruptionCause, Role, ToolOutcome};
+use pluto_engine::history::{HistoryEntry, InterruptionCause, Role};
 
 use super::content::{ActivityCall, ActivityDetail, ActivityState, LiveContent};
 use super::reports::format_agent_transition;
@@ -43,7 +43,6 @@ pub(crate) fn restore_entries(
     }
     let mut dispatched: HashMap<&str, (&str, &str)> = HashMap::new();
     let mut blocks = Vec::new();
-    let mut activity = ActivityState::new();
     for entry in entries {
         let message = match entry {
             HistoryEntry::Message(message) => message,
@@ -95,34 +94,19 @@ pub(crate) fn restore_entries(
                     .as_deref()
                     .and_then(|id| dispatched.get(id).copied())
                     .unwrap_or(("tool", ""));
-                if detail == ActivityDetail::Compact {
-                    activity.calls.push(ActivityCall {
-                        id: message.tool_call_id.clone().unwrap_or_default(),
-                        name: name.to_string(),
-                        args: args.to_string(),
-                        output: message.content.clone(),
-                        status: message.tool_status.map(|status| match status {
-                            ToolOutcome::Ok => ToolStatus::Ok,
-                            ToolOutcome::Err => ToolStatus::Err,
-                            ToolOutcome::Cancelled => ToolStatus::Cancelled,
-                        }),
-                        workspace_root: workspace_root.clone(),
-                    });
-                    continue;
-                }
                 LiveContent::ToolComplete {
                     name: name.to_string(),
                     args: args.to_string(),
                     output: message.content.clone(),
-                    status: ToolStatus::Ok,
+                    // A row stored before `tool_status` existed has no outcome
+                    // to restore; it predates any failure this could report,
+                    // so it reads as the success it was displayed as.
+                    status: message.tool_status.map_or(ToolStatus::Ok, ToolStatus::from),
                 }
             }
             Role::System => continue,
         };
         blocks.push(content);
-    }
-    if detail == ActivityDetail::Compact && activity.has_content() {
-        blocks.push(LiveContent::ActivityReceipt(activity));
     }
     blocks.into_iter().rev().take(limit).rev().collect()
 }
@@ -171,11 +155,7 @@ fn restore_compact_entries(
                         name: name.to_string(),
                         args: args.to_string(),
                         output: message.content.clone(),
-                        status: message.tool_status.map(|status| match status {
-                            ToolOutcome::Ok => ToolStatus::Ok,
-                            ToolOutcome::Err => ToolStatus::Err,
-                            ToolOutcome::Cancelled => ToolStatus::Cancelled,
-                        }),
+                        status: message.tool_status.map(ToolStatus::from),
                         workspace_root: workspace_root.clone(),
                     });
                 }

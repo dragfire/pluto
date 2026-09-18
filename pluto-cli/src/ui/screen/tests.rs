@@ -936,6 +936,65 @@ fn restoring_shows_cancelled_tools_and_the_interruption_cause() {
     );
 }
 
+/// A restored tool row keeps the outcome that was persisted with it. The
+/// verbose path used to stamp every row `Ok`, so a resumed session showed a
+/// failed call in success coloring — with its error text as the body.
+#[test]
+fn restoring_keeps_the_stored_outcome_of_each_tool_row() {
+    use pluto_engine::history::{HistoryEntry, Message, Role, ToolOutcome};
+    use pluto_engine::providers::{ToolCall, ToolCallId};
+
+    let dispatch = |id: &str, name: &str| ToolCall {
+        id: ToolCallId::new(id.into()),
+        name: name.into(),
+        args: String::new(),
+    };
+    let result = |id: &str, content: &str, outcome: ToolOutcome| {
+        HistoryEntry::Message(Message {
+            role: Role::Tool,
+            content: content.into(),
+            tool_call_id: Some(id.into()),
+            tool_calls: Vec::new(),
+            reasoning: None,
+            tool_status: Some(outcome),
+        })
+    };
+    let entries = vec![
+        HistoryEntry::Message(Message {
+            role: Role::Assistant,
+            content: String::new(),
+            tool_call_id: None,
+            tool_calls: vec![
+                dispatch("c1", "read_file"),
+                dispatch("c2", "bash"),
+                dispatch("c3", "bash"),
+            ],
+            reasoning: None,
+            tool_status: None,
+        }),
+        result("c1", "contents", ToolOutcome::Ok),
+        result("c2", "no such file", ToolOutcome::Err),
+        result("c3", "aborted", ToolOutcome::Cancelled),
+    ];
+
+    let mut screen = Screen::new();
+    screen.restore_entries(&entries, 50);
+
+    let statuses: Vec<ToolStatus> = screen
+        .transcript()
+        .cemented()
+        .iter()
+        .filter_map(|item| match &item.content {
+            LiveContent::ToolComplete { status, .. } => Some(*status),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        statuses,
+        [ToolStatus::Ok, ToolStatus::Err, ToolStatus::Cancelled]
+    );
+}
+
 /// Only the tail is replayed: the model still receives the whole history,
 /// but the terminal must not be buried before the prompt appears.
 #[test]

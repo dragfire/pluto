@@ -885,10 +885,10 @@ impl Transcript {
             // the earliest point at which that cannot happen, because no call
             // dispatched alongside them is still in flight.
             self.close_activity_segment_if_settled();
-            if cancelling {
-                // Keep the compact chronology alive until cancellation is
-                // confirmed; the final receipt gets the cancellation marker.
-            }
+            // `cancelling` is deliberately unused here. The verbose paths swap
+            // the live content for a "Cancelling" spinner; compact keeps the
+            // chronology alive until cancellation is confirmed, and the final
+            // receipt carries the cancellation marker.
             return;
         }
         if self

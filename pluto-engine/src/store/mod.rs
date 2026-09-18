@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use thiserror::Error;
 
-use crate::agent::{AgentState, AgentTransition, BudgetKind};
+use crate::agent::{AgentState, AgentTransition, BudgetKind, ToolStatus};
 use crate::providers::ToolCall;
 use crate::providers::ToolCallId;
 use crate::tools::PermissionRule;
@@ -108,12 +108,39 @@ pub struct Message {
     pub tool_status: Option<ToolOutcome>,
 }
 
+/// The durable form of [`ToolStatus`]. The two enums are kept apart because
+/// only this one is serialized: a stored row must survive a change to the
+/// live protocol type, and `#[serde]` on the protocol enum would make every
+/// rename a migration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolOutcome {
     Ok,
     Err,
     Cancelled,
+}
+
+// The pair is exhaustive in both directions, so the mapping lives here once
+// rather than at each site that crosses the boundary. A call site that wrote
+// its own match could map a status to the wrong outcome and still compile.
+impl From<ToolStatus> for ToolOutcome {
+    fn from(status: ToolStatus) -> Self {
+        match status {
+            ToolStatus::Ok => Self::Ok,
+            ToolStatus::Err => Self::Err,
+            ToolStatus::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
+impl From<ToolOutcome> for ToolStatus {
+    fn from(outcome: ToolOutcome) -> Self {
+        match outcome {
+            ToolOutcome::Ok => Self::Ok,
+            ToolOutcome::Err => Self::Err,
+            ToolOutcome::Cancelled => Self::Cancelled,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

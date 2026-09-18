@@ -21,7 +21,7 @@ use super::spec::{Agent, ToolFilter};
 use super::{AgentError, Result};
 use crate::config::{CompactionMode, ReasoningEffort};
 use crate::context::{ContextAssembler, ResolvedHistoryBudget, system_message};
-use crate::history::{History, InterruptionCause, Message, Role, ToolOutcome};
+use crate::history::{History, InterruptionCause, Message, Role};
 use crate::providers::{
     LlmProviderRegistry, LlmRequestOptions, ProviderError, ProviderTimeoutPhase, StopReason,
     StreamEvent, ToolCall, ToolCallId,
@@ -2823,11 +2823,7 @@ impl AgentRunner {
                             tool_call_id: Some(id.as_str().to_string()),
                             tool_calls: Vec::new(),
                             reasoning: None,
-                            tool_status: Some(match status {
-                                ToolStatus::Ok => ToolOutcome::Ok,
-                                ToolStatus::Err => ToolOutcome::Err,
-                                ToolStatus::Cancelled => ToolOutcome::Cancelled,
-                            }),
+                            tool_status: Some(status.into()),
                         },
                     )
                     .await
