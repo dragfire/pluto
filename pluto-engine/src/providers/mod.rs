@@ -1809,6 +1809,53 @@ mod usable_registry_tests {
         assert!(error.contains("check base_url"), "{error}");
     }
 
+    /// Asserted on the captured HTTP body, not on the registry's output: the
+    /// bound is only worth anything if it survives every transform between the
+    /// tool and the wire, and a registry-level check passes even when the
+    /// adapter drops it.
+    #[tokio::test]
+    async fn declared_field_bounds_reach_the_wire() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string("data: [DONE]\n\n"),
+            )
+            .mount(&server)
+            .await;
+
+        let tools =
+            crate::tools::build_registry().schemas_matching(|name| name == "list_directory");
+        let provider = openai_compatible(
+            reqwest::Client::new(),
+            &format!("{}/chat/completions", server.uri()),
+            "model".to_string(),
+            SecretString::from("key"),
+            "test",
+        );
+        let _ = provider
+            .stream(&[], &tools, LlmRequestOptions::default())
+            .await
+            .expect("the mock answers");
+
+        let requests = server.received_requests().await.expect("recorded requests");
+        let payload: serde_json::Value = requests[0].body_json().expect("a JSON body");
+        let max_depth = payload["tools"]
+            .as_array()
+            .and_then(|tools| {
+                tools
+                    .iter()
+                    .find(|tool| tool["function"]["name"] == serde_json::json!("list_directory"))
+            })
+            .map(|tool| &tool["function"]["parameters"]["properties"]["max_depth"])
+            .expect("list_directory is among the sent tools");
+
+        assert_eq!(max_depth["minimum"], serde_json::json!(1), "{payload}");
+        assert_eq!(max_depth["maximum"], serde_json::json!(8), "{payload}");
+    }
+
     #[tokio::test]
     async fn every_provider_config_can_build_streams_without_panicking() {
         let server = MockServer::start().await;

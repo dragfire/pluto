@@ -34,6 +34,7 @@ struct ListDirectoryArgs {
     /// How many levels to descend: 1 lists this directory's own entries, 2
     /// includes their children, and so on, up to 8. Prefer one deeper call
     /// over several shallow ones.
+    #[schemars(range(min = 1, max = MAX_DEPTH))]
     max_depth: Option<usize>,
     /// Include entries that are git-ignored or dot-prefixed. Off by default —
     /// `target/`, `node_modules/`, and `.git/` are the bulk of most trees and
@@ -277,6 +278,32 @@ mod tests {
         assert_eq!(summary(&output)["truncated"], false);
     }
 
+    /// The bound is enforced in `execute` and stated in prose for the model;
+    /// without this it is absent from the one form a schema consumer reads.
+    #[test]
+    fn the_advertised_max_depth_carries_the_range_execute_enforces() {
+        let schema = ListDirectoryTool.schema();
+        let max_depth = &schema["properties"]["max_depth"];
+
+        assert_eq!(
+            max_depth["type"],
+            serde_json::json!(["integer", "null"]),
+            "{max_depth}"
+        );
+        assert_eq!(max_depth["minimum"], serde_json::json!(1), "{max_depth}");
+        assert_eq!(
+            max_depth["maximum"],
+            serde_json::json!(MAX_DEPTH),
+            "{max_depth}"
+        );
+
+        let required = schema["required"].as_array();
+        assert!(
+            required.is_none_or(|fields| !fields.iter().any(|field| field == "max_depth")),
+            "{schema}"
+        );
+    }
+
     /// The point of the parameter: the eight-directory sweep that opens a
     /// session is one call, not one call per level.
     #[tokio::test]
@@ -294,13 +321,24 @@ mod tests {
         assert_eq!(summary(&deep)["directories"], 2);
         assert_eq!(summary(&deep)["files"], 3);
 
-        for (depth, expected) in [(0, "at least 1"), (99, "must not exceed 8")] {
+        // 9 and 8, not just 99: `99` fails under `> MAX_DEPTH` and
+        // `>= MAX_DEPTH` alike, so it pins neither edge.
+        for (depth, expected) in [
+            (0, "at least 1"),
+            (9, "must not exceed 8"),
+            (99, "must not exceed 8"),
+        ] {
             let error = list(serde_json::json!({"max_depth": depth}))
                 .await
                 .unwrap_err()
                 .to_string();
             assert!(error.contains(expected), "{error}");
         }
+
+        let at_ceiling = list(serde_json::json!({"max_depth": MAX_DEPTH}))
+            .await
+            .unwrap();
+        assert_eq!(body(&at_ceiling), body(&deep));
     }
 
     #[tokio::test]
