@@ -7,6 +7,30 @@ use pluto_engine::tools::PlanReport;
 use super::Screen;
 
 impl Screen {
+    /// Settle the live region at a boundary that cements it, handing the
+    /// transcript the reasoning clock it cannot read for itself and resetting
+    /// that clock when the window closed.
+    ///
+    /// Every cement boundary goes through here or through [`Screen::end_turn`]
+    /// beside it, so the compact reasoning window cannot be left open by one
+    /// caller and closed by the next.
+    pub(super) fn settle_live_region(&mut self) {
+        let elapsed = self.turn.reasoning_elapsed();
+        if self.transcript.settle_and_cement(elapsed) {
+            self.turn.clear_reasoning_started();
+        }
+    }
+
+    /// [`Screen::settle_live_region`] for the paths that also end the turn.
+    /// Kept whole rather than composed from its parts: `Transcript::end_turn`
+    /// exists because the order of settling and dispatch bookkeeping is a trap.
+    pub(super) fn end_turn(&mut self) {
+        let elapsed = self.turn.reasoning_elapsed();
+        if self.transcript.end_turn(elapsed) {
+            self.turn.clear_reasoning_started();
+        }
+    }
+
     pub fn set_auto_approve(&mut self, enabled: bool) {
         self.auto_approve = enabled;
     }

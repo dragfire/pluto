@@ -2187,15 +2187,24 @@ fn compact_notice_closes_a_turn_that_ran_tools_without_replying() {
     screen.on_notice("the model request ended without a reply".to_string());
 
     let lines = compact_frame_lines(&screen, 90);
+    // The notice closes the trailing reasoning window first, so the thought
+    // settles into its own receipt rather than a rail captioned with it.
     let receipt = lines
         .iter()
-        .position(|line| line.starts_with("╰─"))
-        .expect("the activity segment settles into a receipt");
+        .rposition(|line| line.starts_with("▸ thought for"))
+        .expect("the trailing reasoning settles into a thought receipt");
+    let call = lines
+        .iter()
+        .position(|line| line.starts_with("✓ Ran"))
+        .expect("the completed call keeps its receipt");
     let notice = lines
         .iter()
         .position(|line| line == "the model request ended without a reply")
         .expect("the turn says why it ended");
-    assert!(notice > receipt, "notice above its receipt: {lines:#?}");
+    assert!(
+        notice > receipt && receipt > call,
+        "the turn did not end below what it did: {lines:#?}"
+    );
     // The turn is over: nothing renders as still running, and the composer
     // is available for the next prompt.
     assert!(!screen.turn().is_busy());
@@ -3647,21 +3656,27 @@ fn model_picker_marks_a_failed_provider_and_says_what_survived() {
     );
 }
 
-/// A thought must stay recoverable however the window that held it closed.
+/// Every way a compact reasoning window closes must produce the same thing:
+/// a `▸ thought for Ns` receipt that holds its text for `ctrl+o` and none of
+/// it on screen.
 ///
-/// Compact mode closes the reasoning window on the first answer chunk and on
-/// the turn's first tool start, and both happen while the activity's call list
-/// is still empty. The thought was kept inside the neighbouring
-/// `ActivityReceipt`, which those two paths never cement, so the text was
-/// dropped outright and `ctrl+o` had nothing to reveal.
+/// Two defects met here. The answer and tool paths closed the window while the
+/// activity's call list was still empty and kept the text in an
+/// `ActivityReceipt` they never cemented, dropping it outright. The three
+/// turn-enders did not close the window at all, so `cement_live` turned the
+/// live activity into a rail captioned with the thought's first sentence —
+/// no receipt, no duration, and the text on screen in the mode that hides it.
 ///
-/// Driven through the key route, not `expand_latest`: the defect is that the
-/// receipt the key lands on holds no text, which a direct call to the
-/// expansion helper would report just as happily against either version.
+/// Driven through the key route, not `expand_latest`: the defect in the first
+/// pair is that the receipt the key lands on holds no text, which a direct
+/// call to the expansion helper would report just as happily either way.
 #[test]
-fn compact_reasoning_reaches_an_expansion_however_its_window_closed() {
+fn compact_reasoning_settles_into_one_receipt_however_its_window_closed() {
     const THOUGHT: &str = "I will inspect the workspace layout before editing anything, \
          because the crate boundaries decide where this change belongs.";
+    // 25 ticks of the 80 ms render clock: the two seconds the receipt reports.
+    const TICKS: usize = 25;
+    const WINDOW: Duration = Duration::from_secs(2);
 
     for (label, close_window) in [
         (
@@ -3695,13 +3710,46 @@ fn compact_reasoning_reaches_an_expansion_however_its_window_closed() {
             .screen_mut()
             .set_activity_detail(ActivityDetail::Compact);
         state.screen_mut().on_reasoning_chunk(THOUGHT.into());
+        state.screen_mut().turn_mut().set_tick(TICKS);
         close_window(&mut state);
         state.screen_mut().on_event(AgentEvent::PromptTurnComplete {
             response: String::new(),
         });
 
-        // `ctrl+o` walks back through unexpanded items, so a tool receipt
-        // cemented after the thought is reached first.
+        // The receipt is the thought's durable record: one of them, carrying
+        // the text, stamped with how long the window was open.
+        let receipts: Vec<(Duration, String)> = state
+            .screen()
+            .transcript()
+            .cemented()
+            .iter()
+            .filter_map(|item| match &item.content {
+                LiveContent::ThoughtReceipt { elapsed, thought } => {
+                    Some((*elapsed, thought.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            receipts.len(),
+            1,
+            "{label}: expected exactly one thought receipt, got {:?}",
+            cemented_kinds(&state)
+        );
+        assert_eq!(receipts[0].1, THOUGHT, "{label}: the receipt lost its text");
+        assert_eq!(
+            receipts[0].0, WINDOW,
+            "{label}: the receipt reports the wrong duration"
+        );
+
+        // None of the text on screen; all of it one `ctrl+o` away. The key
+        // walks back through unexpanded items, so a tool receipt cemented
+        // after the thought is reached first.
+        let rendered = compact_frame_lines(state.screen(), 90).join("\n");
+        assert!(
+            !rendered.contains("crate boundaries"),
+            "{label}: compact mode showed the thought it hides: {rendered}"
+        );
         let mut revealed = false;
         for _ in 0..4 {
             state.reduce(UiEvent::Key(Key::Ctrl('o')));
@@ -3710,19 +3758,23 @@ fn compact_reasoning_reaches_an_expansion_however_its_window_closed() {
                 break;
             }
         }
-
         assert!(
             revealed,
             "{label}: ctrl+o never revealed the thought: {:?}",
-            state
-                .screen()
-                .transcript()
-                .cemented()
-                .iter()
-                .map(|item| format!("{:?}", item.content))
-                .collect::<Vec<_>>()
+            cemented_kinds(&state)
         );
     }
+}
+
+/// The cemented transcript as debug strings, for a failure to report.
+fn cemented_kinds(state: &UiState) -> Vec<String> {
+    state
+        .screen()
+        .transcript()
+        .cemented()
+        .iter()
+        .map(|item| format!("{:?}", item.content))
+        .collect()
 }
 
 /// Whether some expansion companion in the transcript carries `thought`,

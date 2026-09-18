@@ -112,7 +112,7 @@ impl Screen {
         let Some(text) = self.composer.settle_steer(id) else {
             return;
         };
-        self.transcript.settle_and_cement();
+        self.settle_live_region();
         self.transcript.cement(LiveContent::Echo(text));
     }
 

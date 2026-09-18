@@ -189,14 +189,34 @@ impl Transcript {
         self.replace_live(content);
     }
 
-    /// Settle any open batch and cement what the live region holds, without
-    /// ending the turn or deciding what comes next. The callers differ on that
-    /// last part — an error puts itself in the live region, a notice and a
-    /// steer cement one more item — but all three must not leave a held batch
-    /// behind, which is the ordering bug this pair exists to prevent.
-    pub(super) fn settle_and_cement(&mut self) {
+    /// Settle any open batch, close an open compact reasoning window into its
+    /// receipt, and cement what the live region holds — without ending the turn
+    /// or deciding what comes next. The callers differ on that last part — an
+    /// error puts itself in the live region, a notice and a steer cement one
+    /// more item — but none of them may leave a held batch behind, which is the
+    /// ordering bug this pair exists to prevent.
+    ///
+    /// Returns whether the reasoning window closed, so the caller can reset the
+    /// clock it owns.
+    ///
+    /// `reasoning_elapsed` is a parameter rather than something read here
+    /// because the clock belongs to the turn — and because taking it is what
+    /// makes every cement boundary answer the question. There are five, and
+    /// the three that close a turn used to skip it: `cement_live` turns a live
+    /// compact activity into an `ActivityReceipt`, so a turn that only ever
+    /// reasoned cemented an activity rail captioned with the thought's first
+    /// sentence, rather than the `▸ thought for Ns` receipt compact mode
+    /// promises — exposing in the transcript the text that mode hides behind
+    /// `ctrl+o`.
+    #[must_use]
+    pub(super) fn settle_and_cement(&mut self, reasoning_elapsed: std::time::Duration) -> bool {
         self.flush_batch();
+        // Order is free here, not lucky: `flush_batch` returns early in compact
+        // mode and the collapse returns early in every other mode, so the two
+        // never act on the same frame.
+        let closed = self.collapse_compact_reasoning_to_receipt(reasoning_elapsed);
         self.cement_live();
+        closed
     }
 
     /// End the turn: settle any open batch, cement what the turn produced, and
@@ -205,10 +225,15 @@ impl Transcript {
     /// Shared by the three turn-enders because getting this order wrong is how
     /// a held batch outlived its turn: `flush_batch` must run before
     /// `cement_live`, or the batch cements below the answer that followed it.
-    pub(super) fn end_turn(&mut self) {
-        self.settle_and_cement();
+    ///
+    /// Returns what [`Transcript::settle_and_cement`] does: whether the
+    /// reasoning window closed, so the caller can reset its clock.
+    #[must_use]
+    pub(super) fn end_turn(&mut self, reasoning_elapsed: std::time::Duration) -> bool {
+        let closed = self.settle_and_cement(reasoning_elapsed);
         self.end_turn_dispatch();
         self.live = LiveContent::Empty;
+        closed
     }
 
     /// Replace the live region, discarding whatever was there.
@@ -391,9 +416,10 @@ impl Transcript {
     /// Expand the most recent clipped block that does NOT already have an
     /// expansion companion — a truncated `ToolComplete` (output exceeding
     /// `MAX_TOOL_BODY_LINES`), a `ToolGroup` (whose members' bodies are hidden
-    /// entirely), or a reasoning block the 3-row window can clip — by cementing
-    /// a NEW `ToolExpanded` / `ToolGroupExpanded` / `ReasoningExpanded` item
-    /// holding the full content. Tools and thinking share one key and one
+    /// entirely), a reasoning block the 3-row window can clip, or a
+    /// `ThoughtReceipt`, which shows a duration and none of its text — by
+    /// cementing a NEW `ToolExpanded` / `ToolGroupExpanded` / `ReasoningExpanded`
+    /// item holding the full content. Tools and thinking share one key and one
     /// ordering: `ctrl+o` means "show me all of the last thing I could only
     /// partly see", and repeated presses walk backwards through the transcript.
     ///

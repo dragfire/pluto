@@ -235,14 +235,14 @@ impl Screen {
     }
 
     pub fn on_prompt_turn_complete(&mut self) {
-        self.transcript.end_turn();
+        self.end_turn();
         self.settle_task_list_if_ready();
         self.turn.finish_turn();
         self.modals.close_approval();
     }
 
     pub fn on_prompt_turn_cancelled(&mut self) {
-        self.transcript.end_turn();
+        self.end_turn();
         self.transcript
             .cement(LiveContent::Notice("Interrupted by user".to_string()));
         self.turn.finish_turn();
@@ -273,7 +273,7 @@ impl Screen {
     /// that is still running, so clearing the live region here would report the
     /// turn as over and hand the composer back mid-stream.
     pub fn on_progress(&mut self, message: String) {
-        self.transcript.settle_and_cement();
+        self.settle_live_region();
         self.transcript.cement(LiveContent::Notice(message));
     }
 
@@ -281,7 +281,7 @@ impl Screen {
     /// variant that renders differently cannot also clear differently: what a
     /// turn ending normally clears is a routing decision, not a rendering one.
     fn cement_terminal(&mut self, content: LiveContent) {
-        self.transcript.settle_and_cement();
+        self.settle_live_region();
         self.transcript.cement(content);
         self.transcript.end_turn_dispatch();
         self.turn.finish_turn();

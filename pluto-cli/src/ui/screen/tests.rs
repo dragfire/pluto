@@ -1805,6 +1805,10 @@ fn compact_activity_spans_sequential_calls_and_cements_at_prose() {
     ));
 }
 
+/// The turn-end path carries a thought to the same receipt the answer and
+/// tool paths do. It used to cement the live activity instead, which renders
+/// the thought's first sentence as a visible rail headline — the text this
+/// test is named for keeping hidden.
 #[test]
 fn compact_activity_keeps_full_reasoning_until_expansion() {
     let mut screen = Screen::new();
@@ -1815,14 +1819,19 @@ fn compact_activity_keeps_full_reasoning_until_expansion() {
         LiveContent::Activity(_)
     ));
     screen.on_prompt_turn_complete();
-    assert!(matches!(
-        screen.transcript().cemented()[0].content,
-        LiveContent::ActivityReceipt(_)
-    ));
+    assert!(
+        matches!(
+            &screen.transcript().cemented()[0].content,
+            LiveContent::ThoughtReceipt { thought, .. }
+                if thought == "do not show this automatically"
+        ),
+        "a reasoning-only turn did not settle into its thought receipt: {:?}",
+        screen.transcript().cemented()[0].content
+    );
     assert!(screen.expand_latest());
     assert!(matches!(
-        screen.transcript().cemented()[1].content,
-        LiveContent::ActivityExpanded(_)
+        &screen.transcript().cemented()[1].content,
+        LiveContent::ReasoningExpanded(text) if text == "do not show this automatically"
     ));
 }
 
