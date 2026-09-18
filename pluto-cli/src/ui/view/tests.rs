@@ -119,10 +119,7 @@ fn history_tail_keeps_the_initial_header_before_a_bounded_suffix() {
         .map(|line| line.plain_text())
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(
-        text.contains("/ for commands"),
-        "the session header is missing"
-    );
+    assert!(text.contains("✨ "), "the session header is missing");
     assert!(text.contains("new transcript"));
     assert!(!text.contains("old transcript"));
     // Four wordmark rows plus the block separator. Pinned so a header that
@@ -150,11 +147,16 @@ fn initial_header_renders_in_both_layouts_while_zen_keeps_no_footer() {
             .map(|line| line.plain_text())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(
-            text.contains("/ for commands"),
-            "the session header is missing"
-        );
-        assert!(text.contains("provider/model"));
+        assert!(text.contains("✨ "), "the session header is missing");
+        let header = frame
+            .lines
+            .iter()
+            .filter(|line| line.cement_id == Some(1))
+            .map(|line| line.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(header.contains("✨ "));
+        assert!(!header.contains("provider/model"));
 
         assert_eq!(
             frame.lines.iter().any(|line| line.region == Region::Status),
@@ -2563,10 +2565,8 @@ fn assert_live_tail_fits_with_composer(screen: &Screen, case: &str, expects_band
     }
 }
 
-/// At narrow widths the band drops the provider/model subjects whole instead
-/// of showing a misleading partial identity. The state glyph and elapsed
-/// clock are the last state-line facts to disappear, and the honest region tag
-/// still sorts between transcript content and input chrome.
+/// The working band retains its elapsed clock at narrow widths and sorts
+/// between transcript content and input chrome.
 #[test]
 fn state_band_narrow_connecting_keeps_the_clock_and_region_order() {
     let screen = state_band_busy_screen(UiLayout::Transcript);
@@ -2584,7 +2584,7 @@ fn state_band_narrow_connecting_keeps_the_clock_and_region_order() {
     );
     let band = lines_in(&frame, Region::StateBand).join("\n");
     assert!(
-        band.contains("contacting · 1.4s"),
+        band.contains("Working… · 1.4s"),
         "narrow state line dropped its elapsed clock: {band:?}"
     );
     assert!(
@@ -2681,7 +2681,7 @@ fn the_state_band_is_the_only_owner_of_the_turn_phase() {
     assert!(
         lines_in(&phased_frame, Region::StateBand)
             .iter()
-            .any(|line| line.contains("contacting")),
+            .any(|line| line.contains("Working…")),
         "the band did not own the phase: {phased_rows:?}"
     );
     assert!(
@@ -2695,7 +2695,7 @@ fn the_state_band_is_the_only_owner_of_the_turn_phase() {
         "the fixture did not render the status view: {status_rows:?}"
     );
     assert!(
-        !status_rows.iter().any(|line| line.contains("connecting")),
+        !status_rows.iter().any(|line| line.contains("Working…")),
         "the status phase duplicated the band: {status_rows:?}"
     );
 }

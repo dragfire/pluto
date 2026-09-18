@@ -5,6 +5,11 @@
 **Phases A–G are done.** The rename shipped, the security review was integrated,
 and the history rewrite ran and was verified.
 
+The header design below records the shipped rename. Subsequent UI polish removed
+model/provider labels from the root header and replaced the fixed command hint
+with a session-stable randomized tip. The header now contains the wordmark,
+workspace, and tip; model identity remains in the statusline and model picker.
+
 | | |
 |---|---|
 | `master` before the rewrite | `3f33bd2fabac68e1a2c5fb5ef9a2c2de3b1bd728` |

@@ -1157,7 +1157,7 @@ fn theme_reflow_of_a_fresh_session_does_not_append_the_header_on_typing() {
         .collect::<Vec<_>>()
         .join("\n");
     assert_eq!(
-        terminal.matches("/ for commands").count(),
+        terminal.matches("✨ ").count(),
         1,
         "typing after a theme reflow appended the root header: {terminal:?}"
     );
@@ -2514,7 +2514,7 @@ fn state_band_names_compact_reasoning_instead_of_generic_working() {
             .lines
             .iter()
             .filter(|line| line.region == pluto_tui::render::Region::StateBand)
-            .any(|line| line.plain_text().contains("contacting")),
+            .any(|line| line.plain_text().contains("Working…")),
         "a turn with no chunks must remain in the connecting phase"
     );
 
@@ -2746,7 +2746,7 @@ fn a_blank_text_chunk_does_not_close_the_reasoning_window() {
 }
 
 /// A provider can stall before it emits the first chunk, which leaves the state
-/// band saying `contacting` indefinitely unless the quiet threshold moves it on.
+/// band saying `Working…` indefinitely unless the quiet threshold moves it on.
 /// Driven through the real screen boundary: past that threshold,
 /// the user needs an understated long-wait signal and the cancellation
 /// affordance, not a connectivity spinner that suggests work is progressing.
@@ -2771,8 +2771,8 @@ fn state_band_turn_that_never_starts_says_still_thinking() {
         "a request with no first event retained the connecting spinner: {state_band:#?}"
     );
     assert!(
-        !state_band.iter().any(|line| line.contains("contacting")),
-        "the initial quiet wait still claimed a connection was in progress: {state_band:#?}"
+        !state_band.iter().any(|line| line.contains("Working…")),
+        "the initial quiet wait retained the working label: {state_band:#?}"
     );
 
     for terminal_width in 20..=80 {

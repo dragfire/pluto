@@ -397,25 +397,23 @@ async fn every_persisted_setting_survives_a_restart() {
     let second = launch(home);
     // The header is the readiness signal: this session restored into zen,
     // which renders no status line.
-    let pane = second.capture_until(TIMEOUT, |pane| pane.contains("/ for commands"));
+    let pane = second.capture_until(TIMEOUT, |pane| pane.contains("✨ "));
     assert!(
         !pane.contains("Select a model") && !pane.contains("No model selected"),
         "the saved model did not survive the restart:\n{pane}"
     );
-    // The header carries the readable name and the provider on separate rows
-    // rather than the `provider/model` id, and in zen it is the only surface
-    // naming the model at all.
-    assert!(
-        pane.contains("model-a"),
-        "the restored session is not on the saved model:\n{pane}"
-    );
-    assert!(
-        pane.contains("test"),
-        "the restored session does not name the saved provider:\n{pane}"
-    );
     assert!(
         !pane.contains("[build]"),
         "the saved layout did not survive the restart — zen renders no status line:\n{pane}"
+    );
+    // Model identity lives in the statusline. Reveal it only after checking
+    // that the saved zen layout was restored.
+    second.send_text("/layout transcript").unwrap();
+    second.send_enter().unwrap();
+    let pane = second.capture_until(TIMEOUT, |pane| pane.contains("[build]"));
+    assert!(
+        pane.contains("test/model-a"),
+        "the restored session is not on the saved model:\n{pane}"
     );
     second.send_ctrl_c().unwrap();
     second.capture_until(TIMEOUT, |pane| pane.contains("Press Ctrl+C again to exit"));

@@ -10,7 +10,7 @@ use crate::ui::transcript::policy::{
 };
 use crate::ui::transcript::{
     ActivityCall, ActivityDetail, ActivityState, CementedItem, LiveContent, LiveToolRow,
-    PreparingCall, Rail, ReasoningState, SpinnerDetail, ToolCallPreparation, ToolGroupMember,
+    PreparingCall, Rail, ReasoningState, ToolCallPreparation, ToolGroupMember,
 };
 use crossterm::style::Color;
 use pluto_engine::agent::{BudgetKind, BudgetUsage, ToolStatus};
@@ -525,28 +525,12 @@ fn render_reasoning(
     rows(spans)
 }
 
-fn render_connecting(
-    detail: &SpinnerDetail,
-    elapsed: Duration,
-    width: u16,
-    theme: &Theme,
-    layout: UiLayout,
-) -> Vec<Row> {
+fn render_connecting(elapsed: Duration, width: u16, theme: &Theme, layout: UiLayout) -> Vec<Row> {
     let clock = format_elapsed(elapsed);
     let compact = width < LLM_LIVE_COMPACT_WIDTH;
-    let headline = if compact {
-        format!("◇ contacting · {clock}")
-    } else if matches!(layout, UiLayout::Zen) {
-        zen_connecting_headline(detail, &clock, width)
-    } else {
-        format!(
-            "◇ contacting {} · {} · {clock}",
-            detail.provider, detail.model
-        )
-    };
+    let headline = format!("◇ Working… · {clock}");
     let mut rendered = if matches!(layout, UiLayout::Zen) {
-        // Zen has a one-line grammar. Truncate the diagnostic rather than
-        // letting the provider/model pair create a second live row.
+        // Zen keeps a single live row even at very narrow widths.
         vec![vec![styled(
             &truncate_plain(&headline, width as usize),
             theme.assistant,
@@ -567,23 +551,6 @@ fn render_connecting(
         rendered.extend(rows(themed_wrapped(hint, width, theme.muted)));
     }
     rendered
-}
-
-/// Keep Zen's diagnostic useful at its narrow boundary: the clock answers the
-/// stuck-or-not question, so only the model name is elided when the full
-/// provider/model pair does not fit.
-fn zen_connecting_headline(detail: &SpinnerDetail, clock: &str, width: u16) -> String {
-    let prefix = format!("◇ contacting {} · ", detail.provider);
-    let suffix = format!(" · {clock}");
-    let fixed_width = str_width(&prefix) + str_width(&suffix);
-    let available_model = (width as usize).saturating_sub(fixed_width as usize);
-    if available_model == 0 {
-        return truncate_plain(&format!("◇ contacting · {clock}"), width as usize);
-    }
-    format!(
-        "{prefix}{}{suffix}",
-        truncate_plain(&detail.model, available_model)
-    )
 }
 
 fn render_phased_reasoning(
@@ -957,8 +924,8 @@ fn render_item_with_policy_mode(
         }
         LiveContent::Spinner {
             label: _,
-            detail: Some(detail),
-        } => render_connecting(detail, liveness.phase_elapsed, width, theme, layout),
+            detail: Some(_),
+        } => render_connecting(liveness.phase_elapsed, width, theme, layout),
         LiveContent::Spinner { label, .. } => {
             // Zen deliberately keeps the wait label still. A tick redraw of a
             // single line is conspicuous in its sparse layout, especially on
@@ -2125,7 +2092,7 @@ mod tests {
             UiLayout::Transcript,
         );
         assert_eq!(rows.len(), 1);
-        assert_eq!(row_text(&rows[0]), "◇ contacting · 1.8s");
+        assert_eq!(row_text(&rows[0]), "◇ Working… · 1.8s");
     }
 
     #[test]

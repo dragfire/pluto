@@ -74,7 +74,7 @@ impl StateBandView {
             // A partial tool call has not executed yet, but it is still tool
             // activity and the rail already has the safe preparation wording.
             LiveContent::ToolCallPreparation(_) if screen.turn().is_busy() => Vec::new(),
-            LiveContent::Spinner { detail, .. } if screen.turn().is_busy() => {
+            LiveContent::Spinner { .. } if screen.turn().is_busy() => {
                 let update_age = screen
                     .turn()
                     .model_update_age()
@@ -82,21 +82,10 @@ impl StateBandView {
                 if update_age >= MODEL_UPDATE_QUIET_AFTER {
                     return awaiting_rows(ctx, Some(update_age), screen.turn().elapsed());
                 }
-                let detail = detail
-                    .clone()
-                    .unwrap_or_else(|| screen.selection().spinner_detail());
                 let elapsed = format_elapsed(screen.turn().elapsed());
                 ordinary_rows(
                     ctx,
-                    &[
-                        format!(
-                            "◇ contacting {} · {} · {elapsed}",
-                            detail.provider, detail.model,
-                        ),
-                        format!("◇ contacting {} · {elapsed}", detail.model),
-                        format!("◇ contacting · {elapsed}"),
-                        format!("◇ {elapsed}"),
-                    ],
+                    &[format!("◇ Working… · {elapsed}"), format!("◇ {elapsed}")],
                     ctx.theme.status,
                 )
             }

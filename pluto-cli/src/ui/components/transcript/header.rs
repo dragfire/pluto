@@ -32,10 +32,9 @@ const WORDMARK_WIDTH: usize = 38;
 const INSET: usize = 2;
 const GAP: usize = 4;
 const COMPACT_MARK: &str = "PLUTO";
-const COMMAND_HINT: &str = "/ for commands";
 
 /// Narrowest content width that still fits the wordmark and useful metadata
-/// beside it: inset, lettering, gap, and room for a short model name.
+/// beside it: inset, lettering, gap, and room for workspace context.
 ///
 /// A content width, not a terminal width — the caller has already subtracted
 /// the reserved final column. The 116-column reference and an 80-column
@@ -62,27 +61,17 @@ pub(crate) fn render_session_update(message: &str, width: u16, theme: &Theme) ->
     )
 }
 
-/// A blank value reads as a rendering fault; an unconfigured session has no
-/// model, and saying so is the first half of the onboarding notice cemented
-/// directly below this header.
-fn model_label(meta: &SessionHeaderMeta) -> &str {
-    if meta.model.is_empty() {
-        "not set"
-    } else {
-        &meta.model
-    }
+fn tip_label(meta: &SessionHeaderMeta) -> String {
+    format!("✨ Tip: {}", meta.tip.text())
 }
 
 /// The metadata column, in order, as unwrapped spans.
 fn metadata(meta: &SessionHeaderMeta, theme: &Theme) -> Vec<Vec<Span>> {
-    let mut lines = vec![vec![styled_bold(model_label(meta), theme.assistant)]];
-    if let Some(provider) = &meta.provider {
-        lines.push(vec![styled(provider, theme.muted)]);
-    }
+    let mut lines = Vec::new();
     if !meta.workspace.is_empty() {
         lines.push(vec![styled(&meta.workspace, theme.assistant)]);
     }
-    lines.push(vec![styled(COMMAND_HINT, theme.muted)]);
+    lines.push(vec![styled(&tip_label(meta), theme.muted)]);
     lines
 }
 
@@ -90,7 +79,7 @@ fn render_wide(meta: &SessionHeaderMeta, width: u16, theme: &Theme) -> Vec<Row> 
     let lettering = if meta.ascii { WORDMARK_ASCII } else { WORDMARK };
     let metadata_width =
         capped_u16(usize::from(width).saturating_sub(INSET + WORDMARK_WIDTH + GAP));
-    // Wrapped rather than truncated, so a long path or model name stays
+    // Wrapped rather than truncated, so a long path or tip stays
     // readable. Extra rows extend past the lettering instead of stretching it.
     let metadata: Vec<Row> = metadata(meta, theme)
         .into_iter()
@@ -113,31 +102,13 @@ fn render_wide(meta: &SessionHeaderMeta, width: u16, theme: &Theme) -> Vec<Row> 
         .collect()
 }
 
-/// Below [`WIDE_MIN_WIDTH`] the lettering is dropped rather than broken, and
-/// the same facts are stacked: the wordmark as text beside the model, then the
-/// workspace and provider, then the hint.
+/// Below [`WIDE_MIN_WIDTH`] the lettering becomes a compact text mark,
+/// followed by the workspace and tip.
 fn render_narrow(meta: &SessionHeaderMeta, width: u16, theme: &Theme) -> Vec<Row> {
-    let mut rows = wrap_styled(
-        &[
-            styled_bold(COMPACT_MARK, theme.status),
-            styled("  ", theme.muted),
-            styled_bold(model_label(meta), theme.assistant),
-        ],
-        width,
-    );
-    let mut context = meta.workspace.clone();
-    if let Some(provider) = &meta.provider {
-        if context.is_empty() {
-            context = provider.clone();
-        } else {
-            context.push_str(" / ");
-            context.push_str(provider);
-        }
+    let mut rows = wrap_styled(&[styled_bold(COMPACT_MARK, theme.status)], width);
+    for line in metadata(meta, theme) {
+        rows.extend(wrap_styled(&line, width));
     }
-    if !context.is_empty() {
-        rows.extend(wrap_styled(&[styled(&context, theme.muted)], width));
-    }
-    rows.extend(wrap_styled(&[styled(COMMAND_HINT, theme.muted)], width));
     rows
 }
 
@@ -146,10 +117,11 @@ mod tests {
     use super::*;
     use pluto_tui::theme::Theme;
 
+    const COMMAND_HINT: &str = "✨ Tip: / for commands";
+
     fn meta() -> SessionHeaderMeta {
         SessionHeaderMeta {
-            model: "Ling 3.0 Flash".to_string(),
-            provider: Some("OpenRouter".to_string()),
+            tip: Default::default(),
             workspace: "~/code/pluto".to_string(),
             ascii: false,
         }
@@ -202,11 +174,11 @@ mod tests {
     fn the_reference_width_matches_the_locked_composition() {
         let rows = render_session_header(&meta(), 116, &Theme::dark());
         assert_eq!(rows.len(), 4);
-        let expected = ["Ling 3.0 Flash", "OpenRouter", "~/code/pluto", COMMAND_HINT];
+        let expected = ["    ~/code/pluto", "    ✨ Tip: / for commands", "", ""];
         for (index, value) in expected.iter().enumerate() {
             assert_eq!(
                 text(vec![rows[index].clone()]),
-                format!("  {}    {value}", WORDMARK[index]),
+                format!("  {}{value}", WORDMARK[index]),
                 "row {index} does not match the locked composition"
             );
         }
@@ -236,28 +208,20 @@ mod tests {
         let rendered = text(render_session_header(&meta(), 40, &Theme::dark()));
         assert!(rendered.contains(COMPACT_MARK));
         assert!(!rendered.contains('╭'));
-        for value in ["Ling 3.0 Flash", "~/code/pluto", "OpenRouter", COMMAND_HINT] {
+        for value in ["~/code/pluto", COMMAND_HINT] {
             assert!(rendered.contains(value), "narrow header lost {value}");
         }
     }
 
-    /// A model the catalog does not describe still has an id, and a session
-    /// with nothing configured says so rather than rendering a blank.
     #[test]
-    fn missing_metadata_degrades_to_something_readable() {
-        let bare = SessionHeaderMeta::default();
-        let rendered = text(render_session_header(&bare, 116, &Theme::dark()));
-        assert!(rendered.contains("not set"));
+    fn missing_workspace_keeps_the_tip() {
+        let rendered = text(render_session_header(
+            &SessionHeaderMeta::default(),
+            116,
+            &Theme::dark(),
+        ));
         assert!(rendered.contains(COMMAND_HINT));
-
-        let uncatalogued = SessionHeaderMeta {
-            model: "openrouter/some-model".to_string(),
-            provider: None,
-            workspace: "~/w".to_string(),
-            ascii: false,
-        };
-        let rendered = text(render_session_header(&uncatalogued, 116, &Theme::dark()));
-        assert!(rendered.contains("openrouter/some-model"));
+        assert!(!rendered.contains("not set"));
     }
 
     /// Long values wrap under the metadata column; the lettering keeps its
@@ -265,9 +229,8 @@ mod tests {
     #[test]
     fn long_metadata_wraps_without_stretching_the_lettering() {
         let long = SessionHeaderMeta {
-            model: "A Very Long Model Name That Goes On".to_string(),
-            provider: Some("Some Provider / a rather long tier".to_string()),
-            workspace: "~/code/deeply/nested/workspace/that/keeps/going/further".to_string(),
+            tip: Default::default(),
+            workspace: "~/code/deeply/nested/workspace/that/keeps/going/further/and/further/and/further/and/further/and/further/and/further".to_string(),
             ascii: false,
         };
         let rows = render_session_header(&long, 80, &Theme::dark());

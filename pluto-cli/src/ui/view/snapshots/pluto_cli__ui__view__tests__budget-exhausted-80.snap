@@ -3,8 +3,8 @@ source: pluto-cli/src/ui/view/tests.rs
 assertion_line: 3180
 expression: "text.join(\"\\n\")"
 ---
-  ╭────╮  ╷       ╷    ╷  ──┬───  ╭────╮    not set
-  │    │  │       │    │    │     │ >_ │    / for commands
+  ╭────╮  ╷       ╷    ╷  ──┬───  ╭────╮    ✨ Tip: /resume to return to a 
+  │    │  │       │    │    │     │ >_ │    session
   ├────╯  │       │    │    │     │    │
   ╵       ╰─────  ╰────╯    ╵     ╰────╯
 

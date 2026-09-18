@@ -3,8 +3,8 @@ source: pluto-cli/src/ui/view/tests.rs
 assertion_line: 3276
 expression: "text.join(\"\\n\")"
 ---
-PLUTO  not set
-/ for commands
+PLUTO
+✨ Tip: /model to switch models
 
 • No usable model provider. Add one 
 below, or press Esc and fix 

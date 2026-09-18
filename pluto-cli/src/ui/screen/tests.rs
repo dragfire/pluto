@@ -2041,3 +2041,55 @@ fn verbose_batch_settles_hidden_plan_without_cementing_it() {
         LiveContent::ToolComplete { name, .. } if name == "read_file"
     )));
 }
+
+#[test]
+fn session_bootstrap_selects_varied_tips_and_reflow_keeps_the_choice() {
+    use crate::ui::tips::Tip;
+    use pluto_tui::theme::Theme;
+
+    let mut seen = Vec::new();
+    for index in 0..64 {
+        let id = format!("00000000-0000-4000-8000-{index:012x}");
+        let mut screen = Screen::new();
+        screen.start_session(id.clone());
+        let LiveContent::SessionHeader(meta) = &screen.transcript().cemented()[0].content else {
+            panic!("bootstrap did not emit a header");
+        };
+        let tip = meta.tip;
+        if !seen.contains(&tip) {
+            seen.push(tip);
+        }
+        for width in [120, 40, 80, 120] {
+            let frame = crate::ui::view::layout(&screen, width, 24, &Theme::dark());
+            let rendered = frame
+                .lines
+                .iter()
+                .map(|line| line.plain_text())
+                .collect::<Vec<_>>()
+                .join("\n");
+            // Tip text may wrap beside the box-drawing wordmark. Compare its
+            // letters across those row boundaries; goldens cover punctuation.
+            let letters: String = rendered.chars().filter(|ch| ch.is_alphanumeric()).collect();
+            let expected: String = tip
+                .text()
+                .chars()
+                .filter(|ch| ch.is_alphanumeric())
+                .collect();
+            assert!(
+                rendered.contains("✨ Tip:") && letters.contains(&expected),
+                "selected tip lost at width {width}: {rendered}"
+            );
+        }
+        screen.start_session("a second bootstrap must not replace the header");
+        assert_eq!(screen.transcript().cemented().len(), 1);
+        let mut resumed = Screen::new();
+        resumed.start_session(id);
+        assert_eq!(
+            screen.transcript().cemented()[0].content,
+            resumed.transcript().cemented()[0].content
+        );
+    }
+    for tip in [Tip::Commands, Tip::Models, Tip::Themes, Tip::Resume] {
+        assert!(seen.contains(&tip), "bootstrap never selected {tip:?}");
+    }
+}

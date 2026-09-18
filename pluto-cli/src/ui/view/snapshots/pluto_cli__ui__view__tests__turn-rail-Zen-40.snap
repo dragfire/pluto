@@ -8,5 +8,5 @@ expression: "text.join(\"\\n\")"
 │   … +2 lines · ctrl+o to expand
 ╰ ✓ Bash  cargo test                   2
     … +6 lines · ctrl+o to expand
-◇ contacting provider ·  · 0s
+◇ Working… · 0s
 ❯

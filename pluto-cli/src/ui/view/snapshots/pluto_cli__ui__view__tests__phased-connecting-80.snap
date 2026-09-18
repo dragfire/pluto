@@ -3,7 +3,7 @@ source: pluto-cli/src/ui/view/tests.rs
 expression: "text.join(\"\\n\")"
 ---
 ❯ summarize the change
-◈ contacting anthropic · claude-opus-5 · 1.7s
+◈ Working… · 1.7s
 ╭──────────────────────────────────────────────────────────────────────────────╮
 │ ❯                                                                            │
 ╰──────────────────────────────────────────────────────────────────────────────╯

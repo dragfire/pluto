@@ -3,7 +3,7 @@ source: pluto-cli/src/ui/view/tests.rs
 expression: text
 ---
 ❯ inspect the state-band boundary
-◆ contacting anthropic · claude-opus-5 · 1.4s
+◆ Working… · 1.4s
 ╭──────────────────────────────────────────────────────────────────────────────╮
 │ ❯                                                                            │
 ╰──────────────────────────────────────────────────────────────────────────────╯

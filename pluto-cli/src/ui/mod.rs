@@ -32,6 +32,7 @@ pub mod state;
 pub mod task_list;
 #[cfg(test)]
 pub mod test_utils;
+pub mod tips;
 pub mod toolview;
 pub mod transcript;
 pub mod view;

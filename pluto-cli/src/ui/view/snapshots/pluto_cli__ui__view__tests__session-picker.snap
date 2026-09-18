@@ -3,8 +3,8 @@ source: pluto-cli/src/ui/view/tests.rs
 assertion_line: 3409
 expression: render(&screen)
 ---
-  ╭────╮  ╷       ╷    ╷  ──┬───  ╭────╮    not set
-  │    │  │       │    │    │     │ >_ │    / for commands
+  ╭────╮  ╷       ╷    ╷  ──┬───  ╭────╮    ✨ Tip: /model to switch models
+  │    │  │       │    │    │     │ >_ │
   ├────╯  │       │    │    │     │    │
   ╵       ╰─────  ╰────╯    ╵     ╰────╯
 ────────────────────────────────────────────────────────────────────────────────

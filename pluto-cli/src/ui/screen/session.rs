@@ -141,18 +141,8 @@ impl Screen {
     /// and is reachable through `/resume`, but it is not orientation a reader
     /// needs on every launch.
     fn header_meta(&self) -> SessionHeaderMeta {
-        let id = self.selection.model();
-        let choice = self
-            .selection
-            .model_choices()
-            .iter()
-            .find(|choice| choice.id == id);
         SessionHeaderMeta {
-            // The id is the honest fallback when the catalog has no entry: a
-            // model can be configured by hand and dialed successfully without
-            // ever appearing in a discovered catalog.
-            model: choice.map_or_else(|| id.to_string(), |choice| choice.display_name.clone()),
-            provider: choice.map(|choice| choice.provider.clone()),
+            tip: crate::ui::tips::Tip::for_session(&self.session_id),
             workspace: self
                 .transcript()
                 .workspace_root()
