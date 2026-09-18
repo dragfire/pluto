@@ -74,6 +74,9 @@ pub struct ViewEnv<'a> {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TranscriptHints {
     pub cement_live_separator: bool,
+    /// The last rendered transcript block needs a visual boundary before state
+    /// chrome. Compact session updates provide their own boundary.
+    pub state_band_boundary: bool,
     /// The live region is volatile activity detail rather than model Markdown.
     /// The state-band compositor may clip its middle rows to keep the composer
     /// visible on a short terminal.

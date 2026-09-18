@@ -79,21 +79,12 @@ impl StateBandView {
                     .turn()
                     .model_update_age()
                     .unwrap_or(screen.turn().elapsed());
-                if update_age >= MODEL_UPDATE_QUIET_AFTER {
-                    return awaiting_rows(ctx, Some(update_age), screen.turn().elapsed());
-                }
-                let elapsed = format_elapsed(screen.turn().elapsed());
-                ordinary_rows(
-                    ctx,
-                    &[format!("◇ Working… · {elapsed}"), format!("◇ {elapsed}")],
-                    ctx.theme.status,
-                )
+                working_rows(ctx, update_age, screen.turn().elapsed())
             }
-            LiveContent::Reasoning(_) if screen.turn().is_busy() => reasoning_rows(
-                ctx,
-                screen.turn().model_update_age(),
-                screen.turn().elapsed(),
-            ),
+            // Verbose reasoning already owns its live heading, elapsed clock,
+            // stream marker, and cancellation hint. Repeating the phase here
+            // creates a second competing status surface beneath the block.
+            LiveContent::Reasoning(_) if screen.turn().is_busy() => Vec::new(),
             LiveContent::Activity(activity)
                 if screen.turn().is_busy() && activity.preparing.is_some() =>
             {
@@ -103,11 +94,14 @@ impl StateBandView {
             // headline. The rail shows the detail; the band reports only the
             // model phase and elapsed time.
             LiveContent::Activity(activity)
-                if screen.turn().is_busy() && activity.has_reasoning() =>
+                if screen.turn().is_busy()
+                    && activity.calls.is_empty()
+                    && activity.has_reasoning() =>
             {
                 reasoning_rows(
                     ctx,
                     screen.turn().model_update_age(),
+                    screen.turn().reasoning_elapsed(),
                     screen.turn().elapsed(),
                 )
             }
@@ -117,9 +111,12 @@ impl StateBandView {
             LiveContent::Activity(activity)
                 if screen.turn().is_busy() && !activity.calls.is_empty() =>
             {
-                awaiting_rows(
+                working_rows(
                     ctx,
-                    screen.turn().model_update_age(),
+                    screen
+                        .turn()
+                        .model_update_age()
+                        .unwrap_or(screen.turn().elapsed()),
                     screen.turn().elapsed(),
                 )
             }
@@ -156,9 +153,12 @@ impl StateBandView {
             | LiveContent::SessionHeader { .. }
             | LiveContent::SessionUpdate(_) => {
                 if screen.turn().is_busy() {
-                    awaiting_rows(
+                    working_rows(
                         ctx,
-                        screen.turn().model_update_age(),
+                        screen
+                            .turn()
+                            .model_update_age()
+                            .unwrap_or(screen.turn().elapsed()),
                         screen.turn().elapsed(),
                     )
                 } else {
@@ -175,35 +175,39 @@ impl StateBandView {
 fn reasoning_rows(
     ctx: &ViewContext,
     update_age: Option<Duration>,
+    reasoning_elapsed: Duration,
     turn_elapsed: Duration,
 ) -> Vec<Row> {
-    let quiet = update_age.unwrap_or(turn_elapsed) >= MODEL_UPDATE_QUIET_AFTER;
-    let headlines = thinking_headlines(turn_elapsed, quiet);
+    let update_age = update_age.unwrap_or(turn_elapsed);
+    if update_age >= MODEL_UPDATE_QUIET_AFTER {
+        return working_rows(ctx, update_age, turn_elapsed);
+    }
+    let headlines = thinking_headlines(reasoning_elapsed);
     ordinary_rows(ctx, &headlines, ctx.theme.status)
 }
 
-/// A busy turn outside the modeled spinner/reasoning/text/tool states still
-/// receives the same concise model status. The event age selects `Still
-/// thinking` after quiet time without exposing a diagnostic timestamp.
-fn awaiting_rows(
-    ctx: &ViewContext,
-    update_age: Option<Duration>,
-    turn_elapsed: Duration,
-) -> Vec<Row> {
-    let quiet = update_age.unwrap_or(turn_elapsed) >= MODEL_UPDATE_QUIET_AFTER;
+/// Generic provider work must not claim reasoning tokens exist. Freshness can
+/// make the wait less assertive without changing that semantic boundary.
+fn working_rows(ctx: &ViewContext, update_age: Duration, turn_elapsed: Duration) -> Vec<Row> {
+    let quiet = update_age >= MODEL_UPDATE_QUIET_AFTER;
+    let phase = if quiet { "Still working" } else { "Working" };
+    let elapsed = format_elapsed(turn_elapsed);
     ordinary_rows(
         ctx,
-        &thinking_headlines(turn_elapsed, quiet),
+        &[
+            format!("◇ {phase} · {elapsed}"),
+            format!("◇ {phase}"),
+            "◇".to_string(),
+        ],
         ctx.theme.status,
     )
 }
 
-fn thinking_headlines(turn_elapsed: Duration, quiet: bool) -> Vec<String> {
-    let phase = if quiet { "Still thinking" } else { "Thinking" };
-    let elapsed = format_elapsed(turn_elapsed);
+fn thinking_headlines(reasoning_elapsed: Duration) -> Vec<String> {
+    let elapsed = format_elapsed(reasoning_elapsed);
     vec![
-        format!("◇ {phase} · {elapsed}"),
-        format!("◇ {phase}"),
+        format!("◇ Thinking · {elapsed}"),
+        "◇ Thinking".to_string(),
         "◇".to_string(),
     ]
 }

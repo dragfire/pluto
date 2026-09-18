@@ -3,5 +3,6 @@ source: pluto-cli/src/ui/view/tests.rs
 expression: text
 ---
 ❯ inspect the state-band boundary
-◆ Working… · 1.4s
+
+◆ Working · 1.4s
 ❯

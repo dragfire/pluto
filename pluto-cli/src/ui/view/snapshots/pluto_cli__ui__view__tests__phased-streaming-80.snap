@@ -4,9 +4,11 @@ expression: "text.join(\"\\n\")"
 ---
 ❯ summarize the change
 
-▸ thought for 0.9s
+∴ Inspecting the workspace.
+  Comparing the relevant modules.
 
 The implementation is ready.
+
 ◆ writing · 14s
 ╭──────────────────────────────────────────────────────────────────────────────╮
 │ ❯                                                                            │

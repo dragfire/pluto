@@ -3,7 +3,8 @@ source: pluto-cli/src/ui/view/tests.rs
 expression: text
 ---
 ❯ implement the panel
-◇ Thinking · 0s
+
+◇ Working · 0s
 
 ────────────── PLAN · 1/3 ──────────────
 ● inspect the state band

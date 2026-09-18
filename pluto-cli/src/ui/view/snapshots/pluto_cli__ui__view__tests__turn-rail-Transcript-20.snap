@@ -20,7 +20,8 @@ expression: "text.join(\"\\n\")"
     out2
     … +6 lines · 
   ctrl+o to expand
-◇ Working… · 0s
+
+◇ Working · 0s
 ╭──────────────────╮
 │ ❯                │
 ╰──────────────────╯

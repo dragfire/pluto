@@ -24,7 +24,7 @@ fn pinned_headings_skip_sentences_that_restate_the_request() {
         Some("Checking what the user config sets.")
     );
     // Nothing but restatement leaves the heading unset, which renders the
-    // neutral `Working…` label rather than an empty rail heading.
+    // neutral `Working` label rather than an empty rail heading.
     assert_eq!(
         first_complete_headline("The user wants a file. The user is asking for it. "),
         None
@@ -363,13 +363,18 @@ fn phase_switch_cements_previous_content() {
 #[test]
 fn leading_whitespace_only_text_does_not_split_reasoning_from_the_answer() {
     let mut screen = Screen::new();
+    screen.set_activity_detail(ActivityDetail::Compact);
     screen.on_reasoning_chunk("reasoning".to_string());
     screen.on_text_chunk("    \n\t\n  \n".to_string());
 
     assert!(screen.transcript().cemented().is_empty());
     assert_eq!(
         screen.transcript().live(),
-        &LiveContent::Reasoning("reasoning".into())
+        &LiveContent::Activity({
+            let mut activity = ActivityState::new();
+            activity.push_reasoning("reasoning");
+            activity
+        })
     );
 
     screen.on_text_chunk("A real answer starts here.".to_string());
@@ -1713,11 +1718,15 @@ fn compact_activity_spans_sequential_calls_and_cements_at_prose() {
         screen.transcript().live(),
         LiveContent::Activity(_)
     ));
-    assert_eq!(screen.transcript().cemented().len(), 0);
+    assert_eq!(screen.transcript().cemented().len(), 1);
+    assert!(matches!(
+        screen.transcript().cemented()[0].content,
+        LiveContent::ThoughtReceipt(_)
+    ));
 
     screen.on_text_chunk("The answer is ready.".into());
     assert!(matches!(
-        screen.transcript().cemented()[0].content,
+        screen.transcript().cemented()[1].content,
         LiveContent::ActivityReceipt(_)
     ));
     assert!(matches!(
@@ -1729,10 +1738,10 @@ fn compact_activity_spans_sequential_calls_and_cements_at_prose() {
         &screen.transcript().live(),
         LiveContent::Markdown(text) if text == "The answer is ready. More detail follows."
     ));
-    assert_eq!(screen.transcript().cemented().len(), 1);
+    assert_eq!(screen.transcript().cemented().len(), 2);
     assert!(screen.expand_latest());
     assert!(matches!(
-        screen.transcript().cemented()[1].content,
+        screen.transcript().cemented()[2].content,
         LiveContent::ActivityExpanded(_)
     ));
 }

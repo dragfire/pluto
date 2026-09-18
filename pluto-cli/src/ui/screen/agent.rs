@@ -136,10 +136,7 @@ impl Screen {
         // drops it), so collapsing on it would cement a receipt and end the
         // reasoning window with no answer text behind it.
         if has_text {
-            let elapsed = self.turn.reasoning_elapsed();
-            if self.transcript.collapse_reasoning_to_receipt(elapsed) {
-                self.turn.clear_reasoning_started();
-            }
+            self.close_compact_reasoning_window();
         }
         self.transcript.push_text(chunk);
         if has_text {
@@ -161,6 +158,19 @@ impl Screen {
         self.turn.mark_busy();
     }
 
+    /// End the current compact reasoning phase at every boundary that can
+    /// follow it. Keeping the clock reset beside the transcript transition
+    /// prevents tool and answer paths from drifting apart.
+    fn close_compact_reasoning_window(&mut self) {
+        let elapsed = self.turn.reasoning_elapsed();
+        if self
+            .transcript
+            .collapse_compact_reasoning_to_receipt(elapsed)
+        {
+            self.turn.clear_reasoning_started();
+        }
+    }
+
     /// Record hidden tool-argument traffic as a provider update, and only
     /// render the safe file-mutation wording while the phased-live experiment
     /// is enabled. A partial call never reaches the execution bookkeeping.
@@ -168,9 +178,10 @@ impl Screen {
         if self.turn.is_cancelling() {
             return;
         }
+        self.close_compact_reasoning_window();
         // Hidden argument traffic is provider activity regardless of which
         // experiments are on: without this tick the state band declares
-        // "Still thinking" mid-stream while a long tool call is arriving.
+        // an idle wait mid-stream while a long tool call is arriving.
         // Only the rendered wording is gated.
         self.turn.note_model_update();
         self.turn.mark_busy();
@@ -193,6 +204,7 @@ impl Screen {
     }
 
     pub fn on_tool_started(&mut self, id: String, name: String, args: String) {
+        self.close_compact_reasoning_window();
         self.transcript.on_tool_started(id, name, args);
         self.turn.mark_busy();
     }

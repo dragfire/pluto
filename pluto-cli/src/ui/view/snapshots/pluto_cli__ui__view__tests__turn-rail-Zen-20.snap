@@ -13,5 +13,6 @@ expression: "text.join(\"\\n\")"
 ╰ ✓ Bash  cargo test
     … +6 lines · 
   ctrl+o to expand
-◇ Working… · 0s
+
+◇ Working · 0s
 ❯

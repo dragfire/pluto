@@ -164,7 +164,10 @@ fn compose_live_tail(
         .filter(|line| line.region != Region::Cement)
         .count()
         .saturating_add(tail_without_spacer.lines.len());
-    let band_gap_rows = usize::from(hints.live_activity);
+    // Separate transcript content from every state-band phase. Count the
+    // boundary as part of the band so a short terminal drops both together
+    // instead of sacrificing the composer.
+    let band_gap_rows = usize::from(hints.live_activity || hints.state_band_boundary);
     // The band is useful status chrome, but it may not displace either the
     // composer or the model's live content. With no remaining row budget it
     // yields for this frame; the next repaint can restore it as soon as the

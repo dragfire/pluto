@@ -528,7 +528,7 @@ fn render_reasoning(
 fn render_connecting(elapsed: Duration, width: u16, theme: &Theme, layout: UiLayout) -> Vec<Row> {
     let clock = format_elapsed(elapsed);
     let compact = width < LLM_LIVE_COMPACT_WIDTH;
-    let headline = format!("◇ Working… · {clock}");
+    let headline = format!("◇ Working · {clock}");
     let mut rendered = if matches!(layout, UiLayout::Zen) {
         // Zen keeps a single live row even at very narrow widths.
         vec![vec![styled(
@@ -1149,7 +1149,7 @@ fn activity_progress_heading(activity: &ActivityState, waiting_for_model: bool) 
         activity
             .heading
             .clone()
-            .unwrap_or_else(|| "Working…".to_string())
+            .unwrap_or_else(|| "Working".to_string())
     }
 }
 
@@ -2092,7 +2092,7 @@ mod tests {
             UiLayout::Transcript,
         );
         assert_eq!(rows.len(), 1);
-        assert_eq!(row_text(&rows[0]), "◇ Working… · 1.8s");
+        assert_eq!(row_text(&rows[0]), "◇ Working · 1.8s");
     }
 
     #[test]
@@ -2416,7 +2416,7 @@ mod tests {
             .join("\n");
         assert_eq!(
             text,
-            "╭─ Working… · 2 tools\n│ ✓ Read src/ui/view.rs\n│ ⠋ Running $ cargo test -p pluto-cli\n╰─"
+            "╭─ Working · 2 tools\n│ ✓ Read src/ui/view.rs\n│ ⠋ Running $ cargo test -p pluto-cli\n╰─"
         );
     }
 
@@ -2452,7 +2452,7 @@ mod tests {
         // claiming a thought it cannot observe.
         assert_eq!(
             text,
-            "╭─ Working… · 1 tool\n│ ✓ Read src/ui/view.rs\n│ ⠋ Waiting for the model…\n╰─"
+            "╭─ Working · 1 tool\n│ ✓ Read src/ui/view.rs\n│ ⠋ Waiting for the model…\n╰─"
         );
     }
 

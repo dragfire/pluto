@@ -3,7 +3,11 @@ source: pluto-cli/src/ui/view/tests.rs
 expression: "text.join(\"\\n\")"
 ---
 ❯ summarize the change
-◆ Thinking · 14s
+
+╭─ thinking · 0.9s · ctrl+r to fold
+∵ Inspecting the workspace.
+  Comparing the relevant modules.
+⠴ reasoning · 7 words · esc cancels
 ╭──────────────────────────────────────────────────────────────────────────────╮
 │ ❯                                                                            │
 ╰──────────────────────────────────────────────────────────────────────────────╯

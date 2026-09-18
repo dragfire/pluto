@@ -32,6 +32,7 @@ impl RegionView<TranscriptHints> for TranscriptView {
         // also the numbering `/expand <n>` uses — see render_tool).
         let mut truncated_seen = 0usize;
         let mut preceding_block_id = None;
+        let mut preceding_needs_state_band_boundary = false;
         for item in ctx.env.screen.transcript().cemented() {
             let truncated_ordinal = item.content.is_expandable_tool().then(|| {
                 truncated_seen += 1;
@@ -57,9 +58,16 @@ impl RegionView<TranscriptHints> for TranscriptView {
                 ctx.push(Region::Cement, row, Some(item.id));
             }
             preceding_block_id = Some(item.id);
+            preceding_needs_state_band_boundary =
+                !matches!(item.content, LiveContent::SessionUpdate(_));
         }
 
-        Self::render_live(ctx, preceding_block_id, true)
+        Self::render_live(
+            ctx,
+            preceding_block_id,
+            preceding_needs_state_band_boundary,
+            true,
+        )
     }
 }
 
@@ -74,7 +82,14 @@ impl TranscriptView {
             .cemented()
             .last()
             .map(|item| item.id);
-        Self::render_live(ctx, preceding, false)
+        let preceding_needs_state_band_boundary = ctx
+            .env
+            .screen
+            .transcript()
+            .cemented()
+            .last()
+            .is_some_and(|item| !matches!(item.content, LiveContent::SessionUpdate(_)));
+        Self::render_live(ctx, preceding, preceding_needs_state_band_boundary, false)
     }
 
     /// The state band replaces model/provider status chrome, not detailed live
@@ -86,9 +101,13 @@ impl TranscriptView {
     fn render_live(
         ctx: &mut ViewContext,
         preceding_block_id: Option<u64>,
+        preceding_needs_state_band_boundary: bool,
         emit_history_separator: bool,
     ) -> TranscriptHints {
-        let mut hints = TranscriptHints::default();
+        let mut hints = TranscriptHints {
+            state_band_boundary: preceding_needs_state_band_boundary,
+            ..TranscriptHints::default()
+        };
         let liveness = LiveRenderLiveness::new(
             ctx.env.screen.transcript().live_elapsed(
                 ctx.env.screen.turn().elapsed(),
@@ -106,6 +125,7 @@ impl TranscriptView {
         let mut activity_detail = match ctx.env.screen.transcript().live() {
             LiveContent::ToolCallPreparation(_)
             | LiveContent::Markdown(_)
+            | LiveContent::Reasoning(_)
             | LiveContent::Error(_)
             | LiveContent::BudgetExhausted { .. }
             | LiveContent::ApprovalRejected { .. }
@@ -123,7 +143,7 @@ impl TranscriptView {
                 ctx.env.screen.statusline_state().layout(),
             ),
             // The state band already reports this model phase. A generic
-            // `Working…` rail row adds no activity detail and makes the two
+            // `Working` rail row adds no activity detail and makes the two
             // surfaces announce the same fact with different words. Keep a
             // pinned reasoning headline when one exists, but hide the
             // incomplete/empty fallback here.
@@ -144,7 +164,6 @@ impl TranscriptView {
             ),
             LiveContent::Empty
             | LiveContent::Spinner { .. }
-            | LiveContent::Reasoning(_)
             | LiveContent::ToolComplete { .. }
             | LiveContent::ToolExpanded { .. }
             | LiveContent::ToolGroup { .. }

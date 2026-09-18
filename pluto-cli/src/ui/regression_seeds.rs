@@ -8,6 +8,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::rc::Rc;
+use std::time::Duration;
 
 use crate::ui::command::test_registry;
 use crate::ui::contract::{Key, Reducer, UiEffect, UiEvent};
@@ -16,7 +17,7 @@ use crate::ui::screen::Screen;
 use crate::ui::screen::test_api::ScreenTestExt;
 use crate::ui::state::UiState;
 use crate::ui::test_utils::norm;
-use crate::ui::transcript::ActivityDetail;
+use crate::ui::transcript::{ActivityDetail, LiveContent};
 use crate::ui::view;
 use pluto_engine::agent::{AgentEvent, ApprovalCall, ToolBatchCall, ToolStatus};
 use pluto_engine::tools::ApprovalReason;
@@ -525,13 +526,12 @@ fn legacy_permissions_picker_title_never_reaches_the_wrap_pending_column() {
     assert_frame_fits_terminal(&permissions, 10);
 }
 
-/// The phased stream must replace the live reasoning window with one durable
-/// receipt before answer text arrives. This seed drives the Screen event
-/// boundary and asserts the user-visible contract: one thought receipt, no raw
-/// reasoning duplicate, and the answer still present.
+/// Compact reasoning becomes one duration receipt before answer text arrives.
+/// The receipt is the compact substitute for the hidden reasoning body.
 #[test]
-fn phased_live_never_double_renders_the_thought() {
+fn compact_reasoning_becomes_one_thought_receipt() {
     let mut screen = Screen::new();
+    screen.set_activity_detail(crate::ui::transcript::ActivityDetail::Compact);
     screen.set_model("anthropic/claude-opus-5".into());
     screen.set_input("inspect the change");
     assert_eq!(screen.submit_input().as_deref(), Some("inspect the change"));
@@ -565,6 +565,28 @@ fn phased_live_never_double_renders_the_thought() {
         rendered.contains("The answer is ready."),
         "answer disappeared after reasoning collapse: {rendered:?}"
     );
+}
+
+#[test]
+fn verbose_reasoning_remains_visible_when_answer_text_begins() {
+    let mut screen = Screen::new();
+    screen.set_activity_detail(crate::ui::transcript::ActivityDetail::Verbose);
+    screen.set_input("inspect the change");
+    assert!(screen.submit_input().is_some());
+    screen.on_event(AgentEvent::ReasoningChunk(
+        "I inspected the reducer and found the boundary.".into(),
+    ));
+    screen.on_event(AgentEvent::TextChunk("The answer is ready.".into()));
+
+    let rendered = view::layout(&screen, 80, 24, &Theme::dark())
+        .lines
+        .iter()
+        .map(|line| line.plain_text())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered.contains("I inspected the reducer"), "{rendered:?}");
+    assert!(rendered.contains("The answer is ready."), "{rendered:?}");
+    assert!(!rendered.contains("thought for"), "{rendered:?}");
 }
 
 /// Found by rendering the approval prompt at widths no test had used: the
@@ -694,12 +716,10 @@ fn cancellation_preserves_streamed_body_and_marks_the_turn_interrupted() {
         .map(|line| line.plain_text())
         .collect::<Vec<_>>()
         .join("\n");
-    // The answer chunk closed the reasoning window into its receipt before the
-    // cancellation, so the thought is present as that receipt rather than as
-    // the streamed text.
+    // Verbose mode keeps the reasoning body when answer text begins.
     assert!(
-        rendered.contains("thought for"),
-        "the interrupted turn lost its thought receipt: {rendered:?}"
+        rendered.contains("I inspected the reducer."),
+        "the interrupted turn lost its reasoning: {rendered:?}"
     );
     assert!(
         rendered.contains("The partial answer remains visible."),
@@ -904,18 +924,18 @@ fn multiline_approval_collapse_does_not_duplicate_growing_activity_rail() {
 
         let visible = driver.backend().visible_lines();
         let expected = if index == 0 {
-            "╭─ Working… · 1 tool"
+            "╭─ Working · 1 tool"
         } else {
             match index {
-                1 => "╭─ Working… · 2 tools",
-                2 => "╭─ Working… · 3 tools",
+                1 => "╭─ Working · 2 tools",
+                2 => "╭─ Working · 3 tools",
                 _ => unreachable!(),
             }
         };
         assert_eq!(
             visible
                 .iter()
-                .filter(|row| row.starts_with("╭─ Working… ·"))
+                .filter(|row| row.starts_with("╭─ Working ·"))
                 .count(),
             1,
             "activity headings accumulated after call {index}: {visible:?}"
@@ -2410,7 +2430,7 @@ fn a_failed_mutation_is_promoted_with_its_error() {
 }
 
 #[test]
-fn compact_heading_does_not_churn_across_a_reasoning_burst() {
+fn compact_reasoning_closes_before_tool_activity_begins() {
     let mut screen = Screen::new();
     screen.set_activity_detail(crate::ui::transcript::ActivityDetail::Compact);
     screen.on_reasoning_chunk("Inspecting the workspace. ".into());
@@ -2436,8 +2456,15 @@ fn compact_heading_does_not_churn_across_a_reasoning_burst() {
         .find(|line| line.starts_with("╭─"))
         .expect("activity heading");
     assert!(first.contains("Inspecting the workspace."));
-    assert!(later.contains("Inspecting the workspace."));
-    assert!(!later.contains("Now I will verify"));
+    assert!(later.contains("Working · 1 tool"), "{later}");
+    assert!(
+        screen
+            .transcript()
+            .cemented()
+            .iter()
+            .any(|item| matches!(item.content, LiveContent::ThoughtReceipt(_))),
+        "the reasoning window was not closed before the tool"
+    );
 }
 
 /// A budget stop must not leave a tool row rendering as running.
@@ -2514,7 +2541,7 @@ fn state_band_names_compact_reasoning_instead_of_generic_working() {
             .lines
             .iter()
             .filter(|line| line.region == pluto_tui::render::Region::StateBand)
-            .any(|line| line.plain_text().contains("Working…")),
+            .any(|line| line.plain_text().contains("Working ·")),
         "a turn with no chunks must remain in the connecting phase"
     );
 
@@ -2535,15 +2562,13 @@ fn state_band_names_compact_reasoning_instead_of_generic_working() {
         .map(|line| line.plain_text())
         .collect::<Vec<_>>();
     assert!(
-        state_band
-            .iter()
-            .any(|line| line.contains("Thinking · 1.4s")),
+        state_band.iter().any(|line| line.contains("Thinking · 0s")),
         "compact reasoning was not named concisely: {rows:#?}"
     );
     assert_eq!(
-        state_band.len(),
+        state_band.iter().filter(|row| !row.is_empty()).count(),
         1,
-        "the state band should be a single status row: {state_band:#?}"
+        "the state band should have one non-empty status row: {state_band:#?}"
     );
     assert!(
         !state_band.iter().any(|line| line.contains("esc cancels")),
@@ -2560,7 +2585,7 @@ fn state_band_names_compact_reasoning_instead_of_generic_working() {
         "the state band exposed the compact reasoning body: {rows:#?}"
     );
     assert!(
-        !rows.iter().any(|line| line.contains("Working…")),
+        !rows.iter().any(|line| line.contains("Working ·")),
         "the activity rail duplicated the state band's thinking status: {rows:#?}"
     );
 }
@@ -2588,7 +2613,8 @@ fn state_band_activity_diamond_pulses_without_changing_status_copy() {
             .map(|line| line.plain_text())
             .collect::<Vec<_>>();
         let headline = state_band
-            .first()
+            .iter()
+            .find(|row| !row.is_empty())
             .expect("a busy state band has a headline");
         markers.push(headline.chars().next().expect("headline has a marker"));
         assert!(
@@ -2603,7 +2629,7 @@ fn state_band_activity_diamond_pulses_without_changing_status_copy() {
 /// A long-running turn can receive a fresh reasoning chunk after its earlier
 /// work. Rendering the turn age as reasoning time makes that update claim the
 /// model has been thinking continuously for the whole turn. Once the provider
-/// stops updating, it must change to the less assertive `Still thinking`
+/// stops updating after tool activity, it must return to a generic work label
 /// status rather than treating the whole turn age as active thinking. This
 /// drives the provider event and repaint clock through the same screen boundary
 /// as production rather than constructing a live state by hand.
@@ -2627,9 +2653,7 @@ fn state_band_separates_fresh_reasoning_from_a_quiet_model_wait() {
         .map(|line| line.plain_text())
         .collect::<Vec<_>>();
     assert!(
-        fresh_band
-            .iter()
-            .any(|line| line.contains("Thinking · 26:40")),
+        fresh_band.iter().any(|line| line.contains("Thinking · 0s")),
         "a new reasoning chunk inherited the whole-turn age: {fresh_band:#?}"
     );
 
@@ -2660,7 +2684,7 @@ fn state_band_separates_fresh_reasoning_from_a_quiet_model_wait() {
     assert!(
         quiet_band
             .iter()
-            .any(|line| line.contains("Still thinking · 26:58")),
+            .any(|line| line.contains("Still working · 26:58")),
         "a quiet model wait was not distinguished from fresh reasoning: {quiet_band:#?}"
     );
     assert!(
@@ -2671,6 +2695,76 @@ fn state_band_separates_fresh_reasoning_from_a_quiet_model_wait() {
     for terminal_width in 20..=80 {
         assert_frame_fits_terminal(&screen, terminal_width);
     }
+}
+
+#[test]
+fn verbose_reasoning_owns_its_live_status_without_a_second_state_band() {
+    let mut screen = Screen::new();
+    screen.set_activity_detail(ActivityDetail::Verbose);
+    screen.set_input("inspect the stream");
+    assert!(screen.submit_input().is_some());
+    screen.on_event(AgentEvent::ReasoningChunk("Checking the reducer.".into()));
+
+    let frame = view::layout(&screen, 80, 24, &Theme::dark());
+    let live = frame
+        .lines
+        .iter()
+        .map(|line| line.plain_text())
+        .collect::<Vec<_>>();
+    assert!(
+        live.iter().any(|line| line.contains("thinking · 0s")),
+        "verbose reasoning heading disappeared: {live:#?}"
+    );
+    assert!(
+        live.iter()
+            .any(|line| line.contains("Checking the reducer."))
+    );
+    assert!(
+        frame
+            .lines
+            .iter()
+            .filter(|line| line.region == Region::StateBand)
+            .all(|line| line.plain_text().is_empty()),
+        "verbose reasoning rendered duplicate state chrome: {live:#?}"
+    );
+}
+
+#[test]
+fn compact_reasoning_after_a_tool_gets_its_own_duration_receipt() {
+    let mut screen = Screen::new();
+    screen.set_activity_detail(ActivityDetail::Compact);
+    screen.set_input("inspect then explain");
+    assert!(screen.submit_input().is_some());
+    screen.on_event(AgentEvent::ToolStarted {
+        id: "read".into(),
+        name: "read_file".into(),
+        args: r#"{"path":"src/lib.rs"}"#.into(),
+    });
+    screen.on_event(AgentEvent::ToolResult {
+        id: "read".into(),
+        name: "read_file".into(),
+        output: "contents".into(),
+        status: ToolStatus::Ok,
+    });
+    screen.on_event(AgentEvent::ReasoningChunk(
+        "The reducer owns the state.".into(),
+    ));
+    screen.turn_mut().set_tick(25);
+    screen.on_event(AgentEvent::TextChunk("The answer follows.".into()));
+
+    let cemented = screen.transcript().cemented();
+    assert!(
+        cemented
+            .iter()
+            .any(|item| matches!(item.content, LiveContent::ActivityReceipt(_))),
+        "the completed tool disappeared: {cemented:#?}"
+    );
+    assert!(
+        cemented.iter().any(
+            |item| matches!(item.content, LiveContent::ThoughtReceipt(elapsed) if elapsed == Duration::from_secs(2))
+        ),
+        "post-tool reasoning did not produce its own receipt: {cemented:#?}"
+    );
 }
 
 /// Hidden tool-argument traffic is a provider update, so the tick that records it
@@ -2746,12 +2840,12 @@ fn a_blank_text_chunk_does_not_close_the_reasoning_window() {
 }
 
 /// A provider can stall before it emits the first chunk, which leaves the state
-/// band saying `Working…` indefinitely unless the quiet threshold moves it on.
+/// band saying `Working` indefinitely unless the quiet threshold moves it on.
 /// Driven through the real screen boundary: past that threshold,
 /// the user needs an understated long-wait signal and the cancellation
 /// affordance, not a connectivity spinner that suggests work is progressing.
 #[test]
-fn state_band_turn_that_never_starts_says_still_thinking() {
+fn state_band_turn_that_never_starts_says_still_working() {
     let mut screen = Screen::new();
     screen.set_input("continue the browser OS build");
     assert!(screen.submit_input().is_some());
@@ -2767,11 +2861,11 @@ fn state_band_turn_that_never_starts_says_still_thinking() {
     assert!(
         state_band
             .iter()
-            .any(|line| line.contains("Still thinking · 18s")),
+            .any(|line| line.contains("Still working · 18s")),
         "a request with no first event retained the connecting spinner: {state_band:#?}"
     );
     assert!(
-        !state_band.iter().any(|line| line.contains("Working…")),
+        !state_band.iter().any(|line| line.contains("Working ·")),
         "the initial quiet wait retained the working label: {state_band:#?}"
     );
 
@@ -2826,7 +2920,7 @@ fn compact_activity_rail_names_a_quiet_model_wait_without_a_spinner() {
         .map(|line| line.plain_text())
         .collect::<Vec<_>>();
     assert!(
-        band.iter().any(|line| line.contains("Still thinking")),
+        band.iter().any(|line| line.contains("Still working")),
         "the band did not name the quiet wait: {band:#?}"
     );
     assert!(
@@ -2966,12 +3060,10 @@ fn state_band_reports_active_and_completed_tool_work_without_fraction_only_copy(
 }
 
 /// A compact activity remains live after a completed read while the agent waits
-/// for the model's next event. That gap is thinking, and naming it anything
-/// vaguer — "working", or a model-wait label in the code's own vocabulary —
-/// tells the user nothing. Driven through the real lifecycle rather than by
-/// constructing a live enum by hand.
+/// for the model's next event. No reasoning chunk exists, so the gap must not
+/// claim the model is thinking.
 #[test]
-fn state_band_calls_the_post_tool_gap_thinking() {
+fn state_band_calls_the_post_tool_gap_working() {
     let mut screen = Screen::new();
     screen.set_activity_detail(crate::ui::transcript::ActivityDetail::Compact);
     screen.set_input("inspect the change");
@@ -2998,14 +3090,12 @@ fn state_band_calls_the_post_tool_gap_thinking() {
     assert!(
         state_band
             .iter()
-            .any(|line| line.contains("Thinking · 1.4s")),
+            .any(|line| line.contains("Working · 1.4s")),
         "post-tool activity did not name the active turn: {state_band:#?}"
     );
     assert!(
-        !state_band
-            .iter()
-            .any(|line| line.contains("working") || line.contains("awaiting next step")),
-        "post-tool activity retained an ambiguous fallback: {state_band:#?}"
+        !state_band.iter().any(|line| line.contains("Thinking")),
+        "post-tool activity claimed reasoning tokens were streaming: {state_band:#?}"
     );
     let live = view::layout(&screen, 80, 24, &Theme::dark())
         .lines

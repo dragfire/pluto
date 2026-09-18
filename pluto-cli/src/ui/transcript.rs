@@ -647,14 +647,32 @@ impl Transcript {
         }
     }
 
-    /// Replace a live reasoning window with one durable receipt before the
-    /// first answer chunk is appended. The phase experiment uses this to keep
-    /// the thought's presence without duplicating it beside the streamed text;
-    /// the default path continues to use `push_text`'s existing cementing rule.
-    pub(super) fn collapse_reasoning_to_receipt(&mut self, elapsed: std::time::Duration) -> bool {
+    /// Close a compact reasoning window into one duration receipt.
+    ///
+    /// Tool calls and reasoning share the compact live value, but they do not
+    /// share a lifecycle: a tool starts or answer text arrives after the
+    /// reasoning window. Preserve completed calls as their own receipt and
+    /// retain the hidden reasoning there for explicit expansion, while keeping
+    /// its derived heading out of the visible tool receipt.
+    pub(super) fn collapse_compact_reasoning_to_receipt(
+        &mut self,
+        elapsed: std::time::Duration,
+    ) -> bool {
+        if self.activity_detail() != ActivityDetail::Compact {
+            return false;
+        }
         let live = std::mem::replace(&mut self.live, LiveContent::Empty);
         match live {
-            LiveContent::Reasoning(_) => {
+            LiveContent::Activity(mut activity) if activity.has_reasoning() => {
+                activity.preparing = None;
+                if activity.calls.iter().any(|call| call.status.is_none()) {
+                    self.live = LiveContent::Activity(activity);
+                    return false;
+                }
+                if activity.calls.iter().any(ActivityCall::is_rail_visible) {
+                    activity.heading = None;
+                    self.cement(LiveContent::ActivityReceipt(activity));
+                }
                 self.cement(LiveContent::ThoughtReceipt(elapsed));
                 true
             }

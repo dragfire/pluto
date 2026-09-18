@@ -713,8 +713,6 @@ mod tests {
     };
     use pluto_engine::tools::ApprovalReason;
     use pluto_tui::theme::Theme;
-    use std::time::Duration;
-
     const FINAL_PLAN: &str =
         "Notes first.\n\n## Implementation Plan\n\n1. **Edit** src/lib.rs.\n\n- Verify the change.";
 
@@ -1285,7 +1283,7 @@ mod tests {
     }
 
     #[test]
-    fn a_turn_transitions_from_connecting_to_receipted_reasoning() {
+    fn a_verbose_turn_transitions_from_connecting_to_visible_reasoning() {
         let mut state = UiState::new(test_registry());
         state.apply_config(ConfigDefaults {
             ..ConfigDefaults::default()
@@ -1308,8 +1306,8 @@ mod tests {
         ));
 
         // The connection/tool portion of the turn is deliberately much older
-        // than the reasoning window. The band reports the turn's own age; the
-        // durable receipt must measure only the reasoning window.
+        // than the reasoning window. Verbose mode renders the reasoning block
+        // and its own window clock without a duplicate state-band headline.
         state.screen_mut().turn_mut().set_tick(2_250);
         state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::ReasoningChunk(
             "Inspecting the workspace.".into(),
@@ -1321,16 +1319,23 @@ mod tests {
         state.screen_mut().turn_mut().set_tick(2_262);
         let frame = view::layout(state.screen(), 80, 24, &Theme::dark());
         assert!(
-            frame
-                .lines
-                .iter()
-                .any(|line| line.plain_text().contains("Thinking · 3:00")),
-            "the band did not report the thinking turn: {:?}",
+            frame.lines.iter().any(|line| line
+                .plain_text()
+                .contains("thinking · 0.9s · ctrl+r to fold")),
+            "the live block did not report its reasoning window: {:?}",
             frame
                 .lines
                 .iter()
                 .map(|line| line.plain_text())
                 .collect::<Vec<_>>()
+        );
+        assert!(
+            frame
+                .lines
+                .iter()
+                .filter(|line| line.region == pluto_tui::render::Region::StateBand)
+                .all(|line| line.plain_text().is_empty()),
+            "verbose reasoning rendered duplicate state chrome"
         );
 
         state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::TextChunk(
@@ -1346,10 +1351,7 @@ mod tests {
                 .transcript()
                 .cemented()
                 .iter()
-                .any(|item| matches!(
-                    &item.content,
-                    LiveContent::ThoughtReceipt(elapsed) if *elapsed == Duration::from_millis(960)
-                ))
+                .any(|item| matches!(&item.content, LiveContent::Reasoning(_)))
         );
         assert!(
             !state
@@ -1357,7 +1359,7 @@ mod tests {
                 .transcript()
                 .cemented()
                 .iter()
-                .any(|item| matches!(&item.content, LiveContent::Reasoning(_)))
+                .any(|item| matches!(&item.content, LiveContent::ThoughtReceipt(_)))
         );
     }
 

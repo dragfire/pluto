@@ -4,7 +4,7 @@ expression: text
 ---
 ❯ inspect the state-band boundary
 
-╭─ Working… · 5 tools
+╭─ Working · 5 tools
 │ ⠇ Reading src/module_0.rs
 │ ⠇ Reading src/module_1.rs
 │ ⠇ Reading src/module_2.rs

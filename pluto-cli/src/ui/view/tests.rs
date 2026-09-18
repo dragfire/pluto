@@ -2321,7 +2321,10 @@ fn task_list_renders_below_turn_state_and_yields_before_it() {
     let screen = task_list_screen();
     let roomy = lines_in(&layout(&screen, 80, 24, &Theme::dark()), Region::StateBand);
     assert!(
-        roomy.first().is_some_and(|line| line.contains("Thinking")),
+        roomy
+            .iter()
+            .find(|line| !line.is_empty())
+            .is_some_and(|line| line.contains("Working")),
         "{roomy:?}"
     );
     assert!(
@@ -2584,13 +2587,37 @@ fn state_band_narrow_connecting_keeps_the_clock_and_region_order() {
     );
     let band = lines_in(&frame, Region::StateBand).join("\n");
     assert!(
-        band.contains("Working… · 1.4s"),
+        band.contains("Working · 1.4s"),
         "narrow state line dropped its elapsed clock: {band:?}"
     );
     assert!(
         !band.contains("anthro"),
         "provider identity was clipped instead of dropped: {band:?}"
     );
+}
+
+#[test]
+fn every_model_state_band_is_separated_from_the_submitted_prompt() {
+    for screen in [
+        state_band_busy_screen(UiLayout::Transcript),
+        state_band_reasoning_screen(UiLayout::Transcript, false),
+    ] {
+        let rows = layout(&screen, 80, 24, &Theme::dark())
+            .lines
+            .iter()
+            .map(|line| line.plain_text())
+            .collect::<Vec<_>>();
+        let state_row = rows
+            .iter()
+            .position(|row| row.contains("Working ·") || row.contains("Thinking"))
+            .expect("busy turn should render its model state band");
+
+        assert_eq!(
+            rows.get(state_row.saturating_sub(1)).map(String::as_str),
+            Some(""),
+            "the submitted prompt and model state band must have a blank-row boundary: {rows:?}"
+        );
+    }
 }
 
 /// Approval wins the shared modal precedence even when a slash palette draft
@@ -2681,7 +2708,7 @@ fn the_state_band_is_the_only_owner_of_the_turn_phase() {
     assert!(
         lines_in(&phased_frame, Region::StateBand)
             .iter()
-            .any(|line| line.contains("Working…")),
+            .any(|line| line.contains("Working ·")),
         "the band did not own the phase: {phased_rows:?}"
     );
     assert!(
@@ -2695,7 +2722,7 @@ fn the_state_band_is_the_only_owner_of_the_turn_phase() {
         "the fixture did not render the status view: {status_rows:?}"
     );
     assert!(
-        !status_rows.iter().any(|line| line.contains("Working…")),
+        !status_rows.iter().any(|line| line.contains("Working ·")),
         "the status phase duplicated the band: {status_rows:?}"
     );
 }
