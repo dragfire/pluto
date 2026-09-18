@@ -1359,7 +1359,7 @@ mod tests {
                 .transcript()
                 .cemented()
                 .iter()
-                .any(|item| matches!(&item.content, LiveContent::ThoughtReceipt(_)))
+                .any(|item| matches!(&item.content, LiveContent::ThoughtReceipt { .. }))
         );
     }
 

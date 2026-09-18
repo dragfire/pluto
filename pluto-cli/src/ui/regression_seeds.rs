@@ -2462,7 +2462,7 @@ fn compact_reasoning_closes_before_tool_activity_begins() {
             .transcript()
             .cemented()
             .iter()
-            .any(|item| matches!(item.content, LiveContent::ThoughtReceipt(_))),
+            .any(|item| matches!(item.content, LiveContent::ThoughtReceipt { .. })),
         "the reasoning window was not closed before the tool"
     );
 }
@@ -2761,7 +2761,7 @@ fn compact_reasoning_after_a_tool_gets_its_own_duration_receipt() {
     );
     assert!(
         cemented.iter().any(
-            |item| matches!(item.content, LiveContent::ThoughtReceipt(elapsed) if elapsed == Duration::from_secs(2))
+            |item| matches!(item.content, LiveContent::ThoughtReceipt { elapsed, .. } if elapsed == Duration::from_secs(2))
         ),
         "post-tool reasoning did not produce its own receipt: {cemented:#?}"
     );
@@ -3645,4 +3645,97 @@ fn model_picker_marks_a_failed_provider_and_says_what_survived() {
         rendered.contains("401 Unauthorized") && rendered.contains("1 cached model still listed"),
         "the failure did not say what survived it: {rendered:?}"
     );
+}
+
+/// A thought must stay recoverable however the window that held it closed.
+///
+/// Compact mode closes the reasoning window on the first answer chunk and on
+/// the turn's first tool start, and both happen while the activity's call list
+/// is still empty. The thought was kept inside the neighbouring
+/// `ActivityReceipt`, which those two paths never cement, so the text was
+/// dropped outright and `ctrl+o` had nothing to reveal.
+///
+/// Driven through the key route, not `expand_latest`: the defect is that the
+/// receipt the key lands on holds no text, which a direct call to the
+/// expansion helper would report just as happily against either version.
+#[test]
+fn compact_reasoning_reaches_an_expansion_however_its_window_closed() {
+    const THOUGHT: &str = "I will inspect the workspace layout before editing anything, \
+         because the crate boundaries decide where this change belongs.";
+
+    for (label, close_window) in [
+        (
+            "the turn's first tool start",
+            &(|state: &mut UiState| {
+                state.screen_mut().on_event(AgentEvent::ToolStarted {
+                    id: "call-1".into(),
+                    name: "bash".into(),
+                    args: serde_json::json!({ "command": "ls" }).to_string(),
+                });
+                state.screen_mut().on_event(AgentEvent::ToolResult {
+                    id: "call-1".into(),
+                    name: "bash".into(),
+                    output: "src\nCargo.toml".into(),
+                    status: ToolStatus::Ok,
+                });
+            }) as &dyn Fn(&mut UiState),
+        ),
+        (
+            "the first answer chunk",
+            &(|state: &mut UiState| {
+                state.screen_mut().on_text_chunk("Here is the plan.".into());
+            }),
+        ),
+        // A turn that only ever reasoned closes its window at the turn end
+        // instead, through `cement_live`.
+        ("the end of the turn", &(|_: &mut UiState| {})),
+    ] {
+        let mut state = UiState::new(test_registry());
+        state
+            .screen_mut()
+            .set_activity_detail(ActivityDetail::Compact);
+        state.screen_mut().on_reasoning_chunk(THOUGHT.into());
+        close_window(&mut state);
+        state.screen_mut().on_event(AgentEvent::PromptTurnComplete {
+            response: String::new(),
+        });
+
+        // `ctrl+o` walks back through unexpanded items, so a tool receipt
+        // cemented after the thought is reached first.
+        let mut revealed = false;
+        for _ in 0..4 {
+            state.reduce(UiEvent::Key(Key::Ctrl('o')));
+            revealed = expansion_holds(&state, THOUGHT);
+            if revealed {
+                break;
+            }
+        }
+
+        assert!(
+            revealed,
+            "{label}: ctrl+o never revealed the thought: {:?}",
+            state
+                .screen()
+                .transcript()
+                .cemented()
+                .iter()
+                .map(|item| format!("{:?}", item.content))
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+/// Whether some expansion companion in the transcript carries `thought`,
+/// whichever kind of block produced it.
+fn expansion_holds(state: &UiState, thought: &str) -> bool {
+    state
+        .screen()
+        .transcript()
+        .cemented()
+        .iter()
+        .any(|item| match &item.content {
+            LiveContent::ReasoningExpanded(text) => text.contains(thought),
+            LiveContent::ActivityExpanded(activity) => activity.reasoning.text().contains(thought),
+            _ => false,
+        })
 }

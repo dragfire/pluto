@@ -402,7 +402,7 @@ impl Transcript {
     pub fn expand_latest(&mut self) -> bool {
         let item = self.cemented.iter().rev().find(|item| {
             !self.expanded_items.contains(&item.id)
-                && (item.content.is_expandable_tool() || item.content.is_clippable_reasoning())
+                && (item.content.is_expandable_tool() || item.content.is_expandable_reasoning())
         });
         let Some(item) = item else {
             return false;
@@ -647,13 +647,19 @@ impl Transcript {
         }
     }
 
-    /// Close a compact reasoning window into one duration receipt.
+    /// Close a compact reasoning window into one thought receipt.
     ///
     /// Tool calls and reasoning share the compact live value, but they do not
     /// share a lifecycle: a tool starts or answer text arrives after the
-    /// reasoning window. Preserve completed calls as their own receipt and
-    /// retain the hidden reasoning there for explicit expansion, while keeping
-    /// its derived heading out of the visible tool receipt.
+    /// reasoning window. Preserve completed calls as their own receipt, and
+    /// move the thought into the receipt named after it.
+    ///
+    /// The thought travels with the receipt rather than with the calls beside
+    /// it because the calls are optional and the thought is not: the window
+    /// closes on the turn's *first* tool start and on the first answer chunk,
+    /// both of which happen while `calls` is still empty. Hiding the text in
+    /// an `ActivityReceipt` that those two paths never cement is how a thought
+    /// that preceded its first call was dropped outright.
     pub(super) fn collapse_compact_reasoning_to_receipt(
         &mut self,
         elapsed: std::time::Duration,
@@ -669,11 +675,11 @@ impl Transcript {
                     self.live = LiveContent::Activity(activity);
                     return false;
                 }
+                let thought = activity.take_reasoning();
                 if activity.calls.iter().any(ActivityCall::is_rail_visible) {
-                    activity.heading = None;
                     self.cement(LiveContent::ActivityReceipt(activity));
                 }
-                self.cement(LiveContent::ThoughtReceipt(elapsed));
+                self.cement(LiveContent::ThoughtReceipt { elapsed, thought });
                 true
             }
             other => {

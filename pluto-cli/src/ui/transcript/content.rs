@@ -23,10 +23,20 @@ pub enum LiveContent {
     ToolCallPreparation(PreparingCall),
     Markdown(String),
     Reasoning(ReasoningState),
-    /// A compact record of reasoning that was collapsed when answer tokens
-    /// arrived. Keeping it cemented avoids rendering the same thought both as
+    /// A compact record of reasoning that was collapsed when the window
+    /// closed. Keeping it cemented avoids rendering the same thought both as
     /// a full live window and as a receipt.
-    ThoughtReceipt(Duration),
+    ///
+    /// It carries the thought because it is the thought's one durable home:
+    /// the row shows only a duration, so `ctrl+o` is the only way back to the
+    /// text, and every such row must answer that key. Holding it here rather
+    /// than in the neighbouring `ActivityReceipt` also keeps the home
+    /// unconditional — a segment whose reasoning arrived before its first call
+    /// has no receipt to hide the text in, which is how it used to be lost.
+    ThoughtReceipt {
+        elapsed: Duration,
+        thought: String,
+    },
     /// Volatile compact activity. The complete call chronology remains in the
     /// value so a receipt can be expanded without consulting the engine.
     Activity(ActivityState),
@@ -305,6 +315,21 @@ impl ActivityState {
     pub(in crate::ui) fn has_content(&self) -> bool {
         self.has_reasoning() || self.calls.iter().any(ActivityCall::is_rail_visible)
     }
+
+    /// Hand the segment's thought over, leaving the activity with nothing
+    /// derived from it.
+    ///
+    /// The heading goes with the text: it is the thought's first sentence, and
+    /// a receipt that kept it would be captioned by words it no longer holds.
+    /// Exactly one cemented item may hold a given thought — two would let
+    /// `ctrl+o` reveal the same reasoning twice — so the caller is taking
+    /// ownership, not copying.
+    pub(in crate::ui) fn take_reasoning(&mut self) -> String {
+        self.heading = None;
+        std::mem::replace(&mut self.reasoning, ReasoningState::new(String::new()))
+            .text()
+            .to_string()
+    }
 }
 
 /// Compact activity is independent from the transcript/zen chrome grammar.
@@ -518,18 +543,23 @@ impl LiveContent {
         }
     }
 
-    /// Whether this is a reasoning block the 3-row window can clip, and so a
-    /// candidate for `ctrl+o`. The renderer's window is width-dependent and the
-    /// model is width-free, so this asks the width-free question the model can
-    /// answer soundly: does the text overflow the window even at the narrowest
-    /// width a transcript renders at? Wrapping only ever produces fewer rows as
-    /// the terminal widens, so a `false` here means "never clipped, at any
-    /// width" — never a thought silently stuck behind a key that does nothing.
-    pub(crate) fn is_clippable_reasoning(&self) -> bool {
+    /// Whether this block holds reasoning the reader cannot fully see, and so
+    /// is a candidate for `ctrl+o`.
+    ///
+    /// A live window is clippable only when it overflows. The renderer's window
+    /// is width-dependent and the model is width-free, so this asks the
+    /// width-free question the model can answer soundly: does the text overflow
+    /// the window even at the narrowest width a transcript renders at? Wrapping
+    /// only ever produces fewer rows as the terminal widens, so a `false` here
+    /// means "never clipped, at any width" — never a thought silently stuck
+    /// behind a key that does nothing. A thought receipt shows a duration and
+    /// none of the text, so it qualifies whenever it holds any.
+    pub(crate) fn is_expandable_reasoning(&self) -> bool {
         match self {
             LiveContent::Reasoning(reasoning) => {
                 super::policy::reasoning_may_clip(reasoning.text())
             }
+            LiveContent::ThoughtReceipt { thought, .. } => !thought.trim().is_empty(),
             _ => false,
         }
     }
@@ -553,6 +583,9 @@ pub(crate) fn expansion_of(content: &LiveContent) -> Option<LiveContent> {
         }),
         LiveContent::Reasoning(reasoning) => {
             Some(LiveContent::ReasoningExpanded(reasoning.text().to_string()))
+        }
+        LiveContent::ThoughtReceipt { thought, .. } => {
+            Some(LiveContent::ReasoningExpanded(thought.clone()))
         }
         LiveContent::ActivityReceipt(activity) => {
             Some(LiveContent::ActivityExpanded(activity.clone()))

@@ -963,8 +963,10 @@ fn render_item_with_policy_mode(
         LiveContent::Reasoning(reasoning) => {
             render_phased_reasoning(reasoning, width, tick, liveness.phase_elapsed, theme)
         }
-        LiveContent::ThoughtReceipt(_) if matches!(layout, UiLayout::Zen) => Vec::new(),
-        LiveContent::ThoughtReceipt(elapsed) => render_thought_receipt(*elapsed, width, theme),
+        LiveContent::ThoughtReceipt { .. } if matches!(layout, UiLayout::Zen) => Vec::new(),
+        LiveContent::ThoughtReceipt { elapsed, .. } => {
+            render_thought_receipt(*elapsed, width, theme)
+        }
         LiveContent::Activity(activity) => render_activity_live(
             activity,
             width,
@@ -2120,7 +2122,10 @@ mod tests {
     #[test]
     fn zen_does_not_render_a_thought_receipt_it_never_showed() {
         let rows = render_item_with_policy(
-            &LiveContent::ThoughtReceipt(Duration::from_secs(14)),
+            &LiveContent::ThoughtReceipt {
+                elapsed: Duration::from_secs(14),
+                thought: "a thought the receipt stands in for".into(),
+            },
             80,
             0,
             LiveRenderLiveness::new(Duration::ZERO, Some(Duration::ZERO)),

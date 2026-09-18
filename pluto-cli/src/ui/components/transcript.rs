@@ -131,7 +131,7 @@ impl TranscriptView {
             | LiveContent::ApprovalRejected { .. }
             | LiveContent::Notice(_)
             | LiveContent::Echo(_)
-            | LiveContent::ThoughtReceipt(_)
+            | LiveContent::ThoughtReceipt { .. }
             | LiveContent::ActivityReceipt(_)
             | LiveContent::ActivityExpanded(_)
             | LiveContent::ReasoningExpanded(_) => render_item_with_policy_for_activity_rail(

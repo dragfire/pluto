@@ -139,7 +139,7 @@ impl StateBandView {
             | LiveContent::ToolCallPreparation(_)
             | LiveContent::Markdown(_)
             | LiveContent::Reasoning(_)
-            | LiveContent::ThoughtReceipt(_)
+            | LiveContent::ThoughtReceipt { .. }
             | LiveContent::Activity(_)
             | LiveContent::ActivityReceipt(_)
             | LiveContent::ActivityExpanded(_)

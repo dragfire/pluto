@@ -382,7 +382,7 @@ fn leading_whitespace_only_text_does_not_split_reasoning_from_the_answer() {
     // The first chunk carrying text closes the window into a receipt.
     assert!(matches!(
         screen.transcript().cemented()[0].content,
-        LiveContent::ThoughtReceipt(_)
+        LiveContent::ThoughtReceipt { .. }
     ));
     assert_eq!(
         screen.transcript().live(),
@@ -1780,7 +1780,7 @@ fn compact_activity_spans_sequential_calls_and_cements_at_prose() {
     assert_eq!(screen.transcript().cemented().len(), 1);
     assert!(matches!(
         screen.transcript().cemented()[0].content,
-        LiveContent::ThoughtReceipt(_)
+        LiveContent::ThoughtReceipt { .. }
     ));
 
     screen.on_text_chunk("The answer is ready.".into());
