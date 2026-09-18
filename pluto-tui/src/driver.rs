@@ -14,7 +14,7 @@ use crate::render::{
 
 /// Renders a compiled frame onto any `Backend`. This
 /// selects a surgical in-place update when the live block is stable; otherwise
-/// it redraws (rewind → clear down → emit append++live_tail → park).
+/// it redraws (rewind → emit append++live_tail, erasing row by row → park).
 ///
 /// The driver is generic over the terminal boundary: line content goes through
 /// `Backend::write` (one structured `RenderLine` per body row, advanced with
@@ -544,18 +544,43 @@ impl<B: Backend> FrameDriver<B> {
         if rewind > 0 {
             self.backend.command(TerminalCommand::MoveUp(rewind))?;
         }
-        self.backend
-            .command(TerminalCommand::Clear(ClearMode::FromCursorDown))?;
 
         // 2. Emit the body in terminal order (new cement then live tail): one
         //    structured line per row, advancing between rows — never after the
         //    final row, so the terminal cursor rests on the last body row.
+        //
+        //    Each row is erased individually rather than the whole screen below
+        //    the rewind being erased in one `ClearMode::FromCursorDown`. An
+        //    erase that covers the *entire* display — this rewind lands on row
+        //    zero whenever the live block fills the viewport, which a long
+        //    streamed answer does — is not a discard in an xterm-family
+        //    terminal: tmux and its relatives move those rows into native
+        //    scrollback first, so every repaint of a full-height block appended
+        //    another copy of it to the transcript. Erasing a line never touches
+        //    scrollback, at the cost of one `CSI 2 K` per row.
         let body: Vec<&RenderLine> = plan.append.iter().chain(plan.live_tail.iter()).collect();
         for (idx, line) in body.iter().enumerate() {
             if idx > 0 {
                 self.backend.command(TerminalCommand::NewLine)?;
             }
+            self.backend
+                .command(TerminalCommand::Clear(ClearMode::CurrentLine))?;
             self.backend.write(line)?;
+        }
+
+        // 3. A taller predecessor leaves rows below the new body that the
+        //    display-wide erase used to take. Walk down over exactly those rows
+        //    and erase each, then step back so the caret park below is measured
+        //    from the last body row. The walk cannot scroll: every row it steps
+        //    onto is one the previous block already occupied on screen.
+        let stale = stale_rows_below(self.viewport.area(), frame.viewport, prev, body.len());
+        for _ in 0..stale {
+            self.backend.command(TerminalCommand::NewLine)?;
+            self.backend
+                .command(TerminalCommand::Clear(ClearMode::CurrentLine))?;
+        }
+        if stale > 0 {
+            self.backend.command(TerminalCommand::MoveUp(stale))?;
         }
 
         self.park(frame)?;
@@ -637,6 +662,22 @@ pub fn live_count(frame: &RenderFrame) -> usize {
         .iter()
         .filter(|l| l.region != Region::Cement)
         .count()
+}
+
+/// Rows a taller predecessor still occupies below a shorter new body.
+///
+/// The count comes from the previous frame; the pane bounds it. A frame that
+/// reaches the bound has not been reproduced — the relative path already
+/// refuses a predecessor that overflowed — and no test drives it. It is kept
+/// because the row walk advances with `NewLine`: one step past the last row the
+/// pane has scrolls the block's own head into native scrollback, which no later
+/// frame can reclaim.
+fn stale_rows_below(area: Rect, viewport: Size, prev: &RenderFrame, body_rows: usize) -> u16 {
+    let below = viewport
+        .height
+        .saturating_sub(area.y)
+        .saturating_sub(capped_u16(body_rows));
+    capped_u16(live_count(prev).saturating_sub(body_rows)).min(below)
 }
 
 fn live_top_to_caret(frame: &RenderFrame) -> u16 {
@@ -817,6 +858,57 @@ mod tests {
         assert_eq!(visible[1].trim(), "receipt");
         assert_eq!(visible[2].trim(), "reasoning");
         assert_eq!(visible[4].trim(), "composer");
+    }
+
+    /// A live block that fills the viewport is redrawn from row zero, so the
+    /// relative path's erase would cover the entire display — which an
+    /// xterm-family terminal performs by moving the visible rows into native
+    /// scrollback, not by discarding them. Every repaint of a long streamed
+    /// answer then appended another copy of it to the transcript.
+    #[test]
+    fn a_full_viewport_relative_repaint_leaks_no_rows_into_scrollback() {
+        fn frame(rows: usize, size: Size) -> RenderFrame {
+            RenderFrame {
+                lines: (0..rows)
+                    .map(|row| RenderLine::new(Region::Live, format!("uniqueliverow{row:02}")))
+                    .collect(),
+                cursor: Some(CursorTarget {
+                    rows_up: 0,
+                    column: 0,
+                }),
+                viewport: size,
+            }
+        }
+
+        let size = Size::new(40, 6);
+        let filled = frame(6, size);
+        let shorter = frame(5, size);
+        let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
+
+        driver.render(&filled, &RenderFrame::default()).unwrap();
+        // The block shrinks by a row and grows back, the shape a spinner row
+        // arriving and leaving produces mid-stream. Both are relative repaints.
+        driver.render(&shorter, &filled).unwrap();
+        driver.render(&filled, &shorter).unwrap();
+
+        let leaked: Vec<String> = driver
+            .backend()
+            .scrollback_lines()
+            .into_iter()
+            .filter(|row| !row.trim().is_empty())
+            .collect();
+        assert!(
+            leaked.is_empty(),
+            "live rows reached scrollback: {leaked:?}"
+        );
+        let visible = driver.backend().visible_lines();
+        for row in 0..6 {
+            assert_eq!(
+                visible[row].trim(),
+                format!("uniqueliverow{row:02}"),
+                "row {row} was not restored: {visible:?}"
+            );
+        }
     }
 
     /// Resize emits new cement IDs once but never replays cement that was

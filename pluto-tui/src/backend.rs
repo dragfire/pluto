@@ -48,6 +48,15 @@ pub enum TerminalCommand {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClearMode {
+    /// Erase from the cursor to the end of the display (`ESC[J`).
+    ///
+    /// Not usable for repainting the main buffer. Issued at the home cell it
+    /// erases the whole display, and a terminal performs that by moving the
+    /// visible rows into scrollback rather than discarding them — so a repaint
+    /// that rewinds to row zero appends a copy of the screen to the transcript
+    /// every frame. Sweep the rows the repaint actually owns with
+    /// `CurrentLine` instead; `VirtualTerminal` models the scrollback move so
+    /// the driver tests can see the difference.
     FromCursorDown,
     /// Erase a row before a surgical in-place rewrite, preventing stale tail
     /// cells when the replacement is shorter.

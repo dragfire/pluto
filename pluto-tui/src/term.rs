@@ -342,6 +342,25 @@ impl VirtualTerminal {
             }
             TermOp::Newline => self.newline(),
             TermOp::ClearFromCursorDown => {
+                // An erase that covers the *entire* display is not a discard:
+                // the terminal moves the visible rows into scrollback first,
+                // which is what leaves a screen readable above a `clear`.
+                // Measured against tmux, which is what the real-terminal gate
+                // runs: history grows by the pane height for `CSI J` at the
+                // home cell, and by nothing at all one row or one column away
+                // from it. Other emulators in the family were not measured, so
+                // the home cell is the only case modelled here. Treating it as
+                // a pure blank certified a leak that shipped — the driver
+                // rewinds to row zero whenever the live block fills the pane.
+                if self.cursor == (0, 0) {
+                    for row in std::mem::replace(
+                        &mut self.screen,
+                        vec![vec![Cell::blank(); self.width as usize]; self.height as usize],
+                    ) {
+                        self.scrollback.push(row);
+                    }
+                    return Ok(());
+                }
                 for cell in &mut self.screen[self.cursor.1 as usize][self.cursor.0 as usize..] {
                     *cell = Cell::blank();
                 }
