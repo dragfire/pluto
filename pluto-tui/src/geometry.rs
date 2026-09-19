@@ -127,15 +127,33 @@ impl InlineViewport {
     /// The surface occupied the entire main buffer, so the startup shell floor
     /// is no longer a visible placement anchor; resetting it lets the restored
     /// transcript begin at row zero while native scrollback stays untouched.
+    ///
+    /// `covered_top` is the row the live block sat on before the surface
+    /// covered it, and the restored block returns to it rather than to an
+    /// anchor recomputed from the canonical history. The two differ whenever
+    /// the live block shrank while the surface was up — the state band goes
+    /// away as the composer takes focus, which is exactly what opening a
+    /// palette does — and the recomputed anchor is lower, so the cement band
+    /// above it grows. It can only grow by redrawing rows that scrolled into
+    /// native scrollback before the surface opened, which is where they still
+    /// are: the transcript then shows them twice.
     pub(crate) fn layout_with_cement_rows(
         &mut self,
         size: Size,
         live_rows: usize,
         cement_rows: usize,
+        covered_top: Option<u16>,
     ) -> usize {
         self.shell_floor = 0;
         self.cement_rows = cement_rows;
-        self.layout_from_anchor(size, live_rows)
+        let clipped = self.layout_from_anchor(size, live_rows);
+        let Some(covered_top) = covered_top else {
+            return clipped;
+        };
+        if covered_top >= self.area.y {
+            return clipped;
+        }
+        self.reclaim_vacated_live_rows(size, live_rows, covered_top)
     }
 
     pub(crate) fn shell_floor(&self) -> u16 {

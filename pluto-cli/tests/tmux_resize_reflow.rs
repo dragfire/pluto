@@ -216,6 +216,82 @@ fn filtering_an_overflowing_palette_does_not_append_root_rows_to_tmux_history() 
     );
 }
 
+/// A palette covers the transcript and gives it back. In a short pane the
+/// rows it covers were being evicted into tmux's history on the way up and
+/// redrawn from the canonical frame on the way down, so every open/close left
+/// another copy of the session header above the transcript.
+///
+/// Only a real terminal can establish this: the duplicate lives in native
+/// scrollback, which is the emulator's, not the application's.
+#[test]
+fn opening_and_closing_a_palette_does_not_duplicate_the_transcript() {
+    if !require_tmux("tmux palette close regression") {
+        return;
+    }
+
+    let package = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workspace = package
+        .parent()
+        .expect("pluto-cli package has a workspace parent");
+    let binary = Path::new(env!("CARGO_BIN_EXE_pluto"));
+    let server = TmuxSession::start_with_ui_experiments(
+        IsolatedHome::mock_playback(),
+        LaunchSpec {
+            binary,
+            args: vec!["--mock".into()],
+            workspace,
+            // Short enough that the palette fills the pane, which is the
+            // shape that displaces the transcript at all.
+            width: 110,
+            height: 14,
+            linger_after_exit: false,
+        },
+        "",
+    )
+    .expect("start isolated palette-close server");
+
+    let started = server.capture_until(Duration::from_secs(15), |capture| capture.contains("│ ❯"));
+    assert!(
+        started.contains("│ ❯"),
+        "Pluto never rendered its editable composer:\n{started}"
+    );
+
+    for cycle in 1..=3 {
+        server.send_text("/").expect("open the root palette");
+        // A pane this short clips the palette's own header, so readiness is
+        // keyed on a row that is actually on screen.
+        const PALETTE_ROW: &str = "permissions  review and revoke saved approvals";
+        let open = server.capture_until(Duration::from_secs(10), |capture| {
+            capture.contains(PALETTE_ROW) && capture.contains("│ ❯ /")
+        });
+        assert!(
+            open.contains(PALETTE_ROW),
+            "cycle {cycle}: the palette never opened:\n{open}"
+        );
+
+        server.send_escape().expect("dismiss the palette");
+        let closed = server.capture_until(Duration::from_secs(10), |capture| {
+            !capture.contains(PALETTE_ROW)
+        });
+        assert!(
+            !closed.contains(PALETTE_ROW),
+            "cycle {cycle}: the palette never closed:\n{closed}"
+        );
+
+        // The wordmark's `>_` row is unique to the session header, and the
+        // session has exactly one header however many times a palette has
+        // covered it.
+        assert_eq!(
+            occurrences(&closed, ">_ │"),
+            1,
+            "cycle {cycle}: the header was duplicated by a palette open/close:\n{closed}"
+        );
+
+        server.send_key("BSpace").expect("clear the typed slash");
+        server.capture_until(Duration::from_secs(10), |capture| capture.contains("│ ❯  "));
+    }
+}
+
 /// The SGR foreground sequence tmux reports for a theme role, e.g.
 /// `38;2;149;127;184`. Read from the shipped asset rather than written as a
 /// literal, so correcting a palette does not silently invalidate this test.

@@ -1045,7 +1045,15 @@ mod tests {
         let metrics = profile_palette_reflow_workload(&test_registry()).unwrap();
         assert_eq!(metrics.frames, 3);
         assert!(metrics.payload_bytes > 0);
-        assert!(metrics.line_breaks > 0);
+        // Not `> 0`: a palette covers the transcript and gives it back, so the
+        // whole open/close must not scroll the terminal even once. Every line
+        // break here would evict a visible transcript row into native
+        // scrollback, where the restore then draws it a second time — one
+        // duplicate per open/close cycle, which is how this was reported.
+        assert_eq!(
+            metrics.line_breaks, 0,
+            "opening and closing a palette scrolled the terminal"
+        );
     }
 
     #[test]
