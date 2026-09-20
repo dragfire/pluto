@@ -452,6 +452,40 @@ impl<B: Backend> FrameDriver<B> {
             }
             let scrolled = &history[inline_rows..];
 
+            // A live block filling the viewport leaves no band above it to
+            // scroll cement through, but the watermark advances regardless, so
+            // skipping the emission loses those rows for good. Scroll them
+            // through the whole viewport instead and flush the tail past row
+            // zero, then let the live write below repaint over the blanks.
+            // An overlay is exempt: its covered rows are redrawn on close.
+            if !scrolled.is_empty() && area.y == 0 && !restored_when_it_closes && !purge {
+                let height = frame.viewport.height.max(1);
+                this.backend.command(TerminalCommand::SetScrollRegion {
+                    top: 0,
+                    bottom: height,
+                })?;
+                for row in 0..height {
+                    this.backend
+                        .command(TerminalCommand::MoveTo { column: 0, row })?;
+                    this.backend
+                        .command(TerminalCommand::Clear(ClearMode::CurrentLine))?;
+                }
+                this.backend.command(TerminalCommand::MoveTo {
+                    column: 0,
+                    row: height.saturating_sub(1),
+                })?;
+                for line in scrolled.iter() {
+                    this.backend.command(TerminalCommand::NewLine)?;
+                    this.backend.write(line)?;
+                }
+                // Every row the flush evicts is one of those just written, so
+                // it banks cement rather than blanks.
+                for _ in 0..height {
+                    this.backend.command(TerminalCommand::NewLine)?;
+                }
+                this.backend.command(TerminalCommand::ResetScrollRegion)?;
+            }
+
             if !scrolled.is_empty() && area.y > 0 {
                 this.backend.command(TerminalCommand::SetScrollRegion {
                     top: 0,
@@ -1223,6 +1257,52 @@ mod tests {
                 .contains(&TerminalCommand::ClearVisibleAndScrollback),
             "the driver resumed the caller's reflow with its own replay policy"
         );
+    }
+
+    // Cement is durable and emitted once. A live block filling the viewport
+    // leaves no rows above it, but the cement still has to reach native
+    // scrollback — the watermark advances either way, so a frame that skips it
+    // loses those rows for good.
+    #[test]
+    fn cement_pending_under_a_viewport_filling_live_block_still_reaches_scrollback() {
+        fn cement(index: u64) -> RenderLine {
+            RenderLine {
+                cement_id: Some(index),
+                ..RenderLine::new(Region::Cement, format!("uniquecement{index:02}"))
+            }
+        }
+
+        let size = Size::new(40, 4);
+        let frame = RenderFrame {
+            lines: (1..=3)
+                .map(cement)
+                .chain((1..=5).map(|row| RenderLine::new(Region::Live, format!("liverow{row}"))))
+                .collect(),
+            cursor: None,
+            viewport: size,
+        };
+
+        let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
+        driver.render(&frame, &RenderFrame::default()).unwrap();
+        // A second identical frame: the watermark has advanced, so nothing is
+        // re-appended and whatever the first frame failed to emit is gone.
+        driver.render(&frame, &frame).unwrap();
+
+        let seen: Vec<String> = driver
+            .backend()
+            .scrollback_lines()
+            .into_iter()
+            .chain(driver.backend().visible_lines())
+            .map(|row| row.trim().to_string())
+            .collect();
+        for index in 1..=3 {
+            let row = format!("uniquecement{index:02}");
+            assert_eq!(
+                seen.iter().filter(|seen| **seen == row).count(),
+                1,
+                "{row} never reached scrollback and the watermark moved past it: {seen:?}"
+            );
+        }
     }
 
     // A palette shorter than the pane still grows the live block, and the
