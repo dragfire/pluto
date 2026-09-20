@@ -71,9 +71,26 @@ For any new integration, tool, provider, or configurable subsystem:
 - Derive `Debug` on public types.
 
 ### Comments
-- Explain *why*, especially when the code is non-obvious or the obvious alternative is wrong. Do not narrate *what* the line below does.
-- Comments that record an invariant, a trap, or a rejected alternative earn their place. Comments that restate the function name do not.
-- State the constraint, not the incident. "The newlines are unconditional because the caret parks inside the composer" earns its place; "the mock runs are how this surfaced" does not — that belongs in the commit or the PR. If the comment goes stale once the bug is forgotten, it is history, not an invariant.
+- Comments are optional. Add one only when it supplies a non-obvious constraint,
+  invariant, or reason a plausible alternative is unsafe. Prefer clearer names
+  and assertions when they can express the same information.
+- Default to one to three lines per implementation or test comment. Longer
+  explanations must be necessary to preserve correctness, such as a subtle
+  safety argument or protocol constraint; do not compress essential reasoning
+  merely to meet the default.
+- In tests, let the name state the behavior and assertions state the result.
+  Comment only on non-obvious fixture choices or coverage limits. For example:
+  "Change only height so missing rows cannot be explained by rewrapping."
+  Do not retell setup, actions, assertions, or the implementation above the test.
+- State the constraint, not the debugging history. Investigation narratives,
+  mutation-run results, and accounts of how a bug was found belong in the PR.
+  Keep a rejected alternative in code only when its reason still constrains
+  future edits, and state that reason briefly.
+- Keep claims within the evidence. Explain the specific boundary a test covers;
+  do not claim "only a real terminal can catch this" or "loss is unrecoverable"
+  unless that limitation has been established.
+- Use `//` for implementation and test rationale. Use `///` for an item's API
+  contract, not merely because the comment sits above a function or test.
 
 ### Dead code
 - Do not add `#[allow(dead_code)]` for code you plan to use later. Speculative layers rot: `ui::widget` and `UiIntent` both sat behind that attribute until they were deleted unused.
