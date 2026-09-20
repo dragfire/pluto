@@ -4,10 +4,10 @@ use anyhow::Result;
 
 use crate::ui::state::UiState;
 use pluto_tui::backend::CrosstermBackend;
-use pluto_tui::driver::FrameDriver;
+use pluto_tui::driver::{FrameDriver, overlay_fills_viewport};
 use pluto_tui::frame::FrameCompiler;
 use pluto_tui::geometry::{Position, Size, inline_content_width};
-use pluto_tui::render::{RenderFrame, RenderIntent};
+use pluto_tui::render::{ReflowOutcome, RenderFrame, RenderIntent};
 use pluto_tui::theme::Theme;
 
 /// The active render pipeline. Built from the new `FrameCompiler` +
@@ -18,6 +18,10 @@ pub(super) struct ActiveRenderer {
     previous: RenderFrame,
     reflow: TranscriptReflowState,
     resize_reflow_max_rows: Option<usize>,
+    /// Set when the last reflow found an overlay filling the viewport and
+    /// replayed nothing. The loop must reissue the reflow rather than mark it
+    /// done, so the bounded history this renderer prepares is the one replayed.
+    reflow_deferred: bool,
 }
 
 #[derive(Debug)]
@@ -28,6 +32,11 @@ struct TranscriptReflowState {
     preview_dirty: bool,
     resize_during_stream: bool,
     followup_recheck_pending: bool,
+    /// A reflow found the viewport covered and replayed nothing. The timer is
+    /// disarmed while this holds: every retry would format the bounded history
+    /// again only to discover the same overlay. The first frame that uncovers
+    /// the transcript re-arms it.
+    blocked: bool,
 }
 
 const RESIZE_QUIET_PERIOD: Duration = Duration::from_millis(75);
@@ -41,6 +50,7 @@ impl TranscriptReflowState {
             preview_dirty: false,
             resize_during_stream: false,
             followup_recheck_pending: false,
+            blocked: false,
         }
     }
 
@@ -102,6 +112,22 @@ impl TranscriptReflowState {
     fn schedule_immediate_reflow(&mut self) {
         self.pending_until = Some(Instant::now());
     }
+
+    fn mark_blocked(&mut self) {
+        self.pending_until = None;
+        self.preview_dirty = false;
+        self.blocked = true;
+    }
+
+    /// Re-arm a blocked reflow now that a frame has uncovered the transcript.
+    fn observe_uncovered(&mut self) -> bool {
+        if !self.blocked {
+            return false;
+        }
+        self.blocked = false;
+        self.schedule_immediate_reflow();
+        true
+    }
 }
 
 impl ActiveRenderer {
@@ -124,6 +150,7 @@ impl ActiveRenderer {
             previous: RenderFrame::default(),
             reflow: TranscriptReflowState::new(),
             resize_reflow_max_rows,
+            reflow_deferred: false,
         }
     }
 
@@ -197,6 +224,10 @@ impl ActiveRenderer {
         self.reflow.take_stream_finish_reflow()
     }
 
+    pub(super) fn reflow_deferred(&self) -> bool {
+        self.reflow_deferred
+    }
+
     pub(super) fn resize_pending(&self) -> bool {
         self.reflow.pending_until.is_some()
     }
@@ -235,8 +266,12 @@ impl ActiveRenderer {
             let frame = self
                 .compiler
                 .compile_layout(layout, Size::new(width, height));
-            self.driver.render_reflow_with_emission(&frame, emission)?;
+            let outcome = self.driver.render_reflow_with_emission(&frame, emission)?;
             self.previous = frame;
+            self.reflow_deferred = outcome == ReflowOutcome::Deferred;
+            if self.reflow_deferred {
+                self.reflow.mark_blocked();
+            }
             return Ok(());
         }
 
@@ -257,6 +292,9 @@ impl ActiveRenderer {
             intent,
             self.resize_reflow_max_rows,
         )?;
+        if !overlay_fills_viewport(&frame) {
+            self.reflow.observe_uncovered();
+        }
         self.previous = frame;
         Ok(())
     }
@@ -342,6 +380,40 @@ mod resize_state_tests {
 
         assert!(state.pending_until.is_some());
         assert!(state.reflow_due(Instant::now()));
+    }
+
+    // A deferred reflow must not retry on the timer: each attempt formats the
+    // bounded history before the driver can discover the overlay still covers
+    // the pane, and the overlay stays open for as long as the user leaves it.
+    #[test]
+    fn a_blocked_reflow_stops_retrying_until_a_frame_uncovers_the_transcript() {
+        let mut state = TranscriptReflowState::new();
+        state.observe_resize(Size::new(80, 20), false, Instant::now());
+        assert!(state.reflow_due(Instant::now() + RESIZE_QUIET_PERIOD));
+
+        state.mark_blocked();
+
+        assert!(!state.reflow_due(Instant::now() + RESIZE_QUIET_PERIOD * 10));
+        // Frames while the overlay still covers must not re-arm it either.
+        assert!(state.observe_uncovered());
+        assert!(state.reflow_due(Instant::now()));
+    }
+
+    // The reflow the block deferred still has to happen, and it has to happen
+    // through the caller that prepared the bounded history — so re-arming
+    // leaves an ordinary pending reflow for the loop to reissue, not a
+    // reconstruction recorded as already done.
+    #[test]
+    fn re_arming_leaves_the_reflow_for_the_caller_to_reissue() {
+        let mut state = TranscriptReflowState::new();
+        state.observe_resize(Size::new(80, 20), false, Instant::now());
+        state.mark_blocked();
+        state.observe_uncovered();
+
+        assert!(state.pending_until.is_some());
+        assert_eq!(state.last_reflowed_size, None);
+        // Re-arming is one-shot: a later uncovered frame is not another reflow.
+        assert!(!state.observe_uncovered());
     }
 
     #[test]

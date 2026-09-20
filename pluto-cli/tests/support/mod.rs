@@ -440,6 +440,49 @@ impl TmuxSession {
         self.capture_pane_until(false, timeout, settled)
     }
 
+    /// Capture once `ready` holds and the pane has then stopped changing.
+    ///
+    /// `ready` gates only on the transition having started; an unchanging pane
+    /// is what stands in for its repaints having finished. That is a heuristic,
+    /// not proof that scheduled work completed — it cannot distinguish "done"
+    /// from "idle between two scheduled repaints", so it is a lower bound on
+    /// settledness and nothing more. It is still preferable to waiting on the
+    /// property under test, which accepts a wrong frame that is repainted
+    /// correctly within the timeout.
+    ///
+    /// Errs rather than returning the last capture, so a run where the pane
+    /// never settled fails instead of being asserted against.
+    pub fn capture_when_stable(
+        &self,
+        timeout: Duration,
+        ready: impl Fn(&str) -> bool,
+    ) -> Result<String, String> {
+        const STABLE_POLLS: usize = 4;
+        let deadline = Instant::now() + timeout;
+        let mut last = String::new();
+        let mut repeats = 0usize;
+        loop {
+            let capture = self.capture_pane(false);
+            if ready(&capture) && capture == last {
+                repeats += 1;
+                if repeats >= STABLE_POLLS {
+                    return Ok(capture);
+                }
+            } else {
+                repeats = 0;
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "pane never settled within {timeout:?} \
+                     (ready={}, identical captures={repeats}):\n{capture}",
+                    ready(&capture)
+                ));
+            }
+            last = capture;
+            std::thread::sleep(POLL_INTERVAL);
+        }
+    }
+
     pub fn capture_pane_until(
         &self,
         escapes: bool,
@@ -494,6 +537,16 @@ impl TmuxSession {
         ])?;
         self.run_checked(&["resize-pane", "-t", &self.pane, "-x", &width, "-y", &height])
             .map(|_| ())
+    }
+
+    /// Rows tmux currently gives the pane. A resize is asynchronous to the
+    /// application, so this distinguishes "tmux applied it" from "Pluto has
+    /// repainted for it".
+    pub fn pane_height(&self) -> Option<u16> {
+        let output = self
+            .run_checked(&["display-message", "-p", "-t", &self.pane, "#{pane_height}"])
+            .ok()?;
+        String::from_utf8_lossy(&output.stdout).trim().parse().ok()
     }
 
     pub fn child_running(&self) -> bool {

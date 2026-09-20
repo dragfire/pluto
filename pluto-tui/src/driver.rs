@@ -9,7 +9,8 @@ use crate::frame::{EmissionState, complete_emission_state, plan_scrollback};
 use crate::geometry::capped_u16;
 use crate::geometry::{InlineViewport, Position, Rect, Size};
 use crate::render::{
-    CursorTarget, Region, RenderFrame, RenderIntent, RenderLine, ScrollbackPlan, encode_line,
+    CursorTarget, ReflowOutcome, Region, RenderFrame, RenderIntent, RenderLine, ScrollbackPlan,
+    encode_line,
 };
 
 /// Renders a compiled frame onto any `Backend`. This
@@ -100,6 +101,9 @@ impl<B: Backend> FrameDriver<B> {
             return self.render_explicit(frame, &[], false);
         }
         if intent == RenderIntent::ResizeReflow {
+            if overlay_fills_viewport(frame) {
+                return self.defer_reflow(frame);
+            }
             let history = frame
                 .lines
                 .iter()
@@ -126,15 +130,21 @@ impl<B: Backend> FrameDriver<B> {
         // it, so closing the overlay can put it back there rather than
         // wherever the canonical history would place it now.
         let covered_top = self.covered_top;
+        // Keyed on an overlay appearing, not on it growing to fill the
+        // viewport: filtering moves the live placement without reconstructing
+        // the transcript, so the row to return to is still the one the overlay
+        // first covered. Reconstruction is the only thing that invalidates it,
+        // and `render_explicit` re-establishes it there.
         let covers = next_live
-            .iter()
-            .any(|line| line.region.is_volatile_overlay());
-        let covered_already = prev_live
             .iter()
             .any(|line| line.region.is_volatile_overlay());
         if !covers {
             self.covered_top = None;
-        } else if !covered_already && !prev_live.is_empty() {
+        } else if !prev_live
+            .iter()
+            .any(|line| line.region.is_volatile_overlay())
+            && !prev_live.is_empty()
+        {
             // Only a surface that covers a frame already on screen has a
             // placement to put back. One that is up from the very first render
             // covered nothing, and the canonical anchor is all there is.
@@ -250,16 +260,40 @@ impl<B: Backend> FrameDriver<B> {
         &mut self,
         frame: &RenderFrame,
         emission: EmissionState,
-    ) -> Result<(), B::Error> {
+    ) -> Result<ReflowOutcome, B::Error> {
+        // Deferring hands the reconstruction to the caller, so the driver gives
+        // up its own pending reflow with it. Leaving it armed lets the next
+        // ordinary update promote itself into the driver's reflow branch, whose
+        // plain suffix of the frame's cement drops whatever the caller keeps
+        // outside its row cap — the reconstruction the caller then performs
+        // repairs that, but only after it has already happened.
+        if overlay_fills_viewport(frame) {
+            self.render_explicit(frame, &[], false)?;
+            self.pending_resize = false;
+            return Ok(ReflowOutcome::Deferred);
+        }
         let history = frame
             .lines
             .iter()
             .filter(|line| line.region == Region::Cement)
             .collect::<Vec<_>>();
-        let result = self.render_explicit(frame, &history, true);
+        self.render_explicit(frame, &history, true)?;
+        self.emission = emission;
+        self.pending_resize = false;
+        Ok(ReflowOutcome::Reconstructed)
+    }
+
+    /// Repaint an overlay at the new size and leave the resize pending.
+    ///
+    /// The reflow purges native scrollback and replays the transcript into the
+    /// rows above the live block. An overlay filling the viewport leaves none,
+    /// so the replay writes nothing and the purged history is not restored.
+    /// The frame that closes the overlay has room, and `pending_resize`
+    /// promotes it to the reflow this one skipped.
+    fn defer_reflow(&mut self, frame: &RenderFrame) -> Result<(), B::Error> {
+        let result = self.render_explicit(frame, &[], false);
         if result.is_ok() {
-            self.emission = emission;
-            self.pending_resize = false;
+            self.pending_resize = true;
         }
         result
     }
@@ -354,6 +388,16 @@ impl<B: Backend> FrameDriver<B> {
                 self.viewport
                     .reclaim_vacated_live_rows(frame.viewport, live.len(), compact_top);
             area = self.viewport.area();
+        }
+        // Reconstruction replaces the placement the record described. An
+        // overlay that is still up goes on to cover this new one, so the record
+        // is re-established rather than dropped: a palette filtered below the
+        // viewport reconstructs here and then grows back over the result.
+        if purge {
+            self.covered_top = live
+                .iter()
+                .any(|line| line.region.is_volatile_overlay())
+                .then_some(area.y);
         }
 
         self.transaction(|this| {
@@ -687,6 +731,18 @@ impl<B: Backend> FrameDriver<B> {
     }
 }
 
+/// Whether a volatile overlay occupies the whole viewport, leaving no rows
+/// above the live block for a reconstructed transcript to be replayed into.
+///
+/// A caller that owns the replay checks this before preparing one: a reflow
+/// issued while it holds is deferred, and the work of formatting the history
+/// would be discarded.
+pub fn overlay_fills_viewport(frame: &RenderFrame) -> bool {
+    let live = live_lines(frame);
+    live.len() >= frame.viewport.height.max(1) as usize
+        && live.iter().any(|line| line.region.is_volatile_overlay())
+}
+
 fn live_lines(frame: &RenderFrame) -> &[RenderLine] {
     let first_live = frame
         .lines
@@ -761,9 +817,9 @@ fn cement_inline_rows(history_len: usize, area_y: u16, old_area_y: u16) -> usize
 mod tests {
     use super::FrameDriver;
     use crate::backend::{Backend, ClearMode, TerminalCommand, test::TestBackend};
-    use crate::frame::complete_emission_state;
+    use crate::frame::{EmissionState, complete_emission_state};
     use crate::geometry::{Position, Size};
-    use crate::render::{CursorTarget, Region, RenderFrame, RenderLine};
+    use crate::render::{CursorTarget, ReflowOutcome, Region, RenderFrame, RenderLine};
     use crate::term::VirtualTerminal;
 
     /// Three body lines emit exactly two `NewLine` commands — one between each
@@ -969,6 +1025,418 @@ mod tests {
                 seen.iter().filter(|seen| **seen == row).count(),
                 1,
                 "{row} was lost or duplicated across the open/close: {seen:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_resize_under_an_overlay_restores_the_transcript_it_covered() {
+        fn cement(index: u64) -> RenderLine {
+            RenderLine {
+                cement_id: Some(index),
+                ..RenderLine::new(Region::Cement, format!("uniquecement{index:02}"))
+            }
+        }
+
+        let before_size = Size::new(40, 8);
+        let after_size = Size::new(40, 10);
+        let transcript: Vec<RenderLine> = (1..=6).map(cement).collect();
+        let frame_with = |live: Vec<RenderLine>, viewport: Size| RenderFrame {
+            lines: transcript.iter().cloned().chain(live).collect(),
+            cursor: None,
+            viewport,
+        };
+        let before = frame_with(
+            vec![
+                RenderLine::new(Region::StateBand, "band"),
+                RenderLine::new(Region::InputChrome, "composer"),
+                RenderLine::new(Region::Status, "status"),
+            ],
+            before_size,
+        );
+        // Taller than either pane, so the overlay covers the transcript at both
+        // sizes and the close takes the restore path after the resize.
+        let overlay = |viewport| {
+            frame_with(
+                (1..=12)
+                    .map(|row| RenderLine::new(Region::Palette, format!("palette-{row}")))
+                    .collect(),
+                viewport,
+            )
+        };
+        // The band is gone, as it is whenever the composer takes focus, so the
+        // anchor on close differs from the row the overlay covered.
+        let after = frame_with(
+            vec![
+                RenderLine::new(Region::InputChrome, "composer"),
+                RenderLine::new(Region::Status, "status"),
+            ],
+            after_size,
+        );
+
+        let mut driver =
+            FrameDriver::new(VirtualTerminal::new(before_size.width, before_size.height));
+        driver.render(&before, &RenderFrame::default()).unwrap();
+        driver.render(&overlay(before_size), &before).unwrap();
+
+        driver.on_resize();
+        driver
+            .backend_mut()
+            .resize(after_size.width, after_size.height);
+        driver
+            .render(&overlay(after_size), &overlay(before_size))
+            .unwrap();
+        driver.render(&after, &overlay(after_size)).unwrap();
+
+        let seen: Vec<String> = driver
+            .backend()
+            .scrollback_lines()
+            .into_iter()
+            .chain(driver.backend().visible_lines())
+            .map(|row| row.trim().to_string())
+            .collect();
+        for index in 1..=6 {
+            let row = format!("uniquecement{index:02}");
+            assert_eq!(
+                seen.iter().filter(|seen| **seen == row).count(),
+                1,
+                "{row} was lost or duplicated across a resize under the overlay: {seen:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_resize_under_an_overlay_keeps_transcript_that_outgrows_the_pane() {
+        fn cement(index: u64) -> RenderLine {
+            RenderLine {
+                cement_id: Some(index),
+                ..RenderLine::new(Region::Cement, format!("uniquecement{index:02}"))
+            }
+        }
+
+        let before_size = Size::new(40, 8);
+        let after_size = Size::new(40, 10);
+        // More cement than fits above the composer at either size, so keeping
+        // it requires native scrollback rather than only screen rows.
+        let transcript: Vec<RenderLine> = (1..=12).map(cement).collect();
+        let frame_with = |live: Vec<RenderLine>, viewport: Size| RenderFrame {
+            lines: transcript.iter().cloned().chain(live).collect(),
+            cursor: None,
+            viewport,
+        };
+        let before = frame_with(
+            vec![
+                RenderLine::new(Region::StateBand, "band"),
+                RenderLine::new(Region::InputChrome, "composer"),
+                RenderLine::new(Region::Status, "status"),
+            ],
+            before_size,
+        );
+        let overlay = |viewport| {
+            frame_with(
+                (1..=12)
+                    .map(|row| RenderLine::new(Region::Palette, format!("palette-{row}")))
+                    .collect(),
+                viewport,
+            )
+        };
+        let after = frame_with(
+            vec![
+                RenderLine::new(Region::InputChrome, "composer"),
+                RenderLine::new(Region::Status, "status"),
+            ],
+            after_size,
+        );
+
+        let mut driver =
+            FrameDriver::new(VirtualTerminal::new(before_size.width, before_size.height));
+        driver.render(&before, &RenderFrame::default()).unwrap();
+        driver.render(&overlay(before_size), &before).unwrap();
+
+        driver.on_resize();
+        driver
+            .backend_mut()
+            .resize(after_size.width, after_size.height);
+        driver
+            .render(&overlay(after_size), &overlay(before_size))
+            .unwrap();
+        driver.render(&after, &overlay(after_size)).unwrap();
+
+        let seen: Vec<String> = driver
+            .backend()
+            .scrollback_lines()
+            .into_iter()
+            .chain(driver.backend().visible_lines())
+            .map(|row| row.trim().to_string())
+            .collect();
+        for index in 1..=12 {
+            let row = format!("uniquecement{index:02}");
+            assert_eq!(
+                seen.iter().filter(|seen| **seen == row).count(),
+                1,
+                "{row} was lost or duplicated across a resize under the overlay: {seen:?}"
+            );
+        }
+    }
+
+    // The caller of `render_reflow_with_emission` prepares its own bounded
+    // history, which may keep rows outside the row cap that the driver's plain
+    // suffix truncation would drop. A deferral must therefore be reported, not
+    // resumed by the driver.
+    #[test]
+    fn a_deferred_reflow_does_not_resume_through_the_drivers_own_history_policy() {
+        fn cement(index: u64) -> RenderLine {
+            RenderLine {
+                cement_id: Some(index),
+                ..RenderLine::new(Region::Cement, format!("cement{index:02}"))
+            }
+        }
+
+        let size = Size::new(40, 8);
+        let transcript: Vec<RenderLine> = (1..=6).map(cement).collect();
+        let overlay = RenderFrame {
+            lines: transcript
+                .iter()
+                .cloned()
+                .chain(
+                    (1..=8).map(|row| RenderLine::new(Region::Palette, format!("palette-{row}"))),
+                )
+                .collect(),
+            cursor: None,
+            viewport: size,
+        };
+        let closed = RenderFrame {
+            lines: transcript
+                .iter()
+                .cloned()
+                .chain([RenderLine::new(Region::InputChrome, "composer")])
+                .collect(),
+            cursor: None,
+            viewport: size,
+        };
+
+        let mut driver = FrameDriver::new(TestBackend::new());
+        // The resize notification is what arms the driver's own reflow, so
+        // without it this cannot observe the driver taking the handoff over.
+        driver.on_resize();
+        let outcome = driver
+            .render_reflow_with_emission(&overlay, EmissionState::default())
+            .unwrap();
+        assert_eq!(outcome, ReflowOutcome::Deferred);
+
+        let emitted = driver.backend().commands.len();
+        driver.render(&closed, &overlay).unwrap();
+        assert!(
+            !driver.backend().commands[emitted..]
+                .contains(&TerminalCommand::ClearVisibleAndScrollback),
+            "the driver resumed the caller's reflow with its own replay policy"
+        );
+    }
+
+    // The caller's bounded replay may keep rows the driver's row cap would
+    // drop — the runtime replays the root header outside it. A deferral must
+    // therefore leave no driver-owned reflow armed, or the next update purges
+    // and replays a plain suffix, losing the header until the caller's
+    // reconstruction repairs it.
+    #[test]
+    fn a_deferral_preserves_history_the_callers_replay_kept_outside_its_cap() {
+        fn cement(index: u64, text: &str) -> RenderLine {
+            RenderLine {
+                cement_id: Some(index),
+                ..RenderLine::new(Region::Cement, text)
+            }
+        }
+
+        let size = Size::new(40, 8);
+        // What a bounded replay with a two-row cap produces: the header, then
+        // the newest rows. A plain suffix of this drops the header.
+        let prepared = [
+            cement(1, "sessionheader"),
+            cement(9, "tailrow09"),
+            cement(10, "tailrow10"),
+        ];
+        let frame_with = |live: Vec<RenderLine>| RenderFrame {
+            lines: prepared.iter().cloned().chain(live).collect(),
+            cursor: None,
+            viewport: size,
+        };
+        let overlay = frame_with(
+            (1..=8)
+                .map(|row| RenderLine::new(Region::Palette, format!("palette-{row}")))
+                .collect(),
+        );
+        let closed = frame_with(vec![
+            RenderLine::new(Region::InputChrome, "composer"),
+            RenderLine::new(Region::Status, "status"),
+        ]);
+
+        let mut driver = FrameDriver::with_viewport(
+            VirtualTerminal::new(size.width, size.height),
+            size,
+            Position::new(0, 0),
+            Some(2),
+        );
+        driver.on_resize();
+        assert_eq!(
+            driver
+                .render_reflow_with_emission(&overlay, EmissionState::default())
+                .unwrap(),
+            ReflowOutcome::Deferred
+        );
+
+        driver.render(&closed, &overlay).unwrap();
+
+        let seen: Vec<String> = driver
+            .backend()
+            .scrollback_lines()
+            .into_iter()
+            .chain(driver.backend().visible_lines())
+            .map(|row| row.trim().to_string())
+            .collect();
+        assert_eq!(
+            seen.iter().filter(|row| *row == "sessionheader").count(),
+            1,
+            "the closing update replayed a plain suffix and dropped the header: {seen:?}"
+        );
+    }
+
+    // Filtering moves the live placement without reconstructing the
+    // transcript, so the placement to return to is still the one the overlay
+    // first covered.
+    #[test]
+    fn filtering_an_overlay_without_a_resize_keeps_the_transcript() {
+        fn cement(index: u64) -> RenderLine {
+            RenderLine {
+                cement_id: Some(index),
+                ..RenderLine::new(Region::Cement, format!("uniquecement{index:02}"))
+            }
+        }
+
+        let size = Size::new(40, 8);
+        let transcript: Vec<RenderLine> = (1..=12).map(cement).collect();
+        let frame_with = |live: Vec<RenderLine>| RenderFrame {
+            lines: transcript.iter().cloned().chain(live).collect(),
+            cursor: None,
+            viewport: size,
+        };
+        let palette = |rows: usize| {
+            frame_with(
+                (1..=rows)
+                    .map(|row| RenderLine::new(Region::Palette, format!("palette-{row}")))
+                    .collect(),
+            )
+        };
+        let before = frame_with(vec![
+            RenderLine::new(Region::StateBand, "band"),
+            RenderLine::new(Region::InputChrome, "composer"),
+            RenderLine::new(Region::Status, "status"),
+        ]);
+        let after = frame_with(vec![
+            RenderLine::new(Region::InputChrome, "composer"),
+            RenderLine::new(Region::Status, "status"),
+        ]);
+
+        let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
+        driver.render(&before, &RenderFrame::default()).unwrap();
+        driver.render(&palette(10), &before).unwrap();
+        // Shorter than the original live block, so the placement moves.
+        driver.render(&palette(2), &palette(10)).unwrap();
+        driver.render(&palette(10), &palette(2)).unwrap();
+        driver.render(&after, &palette(10)).unwrap();
+
+        let seen: Vec<String> = driver
+            .backend()
+            .scrollback_lines()
+            .into_iter()
+            .chain(driver.backend().visible_lines())
+            .map(|row| row.trim().to_string())
+            .collect();
+        for index in 1..=12 {
+            let row = format!("uniquecement{index:02}");
+            assert_eq!(
+                seen.iter().filter(|seen| **seen == row).count(),
+                1,
+                "{row} was lost or duplicated by filtering without a resize: {seen:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn filtering_an_overlay_after_a_resize_keeps_the_transcript() {
+        fn cement(index: u64) -> RenderLine {
+            RenderLine {
+                cement_id: Some(index),
+                ..RenderLine::new(Region::Cement, format!("uniquecement{index:02}"))
+            }
+        }
+
+        let before_size = Size::new(40, 8);
+        let after_size = Size::new(40, 10);
+        let transcript: Vec<RenderLine> = (1..=12).map(cement).collect();
+        let frame_with = |live: Vec<RenderLine>, viewport: Size| RenderFrame {
+            lines: transcript.iter().cloned().chain(live).collect(),
+            cursor: None,
+            viewport,
+        };
+        let palette = |rows: usize, viewport| {
+            frame_with(
+                (1..=rows)
+                    .map(|row| RenderLine::new(Region::Palette, format!("palette-{row}")))
+                    .collect(),
+                viewport,
+            )
+        };
+        let before = frame_with(
+            vec![
+                RenderLine::new(Region::StateBand, "band"),
+                RenderLine::new(Region::InputChrome, "composer"),
+                RenderLine::new(Region::Status, "status"),
+            ],
+            before_size,
+        );
+        let after = frame_with(
+            vec![
+                RenderLine::new(Region::InputChrome, "composer"),
+                RenderLine::new(Region::Status, "status"),
+            ],
+            after_size,
+        );
+
+        let mut driver =
+            FrameDriver::new(VirtualTerminal::new(before_size.width, before_size.height));
+        driver.render(&before, &RenderFrame::default()).unwrap();
+        driver.render(&palette(12, before_size), &before).unwrap();
+
+        driver.on_resize();
+        driver
+            .backend_mut()
+            .resize(after_size.width, after_size.height);
+        driver
+            .render(&palette(12, after_size), &palette(12, before_size))
+            .unwrap();
+        // Filtering shrinks the palette below the viewport, so the deferred
+        // reconstruction runs while the overlay is still open.
+        driver
+            .render(&palette(4, after_size), &palette(12, after_size))
+            .unwrap();
+        driver
+            .render(&palette(12, after_size), &palette(4, after_size))
+            .unwrap();
+        driver.render(&after, &palette(12, after_size)).unwrap();
+
+        let seen: Vec<String> = driver
+            .backend()
+            .scrollback_lines()
+            .into_iter()
+            .chain(driver.backend().visible_lines())
+            .map(|row| row.trim().to_string())
+            .collect();
+        for index in 1..=12 {
+            let row = format!("uniquecement{index:02}");
+            assert_eq!(
+                seen.iter().filter(|seen| **seen == row).count(),
+                1,
+                "{row} was lost or duplicated by filtering after a resize: {seen:?}"
             );
         }
     }

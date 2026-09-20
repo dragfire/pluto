@@ -32,6 +32,17 @@ pub enum RenderIntent {
     ResizeReflow,
 }
 
+/// Whether a reflow replaced native history or left it for a later frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReflowOutcome {
+    Reconstructed,
+    /// An overlay filled the viewport, so nothing was replayed. A caller that
+    /// prepared its own bounded history must reissue the reflow: the driver
+    /// cannot resume it without substituting its own replay policy, which does
+    /// not preserve whatever that caller kept outside the row cap.
+    Deferred,
+}
+
 /// Text attributes (independent of color).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Attributes {

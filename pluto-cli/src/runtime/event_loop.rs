@@ -527,6 +527,15 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
                         reported.1,
                         RenderIntent::ResizeReflow,
                     )?;
+                    // An overlay filling the viewport left nothing replayed, so
+                    // this is not a reconstruction to record. The renderer
+                    // disarms the timer and re-arms on the first frame that
+                    // uncovers the transcript; retrying here would reformat the
+                    // bounded history every quiet period for as long as the
+                    // overlay stays open.
+                    if host.renderer.reflow_deferred() {
+                        continue;
+                    }
                     host.renderer
                         .mark_reflowed(Size::new(reported.0, reported.1));
                     if host.renderer.take_followup_recheck() {

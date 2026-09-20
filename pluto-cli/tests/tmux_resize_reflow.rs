@@ -292,6 +292,136 @@ fn opening_and_closing_a_palette_does_not_duplicate_the_transcript() {
     }
 }
 
+// End-to-end smoke coverage of the final-state contract: real key routing, a
+// real SIGWINCH and the emulator's own scrollback, which the virtual terminal
+// only models.
+//
+// Not a regression guard for the deferral. Against a reintroduced defect this
+// fails in roughly half of isolated runs and passes under parallel load,
+// because the runtime's follow-up size recheck often repaints correctly before
+// the pane settles. The deterministic guards are `pluto-tui`'s driver tests and
+// `runtime::renderer`'s blocked-reflow tests.
+//
+// Only the height changes, so a dropped row is loss rather than a rewrap.
+#[test]
+fn resizing_under_an_open_palette_loses_no_transcript_row() {
+    if !require_tmux("tmux resize-under-palette regression") {
+        return;
+    }
+
+    let package = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workspace = package
+        .parent()
+        .expect("pluto-cli package has a workspace parent");
+    let binary = Path::new(env!("CARGO_BIN_EXE_pluto"));
+    let fixture = package.join("fixtures/resize-reflow.jsonl");
+    // Short enough that the palette fills the pane at this size and after the
+    // resize below.
+    let server = TmuxSession::start(
+        IsolatedHome::mock_playback(),
+        LaunchSpec {
+            binary,
+            args: vec!["--mock-playback".into(), fixture.display().to_string()],
+            workspace,
+            // Narrow enough that the transcript outgrows the pane, so keeping
+            // it across the reconstruction requires native scrollback and not
+            // just screen rows.
+            width: 80,
+            height: 14,
+            linger_after_exit: true,
+        },
+    )
+    .expect("start isolated resize-under-palette server");
+
+    let started = server.capture_until(Duration::from_secs(15), |capture| {
+        TURN_ONE.iter().all(|line| capture.contains(line)) && capture.contains("│ ❯")
+    });
+    for unique in TURN_ONE {
+        assert!(
+            started.contains(unique),
+            "{unique:?} never rendered before the palette opened:\n{started}"
+        );
+    }
+
+    // A pane this short clips the palette's own header, so readiness is keyed
+    // on a row that is actually on screen.
+    const PALETTE_ROW: &str = "permissions  review and revoke saved approvals";
+    server.send_text("/").expect("open the root palette");
+    let open = server.capture_until(Duration::from_secs(10), |capture| {
+        capture.contains(PALETTE_ROW) && capture.contains("│ ❯ /")
+    });
+    assert!(
+        open.contains(PALETTE_ROW),
+        "the palette never opened:\n{open}"
+    );
+
+    // Still shorter than the palette, so the overlay fills the pane at both
+    // sizes and the reflow has no rows to replay the transcript into.
+    const GROWN_HEIGHT: u16 = 18;
+    // The palette clips to the pane, so this row is on screen only once Pluto
+    // has repainted for the taller pane — which is the observable that
+    // separates "tmux resized" from "the application handled it".
+    const GROWN_ONLY_ROW: &str = "provider     manage providers";
+    assert!(
+        !open.contains(GROWN_ONLY_ROW),
+        "the readiness row was already visible before the resize, so it cannot \
+         establish that the resize was handled:\n{open}"
+    );
+    server
+        .resize(80, GROWN_HEIGHT)
+        .expect("resize tmux terminal");
+    // `borders_balanced` is not usable here: it needs the blank line below the
+    // session header to skip the wordmark, and a covering palette removes it.
+    let resized = server.capture_until(Duration::from_secs(10), |capture| {
+        server.pane_height() == Some(GROWN_HEIGHT)
+            && capture.contains(GROWN_ONLY_ROW)
+            && capture.contains(PALETTE_ROW)
+    });
+    // Every condition waited on is asserted: `capture_until` also returns on
+    // timeout, so checking a subset accepts the rest having never held.
+    assert_eq!(
+        server.pane_height(),
+        Some(GROWN_HEIGHT),
+        "tmux never applied the resize:\n{resized}"
+    );
+    assert!(
+        resized.contains(GROWN_ONLY_ROW) && resized.contains(PALETTE_ROW),
+        "Pluto never repainted the palette for the taller pane:\n{resized}"
+    );
+
+    server.send_escape().expect("dismiss the palette");
+    // The reflow is deferred while the palette covers the pane, so the settled
+    // reconstruction happens after this dismissal. Gate only on the palette
+    // being gone and let quiescence establish that the reconstruction finished;
+    // gating on the transcript itself would wait out a wrong frame.
+    let closed = server
+        .capture_when_stable(Duration::from_secs(10), |capture| {
+            !capture.contains(PALETTE_ROW) && capture.contains("│ ❯")
+        })
+        .expect("the pane never settled after the palette closed");
+    assert!(
+        !closed.contains(PALETTE_ROW),
+        "the palette never closed:\n{closed}"
+    );
+    assert!(
+        borders_balanced(below_session_header(&closed)),
+        "the settled frame was captured mid-repaint:\n{closed}"
+    );
+
+    for unique in TURN_ONE {
+        assert_eq!(
+            occurrences(&closed, unique),
+            1,
+            "{unique:?} was lost or duplicated by a resize under the palette:\n{closed}"
+        );
+    }
+    assert_eq!(
+        occurrences(&closed, ">_ │"),
+        1,
+        "the session header was lost or duplicated:\n{closed}"
+    );
+}
+
 /// The SGR foreground sequence tmux reports for a theme role, e.g.
 /// `38;2;149;127;184`. Read from the shipped asset rather than written as a
 /// literal, so correcting a palette does not silently invalidate this test.
