@@ -111,7 +111,7 @@ proptest! {
             }
 
             let before = watermark;
-            let _ = plan_scrollback(&frame, &mut watermark);
+            watermark = plan_scrollback(&frame, watermark).next_emission;
             // (2) The append-once watermark never rewinds. A decrease
             // means a cement block is eligible for a second emission.
             prop_assert!(

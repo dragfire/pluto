@@ -152,19 +152,14 @@ mod tests {
     fn planner_emits_each_cement_once_then_idles() {
         let mut state = EmissionState::default();
         // First frame: both items new.
-        let plan1 = plan_scrollback(
-            &compiler().compile(&screen(), Size::new(80, 24)),
-            &mut state,
-        );
+        let plan1 = plan_scrollback(&compiler().compile(&screen(), Size::new(80, 24)), state);
+        state = plan1.next_emission;
         assert_eq!(plan1.append.len(), 3, "all new cement appends once");
         assert_eq!(state.emitted_cement, 2, "watermark advances fully");
         assert!(!plan1.live_tail.is_empty(), "live tail always redrawn");
 
         // Same screen again: nothing new → nothing appends, but live_tail stays.
-        let plan2 = plan_scrollback(
-            &compiler().compile(&screen(), Size::new(80, 24)),
-            &mut state,
-        );
+        let plan2 = plan_scrollback(&compiler().compile(&screen(), Size::new(80, 24)), state);
         assert!(
             plan2.append.is_empty(),
             "already-emitted cement must not re-append"
@@ -184,7 +179,8 @@ mod tests {
             ));
 
         let first = compiler().compile(&screen, Size::new(80, 24));
-        let plan1 = plan_scrollback(&first, &mut state);
+        let plan1 = plan_scrollback(&first, state);
+        state = plan1.next_emission;
         assert_eq!(
             plan1
                 .append
@@ -201,7 +197,8 @@ mod tests {
                 LiveContent::Echo("next prompt".to_string()),
             ));
         let second = compiler().compile(&screen, Size::new(80, 24));
-        let plan2 = plan_scrollback(&second, &mut state);
+        let plan2 = plan_scrollback(&second, state);
+        state = plan2.next_emission;
         assert_eq!(
             plan2
                 .append
@@ -214,7 +211,7 @@ mod tests {
             ]
         );
 
-        let plan3 = plan_scrollback(&second, &mut state);
+        let plan3 = plan_scrollback(&second, state);
         assert!(plan3.append.is_empty());
     }
 
@@ -230,7 +227,8 @@ mod tests {
                     i,
                     LiveContent::Echo(format!("echo{i}")),
                 ));
-            plan_scrollback(&compiler().compile(&screen, Size::new(80, 24)), &mut state);
+            state = plan_scrollback(&compiler().compile(&screen, Size::new(80, 24)), state)
+                .next_emission;
             assert!(
                 state.emitted_cement >= prev_id,
                 "watermark must never regress"

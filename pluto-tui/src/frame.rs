@@ -67,9 +67,16 @@ pub struct EmissionState {
 }
 
 /// Splits a compiled frame into rows that are appended once into scrollback
-/// (`append`) vs. the redrawn live tail (`live_tail`). Stateful only in the
-/// watermark; never inspects frame-to-frame diffs.
-pub fn plan_scrollback(frame: &RenderFrame, state: &mut EmissionState) -> ScrollbackPlan {
+/// (`append`) vs. the redrawn live tail (`live_tail`). A pure function of the
+/// frame and `state`; never inspects frame-to-frame diffs.
+///
+/// The advanced watermark is returned in `ScrollbackPlan::next_emission` rather
+/// than written back through `state`, so planning cannot move the watermark on
+/// its own — a caller that plans and then discards the result leaves nothing
+/// behind, and a caller that emits `append` has the advance in hand.
+#[must_use]
+pub fn plan_scrollback(frame: &RenderFrame, state: EmissionState) -> ScrollbackPlan {
+    let state = &state;
     let mut plan = ScrollbackPlan::default();
     let mut current_id = None;
     let mut row_within_id = 0usize;
@@ -105,7 +112,7 @@ pub fn plan_scrollback(frame: &RenderFrame, state: &mut EmissionState) -> Scroll
             | Region::Status => plan.live_tail.push(line.clone()),
         }
     }
-    *state = final_state;
+    plan.next_emission = final_state;
     plan
 }
 

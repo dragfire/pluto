@@ -28,7 +28,7 @@ making, and it found a defect instead.
 | Candidate | Verdict |
 | --- | --- |
 | `cement_railed` / the `railed` set | No change. Both live inserts sit in the same `if let` as the `calls.push` they guard. The two `replay.rs` pushes correctly skip `railed` — those calls are already terminal and resume never restarts tool execution — but nothing says so; that is a comment, not a type. |
-| `plan_scrollback`'s watermark | Worth making pure. It advances its `&mut` argument as a side effect of planning, so "emit the append, forget to commit" — which re-appends next frame — is held off by the driver copying into `next_emission` and nothing else. Not done here. |
+| `plan_scrollback`'s watermark | Made pure. It advanced its `&mut` argument as a side effect of planning, so "emit the append, forget to commit" — which re-appends next frame — was held off by the driver copying into `next_emission` and nothing else. The advance now rides in `ScrollbackPlan::next_emission`: planning cannot move the watermark, and a caller holding rows to emit holds the advance with them. |
 | `InlineViewport`'s `cement_rows` | No change. Moving the covered-row record into the type was tried and reverted; the record stays on the driver, where the fix below re-keys when it is taken. |
 
 **Defects found and fixed.** Three, all on the resize-under-overlay path.
@@ -407,10 +407,13 @@ operation with the same risk is not evidence of a second incident.
 
 ## Open items this plan does not close
 
-- In a pane taller than the palette (about 30 rows), opening the palette still
-  scrolls the transcript up by a few rows. Nothing is duplicated or lost — the
-  rows enter history exactly once — but the transcript shifts for a surface that
-  is about to close. It sits outside the restore path and needs its own fix.
+- ~~In a pane taller than the palette (about 30 rows), opening the palette still
+  scrolls the transcript up by a few rows.~~ Closed. The eviction exemption and
+  the restore trigger were both keyed on the overlay filling the viewport, so a
+  shorter one evicted rows it only covers. Both now ask
+  `overlay_is_restored_on_close`, which is the one definition they have to
+  agree on: exempting without restoring loses those rows, restoring without
+  exempting duplicates them, and the guard fails under each.
 - `stale_rows_below` in `pluto-tui/src/driver.rs` carries a pane bound that no
   test reaches and no constructed frame triggers. Its comment says so. Phase 2
   may or may not generate a frame that reaches it; if it does, the bound stops

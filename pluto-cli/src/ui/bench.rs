@@ -908,8 +908,7 @@ pub fn compile(layout: view::Frame, size: Size) -> RenderFrame {
 }
 
 pub fn plan(frame: &RenderFrame) -> usize {
-    let mut emission = EmissionState::default();
-    let plan = plan_scrollback(frame, &mut emission);
+    let plan = plan_scrollback(frame, EmissionState::default());
     plan.append.len() + plan.live_tail.len()
 }
 

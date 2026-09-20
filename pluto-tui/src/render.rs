@@ -20,6 +20,7 @@
 
 use crossterm::style::Color;
 
+use crate::frame::EmissionState;
 use crate::geometry;
 use crate::sanitize;
 
@@ -227,6 +228,14 @@ pub struct CursorTarget {
 pub struct ScrollbackPlan {
     pub append: Vec<RenderLine>,
     pub live_tail: Vec<RenderLine>,
+    /// The watermark a caller that emits `append` must store.
+    ///
+    /// Carried here rather than written through an `&mut` argument so planning
+    /// stays a pure function of the frame and the prior watermark: an advance
+    /// cannot happen without a plan to emit, and a caller cannot emit without
+    /// holding the advance. Emitting and then failing to store this re-appends
+    /// the same rows on the next frame, which is a duplicated transcript.
+    pub next_emission: EmissionState,
 }
 
 /// The structure a `FrameCompiler` produces: the full ordered logical view of

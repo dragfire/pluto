@@ -121,8 +121,7 @@ impl<B: Backend> FrameDriver<B> {
             return result;
         }
 
-        let mut next_emission = self.emission;
-        let plan = plan_scrollback(frame, &mut next_emission);
+        let plan = plan_scrollback(frame, self.emission);
 
         let prev_live = live_lines(prev);
         let next_live = live_lines(frame);
@@ -159,35 +158,21 @@ impl<B: Backend> FrameDriver<B> {
         // Reflow only on the way back to a shorter tail: opening the surface
         // may legitimately append cement to native scrollback, but must not
         // purge that history.
-        let viewport_rows = frame.viewport.height.max(1) as usize;
-        let leaves_full_viewport =
-            prev_live.len() >= viewport_rows && next_live.len() < viewport_rows;
-        if leaves_full_viewport {
-            let closes_overlay = prev_live
+        let closes_overlay =
+            overlay_is_restored_on_close(prev_live) && !overlay_is_restored_on_close(next_live);
+        if closes_overlay {
+            let history = frame
+                .lines
                 .iter()
-                .any(|line| line.region.is_volatile_overlay())
-                && next_live
-                    .iter()
-                    .all(|line| !line.region.is_volatile_overlay());
-            if closes_overlay {
-                let history = frame
-                    .lines
-                    .iter()
-                    .filter(|line| line.region == Region::Cement)
-                    .collect::<Vec<_>>();
-                if !history.is_empty() {
-                    let covered_top = prev_live
-                        .iter()
-                        .any(|line| line.region.is_volatile_overlay())
-                        .then_some(covered_top)
-                        .flatten();
-                    let result = self.render_visible_reflow(frame, &history, covered_top);
-                    if result.is_ok() {
-                        self.emission = complete_emission_state(frame);
-                        self.pending_resize = false;
-                    }
-                    return result;
+                .filter(|line| line.region == Region::Cement)
+                .collect::<Vec<_>>();
+            if !history.is_empty() {
+                let result = self.render_visible_reflow(frame, &history, covered_top);
+                if result.is_ok() {
+                    self.emission = complete_emission_state(frame);
+                    self.pending_resize = false;
                 }
+                return result;
             }
         }
         // Both relative paths emit live rows separated by `NewLine`, outside any
@@ -236,7 +221,7 @@ impl<B: Backend> FrameDriver<B> {
             self.render_explicit(frame, &plan.append.iter().collect::<Vec<_>>(), false)?;
         }
 
-        self.emission = next_emission;
+        self.emission = plan.next_emission;
         self.pending_resize = false;
         // Only the relative paths leave geometry the viewport has to infer;
         // `render_explicit` placed the block itself through `layout`, and
@@ -427,16 +412,12 @@ impl<B: Backend> FrameDriver<B> {
             // Scroll the *old* region up by the overlap first, so they are
             // evicted in scroll order before anything overwrites them.
             //
-            // An overlay that fills the viewport is the exception, and the
-            // condition below mirrors the one that restores it: closing it
-            // redraws those rows from the canonical frame
-            // (`render_visible_reflow`), so evicting them here is not the
-            // transcript leaving the screen but a copy of it being kept —
-            // and the restore then draws a second, one per open/close cycle.
-            // An overlay too short to trigger that restore is not exempt: its
-            // rows have no way back and must still be evicted in scroll order.
-            let restored_when_it_closes = live.len() >= frame.viewport.height.max(1) as usize
-                && live.iter().any(|line| line.region.is_volatile_overlay());
+            // An overlay is the exception: closing it redraws those rows from
+            // the canonical frame (`render_visible_reflow`), so evicting them
+            // here is not the transcript leaving the screen but a copy of it
+            // being kept — and the restore then draws a second, one per
+            // open/close cycle.
+            let restored_when_it_closes = overlay_is_restored_on_close(live);
             let shrink_rows = if purge || restored_when_it_closes {
                 0
             } else {
@@ -729,6 +710,17 @@ impl<B: Backend> FrameDriver<B> {
         }
         Ok(())
     }
+}
+
+/// Whether these live rows hold an overlay whose covered cement is redrawn
+/// from the canonical frame when it closes.
+///
+/// Such an overlay must not evict those rows on the way up: they would then sit
+/// in native history *and* in the redraw, one copy per open/close. The open and
+/// close sides must agree — an overlay exempted from eviction but not restored
+/// loses the rows instead — so both ask this.
+fn overlay_is_restored_on_close(live: &[RenderLine]) -> bool {
+    live.iter().any(|line| line.region.is_volatile_overlay())
 }
 
 /// Whether a volatile overlay occupies the whole viewport, leaving no rows
@@ -1231,6 +1223,75 @@ mod tests {
                 .contains(&TerminalCommand::ClearVisibleAndScrollback),
             "the driver resumed the caller's reflow with its own replay policy"
         );
+    }
+
+    // A palette shorter than the pane still grows the live block, and the
+    // transcript above it was scrolled into native history to make room — for
+    // a surface that is about to close and give the room back.
+    #[test]
+    fn an_overlay_shorter_than_the_pane_does_not_scroll_the_transcript_away() {
+        fn cement(index: u64) -> RenderLine {
+            RenderLine {
+                cement_id: Some(index),
+                ..RenderLine::new(Region::Cement, format!("uniquecement{index:02}"))
+            }
+        }
+
+        let size = Size::new(40, 30);
+        let transcript: Vec<RenderLine> = (1..=20).map(cement).collect();
+        let frame_with = |live: Vec<RenderLine>| RenderFrame {
+            lines: transcript.iter().cloned().chain(live).collect(),
+            cursor: None,
+            viewport: size,
+        };
+        let before = frame_with(vec![
+            RenderLine::new(Region::StateBand, "band"),
+            RenderLine::new(Region::InputChrome, "composer"),
+            RenderLine::new(Region::Status, "status"),
+        ]);
+        // Shorter than the pane, so this never reaches the full-height path.
+        // The composer sits below it, as it does whenever a palette is open.
+        let overlay = frame_with(
+            (1..=16)
+                .map(|row| RenderLine::new(Region::Palette, format!("palette-{row}")))
+                .chain([
+                    RenderLine::new(Region::InputChrome, "composer"),
+                    RenderLine::new(Region::Status, "status"),
+                ])
+                .collect(),
+        );
+        let after = frame_with(vec![
+            RenderLine::new(Region::InputChrome, "composer"),
+            RenderLine::new(Region::Status, "status"),
+        ]);
+
+        let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
+        driver.render(&before, &RenderFrame::default()).unwrap();
+        let banked = driver.backend().scrollback_lines().len();
+
+        driver.render(&overlay, &before).unwrap();
+        assert_eq!(
+            driver.backend().scrollback_lines().len(),
+            banked,
+            "opening the overlay scrolled the transcript it only covers"
+        );
+
+        driver.render(&after, &overlay).unwrap();
+        let seen: Vec<String> = driver
+            .backend()
+            .scrollback_lines()
+            .into_iter()
+            .chain(driver.backend().visible_lines())
+            .map(|row| row.trim().to_string())
+            .collect();
+        for index in 1..=20 {
+            let row = format!("uniquecement{index:02}");
+            assert_eq!(
+                seen.iter().filter(|seen| **seen == row).count(),
+                1,
+                "{row} was lost or duplicated across the open/close: {seen:?}"
+            );
+        }
     }
 
     // The caller's bounded replay may keep rows the driver's row cap would

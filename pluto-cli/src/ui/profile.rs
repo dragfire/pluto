@@ -461,7 +461,8 @@ pub fn profile_large_cement_append_workload(
                 registry,
             );
             let frame = compiler.compile_layout(layout, size);
-            let plan = plan_scrollback(&frame, &mut emission);
+            let plan = plan_scrollback(&frame, emission);
+            emission = plan.next_emission;
             if plan.append.len() > live_count(&frame) {
                 metrics.discontinuity_frames += 1;
             }
