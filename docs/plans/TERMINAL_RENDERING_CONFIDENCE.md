@@ -22,32 +22,41 @@ are fixed on that branch:
 | A live row reached native scrollback | Fixed. `bank_rows` wrote each row over the cells the previous frame left, so a cement row shorter than the one beneath it carried that row's tail and the pair was banked as one line. Not `stale_rows_below`, which was the wrong first guess. Guarded by `banking_a_short_cement_row_does_not_carry_the_row_beneath_it`. |
 | **The restore redraws rows already in native scrollback** (seed `0b2b8ca1…`, width 40, height 29: `✗ FAULTED` twice) | **Open, and not a restoration tweak.** Surfaced in review by the oracle as it stood once the stale-tail defect was corrected; the shared-occurrence change below did not find it and addresses a separate weakness. |
 
-### The open defect
+### Eviction accounting: what the counter indexes
 
-`render_explicit` banks cement through the band above an overlay whenever there
-is room — traced at `area_y=1, overlay=true`. The restore then redraws it from
-the canonical frame, so it appears twice.
+`BankedHistory` carries two facts, because resetting a count at a purge is only
+one of them:
 
-The driver has no record of how many cement rows are actually in native
-scrollback. `Coverage` and the `old_area.y` fallback are both proxies for it,
-and both are wrong once cement is banked during coverage. `Coverage` is
-additionally absent whenever the overlay opens on the first render, when
-`prev_live` is empty — which is the saved seed.
+- `rows` — an offset into *the sequence native scrollback actually holds*.
+- `canonical_prefix` — whether that sequence is a prefix of the canonical
+  transcript, so the offset means anything to a frame carrying canonical rows.
 
-The fix is explicit accounting, not another boundary formula: track the rows
-actually in native history and have the restore place only `history[banked..]`,
-so the quantity the restore needs is a fact the driver holds rather than one it
-infers.
+Ordinary appends preserve the prefix; a bounded replay destroys it.
+`render_history_tail` keeps the root header and truncates the middle, so what
+the terminal holds is neither a prefix nor a suffix of the canonical rows and no
+offset into it is meaningful. `canonical_offset()` returns `None` there, and a
+consumer that cannot index must reconstruct rather than restore.
 
-The counter must follow *evictions*, not calls to `bank_rows`. Rows also reach
-history through ordinary scrolling — the append band above an overlay is how
-this defect arises — and reconstruction resets it, since a purge empties
-scrollback before replaying. A counter incremented only where this code banks
-deliberately would be another proxy, wrong in the same way.
+The count follows *evictions*, not calls to the flush: ordinary scrolling
+through the band above the live block is how most rows reach history, and a
+purge resets both fields. `assert_banked_matches_scrollback` checks the count
+against the terminal rather than against the call sites, which is what makes it
+a count and not another proxy. The test oracle stays independent of all of this.
 
-The test oracle stays independent of that counter. It is derived from the
-compiled frame and what the terminal shows; reading the driver's own bookkeeping
-would make it agree with the renderer by construction.
+### Open
+
+The sweep's duplication (seed `0b2b8ca1…`) is fixed by the accounting above —
+the restore now places `history[banked..]` instead of re-drawing rows already in
+scrollback.
+
+Anchoring the restore on what it actually places, rather than on the whole
+transcript, regressed
+`regression_seeds::palette_open_close_restores_transcript_after_full_height_surface`:
+rows that were on screen now reach history, so `visible[0]` is no longer the
+prompt echo. That seed guards a real behaviour and must not be weakened to match
+the change. Either the accounting over-counts for its geometry — it starts with
+a shell floor of 2 — or the anchor needs to reserve rows the floor blocks.
+Resolve that before landing.
 
 ### What the property does and does not prove
 

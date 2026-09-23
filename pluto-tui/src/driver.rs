@@ -31,6 +31,60 @@ pub struct FrameDriver<B> {
     resize_reflow_max_rows: Option<usize>,
     /// What the transcript looked like when a volatile overlay covered it.
     covered: Option<Coverage>,
+    /// How much of the transcript is already in native scrollback.
+    banked: BankedHistory,
+}
+
+/// What native scrollback holds, for the one question the restore asks of it:
+/// how much of the transcript is already there.
+///
+/// `rows` is an offset into *the sequence the terminal actually holds*, which
+/// is the canonical transcript only while `canonical_prefix` is true. Ordinary
+/// appends keep that true — they extend the prefix. A bounded replay does not:
+/// `render_history_tail` keeps the root header and truncates the middle, so
+/// what the terminal holds is neither a prefix nor a suffix of the canonical
+/// rows, and `canonical[rows..]` names rows that are not the ones in history.
+///
+/// Resetting the count at a purge is therefore not enough on its own. A purge
+/// that replays the whole transcript restores the prefix relationship; one that
+/// replays a bounded subset breaks it, and until something replays in full
+/// again no consumer may index the canonical transcript by this count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BankedHistory {
+    rows: usize,
+    canonical_prefix: bool,
+}
+
+impl Default for BankedHistory {
+    fn default() -> Self {
+        // Empty scrollback is a prefix of every transcript.
+        Self {
+            rows: 0,
+            canonical_prefix: true,
+        }
+    }
+}
+
+impl BankedHistory {
+    /// Rows evicted in scroll order, extending the sequence already there.
+    fn evicted(&mut self, rows: usize) {
+        self.rows = self.rows.saturating_add(rows);
+    }
+
+    /// A purge emptied scrollback and replayed `replayed` of `canonical` rows,
+    /// leaving `on_screen` of them visible.
+    fn reconstructed(&mut self, replayed: usize, canonical: usize, on_screen: usize) {
+        self.rows = replayed.saturating_sub(on_screen);
+        self.canonical_prefix = replayed == canonical;
+    }
+
+    /// How much of `canonical` the restore may treat as already in history.
+    ///
+    /// `None` when scrollback holds a sequence the canonical rows cannot index,
+    /// which is a reason to reconstruct rather than restore.
+    fn canonical_offset(&self) -> Option<usize> {
+        self.canonical_prefix.then_some(self.rows)
+    }
 }
 
 /// The placement a volatile overlay covered, and the transcript it covered.
@@ -67,6 +121,7 @@ impl<B: Backend> FrameDriver<B> {
             viewport: InlineViewport::new(size, cursor),
             resize_reflow_max_rows,
             covered: None,
+            banked: BankedHistory::default(),
         }
     }
 
@@ -325,6 +380,7 @@ impl<B: Backend> FrameDriver<B> {
                 self.backend.command(TerminalCommand::NewLine)?;
             }
         }
+        self.banked.evicted(rows.len());
         self.backend.command(TerminalCommand::ResetScrollRegion)
     }
 
@@ -363,37 +419,44 @@ impl<B: Backend> FrameDriver<B> {
         let anchor = covered
             .filter(|coverage| coverage.cement_rows == history.len())
             .map(|coverage| coverage.top);
+        // Rows this restore is responsible for: the transcript minus whatever
+        // native scrollback already holds.
+        //
+        // The driver counts that rather than inferring it. `Coverage` and
+        // `old_area.y` were both proxies and both wrong once cement is banked
+        // through the band above an overlay, which puts a row in history while
+        // the canonical frame still carries it — redrawing it then shows it
+        // twice. `None` means scrollback holds a sequence these rows cannot
+        // index, so none of them can be treated as already there.
+        let already_banked = self
+            .banked
+            .canonical_offset()
+            .unwrap_or_default()
+            .min(history.len());
+        let placeable = &history[already_banked..];
+        // Anchored on what is actually placed, not on the whole transcript:
+        // reserving rows for cement that is already in history leaves a blank
+        // band above the restored rows.
         let clipped = self.viewport.layout_with_cement_rows(
             frame.viewport,
             live.len(),
-            history.len(),
+            placeable.len(),
             anchor,
         );
         let area = self.viewport.area();
         let floor = self.viewport.shell_floor().min(area.y);
-        let history_top = floor.max(area.y.saturating_sub(capped_u16(history.len())));
-        let visible_start = history
-            .len()
-            .saturating_sub(area.y.saturating_sub(history_top) as usize);
-        // Rows the overlay covered that no longer fit above the live block.
-        //
-        // The live block can grow while the overlay is up — an answer streaming
-        // behind a palette — leaving fewer rows above it than the overlay
-        // found, or none at all. Those rows were exempted from eviction on the
-        // way up precisely because this restore was going to redraw them, so
-        // dropping them here loses them outright.
-        //
-        // Only the ones not already in native scrollback. When the overlay
-        // arrived, `top` rows of cement were on screen and the rest of that
-        // transcript was already banked; anything cemented since was on neither
-        // and is the caller's to place now. Re-banking a row that is already in
-        // history shows it twice.
-        let already_banked = covered
-            .map(|coverage| coverage.cement_rows.saturating_sub(coverage.top as usize))
-            .unwrap_or_else(|| history.len().saturating_sub(old_area.y as usize));
-        let bank_from = already_banked.min(visible_start);
-        let overflowed = history[bank_from..visible_start].to_vec();
-        let visible_history = history.iter().skip(visible_start);
+        // What fits above the live block. The rest was covered and has no
+        // other way back — the exemption that stops those rows being evicted
+        // on the way up is what makes this restore responsible for them — so
+        // it is banked rather than dropped.
+        let capacity = area.y.saturating_sub(floor) as usize;
+        let banked_now = placeable.len().saturating_sub(capacity);
+        let overflowed = placeable[..banked_now].to_vec();
+        let visible_history = placeable[banked_now..].iter();
+        let history_top = area
+            .y
+            .saturating_sub(capped_u16(placeable.len() - banked_now))
+            .max(floor);
         let clear_top = old_area.y.min(area.y).min(history_top);
         let clear_bottom = frame.viewport.height.max(1);
 
@@ -467,6 +530,15 @@ impl<B: Backend> FrameDriver<B> {
         // is re-established rather than dropped: a palette filtered below the
         // viewport reconstructs here and then grows back over the result.
         if purge {
+            // Scrollback was emptied and this sequence replayed into it. When
+            // it is the whole transcript the prefix relationship holds again;
+            // when a caller bounded it, no canonical offset describes what the
+            // terminal now holds.
+            self.banked.reconstructed(
+                history.len(),
+                cement_rows(frame),
+                area.y.min(capped_u16(history.len())) as usize,
+            );
             self.covered = live
                 .iter()
                 .any(|line| line.region.is_volatile_overlay())
@@ -574,6 +646,11 @@ impl<B: Backend> FrameDriver<B> {
                         this.backend.command(TerminalCommand::NewLine)?;
                     }
                     this.backend.write(line)?;
+                }
+                if !purge {
+                    // One `NewLine` per row written, each evicting the oldest
+                    // row the band still held, in scroll order.
+                    this.banked.evicted(scrolled.len());
                 }
             }
             this.backend.command(TerminalCommand::ResetScrollRegion)?;
@@ -1334,6 +1411,140 @@ mod tests {
                 .contains(&TerminalCommand::ClearVisibleAndScrollback),
             "the driver resumed the caller's reflow with its own replay policy"
         );
+    }
+
+    // `banked.rows` counts evictions and the restore indexes the transcript
+    // with it. Anything that scrolls the main buffer evicts — ordinary appends
+    // through the band above the live block, the flush, the repair scrolls — so
+    // counting only the sites that bank deliberately makes it a proxy again,
+    // which is how `Coverage` and `old_area.y` were wrong.
+    //
+    // Checked against the terminal rather than against those sites: while
+    // scrollback is a canonical prefix, its length is what the count must equal.
+    fn assert_banked_matches_scrollback(driver: &FrameDriver<VirtualTerminal>, at: &str) {
+        if !driver.banked.canonical_prefix {
+            return;
+        }
+        let actual = driver
+            .backend()
+            .scrollback_lines()
+            .iter()
+            .filter(|row| !row.trim().is_empty())
+            .count();
+        assert_eq!(
+            driver.banked.rows, actual,
+            "{at}: counted {} evictions, native scrollback holds {actual} rows",
+            driver.banked.rows
+        );
+    }
+
+    #[test]
+    fn eviction_accounting_tracks_appends_that_scroll_out_of_the_band() {
+        fn cement(index: u64) -> RenderLine {
+            RenderLine {
+                cement_id: Some(index),
+                ..RenderLine::new(Region::Cement, format!("cement{index:02}"))
+            }
+        }
+
+        let size = Size::new(40, 6);
+        let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
+        let mut previous = RenderFrame::default();
+        for count in 1..=12u64 {
+            let frame = RenderFrame {
+                lines: (1..=count)
+                    .map(cement)
+                    .chain([
+                        RenderLine::new(Region::InputChrome, "composer"),
+                        RenderLine::new(Region::Status, "status"),
+                    ])
+                    .collect(),
+                cursor: None,
+                viewport: size,
+            };
+            driver.render(&frame, &previous).unwrap();
+            assert_banked_matches_scrollback(&driver, &format!("after {count} cement rows"));
+            previous = frame;
+        }
+    }
+
+    #[test]
+    fn eviction_accounting_survives_an_overlay_open_and_close() {
+        fn cement(index: u64) -> RenderLine {
+            RenderLine {
+                cement_id: Some(index),
+                ..RenderLine::new(Region::Cement, format!("cement{index:02}"))
+            }
+        }
+
+        let size = Size::new(40, 6);
+        let transcript: Vec<RenderLine> = (1..=8).map(cement).collect();
+        let frame_with = |live: Vec<RenderLine>| RenderFrame {
+            lines: transcript.iter().cloned().chain(live).collect(),
+            cursor: None,
+            viewport: size,
+        };
+        let before = frame_with(vec![RenderLine::new(Region::InputChrome, "composer")]);
+        let overlay = frame_with(
+            (1..=6)
+                .map(|row| RenderLine::new(Region::Palette, format!("palette-{row}")))
+                .collect(),
+        );
+
+        let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
+        driver.render(&before, &RenderFrame::default()).unwrap();
+        assert_banked_matches_scrollback(&driver, "before the overlay");
+        driver.render(&overlay, &before).unwrap();
+        assert_banked_matches_scrollback(&driver, "while covered");
+        driver.render(&before, &overlay).unwrap();
+        assert_banked_matches_scrollback(&driver, "after the close");
+    }
+
+    // Cement can arrive while an overlay is up, and if the overlay is shorter
+    // than the pane there are rows above it for the append to scroll through.
+    // Those evictions are ordinary scrolling, not a call to the flush, and the
+    // restore indexes the transcript by their count.
+    #[test]
+    fn eviction_accounting_tracks_cement_appended_while_an_overlay_is_up() {
+        fn cement(index: u64) -> RenderLine {
+            RenderLine {
+                cement_id: Some(index),
+                ..RenderLine::new(Region::Cement, format!("cement{index:02}"))
+            }
+        }
+
+        let size = Size::new(40, 12);
+        let tail = || {
+            [
+                RenderLine::new(Region::InputChrome, "composer"),
+                RenderLine::new(Region::Status, "status"),
+            ]
+        };
+        let palette =
+            || (1..=8).map(|row| RenderLine::new(Region::Palette, format!("palette-{row}")));
+        let idle = RenderFrame {
+            lines: tail().into_iter().collect(),
+            cursor: None,
+            viewport: size,
+        };
+        // Shorter than the pane, so rows remain above it.
+        let covered = RenderFrame {
+            lines: palette().chain(tail()).collect(),
+            cursor: None,
+            viewport: size,
+        };
+        let cemented = RenderFrame {
+            lines: (1..=4).map(cement).chain(palette()).chain(tail()).collect(),
+            cursor: None,
+            viewport: size,
+        };
+
+        let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
+        driver.render(&idle, &RenderFrame::default()).unwrap();
+        driver.render(&covered, &idle).unwrap();
+        driver.render(&cemented, &covered).unwrap();
+
+        assert_banked_matches_scrollback(&driver, "cement appended under an overlay");
     }
 
     // Banking writes each row over whatever the frame being replaced left in
