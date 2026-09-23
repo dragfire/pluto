@@ -26,6 +26,7 @@ use crate::ui::transcript::ActivityDetail;
 use crate::ui::view;
 use pluto_tui::frame::EmissionState;
 use pluto_tui::geometry::inline_content_width;
+use pluto_tui::render::ReplayScope;
 use pluto_tui::theme::Theme;
 
 const EXIT_CONFIRMATION_WINDOW: Duration = Duration::from_millis(1_500);
@@ -266,9 +267,14 @@ impl UiState {
         width: u16,
         height: u16,
         max_rows: Option<usize>,
-    ) -> (view::Frame, EmissionState, usize) {
+    ) -> (view::Frame, EmissionState, usize, ReplayScope) {
         let Some(content_width) = inline_content_width(width) else {
-            return (view::Frame::default(), Default::default(), 0);
+            return (
+                view::Frame::default(),
+                Default::default(),
+                0,
+                ReplayScope::Complete,
+            );
         };
         let mut live = view::normalize_live_with_registry(
             &mut self.model,
@@ -277,11 +283,11 @@ impl UiState {
             height,
             &self.registry,
         );
-        let (mut history, emission, formatted_items) =
+        let (mut history, emission, formatted_items, scope) =
             view::render_history_tail(&self.model, content_width, theme, max_rows);
         history.append(&mut live.lines);
         live.lines = history;
-        (live, emission, formatted_items)
+        (live, emission, formatted_items, scope)
     }
 
     /// The last-reported terminal size.
@@ -2270,7 +2276,7 @@ mod tests {
             ));
         state.screen_mut().open_model_picker();
 
-        let (frame, emission, formatted) = state.reflow_frame(&Theme::dark(), 79, 24, Some(10));
+        let (frame, emission, formatted, _) = state.reflow_frame(&Theme::dark(), 79, 24, Some(10));
         assert!(
             frame
                 .lines

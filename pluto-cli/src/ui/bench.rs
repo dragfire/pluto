@@ -1162,7 +1162,7 @@ fn reflow_layout(
         size.height,
         registry,
     );
-    let (mut history, emission, _) =
+    let (mut history, emission, _, _) =
         view::render_history_tail(screen, content_width, compiler.theme(), Some(10_000));
     history.append(&mut live.lines);
     live.lines = history;

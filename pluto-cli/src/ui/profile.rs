@@ -178,7 +178,7 @@ pub fn profile_production_resize_workload(
             final_size.height,
             registry,
         );
-        let (mut history, emission, _) =
+        let (mut history, emission, _, _) =
             view::render_history_tail(&screen, content_width, compiler.theme(), Some(cap));
         metrics.history_rows_formatted += history.len();
         metrics.history_rows_replayed += history.len();
@@ -546,7 +546,7 @@ pub fn profile_theme_switch_workload(
         size.height,
         registry,
     );
-    let (mut history, emission, _) =
+    let (mut history, emission, _, _) =
         view::render_history_tail(&screen, content_width, compiler.theme(), Some(cap));
     metrics.history_rows_replayed = history.len();
     history.append(&mut live.lines);

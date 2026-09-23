@@ -33,9 +33,6 @@ pub struct FrameDriver<B> {
     covered: Option<Coverage>,
     /// How much of the transcript is already in native scrollback.
     banked: BankedHistory,
-    /// Whether the next purge replays the whole transcript. Set by the caller
-    /// that owns the replay; the driver's own reflow always replays in full.
-    replay_scope: ReplayScope,
 }
 
 /// What native scrollback holds, for the one question the restore asks of it:
@@ -129,7 +126,6 @@ impl<B: Backend> FrameDriver<B> {
             resize_reflow_max_rows,
             covered: None,
             banked: BankedHistory::default(),
-            replay_scope: ReplayScope::Complete,
         }
     }
 
@@ -175,7 +171,7 @@ impl<B: Backend> FrameDriver<B> {
             intent
         };
         if intent == RenderIntent::ResizePreview {
-            return self.render_explicit(frame, &[], false);
+            return self.render_explicit(frame, &[], None);
         }
         if intent == RenderIntent::ResizeReflow {
             if overlay_fills_viewport(frame) {
@@ -190,12 +186,14 @@ impl<B: Backend> FrameDriver<B> {
                 Some(limit) => &history[history.len().saturating_sub(limit)..],
                 None => history.as_slice(),
             };
-            self.replay_scope = if history.len() == cement_rows(frame) {
+            // This branch applies its own row cap, so it knows directly
+            // whether it left anything out.
+            let scope = if history.len() == cement_rows(frame) {
                 ReplayScope::Complete
             } else {
                 ReplayScope::Bounded
             };
-            let result = self.render_explicit(frame, history, true);
+            let result = self.render_explicit(frame, history, Some(scope));
             if result.is_ok() {
                 self.emission = complete_emission_state(frame);
                 self.pending_resize = false;
@@ -260,7 +258,9 @@ impl<B: Backend> FrameDriver<B> {
                 // knowing what is already there.
                 let result = match self.banked.canonical_offset() {
                     Some(banked) => self.render_visible_reflow(frame, &history, covered, banked),
-                    None => self.render_explicit(frame, &history, true),
+                    // Rebuilding from the canonical frame, so scrollback is a
+                    // prefix of it again afterwards.
+                    None => self.render_explicit(frame, &history, Some(ReplayScope::Complete)),
                 };
                 if result.is_ok() {
                     self.emission = complete_emission_state(frame);
@@ -312,7 +312,7 @@ impl<B: Backend> FrameDriver<B> {
         } else if relative {
             self.transaction(|this| this.render_full(frame, prev, &plan))?;
         } else {
-            self.render_explicit(frame, &plan.append.iter().collect::<Vec<_>>(), false)?;
+            self.render_explicit(frame, &plan.append.iter().collect::<Vec<_>>(), None)?;
         }
 
         self.emission = plan.next_emission;
@@ -341,7 +341,6 @@ impl<B: Backend> FrameDriver<B> {
         emission: EmissionState,
         scope: ReplayScope,
     ) -> Result<ReflowOutcome, B::Error> {
-        self.replay_scope = scope;
         // Deferring hands the reconstruction to the caller, so the driver gives
         // up its own pending reflow with it. Leaving it armed lets the next
         // ordinary update promote itself into the driver's reflow branch, whose
@@ -349,7 +348,7 @@ impl<B: Backend> FrameDriver<B> {
         // outside its row cap — the reconstruction the caller then performs
         // repairs that, but only after it has already happened.
         if overlay_fills_viewport(frame) {
-            self.render_explicit(frame, &[], false)?;
+            self.render_explicit(frame, &[], None)?;
             self.pending_resize = false;
             return Ok(ReflowOutcome::Deferred);
         }
@@ -358,7 +357,7 @@ impl<B: Backend> FrameDriver<B> {
             .iter()
             .filter(|line| line.region == Region::Cement)
             .collect::<Vec<_>>();
-        self.render_explicit(frame, &history, true)?;
+        self.render_explicit(frame, &history, Some(scope))?;
         self.emission = emission;
         self.pending_resize = false;
         Ok(ReflowOutcome::Reconstructed)
@@ -416,7 +415,7 @@ impl<B: Backend> FrameDriver<B> {
     /// The frame that closes the overlay has room, and `pending_resize`
     /// promotes it to the reflow this one skipped.
     fn defer_reflow(&mut self, frame: &RenderFrame) -> Result<(), B::Error> {
-        let result = self.render_explicit(frame, &[], false);
+        let result = self.render_explicit(frame, &[], None);
         if result.is_ok() {
             self.pending_resize = true;
         }
@@ -516,11 +515,16 @@ impl<B: Backend> FrameDriver<B> {
         &mut self,
         frame: &RenderFrame,
         history: &[&RenderLine],
-        purge: bool,
+        // `Some` purges, and says whether the replay is the whole transcript.
+        // Carried with the operation rather than stored on the driver: a scope
+        // left over from an earlier reconstruction describes rows this one just
+        // replaced, and a full rebuild would keep reporting itself bounded.
+        purge: Option<ReplayScope>,
     ) -> Result<(), B::Error> {
         let live = live_lines(frame);
         let old_area = self.viewport.area();
-        let mut clipped = if purge {
+        let purging = purge.is_some();
+        let mut clipped = if purging {
             self.viewport
                 .layout_after_purge(frame.viewport, live.len(), history.len())
         } else {
@@ -534,7 +538,7 @@ impl<B: Backend> FrameDriver<B> {
         // between the durable event and the composer. Fill the new cement at
         // the old live top, then place the remaining live rows immediately
         // after it; no native history is replayed or discarded.
-        let inline_rows = if purge {
+        let inline_rows = if purging {
             0
         } else {
             cement_inline_rows(history.len(), area.y, old_area.y)
@@ -550,14 +554,14 @@ impl<B: Backend> FrameDriver<B> {
         // overlay that is still up goes on to cover this new one, so the record
         // is re-established rather than dropped: a palette filtered below the
         // viewport reconstructs here and then grows back over the result.
-        if purge {
+        if let Some(scope) = purge {
             // Scrollback was emptied and this sequence replayed into it. When
             // it is the whole transcript the prefix relationship holds again;
             // when a caller bounded it, no canonical offset describes what the
             // terminal now holds.
             self.banked.reconstructed(
                 history.len(),
-                self.replay_scope,
+                scope,
                 area.y.min(capped_u16(history.len())) as usize,
             );
             self.covered = live
@@ -570,12 +574,12 @@ impl<B: Backend> FrameDriver<B> {
         }
 
         self.transaction(|this| {
-            if purge {
+            if purging {
                 this.backend
                     .command(TerminalCommand::ClearVisibleAndScrollback)?;
             }
 
-            if !purge && !history.is_empty() {
+            if !purging && !history.is_empty() {
                 for row in old_area.y
                     ..old_area
                         .y
@@ -602,7 +606,7 @@ impl<B: Backend> FrameDriver<B> {
             // being kept — and the restore then draws a second, one per
             // open/close cycle.
             let restored_when_it_closes = overlay_is_restored_on_close(live);
-            let shrink_rows = if purge || restored_when_it_closes {
+            let shrink_rows = if purging || restored_when_it_closes {
                 0
             } else {
                 old_area.y.saturating_sub(area.y)
@@ -642,7 +646,7 @@ impl<B: Backend> FrameDriver<B> {
             // through the whole viewport instead and flush the tail past row
             // zero, then let the live write below repaint over the blanks.
             // An overlay is exempt: its covered rows are redrawn on close.
-            if !scrolled.is_empty() && area.y == 0 && !restored_when_it_closes && !purge {
+            if !scrolled.is_empty() && area.y == 0 && !restored_when_it_closes && !purging {
                 this.bank_rows(scrolled, frame.viewport)?;
             }
 
@@ -651,9 +655,9 @@ impl<B: Backend> FrameDriver<B> {
                     top: 0,
                     bottom: area.y,
                 })?;
-                let start_row = if purge && scrolled.len() < area.y as usize {
+                let start_row = if purging && scrolled.len() < area.y as usize {
                     area.y.saturating_sub(capped_u16(scrolled.len()))
-                } else if purge {
+                } else if purging {
                     0
                 } else {
                     area.y.saturating_sub(1)
@@ -663,12 +667,12 @@ impl<B: Backend> FrameDriver<B> {
                     row: start_row,
                 })?;
                 for (index, line) in scrolled.iter().enumerate() {
-                    if index > 0 || !purge {
+                    if index > 0 || !purging {
                         this.backend.command(TerminalCommand::NewLine)?;
                     }
                     this.backend.write(line)?;
                 }
-                if !purge {
+                if !purging {
                     // One `NewLine` per row written, each evicting the oldest
                     // row the band still held, in scroll order.
                     this.banked.evicted(scrolled.len());
@@ -676,7 +680,7 @@ impl<B: Backend> FrameDriver<B> {
             }
             this.backend.command(TerminalCommand::ResetScrollRegion)?;
 
-            let (clear_top, clear_bottom) = if purge {
+            let (clear_top, clear_bottom) = if purging {
                 (area.y, area.y.saturating_add(area.height))
             } else if !history.is_empty() {
                 // Top-anchored live block: sweep every volatile row from the
@@ -1115,6 +1119,38 @@ mod tests {
         let after = driver.backend().scrollback_lines();
         eprintln!("after banked={:?} history={after:?}", driver.banked);
         assert_eq!(after.iter().filter(|row| row.trim() == "c03").count(), 1);
+    }
+
+    // A later full reconstruction replaces the bounded rows, so it also
+    // replaces what they implied. Keeping the scope on the driver left the
+    // bounded verdict behind and made every subsequent overlay close rebuild.
+    #[test]
+    fn a_full_reconstruction_clears_a_previous_bounded_scope() {
+        let size = Size::new(40, 6);
+        let mut driver = FrameDriver::new(VirtualTerminal::new(40, 6));
+        let canonical = accounting_frame(size, 1, 10, 1, false);
+        let bounded = accounting_frame(size, 3, 10, 1, false);
+
+        driver
+            .render_reflow_with_emission(
+                &bounded,
+                complete_emission_state(&canonical),
+                ReplayScope::Bounded,
+            )
+            .unwrap();
+        assert!(driver.banked.canonical_offset().is_none());
+
+        driver
+            .render_reflow_with_emission(
+                &canonical,
+                complete_emission_state(&canonical),
+                ReplayScope::Complete,
+            )
+            .unwrap();
+        assert!(
+            driver.banked.canonical_offset().is_some(),
+            "a complete replay leaves scrollback a prefix of the transcript again"
+        );
     }
 
     #[test]

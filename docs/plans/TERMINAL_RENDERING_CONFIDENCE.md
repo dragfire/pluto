@@ -57,12 +57,33 @@ than the review; three fail:
 | `live_growth_evictions_are_counted` | The shrink repair scrolls the band without counting. Growing the live block leaves two cement rows in history against a count of zero, and a later overlay close redraws them: `c01, c02, c01, c02`. |
 | `growth_then_overlay_close_keeps_each_cement_row_once` | The consequence of the above at the close. |
 
-The model this needs is a pair, not a single counter: rows in native scrollback
-*and* transcript rows currently displayed above the live block, with the
-invariant that they sum to the rows placed so far. Every scroll then evicts
-`min(newlines, on_screen)` transcript rows and the rest blanks, which is exactly
-the distinction the startup floor exposes. Each scrolling site — the append
-band, the shrink repair, the flush, the purge — updates both.
+The model this needs is **placement**, not populations. Two counts do not
+determine which rows leave: for a band of
+
+    [blank, blank, c01, c02, c03]
+
+scrolling twice evicts zero transcript rows, because evictions come off the top
+of the region and the shell-floor blanks are there. `min(scrolled, displayed)`
+predicts two. Verified against `VirtualTerminal`.
+
+So the state has to say *where* the displayed transcript starts, not only how
+much of it there is — the row the driver already computes as `history_top`.
+Each scroll of `n` rows over a region then evicts
+`min(n.saturating_sub(history_top), displayed)` transcript rows, and the rest
+are rows above it that were never transcript.
+
+A transcript row is in exactly one of three states, and the third is easy to
+forget:
+
+- **banked** — in native scrollback,
+- **displayed** — on screen above the live block,
+- **covered** — neither, because an overlay is over it. The eviction exemption
+  is what creates this state, and it is the reason a covered row cannot be
+  counted as either.
+
+The invariant is that the three partition the rows placed so far. Every
+scrolling site — the append band, the shrink repair, the flush, the purge —
+moves rows between them, and none may lose one.
 
 Fixed in this pass, from the same review:
 

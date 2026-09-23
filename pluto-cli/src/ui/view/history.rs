@@ -9,7 +9,7 @@ use pluto_tui::frame::EmissionState;
 use pluto_tui::render::{Attributes, Span};
 use pluto_tui::theme::Theme;
 
-use pluto_tui::render::{Region, RenderLine};
+use pluto_tui::render::{Region, RenderLine, ReplayScope};
 
 /// Render the newest canonical cement rows needed for resize replay.
 ///
@@ -20,7 +20,7 @@ pub fn render_history_tail(
     width: u16,
     theme: &Theme,
     max_rows: Option<usize>,
-) -> (Vec<RenderLine>, EmissionState, usize) {
+) -> (Vec<RenderLine>, EmissionState, usize, ReplayScope) {
     let truncated_total = screen
         .transcript()
         .cemented()
@@ -52,6 +52,7 @@ pub fn render_history_tail(
     let mut newer_visible = live_visible;
     let mut newer_continues_rail = false;
     let mut latest_rows = 0usize;
+    let mut omitted = false;
     let latest_id = screen
         .transcript()
         .cemented()
@@ -64,7 +65,8 @@ pub fn render_history_tail(
         .iter()
         .find(|item| matches!(item.content, LiveContent::SessionHeader { .. }));
 
-    for item in screen.transcript().cemented().iter().rev() {
+    let mut walked = screen.transcript().cemented().iter().rev().peekable();
+    while let Some(item) = walked.next() {
         // The root header is orientation, not ordinary transcript tail. Replay
         // it once before the newest bounded suffix regardless of its age.
         if initial_header.is_some_and(|header| header.id == item.id) {
@@ -112,6 +114,11 @@ pub fn render_history_tail(
         rows += block.len();
         blocks.push(block);
         if max_rows.is_some_and(|limit| rows >= limit) {
+            // Whether anything was left out is knowable only here, where the
+            // bound is applied. A caller counting rendered items cannot tell a
+            // complete header-only replay (no items walked) from a truncated
+            // one, nor a block this rendered short from one it rendered whole.
+            omitted = walked.next().is_some();
             break;
         }
     }
@@ -163,11 +170,20 @@ pub fn render_history_tail(
         let tail_rows = lines.len().saturating_sub(header_rows);
         if tail_rows > limit {
             lines.drain(header_rows..header_rows + tail_rows - limit);
+            omitted = true;
         }
     }
+    // Complete only when nothing was left out. A cap that never bound still
+    // yields the whole transcript, and a replay of the whole transcript makes
+    // native scrollback a prefix of it again.
+    let scope = if omitted {
+        ReplayScope::Bounded
+    } else {
+        ReplayScope::Complete
+    };
     let emission = latest_id.map_or_else(Default::default, |id| EmissionState {
         emitted_cement: id,
         emitted_rows: latest_rows,
     });
-    (lines, emission, formatted_items)
+    (lines, emission, formatted_items, scope)
 }

@@ -83,7 +83,7 @@ fn history_tail_keeps_exact_newest_rows_and_separator_ownership() {
             .transcript_mut()
             .push_cemented_for_test(CementedItem::new(id, LiveContent::Echo(text.to_string())));
     }
-    let (lines, emission, formatted) = render_history_tail(&screen, 40, &Theme::dark(), Some(3));
+    let (lines, emission, formatted, _) = render_history_tail(&screen, 40, &Theme::dark(), Some(3));
     assert_eq!(
         lines
             .iter()
@@ -113,7 +113,7 @@ fn history_tail_keeps_the_initial_header_before_a_bounded_suffix() {
             3,
             LiveContent::Echo("new transcript".to_string()),
         ));
-    let (lines, _, _) = render_history_tail(&screen, 80, &Theme::dark(), Some(1));
+    let (lines, _, _, _) = render_history_tail(&screen, 80, &Theme::dark(), Some(1));
     let text = lines
         .iter()
         .map(|line| line.plain_text())
@@ -2040,7 +2040,7 @@ fn fault_block_survives_the_follow_up_it_advertises() {
 #[test]
 fn replayed_history_renders_the_fault_block_with_the_live_policy() {
     let screen = terminal_event_screen(UiLayout::Transcript, fault_event());
-    let (lines, _, _) =
+    let (lines, _, _, _) =
         crate::ui::view::history::render_history_tail(&screen, 80, &Theme::dark(), None);
     let replayed: Vec<String> = lines.iter().map(|line| line.plain_text()).collect();
     assert!(

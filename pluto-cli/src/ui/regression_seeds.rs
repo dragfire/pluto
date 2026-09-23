@@ -1153,7 +1153,7 @@ fn theme_reflow_of_a_fresh_session_does_not_append_the_header_on_typing() {
         size.height,
         &test_registry(),
     );
-    let (mut history, emission, _) =
+    let (mut history, emission, _, _) =
         view::render_history_tail(&screen, width, compiler.theme(), Some(10_000));
     history.append(&mut live.lines);
     live.lines = history;
@@ -1583,7 +1583,7 @@ fn rapid_resize_stream_then_finish_replays_each_logical_block_once() {
         size.height,
         &registry,
     );
-    let (mut history, emission, _) =
+    let (mut history, emission, _, _) =
         view::render_history_tail(&screen, width, compiler.theme(), None);
     history.append(&mut live.lines);
     live.lines = history;
@@ -1603,7 +1603,7 @@ fn rapid_resize_stream_then_finish_replays_each_logical_block_once() {
         size.height,
         &registry,
     );
-    let (mut history, emission, _) =
+    let (mut history, emission, _, _) =
         view::render_history_tail(&screen, width, compiler.theme(), None);
     let canonical = history
         .iter()
