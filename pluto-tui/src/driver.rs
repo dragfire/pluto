@@ -309,6 +309,12 @@ impl<B: Backend> FrameDriver<B> {
                     column: 0,
                     row: capped_u16(offset),
                 })?;
+                // Each row is written over whatever the frame being replaced
+                // left there. A cement row shorter than the row beneath it
+                // keeps that row's tail, and the flush banks the pair as one
+                // line — a volatile row reaching scrollback inside a cement one.
+                self.backend
+                    .command(TerminalCommand::Clear(ClearMode::CurrentLine))?;
                 self.backend.write(line)?;
             }
             self.backend.command(TerminalCommand::MoveTo {
@@ -1328,6 +1334,46 @@ mod tests {
                 .contains(&TerminalCommand::ClearVisibleAndScrollback),
             "the driver resumed the caller's reflow with its own replay policy"
         );
+    }
+
+    // Banking writes each row over whatever the frame being replaced left in
+    // those cells, so a cement row shorter than the one beneath it keeps that
+    // row's tail and the pair is banked as a single line. That is how a
+    // volatile row reaches native scrollback inside a cement one, which no
+    // count-based assertion sees: every cement row is still present.
+    #[test]
+    fn banking_a_short_cement_row_does_not_carry_the_row_beneath_it() {
+        let size = Size::new(40, 4);
+        let frame = |region: Region, live_rows: usize| RenderFrame {
+            lines: (1..=5)
+                .map(|index| RenderLine {
+                    cement_id: Some(index),
+                    ..RenderLine::new(Region::Cement, format!("c{index:02}"))
+                })
+                .chain(
+                    (0..live_rows)
+                        .map(|index| RenderLine::new(region, format!("long-volatile-row-{index}"))),
+                )
+                .collect(),
+            cursor: None,
+            viewport: size,
+        };
+        let before = frame(Region::InputChrome, 1);
+        let covered = frame(Region::Palette, 4);
+        let closed = frame(Region::Live, 4);
+
+        let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
+        driver.render(&before, &RenderFrame::default()).unwrap();
+        driver.render(&covered, &before).unwrap();
+        driver.render(&closed, &covered).unwrap();
+
+        let history: Vec<String> = driver
+            .backend()
+            .scrollback_lines()
+            .into_iter()
+            .map(|row| row.trim_end().to_string())
+            .collect();
+        assert_eq!(history, ["c01", "c02", "c03", "c04", "c05"]);
     }
 
     // Closing an overlay redraws the cement it covered from the canonical

@@ -26,7 +26,7 @@ use crate::ui::view;
 use pluto_tui::driver::FrameDriver;
 use pluto_tui::frame::{EmissionState, FrameCompiler, plan_scrollback};
 use pluto_tui::geometry::{Size, inline_content_width};
-use pluto_tui::render::{Region, RenderFrame};
+use pluto_tui::render::{Region, RenderFrame, RenderLine};
 use pluto_tui::term::VirtualTerminal;
 use pluto_tui::theme::Theme;
 
@@ -49,6 +49,26 @@ fn canonical_transcript(frame: &RenderFrame) -> Vec<String> {
         .lines
         .iter()
         .filter(|line| line.region == Region::Cement)
+        .map(|line| line.plain_text().trim_end().to_string())
+        .filter(|row| !row.is_empty())
+        .collect()
+}
+
+/// Live rows this frame expects to be on screen.
+///
+/// Matched from the same pool as the cement rows so one observed occurrence
+/// cannot discharge both obligations. Only meaningful when the block fits: a
+/// taller one is legitimately clipped, which is what `render_explicit` is for.
+fn expected_live_rows(frame: &RenderFrame) -> Vec<String> {
+    let live: Vec<&RenderLine> = frame
+        .lines
+        .iter()
+        .filter(|line| line.region != Region::Cement)
+        .collect();
+    if live.len() > frame.viewport.height.max(1) as usize {
+        return Vec::new();
+    }
+    live.iter()
         .map(|line| line.plain_text().trim_end().to_string())
         .filter(|row| !row.is_empty())
         .collect()
@@ -214,42 +234,59 @@ proptest! {
             // history and screen until it closes.
             if !transcript_is_covered(&frame) {
                 let expected = canonical_transcript(&frame);
+                let visible_live = expected_live_rows(&frame);
                 let observed = observed_rows(driver.backend());
 
-                // Order and presence: every cement row, in sequence.
+                // Cement and the live block are matched against one shared
+                // pool of observed rows, each occurrence consumed once.
+                //
+                // Counting them separately lets a single observed row pay
+                // for both: a cement row that vanished, whose text also
+                // appears in the live block, satisfies the transcript check
+                // from the live occurrence and the live-fidelity check from
+                // the same one. The loss is then invisible to both.
+                let mut unclaimed: std::collections::HashMap<&str, usize> =
+                    std::collections::HashMap::new();
+                for row in &observed {
+                    *unclaimed.entry(row.as_str()).or_default() += 1;
+                }
+                for row in expected.iter().chain(visible_live.iter()) {
+                    let remaining = unclaimed.get_mut(row.as_str());
+                    let claimed = remaining.is_some_and(|count| {
+                        if *count == 0 {
+                            false
+                        } else {
+                            *count -= 1;
+                            true
+                        }
+                    });
+                    prop_assert!(
+                        claimed,
+                        "row missing after {step:?}: {row:?} has no unclaimed occurrence\n \
+                         cement={expected:?}\n live={visible_live:?}\n observed={observed:?}"
+                    );
+                }
+
+                // Nothing claimed twice, and nothing extra: every observed
+                // occurrence of a canonical row is accounted for by exactly
+                // one obligation above.
+                for row in expected.iter() {
+                    let left = unclaimed.get(row.as_str()).copied().unwrap_or(0);
+                    prop_assert!(
+                        left == 0,
+                        "transcript row duplicated after {step:?}: {row:?} has {left} \
+                         occurrence(s) beyond the transcript and live block\n \
+                         cement={expected:?}\n live={visible_live:?}\n observed={observed:?}"
+                    );
+                }
+
+                // Order, over the cement rows alone.
                 let mut cursor = observed.iter();
                 for row in &expected {
                     prop_assert!(
                         cursor.by_ref().any(|seen| seen == row),
-                        "transcript row missing or out of order after {step:?}: \
+                        "transcript row out of order after {step:?}: \
                          {row:?} not found in sequence\n expected={expected:?}\n observed={observed:?}"
-                    );
-                }
-
-                // Multiplicity: a cement row may also be on screen as a
-                // live row with the same text, so the live block bounds
-                // what is legitimate above the transcript's own count.
-                let mut expected_counts: std::collections::HashMap<&str, usize> =
-                    std::collections::HashMap::new();
-                for row in &expected {
-                    *expected_counts.entry(row.as_str()).or_default() += 1;
-                }
-                let mut live_counts: std::collections::HashMap<String, usize> =
-                    std::collections::HashMap::new();
-                for line in frame.lines.iter().filter(|l| l.region != Region::Cement) {
-                    let text = line.plain_text().trim_end().to_string();
-                    if !text.is_empty() {
-                        *live_counts.entry(text).or_default() += 1;
-                    }
-                }
-                for (row, count) in &expected_counts {
-                    let seen = observed.iter().filter(|seen| seen.as_str() == *row).count();
-                    let allowed = count + live_counts.get(*row).copied().unwrap_or(0);
-                    prop_assert!(
-                        seen <= allowed,
-                        "transcript row duplicated after {step:?}: {row:?} appears {seen} \
-                         times, transcript has {count} and the live block {}\n observed={observed:?}",
-                        live_counts.get(*row).copied().unwrap_or(0)
                     );
                 }
             }

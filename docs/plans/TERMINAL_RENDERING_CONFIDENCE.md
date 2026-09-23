@@ -19,10 +19,37 @@ are fixed on that branch:
 | Pending cement skipped when the live block fills the viewport — the append was emitted only when rows remained above the block, while the watermark advanced regardless | Fixed, `bank_rows` scrolls it into native history |
 | The same flush banked one blank row per viewport row | Fixed by writing a screenful at a time and scrolling out exactly what was written |
 | Covered cement dropped when the live block grew under an overlay — the restore had no rows to redraw into, and the eviction exemption meant it was never banked | Fixed; `Coverage` now records the cement count at coverage so rows already in native scrollback are distinguished from rows cemented while covered |
-| **A live row reaches native scrollback** (`non-cement row leaked into scrollback after Pop`, width 10, height 4) | **Open.** Both banking paths are load-bearing — removing either reintroduces loss — so this is a separate interaction, not a wrong bank. `stale_rows_below`'s `NewLine` walk assumes every row it steps onto was already occupied by the previous block, which the new placements may break. |
+| A live row reached native scrollback | Fixed. `bank_rows` wrote each row over the cells the previous frame left, so a cement row shorter than the one beneath it carried that row's tail and the pair was banked as one line. Not `stale_rows_below`, which was the wrong first guess. Guarded by `banking_a_short_cement_row_does_not_carry_the_row_beneath_it`. |
+| **The restore redraws rows already in native scrollback** (seed `0b2b8ca1…`, width 40, height 29: `✗ FAULTED` twice) | **Open, and not a restoration tweak.** |
 
-Next: diagnose the leak, land Phase 2, then Phase 3 (cheap once its comparison
-helper exists), then Phase 1, the rest of Phase 4, and Phase 6.
+### The open defect
+
+`render_explicit` banks cement through the band above an overlay whenever there
+is room — traced at `area_y=1, overlay=true`. The restore then redraws it from
+the canonical frame, so it appears twice.
+
+The driver has no record of how many cement rows are actually in native
+scrollback. `Coverage` and the `old_area.y` fallback are both proxies for it,
+and both are wrong once cement is banked during coverage. `Coverage` is
+additionally absent whenever the overlay opens on the first render, when
+`prev_live` is empty — which is the saved seed.
+
+The fix is explicit accounting, not another boundary formula: track the rows
+actually written to native history at each site that writes them (the append
+band, `bank_rows`, the purge replay), and have the restore place only
+`history[banked..]`. That makes the quantity the restore needs a fact the driver
+holds rather than one it infers.
+
+### What the property does and does not prove
+
+Cement and live rows are matched against one pool of observed occurrences, each
+consumed once, so a live row cannot discharge a cement row's obligation — that
+false negative hid a whole class of loss. It still drops blank rows on both
+sides, so it does not establish blank-row preservation, and order is checked
+over cement only.
+
+Next: the accounting above, then land Phase 2, then Phase 3 (cheap once its
+comparison helper exists), then Phase 1, the rest of Phase 4, and Phase 6.
 
 ## Status
 
