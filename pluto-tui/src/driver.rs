@@ -29,10 +29,24 @@ pub struct FrameDriver<B> {
     pending_resize: bool,
     viewport: InlineViewport,
     resize_reflow_max_rows: Option<usize>,
-    /// The live top a volatile overlay covered, kept until it closes so the
-    /// transcript can be put back where it was rather than where the canonical
-    /// history would place it now. See `InlineViewport::layout_with_cement_rows`.
-    covered_top: Option<u16>,
+    /// What the transcript looked like when a volatile overlay covered it.
+    covered: Option<Coverage>,
+}
+
+/// The placement a volatile overlay covered, and the transcript it covered.
+///
+/// `top` is where the live block sat, so closing the overlay can put it back
+/// there rather than where the canonical history would place it now. Rows above
+/// it were on screen and are redrawn on close; older ones were already in
+/// native scrollback, and `cement_rows` is what separates the two.
+///
+/// Cement can arrive while the overlay is up, and then neither holds: the new
+/// rows were never on screen, so nothing redraws them, and `top` describes a
+/// transcript shorter than the one being restored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Coverage {
+    top: u16,
+    cement_rows: usize,
 }
 
 impl<B: Backend> FrameDriver<B> {
@@ -52,7 +66,7 @@ impl<B: Backend> FrameDriver<B> {
             pending_resize: false,
             viewport: InlineViewport::new(size, cursor),
             resize_reflow_max_rows,
-            covered_top: None,
+            covered: None,
         }
     }
 
@@ -128,7 +142,7 @@ impl<B: Backend> FrameDriver<B> {
         // Remember where the transcript sat the moment an overlay first covers
         // it, so closing the overlay can put it back there rather than
         // wherever the canonical history would place it now.
-        let covered_top = self.covered_top;
+        let covered = self.covered;
         // Keyed on an overlay appearing, not on it growing to fill the
         // viewport: filtering moves the live placement without reconstructing
         // the transcript, so the row to return to is still the one the overlay
@@ -138,7 +152,7 @@ impl<B: Backend> FrameDriver<B> {
             .iter()
             .any(|line| line.region.is_volatile_overlay());
         if !covers {
-            self.covered_top = None;
+            self.covered = None;
         } else if !prev_live
             .iter()
             .any(|line| line.region.is_volatile_overlay())
@@ -147,7 +161,10 @@ impl<B: Backend> FrameDriver<B> {
             // Only a surface that covers a frame already on screen has a
             // placement to put back. One that is up from the very first render
             // covered nothing, and the canonical anchor is all there is.
-            self.covered_top = Some(self.viewport.area().y);
+            self.covered = Some(Coverage {
+                top: self.viewport.area().y,
+                cement_rows: cement_rows(frame),
+            });
         }
         // A live surface that filled the viewport can move existing cement into
         // native scrollback even when it was not technically overflowing.
@@ -167,7 +184,7 @@ impl<B: Backend> FrameDriver<B> {
                 .filter(|line| line.region == Region::Cement)
                 .collect::<Vec<_>>();
             if !history.is_empty() {
-                let result = self.render_visible_reflow(frame, &history, covered_top);
+                let result = self.render_visible_reflow(frame, &history, covered);
                 if result.is_ok() {
                     self.emission = complete_emission_state(frame);
                     self.pending_resize = false;
@@ -268,6 +285,43 @@ impl<B: Backend> FrameDriver<B> {
         Ok(ReflowOutcome::Reconstructed)
     }
 
+    /// Scroll `rows` into native scrollback, a screenful at a time.
+    ///
+    /// Each chunk is written at the top of the viewport and then scrolled out
+    /// by exactly as many rows as were written, so the only rows this evicts
+    /// are ones it just wrote. Scrolling a cleared screen instead banks one
+    /// blank per viewport row, and scrolling an uncleared one banks whatever
+    /// volatile rows were on it.
+    ///
+    /// The caller repaints the viewport afterwards; this leaves it scrolled.
+    fn bank_rows(&mut self, rows: &[&RenderLine], viewport: Size) -> Result<(), B::Error> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let height = viewport.height.max(1);
+        self.backend.command(TerminalCommand::SetScrollRegion {
+            top: 0,
+            bottom: height,
+        })?;
+        for chunk in rows.chunks(height as usize) {
+            for (offset, line) in chunk.iter().enumerate() {
+                self.backend.command(TerminalCommand::MoveTo {
+                    column: 0,
+                    row: capped_u16(offset),
+                })?;
+                self.backend.write(line)?;
+            }
+            self.backend.command(TerminalCommand::MoveTo {
+                column: 0,
+                row: height.saturating_sub(1),
+            })?;
+            for _ in 0..chunk.len() {
+                self.backend.command(TerminalCommand::NewLine)?;
+            }
+        }
+        self.backend.command(TerminalCommand::ResetScrollRegion)
+    }
+
     /// Repaint an overlay at the new size and leave the resize pending.
     ///
     /// The reflow purges native scrollback and replays the transcript into the
@@ -292,28 +346,56 @@ impl<B: Backend> FrameDriver<B> {
         &mut self,
         frame: &RenderFrame,
         history: &[&RenderLine],
-        covered_top: Option<u16>,
+        covered: Option<Coverage>,
     ) -> Result<(), B::Error> {
         let live = live_lines(frame);
         let old_area = self.viewport.area();
+        // The recorded placement describes only the transcript it was taken
+        // over. Cement that arrived while the overlay was up makes that
+        // transcript shorter than the one being restored, and returning the
+        // block to that row would leave no space for the rows added since.
+        let anchor = covered
+            .filter(|coverage| coverage.cement_rows == history.len())
+            .map(|coverage| coverage.top);
         let clipped = self.viewport.layout_with_cement_rows(
             frame.viewport,
             live.len(),
             history.len(),
-            covered_top,
+            anchor,
         );
         let area = self.viewport.area();
         let floor = self.viewport.shell_floor().min(area.y);
         let history_top = floor.max(area.y.saturating_sub(capped_u16(history.len())));
-        let visible_history = history.iter().skip(
-            history
-                .len()
-                .saturating_sub(area.y.saturating_sub(history_top) as usize),
-        );
+        let visible_start = history
+            .len()
+            .saturating_sub(area.y.saturating_sub(history_top) as usize);
+        // Rows the overlay covered that no longer fit above the live block.
+        //
+        // The live block can grow while the overlay is up — an answer streaming
+        // behind a palette — leaving fewer rows above it than the overlay
+        // found, or none at all. Those rows were exempted from eviction on the
+        // way up precisely because this restore was going to redraw them, so
+        // dropping them here loses them outright.
+        //
+        // Only the ones not already in native scrollback. When the overlay
+        // arrived, `top` rows of cement were on screen and the rest of that
+        // transcript was already banked; anything cemented since was on neither
+        // and is the caller's to place now. Re-banking a row that is already in
+        // history shows it twice.
+        let already_banked = covered
+            .map(|coverage| coverage.cement_rows.saturating_sub(coverage.top as usize))
+            .unwrap_or_else(|| history.len().saturating_sub(old_area.y as usize));
+        let bank_from = already_banked.min(visible_start);
+        let overflowed = history[bank_from..visible_start].to_vec();
+        let visible_history = history.iter().skip(visible_start);
         let clear_top = old_area.y.min(area.y).min(history_top);
         let clear_bottom = frame.viewport.height.max(1);
 
         self.transaction(|this| {
+            // Before the repaint: banking scrolls the viewport, so anything
+            // drawn first would be carried into history with it.
+            this.bank_rows(&overflowed, frame.viewport)?;
+
             for row in clear_top..clear_bottom {
                 this.backend
                     .command(TerminalCommand::MoveTo { column: 0, row })?;
@@ -379,10 +461,13 @@ impl<B: Backend> FrameDriver<B> {
         // is re-established rather than dropped: a palette filtered below the
         // viewport reconstructs here and then grows back over the result.
         if purge {
-            self.covered_top = live
+            self.covered = live
                 .iter()
                 .any(|line| line.region.is_volatile_overlay())
-                .then_some(area.y);
+                .then(|| Coverage {
+                    top: area.y,
+                    cement_rows: cement_rows(frame),
+                });
         }
 
         self.transaction(|this| {
@@ -459,31 +544,7 @@ impl<B: Backend> FrameDriver<B> {
             // zero, then let the live write below repaint over the blanks.
             // An overlay is exempt: its covered rows are redrawn on close.
             if !scrolled.is_empty() && area.y == 0 && !restored_when_it_closes && !purge {
-                let height = frame.viewport.height.max(1);
-                this.backend.command(TerminalCommand::SetScrollRegion {
-                    top: 0,
-                    bottom: height,
-                })?;
-                for row in 0..height {
-                    this.backend
-                        .command(TerminalCommand::MoveTo { column: 0, row })?;
-                    this.backend
-                        .command(TerminalCommand::Clear(ClearMode::CurrentLine))?;
-                }
-                this.backend.command(TerminalCommand::MoveTo {
-                    column: 0,
-                    row: height.saturating_sub(1),
-                })?;
-                for line in scrolled.iter() {
-                    this.backend.command(TerminalCommand::NewLine)?;
-                    this.backend.write(line)?;
-                }
-                // Every row the flush evicts is one of those just written, so
-                // it banks cement rather than blanks.
-                for _ in 0..height {
-                    this.backend.command(TerminalCommand::NewLine)?;
-                }
-                this.backend.command(TerminalCommand::ResetScrollRegion)?;
+                this.bank_rows(scrolled, frame.viewport)?;
             }
 
             if !scrolled.is_empty() && area.y > 0 {
@@ -753,6 +814,16 @@ impl<B: Backend> FrameDriver<B> {
 /// in native history *and* in the redraw, one copy per open/close. The open and
 /// close sides must agree — an overlay exempted from eviction but not restored
 /// loses the rows instead — so both ask this.
+/// Cement rows in a frame — the whole canonical transcript, not the part a
+/// given render is about to emit.
+fn cement_rows(frame: &RenderFrame) -> usize {
+    frame
+        .lines
+        .iter()
+        .filter(|line| line.region == Region::Cement)
+        .count()
+}
+
 fn overlay_is_restored_on_close(live: &[RenderLine]) -> bool {
     live.iter().any(|line| line.region.is_volatile_overlay())
 }
@@ -1259,6 +1330,70 @@ mod tests {
         );
     }
 
+    // Closing an overlay redraws the cement it covered from the canonical
+    // frame, which needs rows above the live block. A block that grew while the
+    // overlay was up can leave none, and the covered rows were never banked —
+    // the exemption that stops them being evicted on the way up is what makes
+    // the restore responsible for them.
+    //
+    // The transcript spans both cases on purpose: rows 01-02 were already in
+    // native scrollback before the overlay opened and must not be written
+    // again, rows 03-05 were only ever on screen and have nowhere else to come
+    // from.
+    #[test]
+    fn closing_an_overlay_over_a_grown_live_block_keeps_the_covered_transcript() {
+        fn cement(index: u64) -> RenderLine {
+            RenderLine {
+                cement_id: Some(index),
+                ..RenderLine::new(Region::Cement, format!("uniquecement{index:02}"))
+            }
+        }
+
+        let size = Size::new(40, 4);
+        let transcript: Vec<RenderLine> = (1..=5).map(cement).collect();
+        let frame_with = |live: Vec<RenderLine>| RenderFrame {
+            lines: transcript.iter().cloned().chain(live).collect(),
+            cursor: None,
+            viewport: size,
+        };
+        // One live row, so three cement rows sit on screen and two have already
+        // scrolled into native history.
+        let before = frame_with(vec![RenderLine::new(Region::InputChrome, "composer")]);
+        let overlay = frame_with(
+            (1..=4)
+                .map(|row| RenderLine::new(Region::Palette, format!("palette-{row}")))
+                .collect(),
+        );
+        // The live block grew across the overlay, so the restore has no rows
+        // above it to redraw the covered transcript into.
+        let after = frame_with(
+            (1..=4)
+                .map(|row| RenderLine::new(Region::Live, format!("answer-{row}")))
+                .collect(),
+        );
+
+        let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
+        driver.render(&before, &RenderFrame::default()).unwrap();
+        driver.render(&overlay, &before).unwrap();
+        driver.render(&after, &overlay).unwrap();
+
+        let seen: Vec<String> = driver
+            .backend()
+            .scrollback_lines()
+            .into_iter()
+            .chain(driver.backend().visible_lines())
+            .map(|row| row.trim().to_string())
+            .collect();
+        for index in 1..=5 {
+            let row = format!("uniquecement{index:02}");
+            assert_eq!(
+                seen.iter().filter(|seen| **seen == row).count(),
+                1,
+                "{row} was lost or duplicated when the overlay closed: {seen:?}"
+            );
+        }
+    }
+
     // Cement is durable and emitted once. A live block filling the viewport
     // leaves no rows above it, but the cement still has to reach native
     // scrollback — the watermark advances either way, so a frame that skips it
@@ -1288,21 +1423,24 @@ mod tests {
         // re-appended and whatever the first frame failed to emit is gone.
         driver.render(&frame, &frame).unwrap();
 
-        let seen: Vec<String> = driver
+        let history: Vec<String> = driver
             .backend()
             .scrollback_lines()
-            .into_iter()
-            .chain(driver.backend().visible_lines())
-            .map(|row| row.trim().to_string())
+            .iter()
+            .map(|row| row.trim_end().to_string())
             .collect();
-        for index in 1..=3 {
-            let row = format!("uniquecement{index:02}");
-            assert_eq!(
-                seen.iter().filter(|seen| **seen == row).count(),
-                1,
-                "{row} never reached scrollback and the watermark moved past it: {seen:?}"
-            );
-        }
+        // Exact, not a count: the flush scrolls rows through the viewport, so
+        // banking blank padding or a stale live row is the way to get this
+        // wrong while every cement row is still present.
+        assert_eq!(
+            history,
+            vec![
+                "uniquecement01".to_string(),
+                "uniquecement02".to_string(),
+                "uniquecement03".to_string()
+            ],
+            "history must hold the cement rows in order and nothing else"
+        );
     }
 
     // A palette shorter than the pane still grows the live block, and the

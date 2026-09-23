@@ -1,5 +1,29 @@
 # Terminal rendering: make the oracle trustworthy and the invariants total
 
+> Phase numbers in this repository's rendering work refer to this document.
+> `RENDER_COORDINATION_STATE_MACHINE.md` is a separate, still-unimplemented
+> plan; it says so in its own status block, and nothing here completes it.
+
+## Blocker: Phase 2 is written and red
+
+Branch `wip/transcript-preservation-property` carries Phase 2's ordered
+preservation property, the seeds that reproduce it, and the driver tests below.
+It does not pass, and it is not on `polish_round_1` for that reason. The
+property is correct and the renderer is not; do not weaken it to land it.
+
+It has found four transcript-loss defects that every existing gate misses. Two
+are fixed on that branch:
+
+| Defect | State |
+| --- | --- |
+| Pending cement skipped when the live block fills the viewport — the append was emitted only when rows remained above the block, while the watermark advanced regardless | Fixed, `bank_rows` scrolls it into native history |
+| The same flush banked one blank row per viewport row | Fixed by writing a screenful at a time and scrolling out exactly what was written |
+| Covered cement dropped when the live block grew under an overlay — the restore had no rows to redraw into, and the eviction exemption meant it was never banked | Fixed; `Coverage` now records the cement count at coverage so rows already in native scrollback are distinguished from rows cemented while covered |
+| **A live row reaches native scrollback** (`non-cement row leaked into scrollback after Pop`, width 10, height 4) | **Open.** Both banking paths are load-bearing — removing either reintroduces loss — so this is a separate interaction, not a wrong bank. `stale_rows_below`'s `NewLine` walk assumes every row it steps onto was already occupied by the previous block, which the new placements may break. |
+
+Next: diagnose the leak, land Phase 2, then Phase 3 (cheap once its comparison
+helper exists), then Phase 1, the rest of Phase 4, and Phase 6.
+
 ## Status
 
 Open. Proposed on 2026-09-19 after four rendering defects were fixed on

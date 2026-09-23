@@ -30,6 +30,52 @@ use pluto_tui::render::{Region, RenderFrame};
 use pluto_tui::term::VirtualTerminal;
 use pluto_tui::theme::Theme;
 
+/// The canonical transcript `frame` says the terminal should be showing, in
+/// order.
+///
+/// Derived from the compiled frame's cement rows, so it is independent of
+/// `plan_scrollback` (the planner under test) and of whatever the backend
+/// emitted. It is *not* independent of the compiler — the rows are already
+/// wrapped to the content width, one per terminal row — which is what makes it
+/// buildable: re-deriving the wrap here would be a second renderer, and would
+/// disagree with the real one on exactly the wide and combining characters
+/// `step_strategy` generates.
+///
+/// Trailing padding is the terminal's, so it is trimmed. Interior spacing is
+/// content and is kept: `norm()` strips all whitespace and collapses
+/// multiplicity, which is precisely what this property has to see.
+fn canonical_transcript(frame: &RenderFrame) -> Vec<String> {
+    frame
+        .lines
+        .iter()
+        .filter(|line| line.region == Region::Cement)
+        .map(|line| line.plain_text().trim_end().to_string())
+        .filter(|row| !row.is_empty())
+        .collect()
+}
+
+/// Rows the terminal is showing, history first.
+fn observed_rows(terminal: &VirtualTerminal) -> Vec<String> {
+    terminal
+        .scrollback_lines()
+        .into_iter()
+        .chain(terminal.visible_lines())
+        .map(|row| row.trim_end().to_string())
+        .filter(|row| !row.is_empty())
+        .collect()
+}
+
+/// Whether a volatile overlay is covering the transcript in this frame.
+///
+/// While one is up the transcript may legitimately be absent from both history
+/// and screen, so preservation is only checkable on the frames either side.
+fn transcript_is_covered(frame: &RenderFrame) -> bool {
+    frame
+        .lines
+        .iter()
+        .any(|line| line.region.is_volatile_overlay())
+}
+
 proptest! {
     #[test]
     fn repaint_preserves_scrollback_watermark_width_and_live_fidelity(
@@ -154,6 +200,58 @@ proptest! {
                     declared_cement.contains(&row),
                     "non-cement row leaked into scrollback after {step:?}: {row:?}"
                 );
+            }
+
+            // (9) The canonical transcript is present, in order, exactly
+            // once. This is the property `declared_cement` above cannot
+            // express: it is a set of whitespace-stripped strings, so it
+            // sees neither a row appearing twice nor two legitimate rows
+            // with the same text collapsing into one. Both terminal
+            // defects that reached a user were multiplicity failures.
+            //
+            // Only checkable while the transcript is not covered: a
+            // full-height overlay may legitimately displace it from both
+            // history and screen until it closes.
+            if !transcript_is_covered(&frame) {
+                let expected = canonical_transcript(&frame);
+                let observed = observed_rows(driver.backend());
+
+                // Order and presence: every cement row, in sequence.
+                let mut cursor = observed.iter();
+                for row in &expected {
+                    prop_assert!(
+                        cursor.by_ref().any(|seen| seen == row),
+                        "transcript row missing or out of order after {step:?}: \
+                         {row:?} not found in sequence\n expected={expected:?}\n observed={observed:?}"
+                    );
+                }
+
+                // Multiplicity: a cement row may also be on screen as a
+                // live row with the same text, so the live block bounds
+                // what is legitimate above the transcript's own count.
+                let mut expected_counts: std::collections::HashMap<&str, usize> =
+                    std::collections::HashMap::new();
+                for row in &expected {
+                    *expected_counts.entry(row.as_str()).or_default() += 1;
+                }
+                let mut live_counts: std::collections::HashMap<String, usize> =
+                    std::collections::HashMap::new();
+                for line in frame.lines.iter().filter(|l| l.region != Region::Cement) {
+                    let text = line.plain_text().trim_end().to_string();
+                    if !text.is_empty() {
+                        *live_counts.entry(text).or_default() += 1;
+                    }
+                }
+                for (row, count) in &expected_counts {
+                    let seen = observed.iter().filter(|seen| seen.as_str() == *row).count();
+                    let allowed = count + live_counts.get(*row).copied().unwrap_or(0);
+                    prop_assert!(
+                        seen <= allowed,
+                        "transcript row duplicated after {step:?}: {row:?} appears {seen} \
+                         times, transcript has {count} and the live block {}\n observed={observed:?}",
+                        live_counts.get(*row).copied().unwrap_or(0)
+                    );
+                }
             }
 
             // (1) Scrollback is append-only: rows already emitted are
