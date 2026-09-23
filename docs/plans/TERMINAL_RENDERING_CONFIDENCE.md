@@ -20,7 +20,7 @@ are fixed on that branch:
 | The same flush banked one blank row per viewport row | Fixed by writing a screenful at a time and scrolling out exactly what was written |
 | Covered cement dropped when the live block grew under an overlay — the restore had no rows to redraw into, and the eviction exemption meant it was never banked | Fixed; `Coverage` now records the cement count at coverage so rows already in native scrollback are distinguished from rows cemented while covered |
 | A live row reached native scrollback | Fixed. `bank_rows` wrote each row over the cells the previous frame left, so a cement row shorter than the one beneath it carried that row's tail and the pair was banked as one line. Not `stale_rows_below`, which was the wrong first guess. Guarded by `banking_a_short_cement_row_does_not_carry_the_row_beneath_it`. |
-| **The restore redraws rows already in native scrollback** (seed `0b2b8ca1…`, width 40, height 29: `✗ FAULTED` twice) | **Open, and not a restoration tweak.** |
+| **The restore redraws rows already in native scrollback** (seed `0b2b8ca1…`, width 40, height 29: `✗ FAULTED` twice) | **Open, and not a restoration tweak.** Surfaced in review by the oracle as it stood once the stale-tail defect was corrected; the shared-occurrence change below did not find it and addresses a separate weakness. |
 
 ### The open defect
 
@@ -35,18 +35,31 @@ additionally absent whenever the overlay opens on the first render, when
 `prev_live` is empty — which is the saved seed.
 
 The fix is explicit accounting, not another boundary formula: track the rows
-actually written to native history at each site that writes them (the append
-band, `bank_rows`, the purge replay), and have the restore place only
-`history[banked..]`. That makes the quantity the restore needs a fact the driver
-holds rather than one it infers.
+actually in native history and have the restore place only `history[banked..]`,
+so the quantity the restore needs is a fact the driver holds rather than one it
+infers.
+
+The counter must follow *evictions*, not calls to `bank_rows`. Rows also reach
+history through ordinary scrolling — the append band above an overlay is how
+this defect arises — and reconstruction resets it, since a purge empties
+scrollback before replaying. A counter incremented only where this code banks
+deliberately would be another proxy, wrong in the same way.
+
+The test oracle stays independent of that counter. It is derived from the
+compiled frame and what the terminal shows; reading the driver's own bookkeeping
+would make it agree with the renderer by construction.
 
 ### What the property does and does not prove
 
-Cement and live rows are matched against one pool of observed occurrences, each
-consumed once, so a live row cannot discharge a cement row's obligation — that
-false negative hid a whole class of loss. It still drops blank rows on both
-sides, so it does not establish blank-row preservation, and order is checked
-over cement only.
+Cement and the expected visible live rows are matched against one pool of
+observed occurrences, each consumed once, so a live row cannot discharge a
+cement row's obligation. An overflowing live block is clipped from the top and
+still shows its tail, so the expectation is its last `height` rows — treating it
+as showing nothing rejected a legitimate rendering, which `oracle_tests` now
+pins in both directions.
+
+It drops blank rows on both sides, so it does not establish blank-row
+preservation, and order is checked over cement only.
 
 Next: the accounting above, then land Phase 2, then Phase 3 (cheap once its
 comparison helper exists), then Phase 1, the rest of Phase 4, and Phase 6.

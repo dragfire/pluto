@@ -57,18 +57,21 @@ fn canonical_transcript(frame: &RenderFrame) -> Vec<String> {
 /// Live rows this frame expects to be on screen.
 ///
 /// Matched from the same pool as the cement rows so one observed occurrence
-/// cannot discharge both obligations. Only meaningful when the block fits: a
-/// taller one is legitimately clipped, which is what `render_explicit` is for.
+/// cannot discharge both obligations.
+///
+/// A block taller than the viewport is clipped from the top and still shows its
+/// tail, so the expectation is the last `height` rows, not none: treating an
+/// overflowing block as showing nothing makes a live row that legitimately
+/// repeats a cement row's text look like a duplicated transcript row.
 fn expected_live_rows(frame: &RenderFrame) -> Vec<String> {
     let live: Vec<&RenderLine> = frame
         .lines
         .iter()
         .filter(|line| line.region != Region::Cement)
         .collect();
-    if live.len() > frame.viewport.height.max(1) as usize {
-        return Vec::new();
-    }
-    live.iter()
+    let visible = live.len().min(frame.viewport.height.max(1) as usize);
+    live[live.len() - visible..]
+        .iter()
         .map(|line| line.plain_text().trim_end().to_string())
         .filter(|row| !row.is_empty())
         .collect()
@@ -83,6 +86,69 @@ fn observed_rows(terminal: &VirtualTerminal) -> Vec<String> {
         .map(|row| row.trim_end().to_string())
         .filter(|row| !row.is_empty())
         .collect()
+}
+
+/// The preservation contract for one rendered frame.
+///
+/// Cement and the expected visible live rows are matched against one pool of
+/// observed occurrences, each consumed once. Counting them separately lets a
+/// single observed row pay for both obligations: a cement row that vanished,
+/// whose text also appears in the live block, satisfies the transcript check
+/// from the live occurrence and live fidelity from the same one, and the loss
+/// is invisible to both.
+///
+/// Extracted from the sweep so the oracle itself is testable. A property that
+/// can only be exercised through 1024 generated cases is one whose own
+/// false positives and negatives are found by whoever hits them next.
+fn check_preservation(frame: &RenderFrame, observed: &[String]) -> Result<(), String> {
+    let expected = canonical_transcript(frame);
+    let visible_live = expected_live_rows(frame);
+
+    let mut unclaimed: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for row in observed {
+        *unclaimed.entry(row.as_str()).or_default() += 1;
+    }
+    for row in expected.iter().chain(visible_live.iter()) {
+        let claimed = unclaimed.get_mut(row.as_str()).is_some_and(|count| {
+            if *count == 0 {
+                false
+            } else {
+                *count -= 1;
+                true
+            }
+        });
+        if !claimed {
+            return Err(format!(
+                "row missing: {row:?} has no unclaimed occurrence\n \
+                 cement={expected:?}\n live={visible_live:?}\n observed={observed:?}"
+            ));
+        }
+    }
+
+    // Nothing claimed twice and nothing extra: every observed occurrence of a
+    // canonical row is accounted for by exactly one obligation above.
+    for row in expected.iter() {
+        let left = unclaimed.get(row.as_str()).copied().unwrap_or(0);
+        if left != 0 {
+            return Err(format!(
+                "transcript row duplicated: {row:?} has {left} occurrence(s) beyond the \
+                 transcript and live block\n cement={expected:?}\n live={visible_live:?}\n \
+                 observed={observed:?}"
+            ));
+        }
+    }
+
+    // Order, over the cement rows alone.
+    let mut cursor = observed.iter();
+    for row in &expected {
+        if !cursor.by_ref().any(|seen| seen == row) {
+            return Err(format!(
+                "transcript row out of order: {row:?} not found in sequence\n \
+                 expected={expected:?}\n observed={observed:?}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Whether a volatile overlay is covering the transcript in this frame.
@@ -233,61 +299,9 @@ proptest! {
             // full-height overlay may legitimately displace it from both
             // history and screen until it closes.
             if !transcript_is_covered(&frame) {
-                let expected = canonical_transcript(&frame);
-                let visible_live = expected_live_rows(&frame);
                 let observed = observed_rows(driver.backend());
-
-                // Cement and the live block are matched against one shared
-                // pool of observed rows, each occurrence consumed once.
-                //
-                // Counting them separately lets a single observed row pay
-                // for both: a cement row that vanished, whose text also
-                // appears in the live block, satisfies the transcript check
-                // from the live occurrence and the live-fidelity check from
-                // the same one. The loss is then invisible to both.
-                let mut unclaimed: std::collections::HashMap<&str, usize> =
-                    std::collections::HashMap::new();
-                for row in &observed {
-                    *unclaimed.entry(row.as_str()).or_default() += 1;
-                }
-                for row in expected.iter().chain(visible_live.iter()) {
-                    let remaining = unclaimed.get_mut(row.as_str());
-                    let claimed = remaining.is_some_and(|count| {
-                        if *count == 0 {
-                            false
-                        } else {
-                            *count -= 1;
-                            true
-                        }
-                    });
-                    prop_assert!(
-                        claimed,
-                        "row missing after {step:?}: {row:?} has no unclaimed occurrence\n \
-                         cement={expected:?}\n live={visible_live:?}\n observed={observed:?}"
-                    );
-                }
-
-                // Nothing claimed twice, and nothing extra: every observed
-                // occurrence of a canonical row is accounted for by exactly
-                // one obligation above.
-                for row in expected.iter() {
-                    let left = unclaimed.get(row.as_str()).copied().unwrap_or(0);
-                    prop_assert!(
-                        left == 0,
-                        "transcript row duplicated after {step:?}: {row:?} has {left} \
-                         occurrence(s) beyond the transcript and live block\n \
-                         cement={expected:?}\n live={visible_live:?}\n observed={observed:?}"
-                    );
-                }
-
-                // Order, over the cement rows alone.
-                let mut cursor = observed.iter();
-                for row in &expected {
-                    prop_assert!(
-                        cursor.by_ref().any(|seen| seen == row),
-                        "transcript row out of order after {step:?}: \
-                         {row:?} not found in sequence\n expected={expected:?}\n observed={observed:?}"
-                    );
+                if let Err(report) = check_preservation(&frame, &observed) {
+                    prop_assert!(false, "after {step:?}: {report}");
                 }
             }
 
@@ -337,5 +351,86 @@ proptest! {
 
             previous = frame;
         }
+    }
+}
+
+/// Tests of the oracle itself, not of the renderer.
+///
+/// The sweep can only report that the oracle and the renderer disagree. These
+/// pin which one is wrong, in the two directions that matter: a real loss the
+/// oracle must catch, and a legitimate rendering it must not reject.
+#[cfg(test)]
+mod oracle_tests {
+    use super::{check_preservation, expected_live_rows};
+    use pluto_tui::geometry::Size;
+    use pluto_tui::render::{Region, RenderFrame, RenderLine};
+
+    fn frame(cement: &[&str], live: &[&str], viewport: Size) -> RenderFrame {
+        RenderFrame {
+            lines: cement
+                .iter()
+                .enumerate()
+                .map(|(index, text)| RenderLine {
+                    cement_id: Some(index as u64 + 1),
+                    ..RenderLine::new(Region::Cement, *text)
+                })
+                .chain(live.iter().map(|text| RenderLine::new(Region::Live, *text)))
+                .collect(),
+            cursor: None,
+            viewport,
+        }
+    }
+
+    fn rows(rows: &[&str]) -> Vec<String> {
+        rows.iter().map(|row| row.to_string()).collect()
+    }
+
+    /// A cement row that vanished, whose text the live block also carries. The
+    /// single surviving occurrence must not discharge both obligations.
+    #[test]
+    fn a_lost_cement_row_is_caught_even_when_the_live_block_repeats_its_text() {
+        let frame = frame(&["shared"], &["shared"], Size::new(20, 8));
+
+        let report = check_preservation(&frame, &rows(&["shared"]))
+            .expect_err("one occurrence cannot satisfy both the transcript and the live block");
+
+        assert!(report.contains("no unclaimed occurrence"), "{report}");
+    }
+
+    /// The same texts, both genuinely present. Catching the case above must not
+    /// cost this one.
+    #[test]
+    fn cement_and_live_rows_sharing_text_pass_when_both_are_present() {
+        let frame = frame(&["shared"], &["shared"], Size::new(20, 8));
+
+        check_preservation(&frame, &rows(&["shared", "shared"]))
+            .expect("both occurrences are present and each discharges one obligation");
+    }
+
+    /// An overflowing live block is clipped from the top and still shows its
+    /// tail. Measured in a two-row pane: history `["shared"]`, screen
+    /// `["tail", "shared"]`. Treating the block as showing nothing rejects the
+    /// visible `"shared"` as a duplicated transcript row.
+    #[test]
+    fn a_clipped_live_block_keeps_its_visible_tail_in_the_expectation() {
+        let viewport = Size::new(20, 2);
+        let frame = frame(&["shared"], &["clipped", "tail", "shared"], viewport);
+
+        assert_eq!(expected_live_rows(&frame), rows(&["tail", "shared"]));
+        check_preservation(&frame, &rows(&["shared", "tail", "shared"]))
+            .expect("the clipped block's visible tail is legitimate, not a duplicate");
+    }
+
+    /// Clipping does not excuse a loss: the cement row is gone and only the
+    /// live tail remains.
+    #[test]
+    fn a_clipped_live_block_does_not_excuse_a_missing_cement_row() {
+        let viewport = Size::new(20, 2);
+        let frame = frame(&["shared"], &["clipped", "tail", "shared"], viewport);
+
+        let report = check_preservation(&frame, &rows(&["tail", "shared"]))
+            .expect_err("the cement occurrence is missing");
+
+        assert!(report.contains("no unclaimed occurrence"), "{report}");
     }
 }
