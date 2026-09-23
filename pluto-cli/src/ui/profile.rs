@@ -19,7 +19,7 @@ use pluto_tui::backend::{Backend, TerminalCommand};
 use pluto_tui::driver::{FrameDriver, live_count};
 use pluto_tui::frame::{EmissionState, FrameCompiler, plan_scrollback};
 use pluto_tui::geometry::{Size, inline_content_width};
-use pluto_tui::render::{RenderFrame, RenderIntent, RenderLine, encode_line};
+use pluto_tui::render::{RenderFrame, RenderIntent, RenderLine, ReplayScope, encode_line};
 use pluto_tui::term::VirtualTerminal;
 use pluto_tui::theme::{Theme, ThemeCatalog};
 
@@ -187,7 +187,7 @@ pub fn profile_production_resize_workload(
         let frame = compiler.compile_layout(live, final_size);
         metrics.reflow_layout_duration += started.elapsed();
         driver
-            .render_reflow_with_emission(&frame, emission)
+            .render_reflow_with_emission(&frame, emission, ReplayScope::Complete)
             .context("production settled resize reflow failed")?;
         if post_consolidation {
             metrics.post_consolidation_rebuild_count += 1;
@@ -554,7 +554,7 @@ pub fn profile_theme_switch_workload(
     let repainted = compiler.compile_layout(live, size);
     metrics.repaint_layout_duration = started.elapsed();
     driver
-        .render_reflow_with_emission(&repainted, emission)
+        .render_reflow_with_emission(&repainted, emission, ReplayScope::Complete)
         .context("production theme repaint failed")?;
     let work = driver.backend_mut().take_work();
     metrics.repaint_payload_bytes = work.payload_bytes;

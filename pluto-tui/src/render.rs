@@ -33,6 +33,22 @@ pub enum RenderIntent {
     ResizeReflow,
 }
 
+/// Whether a caller's replay is the whole transcript or a bounded subset.
+///
+/// The driver cannot tell from the frame: a bounded replay is compiled from
+/// already-truncated history, so its cement rows and the frame's cement count
+/// are the same number. Only the caller that applied the bound knows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplayScope {
+    /// Every cemented row, so native scrollback is a prefix of the transcript
+    /// again once this is replayed.
+    Complete,
+    /// A subset — `render_history_tail` keeps the root header and truncates the
+    /// middle — so no offset into the canonical rows describes what the
+    /// terminal holds.
+    Bounded,
+}
+
 /// Whether a reflow replaced native history or left it for a later frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReflowOutcome {

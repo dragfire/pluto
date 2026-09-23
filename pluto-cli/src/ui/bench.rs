@@ -25,7 +25,7 @@ use crate::ui::view;
 use pluto_tui::driver::FrameDriver;
 use pluto_tui::frame::{EmissionState, FrameCompiler, plan_scrollback};
 use pluto_tui::geometry::{Position, Size, inline_content_width};
-use pluto_tui::render::{RenderFrame, RenderIntent};
+use pluto_tui::render::{RenderFrame, RenderIntent, ReplayScope};
 use pluto_tui::term::VirtualTerminal;
 use pluto_tui::theme::{Theme, ThemeCatalog};
 
@@ -1229,7 +1229,7 @@ fn new_resize_cycle(mut case: RenderCase) -> usize {
     let (settled, emission) = reflow_layout(&mut case.screen, &compiler, &case.registry, case.size);
     let settled = compiler.compile_layout(settled, case.size);
     driver
-        .render_reflow_with_emission(&settled, emission)
+        .render_reflow_with_emission(&settled, emission, ReplayScope::Complete)
         .expect("virtual new settled reflow");
     case.screen.on_event(AgentEvent::PromptTurnComplete {
         response: String::new(),
@@ -1238,7 +1238,7 @@ fn new_resize_cycle(mut case: RenderCase) -> usize {
         reflow_layout(&mut case.screen, &compiler, &case.registry, case.size);
     let consolidated = compiler.compile_layout(consolidated, case.size);
     driver
-        .render_reflow_with_emission(&consolidated, emission)
+        .render_reflow_with_emission(&consolidated, emission, ReplayScope::Complete)
         .expect("virtual new post-stream reflow");
     driver.backend().scrollback_lines().len() + driver.backend().visible_lines().len()
 }
@@ -1284,7 +1284,7 @@ fn new_theme_switch_cycle(mut case: RenderCase) -> usize {
         reflow_layout(&mut case.screen, &compiler, &case.registry, case.size);
     let repainted = compiler.compile_layout(repainted, case.size);
     driver
-        .render_reflow_with_emission(&repainted, emission)
+        .render_reflow_with_emission(&repainted, emission, ReplayScope::Complete)
         .expect("virtual new theme repaint");
     driver.backend().scrollback_lines().len() + driver.backend().visible_lines().len()
 }

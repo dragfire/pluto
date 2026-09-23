@@ -43,20 +43,36 @@ purge resets both fields. `assert_banked_matches_scrollback` checks the count
 against the terminal rather than against the call sites, which is what makes it
 a count and not another proxy. The test oracle stays independent of all of this.
 
-### Open
+### Open: the eviction count is not a count
 
-The sweep's duplication (seed `0b2b8ca1…`) is fixed by the accounting above —
-the restore now places `history[banked..]` instead of re-drawing rows already in
-scrollback.
+`evicted(scrolled.len())` counts rows *written into the band*, not rows scrolled
+out of it. The two coincide only when the band is already full of transcript,
+which is why it looked right in the fixtures that had one. Five reproductions
+contributed in review are `driver::tests` now, named for the contract rather
+than the review; three fail:
 
-Anchoring the restore on what it actually places, rather than on the whole
-transcript, regressed
-`regression_seeds::palette_open_close_restores_transcript_after_full_height_surface`:
-rows that were on screen now reach history, so `visible[0]` is no longer the
-prompt echo. That seed guards a real behaviour and must not be weakened to match
-the change. Either the accounting over-counts for its geometry — it starts with
-a shell floor of 2 — or the anchor needs to reserve rows the floor blocks.
-Resolve that before landing.
+| Probe | What it shows |
+| --- | --- |
+| `startup_floor_blanks_are_not_counted_as_transcript_rows` | A shell floor of 2 makes the first append evict two *blank* rows. They are counted as transcript, so the restore skips two real rows. This is lost content, not a misplaced anchor. |
+| `live_growth_evictions_are_counted` | The shrink repair scrolls the band without counting. Growing the live block leaves two cement rows in history against a count of zero, and a later overlay close redraws them: `c01, c02, c01, c02`. |
+| `growth_then_overlay_close_keeps_each_cement_row_once` | The consequence of the above at the close. |
+
+The model this needs is a pair, not a single counter: rows in native scrollback
+*and* transcript rows currently displayed above the live block, with the
+invariant that they sum to the rows placed so far. Every scroll then evicts
+`min(newlines, on_screen)` transcript rows and the rest blanks, which is exactly
+the distinction the startup floor exposes. Each scrolling site — the append
+band, the shrink repair, the flush, the purge — updates both.
+
+Fixed in this pass, from the same review:
+
+- An unknown offset reconstructs instead of restoring. `canonical_offset()`
+  returning `None` was being read through `unwrap_or_default()`, so "unknown"
+  became "nothing banked" and a bounded replay was redrawn under itself.
+- Replay provenance comes from the caller (`ReplayScope`). The driver compared
+  `history.len()` with the frame's cement count, which through
+  `render_reflow_with_emission` compares an already-truncated frame with itself
+  and always matches. The runtime knows whether it truncated; nothing else can.
 
 ### What the property does and does not prove
 

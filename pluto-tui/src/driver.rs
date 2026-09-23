@@ -9,8 +9,8 @@ use crate::frame::{EmissionState, complete_emission_state, plan_scrollback};
 use crate::geometry::capped_u16;
 use crate::geometry::{InlineViewport, Position, Rect, Size};
 use crate::render::{
-    CursorTarget, ReflowOutcome, Region, RenderFrame, RenderIntent, RenderLine, ScrollbackPlan,
-    encode_line,
+    CursorTarget, ReflowOutcome, Region, RenderFrame, RenderIntent, RenderLine, ReplayScope,
+    ScrollbackPlan, encode_line,
 };
 
 /// Renders a compiled frame onto any `Backend`. This
@@ -33,6 +33,9 @@ pub struct FrameDriver<B> {
     covered: Option<Coverage>,
     /// How much of the transcript is already in native scrollback.
     banked: BankedHistory,
+    /// Whether the next purge replays the whole transcript. Set by the caller
+    /// that owns the replay; the driver's own reflow always replays in full.
+    replay_scope: ReplayScope,
 }
 
 /// What native scrollback holds, for the one question the restore asks of it:
@@ -71,11 +74,15 @@ impl BankedHistory {
         self.rows = self.rows.saturating_add(rows);
     }
 
-    /// A purge emptied scrollback and replayed `replayed` of `canonical` rows,
-    /// leaving `on_screen` of them visible.
-    fn reconstructed(&mut self, replayed: usize, canonical: usize, on_screen: usize) {
+    /// A purge emptied scrollback and replayed `replayed` rows, leaving
+    /// `on_screen` of them visible.
+    ///
+    /// `scope` comes from whoever owns the replay. It cannot be derived here: a
+    /// bounded replay is compiled from already-truncated history, so its row
+    /// count matches the frame's cement count exactly as a complete one does.
+    fn reconstructed(&mut self, replayed: usize, scope: ReplayScope, on_screen: usize) {
         self.rows = replayed.saturating_sub(on_screen);
-        self.canonical_prefix = replayed == canonical;
+        self.canonical_prefix = scope == ReplayScope::Complete;
     }
 
     /// How much of `canonical` the restore may treat as already in history.
@@ -122,6 +129,7 @@ impl<B: Backend> FrameDriver<B> {
             resize_reflow_max_rows,
             covered: None,
             banked: BankedHistory::default(),
+            replay_scope: ReplayScope::Complete,
         }
     }
 
@@ -182,6 +190,11 @@ impl<B: Backend> FrameDriver<B> {
                 Some(limit) => &history[history.len().saturating_sub(limit)..],
                 None => history.as_slice(),
             };
+            self.replay_scope = if history.len() == cement_rows(frame) {
+                ReplayScope::Complete
+            } else {
+                ReplayScope::Bounded
+            };
             let result = self.render_explicit(frame, history, true);
             if result.is_ok() {
                 self.emission = complete_emission_state(frame);
@@ -239,7 +252,16 @@ impl<B: Backend> FrameDriver<B> {
                 .filter(|line| line.region == Region::Cement)
                 .collect::<Vec<_>>();
             if !history.is_empty() {
-                let result = self.render_visible_reflow(frame, &history, covered);
+                // Restoring places `history[banked..]`, which needs scrollback
+                // to be a prefix of these rows. After a bounded replay it holds
+                // a sequence they cannot index, and treating that as "nothing
+                // banked" redraws the retained history under itself. Rebuild
+                // instead: a purge is the one operation that does not depend on
+                // knowing what is already there.
+                let result = match self.banked.canonical_offset() {
+                    Some(banked) => self.render_visible_reflow(frame, &history, covered, banked),
+                    None => self.render_explicit(frame, &history, true),
+                };
                 if result.is_ok() {
                     self.emission = complete_emission_state(frame);
                     self.pending_resize = false;
@@ -317,7 +339,9 @@ impl<B: Backend> FrameDriver<B> {
         &mut self,
         frame: &RenderFrame,
         emission: EmissionState,
+        scope: ReplayScope,
     ) -> Result<ReflowOutcome, B::Error> {
+        self.replay_scope = scope;
         // Deferring hands the reconstruction to the caller, so the driver gives
         // up its own pending reflow with it. Leaving it armed lets the next
         // ordinary update promote itself into the driver's reflow branch, whose
@@ -409,6 +433,7 @@ impl<B: Backend> FrameDriver<B> {
         frame: &RenderFrame,
         history: &[&RenderLine],
         covered: Option<Coverage>,
+        already_banked: usize,
     ) -> Result<(), B::Error> {
         let live = live_lines(frame);
         let old_area = self.viewport.area();
@@ -428,11 +453,7 @@ impl<B: Backend> FrameDriver<B> {
         // the canonical frame still carries it — redrawing it then shows it
         // twice. `None` means scrollback holds a sequence these rows cannot
         // index, so none of them can be treated as already there.
-        let already_banked = self
-            .banked
-            .canonical_offset()
-            .unwrap_or_default()
-            .min(history.len());
+        let already_banked = already_banked.min(history.len());
         let placeable = &history[already_banked..];
         // Anchored on what is actually placed, not on the whole transcript:
         // reserving rows for cement that is already in history leaves a blank
@@ -536,7 +557,7 @@ impl<B: Backend> FrameDriver<B> {
             // terminal now holds.
             self.banked.reconstructed(
                 history.len(),
-                cement_rows(frame),
+                self.replay_scope,
                 area.y.min(capped_u16(history.len())) as usize,
             );
             self.covered = live
@@ -999,8 +1020,139 @@ mod tests {
     use crate::backend::{Backend, ClearMode, TerminalCommand, test::TestBackend};
     use crate::frame::{EmissionState, complete_emission_state};
     use crate::geometry::{Position, Size};
-    use crate::render::{CursorTarget, ReflowOutcome, Region, RenderFrame, RenderLine};
+    use crate::render::{
+        CursorTarget, ReflowOutcome, Region, RenderFrame, RenderLine, ReplayScope,
+    };
     use crate::term::VirtualTerminal;
+
+    // The accounting spec, contributed in review. Each of these reproduces a
+    // way the eviction count diverges from what native scrollback holds; the
+    // count is what the restore indexes the transcript by, so a divergence is
+    // a lost or duplicated row.
+    fn accounting_frame(
+        size: Size,
+        first: u64,
+        last: u64,
+        live: usize,
+        overlay: bool,
+    ) -> RenderFrame {
+        RenderFrame {
+            lines: (first..=last)
+                .map(|id| RenderLine {
+                    cement_id: Some(id),
+                    ..RenderLine::new(Region::Cement, format!("c{id:02}"))
+                })
+                .chain((0..live).map(|i| {
+                    RenderLine::new(
+                        if overlay {
+                            Region::Palette
+                        } else {
+                            Region::InputChrome
+                        },
+                        format!("live{i}"),
+                    )
+                }))
+                .collect(),
+            cursor: None,
+            viewport: size,
+        }
+    }
+
+    #[test]
+    fn startup_floor_blanks_are_not_counted_as_transcript_rows() {
+        let size = Size::new(40, 12);
+        let mut driver = FrameDriver::with_viewport(
+            VirtualTerminal::new(40, 12),
+            size,
+            Position::new(0, 2),
+            None,
+        );
+        let frame = accounting_frame(size, 1, 5, 1, false);
+        driver.render(&frame, &RenderFrame::default()).unwrap();
+        eprintln!(
+            "banked={:?} history={:?} screen={:?}",
+            driver.banked,
+            driver.backend().scrollback_lines(),
+            driver.backend().visible_lines()
+        );
+        assert_banked_matches_scrollback(&driver, "initial shell floor");
+    }
+
+    #[test]
+    fn live_growth_evictions_are_counted() {
+        let size = Size::new(40, 6);
+        let mut driver = FrameDriver::new(VirtualTerminal::new(40, 6));
+        let initial = accounting_frame(size, 1, 4, 1, false);
+        let grown = accounting_frame(size, 1, 4, 4, false);
+        driver.render(&initial, &RenderFrame::default()).unwrap();
+        driver.render(&grown, &initial).unwrap();
+        eprintln!(
+            "banked={:?} history={:?}",
+            driver.banked,
+            driver.backend().scrollback_lines()
+        );
+        assert_banked_matches_scrollback(&driver, "after live growth");
+    }
+
+    #[test]
+    fn an_unknown_offset_reconstructs_instead_of_restoring() {
+        let size = Size::new(40, 6);
+        let mut driver = FrameDriver::new(VirtualTerminal::new(40, 6));
+        let frame = accounting_frame(size, 1, 10, 1, false);
+        driver
+            .render_with_intent(
+                &frame,
+                &RenderFrame::default(),
+                crate::render::RenderIntent::ResizeReflow,
+                Some(8),
+            )
+            .unwrap();
+        let before = driver.backend().scrollback_lines();
+        eprintln!("before banked={:?} history={before:?}", driver.banked);
+        let covered = accounting_frame(size, 1, 10, 6, true);
+        driver.render(&covered, &frame).unwrap();
+        driver.render(&frame, &covered).unwrap();
+        let after = driver.backend().scrollback_lines();
+        eprintln!("after banked={:?} history={after:?}", driver.banked);
+        assert_eq!(after.iter().filter(|row| row.trim() == "c03").count(), 1);
+    }
+
+    #[test]
+    fn a_caller_bounded_replay_is_not_canonical() {
+        let size = Size::new(40, 6);
+        let mut driver = FrameDriver::new(VirtualTerminal::new(40, 6));
+        let canonical = accounting_frame(size, 1, 10, 1, false);
+        let bounded = accounting_frame(size, 3, 10, 1, false);
+        driver
+            .render_reflow_with_emission(
+                &bounded,
+                complete_emission_state(&canonical),
+                ReplayScope::Bounded,
+            )
+            .unwrap();
+        eprintln!(
+            "banked={:?} history={:?}",
+            driver.banked,
+            driver.backend().scrollback_lines()
+        );
+        assert!(driver.banked.canonical_offset().is_none());
+    }
+
+    #[test]
+    fn growth_then_overlay_close_keeps_each_cement_row_once() {
+        let size = Size::new(40, 6);
+        let mut driver = FrameDriver::new(VirtualTerminal::new(40, 6));
+        let initial = accounting_frame(size, 1, 4, 1, false);
+        let grown = accounting_frame(size, 1, 4, 4, false);
+        let overlay = accounting_frame(size, 1, 4, 6, true);
+        driver.render(&initial, &RenderFrame::default()).unwrap();
+        driver.render(&grown, &initial).unwrap();
+        driver.render(&overlay, &grown).unwrap();
+        driver.render(&grown, &overlay).unwrap();
+        let history = driver.backend().scrollback_lines();
+        eprintln!("history={history:?}");
+        assert_eq!(history.iter().filter(|row| row.trim() == "c01").count(), 1);
+    }
 
     /// Three body lines emit exactly two `NewLine` commands — one between each
     /// adjacent pair — and the driver never advances after the final line.
@@ -1400,7 +1552,7 @@ mod tests {
         // without it this cannot observe the driver taking the handoff over.
         driver.on_resize();
         let outcome = driver
-            .render_reflow_with_emission(&overlay, EmissionState::default())
+            .render_reflow_with_emission(&overlay, EmissionState::default(), ReplayScope::Complete)
             .unwrap();
         assert_eq!(outcome, ReflowOutcome::Deferred);
 
@@ -1815,7 +1967,11 @@ mod tests {
         driver.on_resize();
         assert_eq!(
             driver
-                .render_reflow_with_emission(&overlay, EmissionState::default())
+                .render_reflow_with_emission(
+                    &overlay,
+                    EmissionState::default(),
+                    ReplayScope::Complete
+                )
                 .unwrap(),
             ReflowOutcome::Deferred
         );
@@ -2173,7 +2329,11 @@ mod tests {
             Some(10_000),
         );
         successful
-            .render_reflow_with_emission(&frame, complete_emission_state(&frame))
+            .render_reflow_with_emission(
+                &frame,
+                complete_emission_state(&frame),
+                ReplayScope::Complete,
+            )
             .unwrap();
         let boundary_count = successful.backend().boundaries.len();
 
@@ -2185,7 +2345,11 @@ mod tests {
                 Some(10_000),
             );
             let error = driver
-                .render_reflow_with_emission(&frame, complete_emission_state(&frame))
+                .render_reflow_with_emission(
+                    &frame,
+                    complete_emission_state(&frame),
+                    ReplayScope::Complete,
+                )
                 .unwrap_err();
             assert_eq!(error.to_string(), format!("injected-{fail_at}"));
 

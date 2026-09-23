@@ -25,7 +25,7 @@ use pluto_tui::backend::CrosstermBackend;
 use pluto_tui::driver::FrameDriver;
 use pluto_tui::frame::FrameCompiler;
 use pluto_tui::geometry::{Position, Size, inline_content_width};
-use pluto_tui::render::{Region, RenderFrame, RenderIntent};
+use pluto_tui::render::{Region, RenderFrame, RenderIntent, ReplayScope};
 use pluto_tui::term::{TermOp, VirtualTerminal};
 use pluto_tui::theme::Theme;
 use unicode_width::UnicodeWidthStr;
@@ -1159,7 +1159,7 @@ fn theme_reflow_of_a_fresh_session_does_not_append_the_header_on_typing() {
     live.lines = history;
     let repainted = compiler.compile_layout(live, size);
     driver
-        .render_reflow_with_emission(&repainted, emission)
+        .render_reflow_with_emission(&repainted, emission, ReplayScope::Complete)
         .unwrap();
 
     screen.set_input("x");
@@ -1589,7 +1589,7 @@ fn rapid_resize_stream_then_finish_replays_each_logical_block_once() {
     live.lines = history;
     let settled = compiler.compile_layout(live, size);
     driver
-        .render_reflow_with_emission(&settled, emission)
+        .render_reflow_with_emission(&settled, emission, ReplayScope::Complete)
         .unwrap();
 
     screen.on_text_chunk("unique final answer".into());
@@ -1614,7 +1614,7 @@ fn rapid_resize_stream_then_finish_replays_each_logical_block_once() {
     live.lines = history;
     let consolidated = compiler.compile_layout(live, size);
     driver
-        .render_reflow_with_emission(&consolidated, emission)
+        .render_reflow_with_emission(&consolidated, emission, ReplayScope::Complete)
         .unwrap();
 
     let physical = driver

@@ -7,7 +7,7 @@ use pluto_tui::backend::CrosstermBackend;
 use pluto_tui::driver::{FrameDriver, overlay_fills_viewport};
 use pluto_tui::frame::FrameCompiler;
 use pluto_tui::geometry::{Position, Size, inline_content_width};
-use pluto_tui::render::{ReflowOutcome, RenderFrame, RenderIntent};
+use pluto_tui::render::{ReflowOutcome, RenderFrame, RenderIntent, ReplayScope};
 use pluto_tui::theme::Theme;
 
 /// The active render pipeline. Built from the new `FrameCompiler` +
@@ -257,7 +257,7 @@ impl ActiveRenderer {
         }
 
         if intent == RenderIntent::ResizeReflow {
-            let (layout, emission, _) = state.reflow_frame(
+            let (layout, emission, formatted) = state.reflow_frame(
                 self.compiler.theme(),
                 width,
                 height,
@@ -266,7 +266,16 @@ impl ActiveRenderer {
             let frame = self
                 .compiler
                 .compile_layout(layout, Size::new(width, height));
-            let outcome = self.driver.render_reflow_with_emission(&frame, emission)?;
+            // Provenance of the replay, which the driver cannot recover: the
+            // frame is compiled from history this call already truncated.
+            let scope = if formatted < state.screen().transcript().cemented().len() {
+                ReplayScope::Bounded
+            } else {
+                ReplayScope::Complete
+            };
+            let outcome = self
+                .driver
+                .render_reflow_with_emission(&frame, emission, scope)?;
             self.previous = frame;
             self.reflow_deferred = outcome == ReflowOutcome::Deferred;
             if self.reflow_deferred {
