@@ -1105,7 +1105,18 @@ mod tests {
         let grown = transcript_frame(size, 4, &["a", "b", "c", "d"], false);
 
         driver.render(&settled, &RenderFrame::default()).unwrap();
-        assert_eq!(terminal_state(&driver).0, Vec::<String>::new());
+        let (history, screen) = terminal_state(&driver);
+        assert_eq!(
+            history,
+            Vec::<String>::new(),
+            "nothing banked before growth"
+        );
+        assert_eq!(
+            screen,
+            ["c01", "c02", "c03", "c04", "composer", ""],
+            "before growth"
+        );
+        assert_eq!(driver.banked.rows, 0);
 
         driver.render(&grown, &settled).unwrap();
 
@@ -1129,12 +1140,17 @@ mod tests {
         let covered = transcript_frame(size, 8, &["p1", "p2", "p3", "p4", "p5", "p6"], true);
 
         driver.render(&settled, &RenderFrame::default()).unwrap();
-        let (before, _) = terminal_state(&driver);
 
         driver.render(&covered, &settled).unwrap();
 
-        let (after, screen) = terminal_state(&driver);
-        assert_eq!(after, before, "covering must not bank the rows it hides");
+        let (history, screen) = terminal_state(&driver);
+        // Stated, not carried over from the previous capture: comparing output
+        // with output passes when both are wrong the same way.
+        assert_eq!(
+            history,
+            ["c01", "c02", "c03"],
+            "covering must not bank the rows it hides"
+        );
         assert_eq!(screen, ["p1", "p2", "p3", "p4", "p5", "p6"]);
         assert_eq!(driver.banked.rows, 3, "the count is unchanged by covering");
     }
@@ -1149,13 +1165,117 @@ mod tests {
         let covered = transcript_frame(size, 8, &["p1", "p2", "p3", "p4", "p5", "p6"], true);
 
         driver.render(&settled, &RenderFrame::default()).unwrap();
-        let (before, before_screen) = terminal_state(&driver);
         driver.render(&covered, &settled).unwrap();
         driver.render(&settled, &covered).unwrap();
 
         let (history, screen) = terminal_state(&driver);
-        assert_eq!(history, before, "the close must not add to history");
-        assert_eq!(screen, before_screen, "the close restores what it covered");
+        assert_eq!(
+            history,
+            ["c01", "c02", "c03"],
+            "the close must not add to history"
+        );
+        assert_eq!(
+            screen,
+            ["c04", "c05", "c06", "c07", "c08", "composer"],
+            "the close restores what it covered"
+        );
+        assert_eq!(driver.banked.rows, 3, "the close banks nothing");
+    }
+
+    // A nonzero startup floor means rows above the block belong to the shell.
+    // Scrolling them into history is allowed; counting them as transcript is
+    // not — the restore then skips that many real rows.
+    #[test]
+    fn transition_a_startup_floor_banks_no_transcript_rows() {
+        let size = Size::new(40, 8);
+        let mut driver = FrameDriver::with_viewport(
+            VirtualTerminal::new(size.width, size.height),
+            size,
+            Position::new(0, 2),
+            None,
+        );
+        let frame = transcript_frame(size, 5, &["composer"], false);
+
+        driver.render(&frame, &RenderFrame::default()).unwrap();
+
+        let (history, screen) = terminal_state(&driver);
+        assert_eq!(
+            screen,
+            ["c01", "c02", "c03", "c04", "c05", "composer", "", ""],
+            "every transcript row fits above the block"
+        );
+        assert!(
+            history.iter().all(|row| row.is_empty()),
+            "only shell rows reach history here: {history:?}"
+        );
+        assert_eq!(
+            driver.banked.rows, 0,
+            "no transcript row reached history, so none may be counted"
+        );
+    }
+
+    // Cement can arrive while an overlay fills the pane. Those rows were never
+    // displayed, so nothing redraws them on close unless they were banked.
+    #[test]
+    fn transition_cement_arriving_under_a_filling_overlay_survives_the_close() {
+        let size = Size::new(40, 6);
+        let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
+        let idle = transcript_frame(size, 0, &["composer"], false);
+        let covered = transcript_frame(size, 0, &["p1", "p2", "p3", "p4", "p5", "p6"], true);
+        let cemented = transcript_frame(size, 4, &["p1", "p2", "p3", "p4", "p5", "p6"], true);
+        let closed = transcript_frame(size, 4, &["composer"], false);
+
+        driver.render(&idle, &RenderFrame::default()).unwrap();
+        driver.render(&covered, &idle).unwrap();
+        driver.render(&cemented, &covered).unwrap();
+        driver.render(&closed, &cemented).unwrap();
+
+        let (history, screen) = terminal_state(&driver);
+        let seen: Vec<&String> = history.iter().chain(screen.iter()).collect();
+        for id in 1..=4 {
+            let row = format!("c{id:02}");
+            assert_eq!(
+                seen.iter().filter(|seen| ***seen == row).count(),
+                1,
+                "c{id:02} after a close over cement that arrived covered: {seen:?}"
+            );
+        }
+    }
+
+    // A reconstruction replaces what scrollback holds, so the count describes
+    // the replay and not what came before it.
+    #[test]
+    fn transition_reconstruction_resets_the_count() {
+        let size = Size::new(40, 6);
+        let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
+        let frame = transcript_frame(size, 8, &["composer"], false);
+
+        driver.render(&frame, &RenderFrame::default()).unwrap();
+        assert_eq!(
+            driver.banked.rows, 3,
+            "three rows banked before the rebuild"
+        );
+
+        driver
+            .render_reflow_with_emission(
+                &frame,
+                complete_emission_state(&frame),
+                ReplayScope::Complete,
+            )
+            .unwrap();
+
+        let (history, screen) = terminal_state(&driver);
+        assert_eq!(
+            history,
+            ["c01", "c02", "c03"],
+            "the replay re-banks what does not fit"
+        );
+        assert_eq!(screen, ["c04", "c05", "c06", "c07", "c08", "composer"]);
+        assert_eq!(
+            driver.banked.rows, 3,
+            "counted against the replay, not carried over"
+        );
+        assert!(driver.banked.canonical_offset().is_some());
     }
 
     // The accounting spec, contributed in review. Each of these reproduces a

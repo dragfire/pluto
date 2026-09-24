@@ -86,17 +86,27 @@ scrolling site — the append band, the shrink repair, the flush, the purge —
 moves rows between them, and none may lose one.
 
 `driver::tests::transition_*` drive one change each and assert exact history
-and exact screen on both sides, plus what the driver believes it banked. Totals
-cannot tell a row that moved into history from one redrawn there, nor either
-from one lost and replaced by a duplicate of its neighbour.
+and exact screen on both sides, plus the count the driver holds. Expectations
+are stated as literals, not carried over from a previous capture: comparing
+output with output passes whenever both are wrong the same way.
 
-They sharpen the remaining defect considerably. For live growth the terminal is
-already correct — `["c01","c02"]` banked, `["c03","c04","a","b","c","d"]` shown
-— and only the count is wrong, at 0 against 2. The shrink repair evicts the
-right rows and does not record them. So what is left is bookkeeping, not
-rendering, and the placement model above is what the bookkeeping needs: the
-startup-floor case is the one where `displayed_top` is non-zero and a plain
-`+= n` over-counts blanks as transcript.
+Seven transitions are covered — append past the band, live growth, overlay open,
+overlay close, a nonzero startup floor, cement arriving under a filling overlay,
+and reconstruction. Five pass, including the two the partition was least
+exercised on: cement that arrives while covered survives its close, and a
+reconstruction counts against the replay rather than carrying a count forward.
+
+The two that fail are bookkeeping, and the tests say so by asserting the
+rendering separately:
+
+| Transition | Terminal | Count |
+| --- | --- | --- |
+| Live growth | `["c01","c02"]` banked, `["c03","c04","a","b","c","d"]` shown — correct | 0, expected 2. The shrink repair evicts the right rows and records none. |
+| Startup floor | two shell rows scrolled out, all five transcript rows on screen — correct | 2, expected 0. Blank shell rows counted as transcript, so the restore would skip two real rows. |
+
+Together these are the placement model's two halves: `+= n` over-counts when
+rows above the transcript absorb the scroll, and under-counts when a site
+scrolls without recording. Neither is a rendering defect.
 
 Fixed in this pass, from the same review:
 
