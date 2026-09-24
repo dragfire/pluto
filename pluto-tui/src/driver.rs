@@ -1029,6 +1029,135 @@ mod tests {
     };
     use crate::term::VirtualTerminal;
 
+    // Transition-level checks: exact history and exact screen either side of
+    // one change, plus what the driver believes it banked.
+    //
+    // Totals cannot distinguish a row that moved into history from one that was
+    // redrawn there, and both of those from one that was lost and replaced by a
+    // duplicate of its neighbour. Placement can.
+    fn terminal_state(driver: &FrameDriver<VirtualTerminal>) -> (Vec<String>, Vec<String>) {
+        (
+            driver
+                .backend()
+                .scrollback_lines()
+                .iter()
+                .map(|row| row.trim_end().to_string())
+                .collect(),
+            driver
+                .backend()
+                .visible_lines()
+                .iter()
+                .map(|row| row.trim_end().to_string())
+                .collect(),
+        )
+    }
+
+    fn transcript_frame(size: Size, cement: u64, live: &[&str], overlay: bool) -> RenderFrame {
+        RenderFrame {
+            lines: (1..=cement)
+                .map(|id| RenderLine {
+                    cement_id: Some(id),
+                    ..RenderLine::new(Region::Cement, format!("c{id:02}"))
+                })
+                .chain(live.iter().map(|text| {
+                    RenderLine::new(
+                        if overlay {
+                            Region::Palette
+                        } else {
+                            Region::InputChrome
+                        },
+                        *text,
+                    )
+                }))
+                .collect(),
+            cursor: None,
+            viewport: size,
+        }
+    }
+
+    // Appending past the band: the rows that no longer fit move into history in
+    // order, and the band shows the tail.
+    #[test]
+    fn transition_append_past_the_band_banks_the_head_and_shows_the_tail() {
+        let size = Size::new(40, 6);
+        let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
+        let frame = transcript_frame(size, 8, &["composer"], false);
+
+        driver.render(&frame, &RenderFrame::default()).unwrap();
+
+        let (history, screen) = terminal_state(&driver);
+        assert_eq!(history, ["c01", "c02", "c03"], "history after the append");
+        assert_eq!(
+            screen,
+            ["c04", "c05", "c06", "c07", "c08", "composer"],
+            "screen after the append"
+        );
+        assert_eq!(driver.banked.rows, 3, "rows the driver believes it banked");
+    }
+
+    // Growing the live block displaces transcript rows. They belong in history,
+    // in order, and the count has to follow them.
+    #[test]
+    fn transition_live_growth_banks_the_rows_it_displaces() {
+        let size = Size::new(40, 6);
+        let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
+        let settled = transcript_frame(size, 4, &["composer"], false);
+        let grown = transcript_frame(size, 4, &["a", "b", "c", "d"], false);
+
+        driver.render(&settled, &RenderFrame::default()).unwrap();
+        assert_eq!(terminal_state(&driver).0, Vec::<String>::new());
+
+        driver.render(&grown, &settled).unwrap();
+
+        let (history, screen) = terminal_state(&driver);
+        assert_eq!(history, ["c01", "c02"], "rows the growth displaced");
+        assert_eq!(
+            screen,
+            ["c03", "c04", "a", "b", "c", "d"],
+            "screen after growth"
+        );
+        assert_eq!(driver.banked.rows, 2, "rows the driver believes it banked");
+    }
+
+    // Covering is not eviction. An overlay leaves history exactly as it was;
+    // the rows it hides are neither banked nor displayed until it closes.
+    #[test]
+    fn transition_opening_an_overlay_leaves_history_untouched() {
+        let size = Size::new(40, 6);
+        let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
+        let settled = transcript_frame(size, 8, &["composer"], false);
+        let covered = transcript_frame(size, 8, &["p1", "p2", "p3", "p4", "p5", "p6"], true);
+
+        driver.render(&settled, &RenderFrame::default()).unwrap();
+        let (before, _) = terminal_state(&driver);
+
+        driver.render(&covered, &settled).unwrap();
+
+        let (after, screen) = terminal_state(&driver);
+        assert_eq!(after, before, "covering must not bank the rows it hides");
+        assert_eq!(screen, ["p1", "p2", "p3", "p4", "p5", "p6"]);
+        assert_eq!(driver.banked.rows, 3, "the count is unchanged by covering");
+    }
+
+    // Closing puts back exactly what was covered, and nothing that is already
+    // in history.
+    #[test]
+    fn transition_closing_an_overlay_restores_exactly_the_covered_rows() {
+        let size = Size::new(40, 6);
+        let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
+        let settled = transcript_frame(size, 8, &["composer"], false);
+        let covered = transcript_frame(size, 8, &["p1", "p2", "p3", "p4", "p5", "p6"], true);
+
+        driver.render(&settled, &RenderFrame::default()).unwrap();
+        let (before, before_screen) = terminal_state(&driver);
+        driver.render(&covered, &settled).unwrap();
+        driver.render(&settled, &covered).unwrap();
+
+        let (history, screen) = terminal_state(&driver);
+        assert_eq!(history, before, "the close must not add to history");
+        assert_eq!(screen, before_screen, "the close restores what it covered");
+    }
+
     // The accounting spec, contributed in review. Each of these reproduces a
     // way the eviction count diverges from what native scrollback holds; the
     // count is what the restore indexes the transcript by, so a divergence is

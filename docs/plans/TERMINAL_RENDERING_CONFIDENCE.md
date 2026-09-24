@@ -85,10 +85,18 @@ The invariant is that the three partition the rows placed so far. Every
 scrolling site — the append band, the shrink repair, the flush, the purge —
 moves rows between them, and none may lose one.
 
-This is a contract, not a verified one. It answers the counterexamples above,
-but no test yet drives a transition and checks the three states against the
-terminal. Write those before treating the formula as established — the last two
-counter revisions each looked right against the fixtures that came with them.
+`driver::tests::transition_*` drive one change each and assert exact history
+and exact screen on both sides, plus what the driver believes it banked. Totals
+cannot tell a row that moved into history from one redrawn there, nor either
+from one lost and replaced by a duplicate of its neighbour.
+
+They sharpen the remaining defect considerably. For live growth the terminal is
+already correct — `["c01","c02"]` banked, `["c03","c04","a","b","c","d"]` shown
+— and only the count is wrong, at 0 against 2. The shrink repair evicts the
+right rows and does not record them. So what is left is bookkeeping, not
+rendering, and the placement model above is what the bookkeeping needs: the
+startup-floor case is the one where `displayed_top` is non-zero and a plain
+`+= n` over-counts blanks as transcript.
 
 Fixed in this pass, from the same review:
 
