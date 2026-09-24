@@ -118,7 +118,12 @@ pub fn render_history_tail(
             // bound is applied. A caller counting rendered items cannot tell a
             // complete header-only replay (no items walked) from a truncated
             // one, nor a block this rendered short from one it rendered whole.
-            omitted = walked.next().is_some();
+            //
+            // The root header is not an omission: the walk skips it because it
+            // is replayed separately below, so finding it still pending means
+            // the bound landed exactly on the end of the tail.
+            omitted =
+                walked.any(|pending| initial_header.is_none_or(|header| header.id != pending.id));
             break;
         }
     }

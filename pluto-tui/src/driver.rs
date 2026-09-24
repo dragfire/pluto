@@ -1111,14 +1111,26 @@ mod tests {
                 Some(8),
             )
             .unwrap();
-        let before = driver.backend().scrollback_lines();
-        eprintln!("before banked={:?} history={before:?}", driver.banked);
+        assert!(
+            driver.banked.canonical_offset().is_none(),
+            "a bounded replay leaves no offset into the canonical rows"
+        );
+
         let covered = accounting_frame(size, 1, 10, 6, true);
         driver.render(&covered, &frame).unwrap();
         driver.render(&frame, &covered).unwrap();
+
         let after = driver.backend().scrollback_lines();
-        eprintln!("after banked={:?} history={after:?}", driver.banked);
         assert_eq!(after.iter().filter(|row| row.trim() == "c03").count(), 1);
+        // The close rebuilt from the canonical frame, so scrollback is a prefix
+        // of it again. Without this the branch can declare its own
+        // reconstruction bounded and every later close rebuilds too: the rows
+        // above are already correct, so nothing else here notices.
+        assert_eq!(
+            driver.banked.canonical_offset(),
+            Some(5),
+            "a full rebuild restores the canonical offset"
+        );
     }
 
     // A later full reconstruction replaces the bounded rows, so it also

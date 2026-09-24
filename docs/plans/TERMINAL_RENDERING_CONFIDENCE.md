@@ -85,6 +85,11 @@ The invariant is that the three partition the rows placed so far. Every
 scrolling site — the append band, the shrink repair, the flush, the purge —
 moves rows between them, and none may lose one.
 
+This is a contract, not a verified one. It answers the counterexamples above,
+but no test yet drives a transition and checks the three states against the
+terminal. Write those before treating the formula as established — the last two
+counter revisions each looked right against the fixtures that came with them.
+
 Fixed in this pass, from the same review:
 
 - An unknown offset reconstructs instead of restoring. `canonical_offset()`

@@ -21,6 +21,7 @@ use pluto_engine::agent::{
 };
 use pluto_engine::tools::ApprovalReason;
 use pluto_tui::render::Region;
+use pluto_tui::render::ReplayScope;
 use pluto_tui::render::{Span, encode_line};
 use pluto_tui::text::row_text;
 use pluto_tui::text::{strip_ansi, wrap_text};
@@ -73,6 +74,38 @@ fn tool_item(id: u64, status: ToolStatus) -> CementedItem {
             status,
         },
     )
+}
+
+// A cap that lands exactly on the end of the tail omits nothing, so the replay
+// is the whole transcript. Reporting it bounded costs a reconstruction on every
+// overlay close. The root header is replayed separately, so finding it still
+// pending in the walk is not an omission.
+#[test]
+fn a_cap_that_omits_nothing_reports_a_complete_replay() {
+    let mut screen = Screen::new();
+    screen
+        .transcript_mut()
+        .push_cemented_for_test(CementedItem::new(
+            1,
+            LiveContent::SessionHeader(crate::ui::transcript::content::SessionHeaderMeta {
+                tip: crate::ui::tips::Tip::for_session("oracle"),
+                workspace: "/tmp".into(),
+                ascii: true,
+            }),
+        ));
+    screen
+        .transcript_mut()
+        .push_cemented_for_test(CementedItem::new(2, LiveContent::Echo("only".to_string())));
+
+    let (capped, _, _, scope) = render_history_tail(&screen, 40, &Theme::dark(), Some(1));
+    let (uncapped, _, _, _) = render_history_tail(&screen, 40, &Theme::dark(), None);
+
+    assert_eq!(
+        capped.iter().map(|l| l.plain_text()).collect::<Vec<_>>(),
+        uncapped.iter().map(|l| l.plain_text()).collect::<Vec<_>>(),
+        "the cap did not change the output"
+    );
+    assert_eq!(scope, ReplayScope::Complete);
 }
 
 #[test]
