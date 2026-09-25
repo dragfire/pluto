@@ -108,6 +108,30 @@ Together these are the placement model's two halves: `+= n` over-counts when
 rows above the transcript absorb the scroll, and under-counts when a site
 scrolls without recording. Neither is a rendering defect.
 
+### Implementation attempt, reverted
+
+Four shapes were tried against the transition tests in one sitting. None landed;
+the tree is back at the committed baseline. What the attempt settled:
+
+- **Per-site accumulation is the wrong shape.** The append band interleaves
+  write and scroll rather than scrolling pre-existing content, so "one eviction
+  per row written" does not describe it, and blank rows do not reach history
+  the way a naive scroll model predicts. Every site that scrolls would have to
+  model itself exactly, and the two that forgot were invisible for weeks.
+- **Deriving is the right shape.** `banked = transcript - min(transcript,
+  live_top)`, recomputed each render, needs no per-site bookkeeping and cannot
+  drift. It fixes both known defects — the startup floor and live growth — and
+  passes six of the seven transitions.
+- **The covered state is the missing term, and its definition is not the
+  skipped shrink.** A short overlay displaces rows *without* evicting them, so
+  a derivation over geometry alone counts them as banked. Adding `covered_rows`
+  incremented by the exempted shrink broke three other tests, including
+  cement arriving under a filling overlay.
+
+So the next attempt starts from the derived form and needs a definition of
+`covered` that holds when an overlay grows, when cement arrives beneath one,
+and when one closes — the three cases that disagreed.
+
 Fixed in this pass, from the same review:
 
 - An unknown offset reconstructs instead of restoring. `canonical_offset()`
