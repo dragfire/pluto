@@ -108,29 +108,34 @@ Together these are the placement model's two halves: `+= n` over-counts when
 rows above the transcript absorb the scroll, and under-counts when a site
 scrolls without recording. Neither is a rendering defect.
 
-### Implementation attempt, reverted
+### Implementation attempts, reverted
 
-Four shapes were tried against the transition tests in one sitting. None landed;
-the tree is back at the committed baseline. What the attempt settled:
+Four shapes were tried against the transition tests in one sitting. All four
+failed and the tree is back at the committed baseline. What follows is what
+each did, not what it settled — the architecture was being chosen by which
+formula left fewer tests red, which is not a reason.
 
-- **Per-site accumulation is the wrong shape.** The append band interleaves
-  write and scroll rather than scrolling pre-existing content, so "one eviction
-  per row written" does not describe it, and blank rows do not reach history
-  the way a naive scroll model predicts. Every site that scrolls would have to
-  model itself exactly, and the two that forgot were invisible for weeks.
-- **Deriving is the right shape.** `banked = transcript - min(transcript,
-  live_top)`, recomputed each render, needs no per-site bookkeeping and cannot
-  drift. It fixes both known defects — the startup floor and live growth — and
-  passes six of the seven transitions.
-- **The covered state is the missing term, and its definition is not the
-  skipped shrink.** A short overlay displaces rows *without* evicting them, so
-  a derivation over geometry alone counts them as banked. Adding `covered_rows`
-  incremented by the exempted shrink broke three other tests, including
-  cement arriving under a filling overlay.
+| Shape | Outcome |
+| --- | --- |
+| Per-site accumulation (`scrolled`/`placed`) | Four failures. "One row written, one transcript row evicted" does not describe the append band, which interleaves writes and scrolls. That refutes the rule, not accumulation: an accounting that tracks what each operation actually evicts is untried. |
+| Derived, `banked = transcript - min(transcript, live_top)` | Two failures, both overlay exemption. Recomputing avoids accumulator drift but can be wrong every time instead; passing six transitions says nothing about the seventh. **Remains a candidate.** |
+| Same, guarded on `area.y == 0` | Two failures, a different two. |
+| Explicit `covered_rows` from the exempted shrink | Three failures, one of them previously green. A term added to repair a geometry formula only moves the uncertainty from `banked` into `covered`; it has to carry independently maintained information about rows. |
 
-So the next attempt starts from the derived form and needs a definition of
-`covered` that holds when an overlay grows, when cement arrives beneath one,
-and when one closes — the three cases that disagreed.
+The partition
+
+    placed = banked + displayed + covered
+
+is an invariant worth holding, not an algorithm. It also needs its row sequence
+defined across bounded reconstruction, where `placed` is not a prefix of the
+canonical transcript.
+
+The next attempt should keep one candidate and its smallest failing sequence,
+trace row identities through each write, scroll, cover and purge, and find the
+first divergence from the terminal — then decide between maintaining placement
+directly and deriving counts from it. `wip/accounting-candidate-derived` carries
+the derived candidate so its failures can be inspected rather than taken from
+this note.
 
 Fixed in this pass, from the same review:
 
