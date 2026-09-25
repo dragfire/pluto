@@ -130,6 +130,41 @@ is an invariant worth holding, not an algorithm. It also needs its row sequence
 defined across bounded reconstruction, where `placed` is not a prefix of the
 canonical transcript.
 
+### Why no count can work, and the ranges that can
+
+The candidate's refutation is not that it computes the wrong number. It claims
+the wrong *rows*. In the preserved sequence the overlay covers `c04`-`c05` — the
+tail — while `c01`-`c03` stay displayed; the count claims a banked prefix of
+`c01`-`c02`. Closing then restores from a different end than the one that was
+covered. A scalar can only ever name a prefix, so this rules out the
+geometry-only family rather than one formula in it.
+
+Covering and scrolling are different operations on the same sequence, and the
+state has to distinguish them:
+
+- covering removes rows from *display* without banking them, off the tail;
+- scrolling banks the particular rows evicted, off the head.
+
+Both are expressible as an ordered partition of transcript row indices, which
+needs two boundaries rather than a count:
+
+    [ 0 .. b )        banked      leaves the front, by scrolling
+    [ b .. d )        displayed   on screen above the live block
+    [ d .. placed )   covered     hidden by an overlay
+
+`b` rises when a scroll evicts; `d` falls when an overlay covers. Rows evicted
+by a scroll of `n` over a band of height `h` are
+`n.saturating_sub(h - (d - b)).min(d - b)`, which is where the rows above the
+transcript — a startup floor's, for instance — stop being counted as transcript.
+
+Hand-checked against the traced sequence and all seven transitions; it agrees
+with every one. That is pen-and-paper agreement, not a passing test, and the
+last four shapes each agreed with the cases their author thought of. It is the
+next candidate to implement and refute, not a conclusion.
+
+Its row sequence still needs defining across bounded reconstruction, where
+`placed` is not a prefix of the canonical transcript.
+
 The next attempt should keep one candidate and its smallest failing sequence,
 trace row identities through each write, scroll, cover and purge, and find the
 first divergence from the terminal — then decide between maintaining placement
