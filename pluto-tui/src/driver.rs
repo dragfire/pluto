@@ -1204,10 +1204,9 @@ mod tests {
             ["c01", "c02", "c03", "c04", "c05", "composer", "", ""],
             "every transcript row fits above the block"
         );
-        assert!(
-            history.iter().all(|row| row.is_empty()),
-            "only shell rows reach history here: {history:?}"
-        );
+        // Exact: `all(is_empty)` also accepts an empty history, which would be
+        // a different behaviour passing the same assertion.
+        assert_eq!(history, ["", ""], "the two shell rows, and nothing else");
         assert_eq!(
             driver.banked.rows, 0,
             "no transcript row reached history, so none may be counted"
@@ -1228,18 +1227,31 @@ mod tests {
         driver.render(&idle, &RenderFrame::default()).unwrap();
         driver.render(&covered, &idle).unwrap();
         driver.render(&cemented, &covered).unwrap();
+
+        // Covered is the third state: these rows are on neither side, and the
+        // count must not claim them.
+        let (history, screen) = terminal_state(&driver);
+        assert_eq!(history, Vec::<String>::new(), "covered rows are not banked");
+        assert_eq!(screen, ["p1", "p2", "p3", "p4", "p5", "p6"]);
+        assert_eq!(
+            driver.banked.rows, 0,
+            "nothing reached history while covered"
+        );
+
         driver.render(&closed, &cemented).unwrap();
 
         let (history, screen) = terminal_state(&driver);
-        let seen: Vec<&String> = history.iter().chain(screen.iter()).collect();
-        for id in 1..=4 {
-            let row = format!("c{id:02}");
-            assert_eq!(
-                seen.iter().filter(|seen| ***seen == row).count(),
-                1,
-                "c{id:02} after a close over cement that arrived covered: {seen:?}"
-            );
-        }
+        assert_eq!(
+            history,
+            Vec::<String>::new(),
+            "they fit on screen, so none are banked"
+        );
+        assert_eq!(
+            screen,
+            ["c01", "c02", "c03", "c04", "composer", ""],
+            "the close places them in order"
+        );
+        assert_eq!(driver.banked.rows, 0);
     }
 
     // A reconstruction replaces what scrollback holds, so the count describes
@@ -1248,9 +1260,13 @@ mod tests {
     fn transition_reconstruction_resets_the_count() {
         let size = Size::new(40, 6);
         let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
-        let frame = transcript_frame(size, 8, &["composer"], false);
+        let settled = transcript_frame(size, 8, &["composer"], false);
+        // A longer transcript, so the count after must differ from the count
+        // before. Replaying the same frame leaves it at three either way, and a
+        // reset that never happens passes.
+        let grown = transcript_frame(size, 12, &["composer"], false);
 
-        driver.render(&frame, &RenderFrame::default()).unwrap();
+        driver.render(&settled, &RenderFrame::default()).unwrap();
         assert_eq!(
             driver.banked.rows, 3,
             "three rows banked before the rebuild"
@@ -1258,8 +1274,8 @@ mod tests {
 
         driver
             .render_reflow_with_emission(
-                &frame,
-                complete_emission_state(&frame),
+                &grown,
+                complete_emission_state(&grown),
                 ReplayScope::Complete,
             )
             .unwrap();
@@ -1267,13 +1283,13 @@ mod tests {
         let (history, screen) = terminal_state(&driver);
         assert_eq!(
             history,
-            ["c01", "c02", "c03"],
+            ["c01", "c02", "c03", "c04", "c05", "c06", "c07"],
             "the replay re-banks what does not fit"
         );
-        assert_eq!(screen, ["c04", "c05", "c06", "c07", "c08", "composer"]);
+        assert_eq!(screen, ["c08", "c09", "c10", "c11", "c12", "composer"]);
         assert_eq!(
-            driver.banked.rows, 3,
-            "counted against the replay, not carried over"
+            driver.banked.rows, 7,
+            "counted against the replay, not carried over from the three before"
         );
         assert!(driver.banked.canonical_offset().is_some());
     }
