@@ -1,186 +1,727 @@
 # Terminal rendering: make the oracle trustworthy and the invariants total
 
 > Phase numbers in this repository's rendering work refer to this document.
-> `RENDER_COORDINATION_STATE_MACHINE.md` is a separate, still-unimplemented
-> plan; it says so in its own status block, and nothing here completes it.
+> `RENDER_COORDINATION_STATE_MACHINE.md` is a separate plan; its Phase 2 —
+> one reconstruction owner — is now done, and its status block says so. Nothing
+> here completes its other phases.
 
-## Blocker: Phase 2 is written and red
+## An executable specification, and what it found
+
+`pluto-tui/tests/rowspec/mod.rs` is the written contract and the reference
+model; `pluto-tui/tests/transcript_preservation.rs` is the exploration over it.
+The contract, the row categories, the row-identity domain and the two places
+where a contract does not describe the code are in that module's documentation
+rather than restated here, so they cannot drift from the checks that enforce
+them.
+
+The method changed deliberately. Before this, each defect was a reviewer's
+example and a counter patched to fit it; eight rounds of that left a count that
+was right about every example anyone had thought of. The reference model reads
+no production bookkeeping — not `TranscriptPlacement`, not `ShellRows`, not the
+watermark, not a calculated boundary, not what the backend emitted — and derives
+its obligations from the actions applied. What it checks is the terminal.
+
+### What it explored
+
+| Layer | Domain | Result |
+| --- | --- | --- |
+| Bounded exhaustive, full vocabulary | 20 actions, depth 3, heights 1–4 × every startup floor | 21,646 sequences, checked after every transition |
+| Bounded exhaustive, coverage and reconstruction | 11 actions, depth 5, six (height, floor) pairs | 133,931 sequences |
+| Bounded exhaustive, compound frames | 11 actions, depth 4, from a prepared bounded replay, four (height, floor) pairs | 25,836 sequences |
+| Generated | heights 1–11, up to 24 actions, proptest shrinking | 60,000 cases |
+| Oracle | hand-built observations, one accepted and one corrupted per contract and per exception state | 15 paired tests |
+| Audit | mechanical corruption matrices over four state grids — ordinary, covered, covered-with-blanks, preview — plus focused probes. Each grid deletes, duplicates and reorders every row of history and of the band, drops the block, moves the caret and purges without authorization, and judges each corruption against the state it deviates from | 279 valid accepted, 4,271 corruptions rejected, plus 26 probes |
+
+Both exhaustive counts are asserted, so a change that prunes the domain fails
+instead of proving less. Nothing outside these domains is claimed: no wrapping
+(every row is narrower than the pane, by construction), and one width.
+
+One input-contract rule bounds the domain, and it is the event loop's, not a
+convenience: no ordinary *draw* happens while the coordinator has a
+reconstruction pending (`LoopTimer::None if needs_draw && !resize_pending()`).
+A preview and the settled reconstruction are the only frames in that window, so
+an ordinary update between them is a state production cannot create. Exploring
+it anyway produced three would-be exceptions in a row — each widening a predicate
+to accept a screen no production sequence reaches — which is what identified the
+rule as the honest statement. The blocked case is modelled too: a reconstruction
+that defers disarms the timer, ordinary draws resume, and the first frame that
+uncovers the transcript re-arms it.
+
+The rule suppresses **draws, not changes**. Production keeps reducing events into
+state throughout that window and previews the result, so a change is explorable
+there and the next frame carries everything since the last one. The first version
+of this rule suppressed both, which modelled a narrower application than the one
+that ships — and hid a defect: with one change per frame, no frame ever both grew
+an overlay over band rows and appended cement.
+
+### The predicates are positional, because counting accepted corruptions
+
+A review of the first version found four predicates that accepted observations
+that were plainly wrong, and it was right about all four. Counting rows is not
+enough: history `[A, "", B]` and history `[A, B, ""]` hold the same rows and the
+same number of blanks, and only one of them is the transcript.
+
+Both places the transcript can be are now compared as *sequences*:
+
+- **History is exact.** It holds the shell's banked output followed by a prefix
+  of the retained rows, and nothing else — no padding, no volatile row, no row a
+  bounded replay dropped. One comparison replaces five loose checks and makes a
+  blank row's *position* observable.
+- **The band is a located window.** The screen is the shell's remaining rows,
+  then padding, then `retained[start..end]`, then the visible volatile rows. The
+  window's bounds are found by trying every reading and requiring the rest of the
+  screen to account for itself, so a blank at its edge stays ambiguous without
+  costing the positions inside it. Where two readings are both consistent — a
+  scenario that repeats a token deliberately — the observation is accepted if any
+  of them satisfies the contracts, so a failure means none does.
+
+That turned three counting allowances into structural ones:
+
+| Was | Accepted | Now |
+| --- | --- | --- |
+| "a notice is present somewhere" | a notice that only reached scrollback | the newest row is *in the band*, by index |
+| "absent rows ≤ the tallest pane's height + appends" | three rows erased above a two-row block in a five-row pane | the absent rows are two named runs, and when the pane has room for everything, both must be empty |
+| "blanks in history ≤ blanks owed" | a blank moved from between two rows to after them | the exact sequence |
+
+Each is checked in both directions by a paired oracle test: the correct
+observation accepted, the corruption rejected. Four of these corruptions were
+accepted before, and the loss rule below and the band-membership rule are the two
+that a mutation shows biting on the driver as well as on synthetic input.
+
+### One loss rule, because three overlapping ones bounded nothing
+
+Contracts 3, 4 and 5 all constrain how much of the transcript may be missing, and
+they were enforced by three clauses that between them left a hole:
+
+| Clause | What it said | What it missed |
+| --- | --- | --- |
+| "nothing is covered" | with no overlay, nothing may be missing | silent the moment an overlay exists |
+| "everything fits" | when the pane has room for every owed row, nothing may be missing | silent when it does not — so an unchanged repaint erased its whole visible band and passed |
+| the capacity deficit | the pane cannot hold every owed row, so some may be missing | re-earned on every frame: the deficit that explained the rows *already* covered was granted again, so a pane **growing** under an unchanged overlay could delete a visible row |
+
+Both gaps were found by review, in that region, and neither is reachable by more
+generated cases — a predicate that accepts a corruption accepts it at any sweep
+count.
+
+A fourth attempt bounded it by how much the band *changed*, and that was wrong in
+the other direction: an append into a pane with room to spare, or an overlay opening
+into padding, each "lost" band rows and each bought a deletion with it. Spare
+capacity is not coverage.
+
+There is one rule now, scoped by the transition, and the quantity is
+**occupancy**:
+
+```
+absent_before \ history ⊆ absent_now          (without band replacement)
+carried_absent = 0 on repaint; otherwise count(i ∈ absent_before where i ≥ banked)
+allowed = 0                                   Caller replay or settled uncovered frame
+allowed = carried_absent                      overlay-free live-only preview
+allowed = max(carried_absent, owed - room)     covered frame
+```
+
+A row is covered only when the band has no room for it, so occupancy bounds loss
+under an overlay. Canonical repaint clears carried absence; an unchanged band may
+preserve it. Successful reconstruction and settled uncovered frames require zero
+absence. An overlay-free live-only preview may carry prior absence but cannot grant
+new loss from spare capacity. If an overlay is present during preview, occupancy
+also bounds rows it newly covers.
+
+The first half is identities rather than a count, because a count cannot say which
+rows. A grow-only preview that swapped a visible row for a covered one kept the
+number missing and lost a row nothing had authorized hiding. It is gated on the one
+thing that legitimately reveals a covered row: a frame carrying fresh cement, whose
+overlay repaint replaces the band from the canonical frame. Gating it on nothing
+rejected an append that correctly got its band back once the shell's rows had
+banked; a close needs no gate, because it carries no absences in at all.
+
+Four exceptions went with the clauses they propped up: `everything_fits`,
+`band_grew_while_covered`, `presence_suspended` (a shrink's clipped rows are the
+band it lost) and the preview's delta rule.
+
+Eighteen mutations across the rule and its inputs, each caught: both halves dropped,
+the bound taken from the band's change instead of its occupancy, the shell's rows
+left out of the band, the identity gate removed or left ungated, the carried set
+dropped, a close carrying an allowance, an uncovered frame claiming coverage, and the
+term-by-term variants. Several survived their first probe and the probes were
+strengthened rather than the survivors excused. One survived until the 60,000-case
+sweep found it — a close on a frame that failed part-way carried absences it had
+just restored — and it is a named regression now, because the default sweep count
+does not reach it.
+
+The eighteen are the earlier Phase 2 campaign. A 2026-09-27 review follow-up added
+four checks: restoring the uncovered allowance, retaining old credit after a band
+repaint, allowing loss after successful replay, and changing the carried-row bound
+from `>= banked` to `> banked`. Each was caught by its focused probe or preview
+matrix.
+
+### Exceptional states are scoped, because blanket ones excused everything
+
+A second review audited the exception states rather than the ordinary path, and
+found the ordinary path sound — 45 valid observations accepted, 564 targeted
+corruptions rejected — while every *exception* leaked. Each was written to excuse
+one thing and excused everything beside it, because each was an early return.
+
+The demonstration: a renderer mutation that erased the composer after every
+resize preview passed all 21 spec tests, both exhaustive searches included. A
+preview does not place the transcript band; redrawing the volatile block at the
+new size is the whole of what it is for.
+
+Eight states, each now with named affected rows, a lifetime, and obligations it
+cannot suspend. Two stopped being exceptions altogether: a clipped shell row is
+removed from the model rather than excused, and a failure that never fired is
+just an ordinary frame.
+
+| State | Excused, wrongly | Excuses now |
+| --- | --- | --- |
+| Resize preview | the composer, the cursor, duplication, the transcript | the band's *position* only — it may float above the block. An uncovered preview carries prior absence only; an overlay can create coverage under current occupancy |
+| Shrink clipped rows | every row, for ever, including ones appended later | **deleted** — a shrink is a band that lost rows, which the one loss rule counts directly |
+| Shrink clipped shell rows | shared the above lifetime, though nothing ever redraws shell output | nothing — the model truncates its own shell instead, so the rows stop being owed rather than being excused |
+| Coverage "everything fits" | erasing visible rows once older rows had banked, and dead shell rows after a reconstruction | **deleted** — the one loss rule above replaced it, because it said nothing in the state where an overlay is up and the pane cannot hold every owed row |
+| No-offset allowance | a row in history *and* the band at once | **deleted** — the driver refuses the frame and the coordinator replaces history, so a gap in scrollback is a defect in every state |
+| A row appended under an overlay | blank rows, and any row after a reconstruction renumbered the sequence | the row by identity, blanks included |
+| Injected output failure | conflated "never fired" with "error swallowed", and a non-firing frame lost its notice obligation | nothing — the backend reports whether it fired, and a non-firing frame is an ordinary update |
+| A resize notification | any operations that cancel out in the final text | nothing — the operation log must be empty |
+| Band growth under an overlay | named only a shrinking block, so a shrinking *overlay* asserted that a row nothing redraws is on screen | **deleted** — a band that grows back contributes no coverage, so the rows stay explained by the transition that covered them |
+
+Each is checked in both directions by an oracle test under `oracle::exceptions`,
+and by `rowspec::audit` — the audit's own probe layer, adopted whole rather than
+paraphrased. The two layers find different things: hand-built pairs test the
+contract a predicate names, and the matrix tests every row of every fixture. The
+matrix is what caught the second preview gap after the first had been fixed.
+
+**Forgiving placement is not forgiving loss.** The first attempt at the preview
+exception stopped running the placement rules altogether, on the grounds that the
+band's position is the previous layout's answer. It is — but "the remaining rows
+form a valid window" does not establish that the owed rows are still there, and a
+shorter window is still a valid window. A preview that erased the transcript,
+kept the composer and re-parked the caret passed all 25 tests of the previous
+round.
+
+An uncovered live-only preview can bank rows displaced by a taller live block,
+and an overlay present during preview can cover rows as its occupancy grows.
+Without an overlay, preview loss is carry-only: rows absent afterwards must be
+rows already absent before it ran, tracked as retained indices. A close preview
+therefore carries old absence until settled reconstruction. Covered previews also
+use current occupancy. A transition that establishes no coverage of its own (a
+resize notification or a frame that failed part-way) leaves the carried set alone
+rather than emptying it. Four added probes cover uncovered banking, overlay growth,
+overlay-close carry, and history loss after successful replay.
+
+### Divergences it found, and the fixes
+
+Every one of these was invisible to the 155 driver tests and to the 1024-case
+sweep. Each has a named regression in `transcript_preservation::regressions`.
+
+| Divergence | Cause | Fix |
+| --- | --- | --- |
+| A purge left the shell-row count standing, so a later repaint scrolled rows it believed held shell output — blanks — into history behind the real thing | `ClearVisibleAndScrollback` erases the display too, and nothing said so | The purge resets `ShellRows` |
+| The placement floor held the live block one row down after the band had banked the shell's rows, and the next append scrolled that row — a blank nothing owned — into history | `InlineViewport::shell_floor` recorded *where startup happened* and never moved, duplicating a fact `ShellRows` already tracked | `shell_floor` deleted; the driver passes the surviving count, one owner |
+| The block sat below more rows than the pane held, and the append scroll banked the difference | the anchor was a *cumulative* total of every row ever appended, which only equals the rows above the block while none of them has left — and they leave three ways it could not see | `InlineViewport` is told the rows that are actually above the block (`ShellRows` + `TranscriptPlacement::outstanding`) instead of accumulating |
+| Closing an overlay over a grown block banked a transcript row *over* a surviving shell row, losing it, and left the closed overlay's own row on screen at row zero | the restore budgeted the band without reserving the shell's rows, and swept from below row zero | The restore evicts the shell's rows first — they are the topmost, so a transcript row banked ahead of one is out of order — and the sweep starts where the band does |
+| A volatile overlay row reached native scrollback | a shrink destroyed displayed rows while the placement still counted them, which put `run_start` above where the shell's rows ended; the eviction bounded by it stopped short, the block painted over a shell row the count still claimed, and the close then banked the overlay's row as that shell row | `TranscriptPlacement::clipped_by_resize` moves what the pane dropped out of `displayed` |
+| After a shrink the scroll region's bottom was the *old* live top, which the terminal refuses outright — so the `NewLine`s scrolled the whole screen instead of the band | the region was derived from placement that had not been reconciled with the new pane | Every band scroll is bounded by the pane |
+| A frame after a failed one rewound from a caret the failure's cleanup had moved | the relative paths assume the previous frame parked the caret | Nothing in the driver. An output failure ends its rendering lifecycle, which is now written on `FrameDriver` and enforced by the harness, because the alternative is not enforceable — see below |
+
+The third is the root cause of the padding class, and the plan's own note that
+"the padding defect is older than this work" was right: one of the driver tests
+asserted `history == ["", ""]` — two blank rows banked — under the name
+`transition_a_startup_floor_banks_no_transcript_rows`.
+
+**This changes visible placement.** The live block now descends past the shell's
+output while the pane has room, instead of scrolling one shell row into history
+per cemented row. That is the behaviour `InlineViewport`'s own documentation
+described, and six driver tests encoded the old shape; each was updated with the
+reason. `profile_startup_floor_append_workload` measures it: four turns below a
+six-row startup floor cost zero terminal scrolls and bank zero rows, against 15
+and 15 before.
+
+### An output failure ends the driver's rendering lifecycle
+
+The first version answered the caret defect with a `recovering` flag that forced
+the next frame to place itself absolutely. The review showed why that is not an
+answer: the failure injection retried an *unchanged* frame, so it never reached
+the code that moves rows. Give the frame one new cement row and the retry banks
+it twice — and no flag can undo an eviction, because native scrollback is
+append-only.
+
+So the contract is the stronger one, and it is now written on `FrameDriver`: an
+`Err` from any `render*` method means the driver must not be rendered again.
+Three reasons, none of them recoverable — a row already scrolled into history
+cannot come back; a reconstruction that issued its purge and then failed has
+*emptied* scrollback, and only the frame that did not finish would have replayed
+it; and the caret is wherever the backend refused. `pluto-cli` already implements
+this: `event_loop` propagates, restores the terminal and exits. The flag was
+removed rather than left implying a guarantee it could not provide.
+
+The specification enforces it: `Action::FailDuring` injects into a frame that
+appends, grows the live block or opens an overlay, asserts the error reaches the
+caller, checks the three things a partial write still may not do — rewrite
+history, bank a volatile row, bank an invented one — and then halts the sequence.
+
+### Mutation results
+
+Applied one at a time, each restored before the next. Only failures the mutation
+introduced are counted. The first eight were re-run against the positional
+predicates; the results below are those.
+
+| Mutation | Caught by |
+| --- | --- |
+| Purge does not reset `ShellRows` | its regression + all three sweeps |
+| Placement counts only displayed rows, not covered ones | 5 driver tests |
+| A shrink does not release the rows it destroyed | its regression only |
+| The restore does not evict shell rows first | its regression + the depth-5 sweep |
+| Restore places one row too many | 4 driver tests |
+| `cement_inline_rows` off by one | 11 driver tests |
+| The clip's surviving count off by one | 10 driver tests |
+| The overlay repaint places one row fewer | 9 driver tests + the spec, via both new rules |
+| The band scroll unbounded by the pane | its regression + the depth-3 sweep, through the new scroll-region check |
+| The overlay repaint's stale-row sweep removed | **survives** |
+| The live block pinned at a fixed floor (drawn from the profiling assertion) | the new profiling workload |
+| A frame is never refused / the hidden-row comparison off by one / only rows above the band counted as hidden / the emission advanced before the request / a close not recognized as one / the reason swapped | driver tests + the coordination tests |
+| The coordinator ignores the request / discards its bound / reports `Complete` / does not record a deferral as blocked / never re-arms a blocked request | the coordination tests |
+| The band-growth excuse dropped, applied to every append, or outliving the close or a replay | its audit probe + the sweeps |
+| The preflight reads the coverage it found, not the coverage it leaves | the compound layer + its regression + a driver test |
+| `live_top` loses its bottom anchor / `rows_above` loses the rows being placed | 9 and 21 driver tests, once each expression had one owner |
+| A blocked request is re-entered by every refusal / a reconstruction discharges nothing / a completed reflow leaves a block alive | the coordination tests + the reflow-state test |
+| The one loss rule dropped, the old capacity formulation restored, the allowance overstated by one, the carried set dropped, a close carrying an allowance or a band delta, an uncovered frame claiming coverage | the covered and preview matrices + their probes + the sweeps |
+
+Two survive, and both are reported rather than explained away:
+
+- **Crediting the close's repair to the change that sets the overlay to zero.**
+  A harness mutation, not a production one: it makes the oracle *stricter* — the
+  excuse is dropped a frame earlier — so it can only fail if the driver
+  legitimately leaves a row absent in that window. A grid search over pane
+  heights, startup floors, overlay heights and append counts (about 500,000
+  sequences) found no such state. The distinction is right, and it is not
+  load-bearing in the explored domain.
+- **The overlay repaint's sweep.** With the block placed below the rows that will
+  be above it, the repaint's run is top-aligned at the shell's rows, so the
+  sweep's range is provably empty. It is kept for the same reason `run_start` is
+  kept as a second bound, and recorded here rather than claimed as covered.
+
+The band scroll's pane bound was a survivor in the previous round, on the grounds
+that a refused region evicts the same rows and the frame repaints over the
+difference. That reasoning was not wrong so much as untested, and the way to test
+it was to stop inferring the loss from the rows and assert the *operation*: a
+scroll region whose bottom reaches past the pane is refused by `VirtualTerminal`
+and by tmux, so every transition now checks that no frame sets one. Finding a
+sequence that reaches it took a search over a grid of pane, floor, overlay and
+reshape sizes — the first two reorderings of the old regression both passed with
+the defect restored, which is the difference between a guard and a decoration.
+The shrink has to be to a single row with a transcript row displayed; that is the
+named regression now, and `Reshape(1, Complete)` is in the exhaustive vocabulary
+so the depth-3 sweep reaches it as well.
+
+Two mutations were not restored, because both named code that should not exist.
+The viewport rollback on a failed frame was written for the cumulative anchor, and
+with the anchor gone there was nothing to roll back. The `recovering` flag was
+written for a retry the lifecycle contract forbids, and could not have made one
+safe. Both survived, and both were deleted rather than kept unexercised.
+
+Three predicates were also deleted rather than kept: the "no unknown row in
+history", "no volatile row in history" and "a dropped row is absent" checks are
+consequences of history being compared as an exact sequence, so keeping them
+would have been three ways of asserting the same thing.
+
+### One reconstruction owner, and what it took
+
+The specification named two places where contract 2 — only an authorized
+reconstruction may replace history — did not describe the code. Both were driver
+decisions: an ordinary update was promoted to a reconstruction whenever
+`on_resize` had armed `pending_resize`, and the overlay-close path purged when
+`canonical_offset()` was `None`. The second was the sharper one. After a bounded
+replay no offset describes what native scrollback holds, so the overlay repaint
+has no prefix to protect and an append fell back to the band scroll — which banks
+past the rows the overlay covers, putting native scrollback out of canonical
+order until the close rebuilt it.
+
+The driver had three options and could reach only two: bank out of order (what it
+did), freeze the band and lose a durable notice (the failure the repaint exists to
+prevent), or reconstruct immediately — which needs authority it does not have.
+The third is now available, because the driver no longer needs the authority: it
+*asks*.
+
+- `FrameDriver::render*` returns `FrameOutcome::{Drawn, ReconstructionRequired}`,
+  `#[must_use]`, with a typed reason — a covered append with no offset, or an
+  overlay close with no offset. The question is asked before anything moves: not
+  the emission watermark, not the coverage record, not the viewport. A driver test
+  asserts all three are unchanged after a refusal, and it is what catches the
+  mutation that advances the watermark first.
+- `pending_resize`, `on_resize` and `resize_reflow_max_rows` are gone from the
+  driver. It holds no schedule and no row cap, so there is nothing for it to
+  promote a frame on the strength of. Callers must use
+  `render_reflow_with_emission` for `ResizeReflow`; `render_with_intent` checks
+  this with a debug assertion.
+- `ActiveRenderer` answers every refusal with its own reconstruction:
+  `state.reflow_frame` applies the retention bound, keeps the root header outside
+  it, and reports the `ReplayScope` that describes the result. One policy, for the
+  reconstruction it schedules and the one a refused frame asks for.
+- A deferral still keeps its request. An overlay filling the viewport leaves
+  nothing to replay into, so the reconstruction reports `Deferred`, the timer
+  disarms — retrying would reformat the bounded history every quiet period — and
+  the first frame that uncovers the transcript re-arms it.
+
+`Reference::order_broken_while_unmapped` and the history-subsequence predicate it
+enabled are deleted. History is now an exact prefix in every state, and
+`an_append_with_no_offset_is_reconstructed_rather_than_banked_out_of_order` — the
+sequence the sweep minimized, which reported `native scrollback row 2 is
+"t1004==", not the "t1003="` before the fix — passes against the strict predicate
+and asserts that it still reaches a refused frame.
+
+#### One frame, several changes
+
+A review reproduced three defects this work had left. The first is the one that
+matters, and it was invisible for a structural reason worth recording.
+
+**The preflight asked the wrong question.** It read the coverage the frame
+*found*, not the coverage the frame *leaves*. One frame can grow an overlay over
+band rows and append cement at once — a palette widening while a tool receipt
+cements — and then it creates the hidden row and banks past it in the same render.
+Asking `hidden()` saw nothing, drew it, and native history went out of canonical
+order permanently: `c10` left the display without reaching scrollback while `c11`
+was banked behind `c09`. The check now predicts where the block will land and asks
+what *that* hides.
+
+The prediction is not an estimate. A bound would be wrong in the direction that
+matters — a block placed lower hides more rows, so the highest possible top
+under-counts exactly the case being caught — so `geometry::live_top` and
+`FrameDriver::rows_above` are now single owners that the layout and the preflight
+both call. They were two copies first, and two mutations survived against the
+copies precisely because nothing could tell them apart; with one owner each, the
+layout's own coverage catches both (9 and 21 tests).
+
+**The specification could not have found it.** Every layer applied one change per
+frame, so the frame in question did not exist in any of them. The harness now
+separates the two the way production does — `Action::Change` mutates and draws
+nothing; `Draw` renders everything since the last frame — and the new compound
+layer, started from a prepared bounded replay, reproduces the exact symptom from a
+sequence it finds itself:
+
+```
+Change(Append) ×4, Draw, Reconstruct(Bounded),
+Change(Append), Change(Append), Change(Overlay(2)), Draw
+  -> native scrollback row 1 is "t1004==", not the "t1002"
+```
+
+That separation also corrected the input-contract rule of the previous round,
+which suppressed changes as well as draws, and three of the harness's own facts
+that had been credited to the wrong moment:
+
+| Was credited to | Belongs to | Why it matters |
+| --- | --- | --- |
+| the append | the frame that draws it | a row no frame has carried is not expected on the terminal, so a preview between the two was blamed for losing it |
+| the change that sets the overlay to zero | the frame that performs the close | an overlay set to zero and back with no frame between closed nothing, and the repair excused rows still covered |
+| the change that shrinks the block | the frame that draws the narrower block | the band gains rows when a frame draws them, not when the model records them |
+
+And it falsified a premise. "A preview covers nothing, so it cannot make a row
+disappear" was true while every change was drawn immediately; once a change can
+precede its draw, a preview is the first frame to draw a grown overlay and
+legitimately covers what its band cannot hold. The delta rule is therefore bounded
+by the band's *capacity* rather than waived: with room for every owed row, nothing
+may go missing, which is the case it was written for. Both halves are
+mutation-checked, the capacity bound included — overstating it by one is caught.
+
+**The coordinator kept two stale states.** A blocked request was re-entered by
+every refused update, formatting the bounded history again only to rediscover the
+same overlay: `mark_blocked` disarmed the timer, and the refusal route reached the
+same work by another door. And a reconstruction that ran discharged only the
+scheduled path's bookkeeping, so a refusal-driven replay left a timer armed for a
+duplicate purge and a completed replay left `blocked` set. A refusal while blocked
+now draws the volatile block and places no history — what the deferral does after
+formatting a replay it discards — and `mark_reconstructed` discharges the request
+whichever door it came through.
+
+#### The coordination boundary is tested at the coordinator
+
+Driver tests can show that a frame is refused. They cannot show what answers the
+refusal, which history the answer replays, or whether a blocked request survives,
+because none of that is in the driver. `ActiveRenderer` is therefore generic over
+its backend, and `runtime::renderer::coordination_tests` drives the real
+coordinator over a `VirtualTerminal`: a covered append after a bounded replay
+loses no row and duplicates none, in canonical order, at the covered frame and
+again at the close; a two-row cap replays the session header that a plain suffix
+could not contain; and a deferral stays pending, stops retrying, and is re-armed
+by the frame that uncovers the transcript.
+
+Eight coordination mutations, each caught: the request ignored, the retention bound
+discarded, the reported scope replaced by `Complete`, a deferral not recorded as
+blocked, no frame re-arming a blocked request, a blocked request re-entered by
+every refusal, a completed reconstruction discharging nothing, and a completed
+reflow leaving a block alive. Seven driver-side mutations, six caught — a frame
+never refused, the hidden-row comparison off by one, only the rows above the band
+counted as hidden, the emission advanced before the request, a close not
+recognized as one, the reason swapped — and one survivor, reported below.
+
+#### The cost, measured
+
+`profile_covered_append_under_bounded_history_workload` drives the real
+coordinator through twelve tool receipts arriving under a filtered palette in a
+fourteen-row pane, with the transcript longer than the row cap.
+
+| Row cap | Purges over 12 covered appends | Terminal scrolls while covered |
+| --- | --- | --- |
+| 10,000 (shipped default) | 0 | 0 |
+| 12 (made to bite) | 6 | 108 |
+
+Under the shipped cap the replay is complete, so an offset exists and a covered
+append is an ordinary frame: the request costs nothing. Under a cap that bites,
+each covered append carrying cement costs one bounded replay — one, not a retry
+loop, which is what the assertion pins. The per-reconstruction cost is the cap's
+to bound, which is what the cap is for.
+
+### Terminal-model verification, and a divergence in the model
+
+`pluto-cli/tests/tmux_terminal_conformance.rs` drives the production encoder
+into a bare tmux pane — `cat` on a byte file, no shell prompt and no echo — and
+compares tmux's ordered history and visible rows against `VirtualTerminal` fed
+the same semantic commands. It synchronizes on the writer finishing and the
+capture agreeing twice, and checks the pane's geometry rather than assuming it.
+
+It is **not** Phase 1. Phase 1 crosses every `TerminalCommand` variant with
+every cursor position the layout produces; this measures the three scroll-region
+shapes this work relies on. Phase 1 remains open.
+
+It found that the model was wrong. tmux banks the row that leaves a scroll
+region **whatever the region's bounds** — measured at `[1,4)`, `[2,5)` and
+`[0,3)`, each leaving `history_size` at 1 holding the row that left.
+`VirtualTerminal` banked only when the region's top was row zero, which is what
+`alacritty_terminal` does and what the table further down this document recorded
+— from a measurement that only covered `top == 0`, where the two rules agree.
+
+Nothing the driver emits changes: it issues no region with a non-zero top. What
+the measurement bought is that a repair this work actively weighed — scroll from
+row one to drop renderer-made padding without banking it — is now known to be
+wrong, and the model would have certified it. That is the failure mode this
+document was written about, caught this time before it shipped.
+
+Only tmux 3.6b was measured. iTerm2, Ghostty and Apple Terminal remain
+unverified; that is Phase 6.
+
+### What remains
+
+- Phase 1's conformance matrix, and Phase 3, 4 and 6.
+- Filtering an overlay shorter does not redraw the transcript into the rows it
+  vacates, and a block that shrinks back does not descend again; the transcript
+  returns at the close. That is existing intended behaviour
+  (`an_overlay_shrinking_back_does_not_reclaim_rows_it_never_redrew`), it is a
+  placement question rather than a preservation one, and changing it is Phase 4
+  of the coordination plan. The specification's liveness check is therefore
+  scoped to the transition that appends, which is what contract 6 states.
+- A blank retained row cannot be distinguished from padding in rendered text, so
+  its preservation is checked by counting rather than by position. Losing one of
+  two rows that share a token while duplicating the other is unobservable to any
+  oracle over rendered text.
+- The blank-row limit bites specifically *while coverage is hiding rows*, and the
+  covered matrices are built to say so rather than to hide it. Deleting a visible row
+  from a transcript that also holds a blank retained row leaves a screen that is a
+  valid rendering of a different legitimate state — the blank one shown, the deleted
+  one covered. So the deletion matrix uses unique rows, a second matrix runs the blank
+  fixtures under every other corruption, and
+  `audit_a_blank_retained_row_hides_a_deletion_under_coverage` asserts the limit
+  directly, so that if it ever becomes observable the probe fails and says the matrix
+  can be widened. The exclusion is measured, not assumed: putting blanks back into the
+  deletion matrix reports 28 accepted corruptions.
+- The **repeated-token** limit was the same shape and is gone. The occupancy bound
+  closed it — a band with room for one row cannot be showing two, whatever they say —
+  so repeats are back in the covered matrices.
+
+## Phase 2 is green
 
 Branch `wip/transcript-preservation-property` carries Phase 2's ordered
 preservation property, the seeds that reproduce it, and the driver tests below.
-It does not pass, and it is not on `polish_round_1` for that reason. The
-property is correct and the renderer is not; do not weaken it to land it.
+The 1024-case sweep passes, with the oracle unchanged — `repaint_invariants.rs`
+is untouched by the work that made it green.
 
-It has found four transcript-loss defects that every existing gate misses. Two
-are fixed on that branch:
+It found eight transcript-loss defects that every existing gate missed, the
+last of them during this pass:
 
 | Defect | State |
 | --- | --- |
 | Pending cement skipped when the live block fills the viewport — the append was emitted only when rows remained above the block, while the watermark advanced regardless | Fixed, `bank_rows` scrolls it into native history |
 | The same flush banked one blank row per viewport row | Fixed by writing a screenful at a time and scrolling out exactly what was written |
-| Covered cement dropped when the live block grew under an overlay — the restore had no rows to redraw into, and the eviction exemption meant it was never banked | Fixed; `Coverage` now records the cement count at coverage so rows already in native scrollback are distinguished from rows cemented while covered |
+| Covered cement dropped when the live block grew under an overlay — the restore had no rows to redraw into, and the eviction exemption meant it was never banked | Fixed; `Coverage` records the cement count at coverage so rows already in native scrollback are distinguished from rows cemented while covered |
 | A live row reached native scrollback | Fixed. `bank_rows` wrote each row over the cells the previous frame left, so a cement row shorter than the one beneath it carried that row's tail and the pair was banked as one line. Not `stale_rows_below`, which was the wrong first guess. Guarded by `banking_a_short_cement_row_does_not_carry_the_row_beneath_it`. |
-| **The restore redraws rows already in native scrollback** (seed `0b2b8ca1…`, width 40, height 29: `✗ FAULTED` twice) | **Open, and not a restoration tweak.** Surfaced in review by the oracle as it stood once the stale-tail defect was corrected; the shared-occurrence change below did not find it and addresses a separate weakness. |
+| The restore redraws rows already in native scrollback (seed `0b2b8ca1…`, width 40, height 29: `✗ FAULTED` twice) | Fixed by `ReplayScope` and `canonical_offset()`: an offset that cannot index what scrollback holds reconstructs instead of restoring |
+| The shrink repair evicted transcript rows and recorded none, so a later overlay close re-banked one (seed `4e5ea5f9…`, width 10, height 10: `✓ Ra…$ ls` twice) | Fixed by `scrolled_without_writing` |
+| A startup shell floor's blank rows were counted as transcript, so the restore skipped two real rows and left the transcript below a blank band (`palette_open_close_restores_transcript_after_full_height_surface`) | Fixed by `appended_through_band`, which counts what a scroll reaches past the rows above the transcript |
+| Cement appended into the band while an overlay covered older rows put native scrollback out of canonical order, losing a row and duplicating another at the close (seed `044926bf…`, width 12, height 26: `a` twice) | Fixed by repainting the band instead of scrolling it while an overlay is up. Constructed from the representation below before the sweep reached it; guarded by `transition_cement_under_a_short_overlay_is_repainted_rather_than_scrolled` and the named seed `cement_under_a_palette_does_not_bank_past_the_rows_it_covers` |
 
-### Eviction accounting: what the counter indexes
+One further defect was found while making the accounting honest, and is fixed
+with it: a reconstruction whose live block fills the pane has no band to replay
+into, so it purged native scrollback and then discarded the whole replay. The
+deferral covers the overlay case; an ordinary block that tall — a streamed
+answer during a resize — reached this one. `write_rows_into_history` now banks
+it, and `a_reconstruction_with_no_band_banks_its_replay_instead_of_dropping_it`
+fails without that.
 
-`BankedHistory` carries two facts, because resetting a count at a purge is only
-one of them:
+### Placement, not a count
 
-- `rows` — an offset into *the sequence native scrollback actually holds*.
-- `canonical_prefix` — whether that sequence is a prefix of the canonical
-  transcript, so the offset means anything to a frame carrying canonical rows.
+`TranscriptPlacement` partitions the rows placed so far into four contiguous
+ranges — banked, hidden, displayed, hidden:
 
-Ordinary appends preserve the prefix; a bounded replay destroys it.
-`render_history_tail` keeps the root header and truncates the middle, so what
-the terminal holds is neither a prefix nor a suffix of the canonical rows and no
-offset into it is meaningful. `canonical_offset()` returns `None` there, and a
-consumer that cannot index must reconstruct rather than restore.
+    [ 0 .. banked )                        in native scrollback
+    [ .. covered_before )                  hidden ahead of the band
+    [ .. displayed )                       in the band above the live block
+    [ .. covered_after )                   hidden below the band
 
-The count follows *evictions*, not calls to the flush: ordinary scrolling
-through the band above the live block is how most rows reach history, and a
-purge resets both fields. `assert_banked_matches_scrollback` checks the count
-against the terminal rather than against the call sites, which is what makes it
-a count and not another proxy. The test oracle stays independent of all of this.
+`banked` rises when a scroll evicts, off the front of the band; the displayed
+run shrinks from the back when an overlay grows over it, and moves forward when
+a repaint places newer rows. Every site that scrolls, writes or repaints —
+the append band, the shrink repair, the flush, the purge, the overlay repaint,
+the restore — states what it moved, and none may lose a row.
 
-### Open: the eviction count is not a count
+The covered rows are counted on both sides because they arrive on both sides;
+the section after next is why.
 
-`evicted(scrolled.len())` counts rows *written into the band*, not rows scrolled
-out of it. The two coincide only when the band is already full of transcript,
-which is why it looked right in the fixtures that had one. Five reproductions
-contributed in review are `driver::tests` now, named for the contract rather
-than the review; three fail:
+`banked` is an offset into *the sequence the terminal actually holds*, which is
+the canonical transcript only while `canonical_prefix` is true. Ordinary appends
+keep that true; a bounded replay does not. `render_history_tail` keeps the root
+header and truncates the middle, so what the terminal holds is neither a prefix
+nor a suffix of the canonical rows. `canonical_offset()` returns `None` there,
+and a consumer that cannot index must reconstruct rather than restore.
 
-| Probe | What it shows |
-| --- | --- |
-| `startup_floor_blanks_are_not_counted_as_transcript_rows` | A shell floor of 2 makes the first append evict two *blank* rows. They are counted as transcript, so the restore skips two real rows. This is lost content, not a misplaced anchor. |
-| `live_growth_evictions_are_counted` | The shrink repair scrolls the band without counting. Growing the live block leaves two cement rows in history against a count of zero, and a later overlay close redraws them: `c01, c02, c01, c02`. |
-| `growth_then_overlay_close_keeps_each_cement_row_once` | The consequence of the above at the close. |
+### Why a geometry-derived count could not work
 
-The model this needs is **placement**, not populations. Two counts do not
-determine which rows leave: for a band of
+Four shapes were tried before this one and all four failed. The decisive one was
+`banked = transcript - min(transcript, live_top)`, preserved on
+`wip/accounting-candidate-derived` with its own refutation test so the failure
+can be inspected rather than taken from this note.
+
+Its refutation is not that it computes the wrong number but that it names the
+wrong rows. In a six-row pane holding `c01`-`c05` and a composer, opening a
+three-row overlay leaves `c01`-`c03` displayed and covers `c04`-`c05`; the
+derived count reads the block moving up as two rows having scrolled out and
+claims a banked prefix of `c01`-`c02`. The close then restores from a different
+end than the one that was covered. Covering and scrolling are different
+operations on the same sequence, and geometry cannot tell them apart — which
+rules out the whole geometry-only family, not one formula in it.
+
+Populations and band height cannot identify evictions either. For a band of
 
     [blank, blank, c01, c02, c03]
 
-scrolling twice evicts zero transcript rows, because evictions come off the top
-of the region and the shell-floor blanks are there. `min(scrolled, displayed)`
-predicts two. Verified against `VirtualTerminal`.
+two scrolls evict no transcript row, because evictions come off the top of the
+region and the shell-floor blanks are there; `min(scrolled, displayed)` predicts
+two. That is why `displayed` is maintained rather than derived, and why the
+alignment it assumes is stated rather than hoped for: the displayed rows occupy
+an unbroken run of screen rows ending immediately above the live block, because
+the inline writes fill exactly up to the new live top and each append scroll
+writes at `area.y - 1`. The one place that does not hold is under an overlay,
+where nothing fills the gap as the block moves down — which is why the repaint
+below sweeps the rows the run vacates instead of assuming they are empty, and
+why where the run *starts* is tracked rather than inferred from its length.
 
-So the state has to say *where* the displayed transcript starts, not only how
-much of it there is — the row the driver already computes as `history_top`.
-Each scroll of `n` rows over a region then evicts
-`min(n.saturating_sub(history_top), displayed)` transcript rows, and the rest
-are rows above it that were never transcript.
+### Coverage: the band is repainted, not scrolled through
 
-A transcript row is in exactly one of three states, and the third is easy to
-forget:
+`banked` has to name a genuine prefix of the canonical rows, and coverage is the
+second thing that can end that — the first being a bounded replay.
 
-- **banked** — in native scrollback,
-- **displayed** — on screen above the live block,
-- **covered** — neither, because an overlay is over it. The eviction exemption
-  is what creates this state, and it is the reason a covered row cannot be
-  counted as either.
+An overlay shorter than the pane leaves a band above it, and cement keeps
+arriving into that band: a tool receipt, a turn-boundary notice. The rows the
+overlay hides sit between what scrollback already holds and anything appended
+now, so an eviction after such an append banks a row out of canonical order.
+Native scrollback reads `c01 c02 c03 c06` while a count of four claims
+`c01`-`c04`, and the close then skips `c04` and draws `c06` twice.
 
-The invariant is that the three partition the rows placed so far. Every
-scrolling site — the append band, the shrink repair, the flush, the purge —
-moves rows between them, and none may lose one.
+The decisive constraint is that **scrollback is append-only**, so this is not
+repairable afterwards. Three candidates were implemented before that was clear:
 
-`driver::tests::transition_*` drive one change each and assert exact history
-and exact screen on both sides, plus the count the driver holds. Expectations
-are stated as literals, not carried over from a previous capture: comparing
-output with output passes whenever both are wrong the same way.
-
-Seven transitions are covered — append past the band, live growth, overlay open,
-overlay close, a nonzero startup floor, cement arriving under a filling overlay,
-and reconstruction. Five pass, including the two the partition was least
-exercised on: cement that arrives while covered survives its close, and a
-reconstruction counts against the replay rather than carrying a count forward.
-
-The two that fail are bookkeeping, and the tests say so by asserting the
-rendering separately:
-
-| Transition | Terminal | Count |
-| --- | --- | --- |
-| Live growth | `["c01","c02"]` banked, `["c03","c04","a","b","c","d"]` shown — correct | 0, expected 2. The shrink repair evicts the right rows and records none. |
-| Startup floor | two shell rows scrolled out, all five transcript rows on screen — correct | 2, expected 0. Blank shell rows counted as transcript, so the restore would skip two real rows. |
-
-Together these are the placement model's two halves: `+= n` over-counts when
-rows above the transcript absorb the scroll, and under-counts when a site
-scrolls without recording. Neither is a rendering defect.
-
-### Implementation attempts, reverted
-
-Four shapes were tried against the transition tests in one sitting. All four
-failed and the tree is back at the committed baseline. What follows is what
-each did, not what it settled — the architecture was being chosen by which
-formula left fewer tests red, which is not a reason.
-
-| Shape | Outcome |
+| Candidate | Refuted by |
 | --- | --- |
-| Per-site accumulation (`scrolled`/`placed`) | Four failures. "One row written, one transcript row evicted" does not describe the append band, which interleaves writes and scrolls. That refutes the rule, not accumulation: an accounting that tracks what each operation actually evicts is untried. |
-| Derived, `banked = transcript - min(transcript, live_top)` | Two failures, both overlay exemption. Recomputing avoids accumulator drift but can be wrong every time instead; passing six transitions says nothing about the seventh. **Remains a candidate.** |
-| Same, guarded on `area.y == 0` | Two failures, a different two. |
-| Explicit `covered_rows` from the exempted shrink | Three failures, one of them previously green. A term added to repair a geometry formula only moves the uncertainty from `banked` into `covered`; it has to carry independently maintained information about rows. |
+| Freeze the band whenever an overlay is up — write nothing into it | `refresh_removing_active_model_waits_for_the_multistep_turn_boundary`. It drives a model picker open across a turn boundary and asserts the notice that the turn finished is on screen; under the freeze it was invisible until the picker closed. A durable notice has to appear when it arrives. |
+| Freeze it only when rows are actually hidden | The same test. A picker tall enough to hide rows is the ordinary case at 140x40, so the liveness loss was the same. |
+| Let the append happen, detect the eviction that crosses the hidden rows (`detached`), and purge-and-replay at the close | The sweep's first property, append-only. A purge is a repair that rewrites scrollback, which is the one thing it may not do. It found this as seed `044926bf…` within one run. |
 
-The partition
+What satisfies all three at once is to stop scrolling cement through the band.
+While an overlay is up, cement is placed by **repainting** the band with the
+canonical rows that fit — `canonical[banked..]`, its tail, as many as `area.y`
+holds. A repaint evicts nothing, so `banked` cannot move and stays a prefix; the
+newest cement is on screen as it arrives; and no purge is needed, so scrollback
+stays append-only. Rows that no longer fit become `covered_before` and the close
+places them.
 
-    placed = banked + displayed + covered
+The band is `[0, area.y)`, the same region the append scroll takes. The repaint
+sweeps the rows above what it places, because nothing fills the gap when the
+block moves down while an overlay is up: the band is not bottom-aligned there,
+and a stale row left above it is exactly the duplicate this is all about.
 
-is an invariant worth holding, not an algorithm. It also needs its row sequence
-defined across bounded reconstruction, where `placed` is not a prefix of the
-canonical transcript.
+It does still scroll, in one case and for one reason: the rows it takes that
+hold the shell's own startup output. Those are not transcript, so evicting them
+cannot put a transcript row out of canonical order, and it is what the append
+band has always done with them — whereas painting over them loses them. The
+bound is `shell_floor.min(run_start)`, and the same bound governs the rows an
+overlay covers as it grows. Everything else above the run is renderer-made
+padding, and banking that is the defect at the top of this page.
 
-### Why no count can work, and the ranges that can
+Covered rows are counted on both sides of the band for that reason —
+`covered_after` when an overlay grows upward over what was displayed,
+`covered_before` once a repaint has moved the band on to newer rows.
 
-The candidate's refutation is not that it computes the wrong number. It claims
-the wrong *rows*. In the preserved sequence the overlay covers `c04`-`c05` — the
-tail — while `c01`-`c03` stay displayed; the count claims a banked prefix of
-`c01`-`c02`. Closing then restores from a different end than the one that was
-covered. A scalar can only ever name a prefix, so this rules out the
-geometry-only family rather than one formula in it.
+Three defects in the repaint were found in review after it was first written,
+none of them by the gates above; each now has a test that fails without its fix.
 
-Covering and scrolling are different operations on the same sequence, and the
-state has to distinguish them:
+| Defect | Fix |
+| --- | --- |
+| The repaint swept the rows above what it placed and wrote over the rest, deleting the shell's own output. "The append scroll owns this band" does not license that — the scroll *preserved* those rows by moving them into scrollback. | The repaint scrolls them out instead, by exactly the number of rows the run grows upward. They are not transcript, so evicting them cannot put a transcript row out of order, and it is what the append path already did with them. |
+| The repaint measured its tail with `banked` even when `canonical_prefix` was false, so after a bounded replay it drew a row scrollback already held. `canonical_offset()` returning `None` means exactly that no such mapping exists; this was a new consumer that did not ask. | It asks. With no offset the band is held and the close rebuilds, which is what an unknown offset already made it do. |
+| `covered_above` compared the displayed *count* with the block's new top, which assumes the run starts at row zero. With a startup floor holding a one-row transcript at row three, a block arriving at row two hides it entirely while the count still claimed it showing. | It compares against where the run starts — `previous_top - displayed` — since every writer leaves the run ending below the previous live top. |
 
-- covering removes rows from *display* without banking them, off the tail;
-- scrolling banks the particular rows evicted, off the head.
+The second and third are the same mistake in different places: a count used as
+if it were a position. That is what this section of the plan is about, and it
+still caught the author twice.
 
-Both are expressible as an ordered partition of transcript row indices, which
-needs two boundaries rather than a count:
+A second review round found three more, two of them regressions introduced by
+the fixes above. Each was compared against the pre-change driver before being
+called a defect, which is what separated them:
 
-    [ 0 .. b )        banked      leaves the front, by scrolling
-    [ b .. d )        displayed   on screen above the live block
-    [ d .. placed )   covered     hidden by an overlay
+| Defect | Baseline | Fix |
+| --- | --- | --- |
+| The lift treated every row above the run as the shell's, so filtering an overlay and then cementing banked a bandful of blank padding | banked one blank | Bounded by `shell_floor.min(run_start)`: only `[0, shell_floor)` was ever the shell's, and after the band has scrolled the rows above the run are exactly its un-evicted rows. Now banks none. |
+| An unknown offset held the band, so a notice arriving mid-turn stayed off screen until the overlay closed — the same liveness failure that ruled out freezing | showed it | Fall back to the ordinary scroll. There is no valid prefix left for the repaint to protect, and the close reconstructs from an unknown offset either way. |
+| An overlay growing over the shell's startup rows erased them | erased them too | `shell_covered` scrolls them into scrollback first. The exemption that stops an overlay evicting the transcript it covers exists because the close redraws those rows; nothing redraws the shell's, so erasing them loses them outright. |
+| Both of those measured the shell's rows by the startup floor, which does not fall as they are banked, so a later repaint or overlay growth scrolled blanks in behind them | banks one blank | `ShellRows` tracks what remains. |
 
-`b` rises when a scroll evicts; `d` falls when an overlay covers. Rows evicted
-by a scroll of `n` over a band of height `h` are
-`n.saturating_sub(h - (d - b)).min(d - b)`, which is where the rows above the
-transcript — a startup floor's, for instance — stop being counted as transcript.
+The third is a defect the baseline shares, fixed rather than matched. Its bound
+is the same one the lift uses, and for the same reason: the eviction may reach
+the shell's rows and no further, or it would bank a transcript row from after
+the ones the overlay hides — which is what this whole section exists to stop.
 
-Hand-checked against the traced sequence and all seven transitions; it agrees
-with every one. That is pen-and-paper agreement, not a passing test, and the
-last four shapes each agreed with the cases their author thought of. It is the
-next candidate to implement and refute, not a conclusion.
+A third round found the last of it. `shell_floor` records *where startup
+happened* and never moves, so it kept naming four rows long after the append
+band had banked all four; filtering an overlay then left the band full of
+blanks, and a lift measured against the floor scrolled four of them into
+scrollback behind the real shell output. The baseline banks one blank there, so
+the padding defect is older than this work — but amplifying it was not.
 
-Its row sequence still needs defining across bounded reconstruction, where
-`placed` is not a prefix of the canonical transcript.
+What the lift needs is what *remains*, which is `ShellRows`. One rule maintains
+it: every scroll of the band takes rows off its top, and the shell's are the
+topmost. Overwriting would be the other way a row stops being the shell's, and
+seven clamps were written for it before the tests showed none were reachable —
+the two places that would overwrite, the repaint growing its run and an overlay
+growing over them, both scroll instead, precisely so the rows reach scrollback.
+They were deleted rather than kept unexercised.
 
-The next attempt should keep one candidate and its smallest failing sequence,
-trace row identities through each write, scroll, cover and purge, and find the
-first divergence from the terminal — then decide between maintaining placement
-directly and deriving counts from it. `wip/accounting-candidate-derived` carries
-the derived candidate so its failures can be inspected rather than taken from
-this note.
+`run_start` stays as a second bound on both readers. It should never bind: the
+shell's rows always sit above the transcript's. It is there so that if
+`shell_rows` ever over-states what is left, the mistake is banking a blank row
+rather than banking a transcript row out of canonical order.
 
-Fixed in this pass, from the same review:
+The campaign is 31 mutations over this arithmetic. Three survive, all of them
+one-line applications of the scroll rule at sites — `bank_rows`, the shrink
+repair, the lift itself — where no sequence yet makes the difference visible;
+the rule is pinned at the other two scroll sites and at both readers. The lift's
+is provably redundant, since a lift leaves the run starting exactly where the
+shell rows end. They are kept for uniformity and recorded here rather than
+claimed as covered.
 
-- An unknown offset reconstructs instead of restoring. `canonical_offset()`
-  returning `None` was being read through `unwrap_or_default()`, so "unknown"
-  became "nothing banked" and a bounded replay was redrawn under itself.
-- Replay provenance comes from the caller (`ReplayScope`). The driver compared
-  `history.len()` with the frame's cement count, which through
-  `render_reflow_with_emission` compares an already-truncated frame with itself
-  and always matches. The runtime knows whether it truncated; nothing else can.
+The campaign earned its place twice over besides: a scripted edit silently
+deleted `an_overlay_shrinking_back_does_not_reclaim_rows_it_never_redrew`, and
+the only sign was a mutation that had been caught the round before and was not
+any more.
+
+`profile_palette_coverage_append_workload` measures the resulting shape: cement
+under a shorter palette reaches the band (`covered_payload_bytes > 0`), scrolls
+the terminal zero times, and leaves the close with no purge to pay.
 
 ### What the property does and does not prove
 
@@ -194,12 +735,21 @@ pins in both directions.
 It drops blank rows on both sides, so it does not establish blank-row
 preservation, and order is checked over cement only.
 
-Next: the accounting above, then land Phase 2, then Phase 3 (cheap once its
-comparison helper exists), then Phase 1, the rest of Phase 4, and Phase 6.
+Phases 2 and 5 are the phases this work completes in this plan. It does not
+complete the broader conformance or emulator work here. It also completes Phase
+2 of `RENDER_COORDINATION_STATE_MACHINE.md`; that plan's other phases remain
+proposed.
+
+Next in this plan: Phase 3 (cheap once its comparison helper exists), then Phase
+1, the rest of Phase 4, and Phase 6.
 
 ## Status
 
-Open. Proposed on 2026-09-19 after four rendering defects were fixed on
+Phase 2 and Phase 5 are done; Phases 1, 3, 4 and 6 are open. Phase 2 of
+`RENDER_COORDINATION_STATE_MACHINE.md` is also done; its other phases remain
+proposed.
+
+Proposed on 2026-09-19 after four rendering defects were fixed on
 `polish_round_1`:
 
 | Commit | Defect |
@@ -259,7 +809,9 @@ making, and it found a defect instead.
    the driver and promoted itself into the driver's reflow — purging and
    replaying a plain suffix, dropping the header, before the caller's
    reconstruction repaired it. A deferral now surrenders `pending_resize`, so
-   the caller is the only owner.
+   the caller is the only owner. (Superseded: `pending_resize` and `on_resize`
+   were deleted outright by "One reconstruction owner, and what it took" above.
+   The driver has no schedule to surrender.)
 
 Guarded by seven driver tests over the terminal model, including one that
 drives the resize notification and asserts a header kept outside a two-row cap
@@ -317,20 +869,29 @@ transcript back?" and none for "is it back *once*?".
 
 Checked against the two behaviours the renderer depends on:
 
-| | Scroll with `DECSTBM` top = 0 | `CSI J` at the home cell |
-| --- | --- | --- |
-| tmux (measured) | pushes to history | pushes the whole screen to history |
-| `VirtualTerminal` before `0224c1b` | pushes when `top == 0` — correct | blanked cells — **the defect** |
-| `vt100` 0.16.2 | `grid::scroll_up` pushes only `if !scroll_region_active()` | `erase_all_forward` blanks cells |
-| `alacritty_terminal` 0.26.0 | `grid::scroll_up` pushes `if region.start == 0` | `ClearMode::Below` blanks cells; only `ClearMode::All` pushes |
+| | Scroll with `DECSTBM` top = 0 | Scroll with `DECSTBM` top > 0 | `CSI J` at the home cell |
+| --- | --- | --- | --- |
+| tmux (measured) | pushes to history | **pushes to history** | pushes the whole screen to history |
+| `VirtualTerminal` before `0224c1b` | pushes when `top == 0` — correct | discarded — **wrong, see below** | blanked cells — **the defect** |
+| `vt100` 0.16.2 | `grid::scroll_up` pushes only `if !scroll_region_active()` | does not push | `erase_all_forward` blanks cells |
+| `alacritty_terminal` 0.26.0 | `grid::scroll_up` pushes `if region.start == 0` | does not push | `ClearMode::Below` blanks cells; only `ClearMode::All` pushes |
+
+The `top > 0` column was added after `tmux_terminal_conformance` measured it, and
+it is where the model was wrong: tmux banks the row that leaves a region whatever
+the region's bounds, and the model banked only from a region starting at row
+zero. The original row of this table was not mistaken about its own measurement —
+it measured `top = 0`, where every candidate agrees — it was mistaken in reading
+that agreement as agreement about the rule. The model now matches tmux; the first
+section of this document has the measurements.
 
 Two conclusions, both load-bearing for the phases below.
 
-First, the hand-rolled model already agreed with Alacritty on the rule the whole
-cement design rests on, and `vt100` — a current dev-dependency — does not: under
-`vt100` the scroll-region eviction would appear to push nothing into history at
-all. Adopting it as the oracle would have introduced a worse blind spot than the
-one it removed.
+First, `vt100` — a current dev-dependency — disagrees with tmux on the rule the
+whole cement design rests on even at `top = 0`: under `vt100` the scroll-region
+eviction would appear to push nothing into history at all. Adopting it as the
+oracle would have introduced a worse blind spot than the one it removed. The
+hand-rolled model agreed with Alacritty, which is not the same as agreeing with
+the terminal Pluto ships into, and the `top > 0` column is what that cost.
 
 Second, every candidate shares the `CSI J` blind spot. That is not an accident.
 Scrollback-on-erase is undocumented emulator policy, not ECMA-48 — Ghostty's ED

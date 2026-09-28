@@ -60,6 +60,54 @@ pub enum ReflowOutcome {
     Deferred,
 }
 
+/// What an ordinary frame did, or why it could not be drawn.
+///
+/// The driver emits and places; it does not decide to replace native history.
+/// When a frame cannot be placed without putting scrollback out of canonical
+/// order, the driver says so and the caller — which owns the replay policy —
+/// reconstructs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "a requested reconstruction that nobody performs loses the frame"]
+pub enum FrameOutcome {
+    /// The frame reached the terminal.
+    Drawn,
+    /// Nothing was emitted and nothing advanced: not the emission watermark, not
+    /// the placement, not the viewport. The caller must prepare its replay and
+    /// call `render_reflow_with_emission`, which draws the replay itself.
+    ReconstructionRequired(ReconstructionReason),
+}
+
+impl FrameOutcome {
+    /// Assert the frame was drawn. For callers that have established there is
+    /// nothing to reconstruct, and for tests whose subject is the drawing.
+    pub fn expect_drawn(self) {
+        assert_eq!(
+            self,
+            Self::Drawn,
+            "the frame asked for a reconstruction this caller does not perform"
+        );
+    }
+}
+
+/// Why a frame cannot be placed without replacing native history.
+///
+/// Both arms are the same underlying fact — `canonical_offset()` is `None`, so no
+/// offset describes the sequence the terminal holds — reached from the two
+/// directions that matter to a caller, because the frame it must render next
+/// differs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReconstructionReason {
+    /// Cement arrived while an overlay hides rows, and the repaint that would
+    /// keep the append in canonical order needs an offset it does not have. The
+    /// alternatives are to evict past a hidden row — which scrollback, being
+    /// append-only, makes permanent — or to freeze the band and lose a durable
+    /// notice until the overlay closes.
+    CoveredAppendWithoutOffset,
+    /// An overlay closed and the restore cannot tell which of the rows it owes
+    /// are already in scrollback, so redrawing them would show them twice.
+    OverlayCloseWithoutOffset,
+}
+
 /// Text attributes (independent of color).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Attributes {

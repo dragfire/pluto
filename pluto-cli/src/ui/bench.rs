@@ -954,7 +954,8 @@ pub fn new_end_to_end(mut case: RenderCase) -> usize {
     let frame = compiler.compile_layout(normalized, case.size);
     driver
         .render(&frame, &previous)
-        .expect("virtual frame driver");
+        .expect("virtual frame driver")
+        .expect_drawn();
     if matches!(
         case.workload,
         Workload::ModelPicker | Workload::ModelPickerRefresh
@@ -983,7 +984,8 @@ pub fn new_end_to_end(mut case: RenderCase) -> usize {
             let next = compiler.compile_layout(layout, case.size);
             driver
                 .render(&next, &previous_overlay)
-                .expect("virtual inline overlay redraw");
+                .expect("virtual inline overlay redraw")
+                .expect_drawn();
             previous_overlay = next;
         }
     }
@@ -1005,7 +1007,8 @@ pub fn new_end_to_end(mut case: RenderCase) -> usize {
             let next = compiler.compile_layout(layout, case.size);
             driver
                 .render(&next, &previous_overlay)
-                .expect("virtual provider setup redraw");
+                .expect("virtual provider setup redraw")
+                .expect_drawn();
             previous_overlay = next;
         }
     }
@@ -1027,7 +1030,8 @@ pub fn new_end_to_end(mut case: RenderCase) -> usize {
             let next = compiler.compile_layout(layout, case.size);
             driver
                 .render(&next, &previous_overlay)
-                .expect("virtual plan handoff redraw");
+                .expect("virtual plan handoff redraw")
+                .expect_drawn();
             previous_overlay = next;
         }
     }
@@ -1056,7 +1060,8 @@ pub fn new_end_to_end(mut case: RenderCase) -> usize {
             let next = compiler.compile_layout(layout, case.size);
             driver
                 .render(&next, &previous_approval)
-                .expect("virtual approval palette redraw");
+                .expect("virtual approval palette redraw")
+                .expect_drawn();
             previous_approval = next;
         }
     }
@@ -1095,7 +1100,8 @@ fn new_bracketed_paste_cycle(
     let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
     driver
         .render(&frame, &RenderFrame::default())
-        .expect("virtual frame driver");
+        .expect("virtual frame driver")
+        .expect_drawn();
     driver.backend().scrollback_lines().len() + driver.backend().visible_lines().len()
 }
 
@@ -1116,7 +1122,8 @@ fn new_prompt_history_cycle(registry: Arc<CommandRegistry>, layout: UiLayout, si
         );
         driver
             .render(&frame, previous)
-            .expect("virtual prompt-history frame");
+            .expect("virtual prompt-history frame")
+            .expect_drawn();
         *previous = frame;
     };
 
@@ -1207,22 +1214,16 @@ fn new_resize_cycle(mut case: RenderCase) -> usize {
         VirtualTerminal::new(case.size.width, case.size.height),
         case.size,
         Position::new(0, 0),
-        Some(10_000),
     );
     let mut previous = RenderFrame::default();
 
     for size in resize_sizes(case.size) {
         driver.backend_mut().resize(size.width, size.height);
-        driver.on_resize();
         let preview = resize_preview(&case.screen, &compiler, &case.registry, size);
         driver
-            .render_with_intent(
-                &preview,
-                &previous,
-                RenderIntent::ResizePreview,
-                Some(10_000),
-            )
-            .expect("virtual new resize preview");
+            .render_with_intent(&preview, &previous, RenderIntent::ResizePreview)
+            .expect("virtual new resize preview")
+            .expect_drawn();
         previous = preview;
     }
 
@@ -1260,7 +1261,6 @@ fn new_theme_switch_cycle(mut case: RenderCase) -> usize {
         VirtualTerminal::new(case.size.width, case.size.height),
         case.size,
         Position::new(0, 0),
-        Some(10_000),
     );
 
     // Establish the pre-switch terminal state through the ordinary append path,
@@ -1277,7 +1277,8 @@ fn new_theme_switch_cycle(mut case: RenderCase) -> usize {
     let settled = compiler.compile_layout(settled, case.size);
     driver
         .render(&settled, &RenderFrame::default())
-        .expect("virtual new pre-switch append");
+        .expect("virtual new pre-switch append")
+        .expect_drawn();
 
     compiler.set_theme(Theme::light());
     let (repainted, emission) =
@@ -1410,7 +1411,8 @@ fn new_tool_batch_cycle(mut case: RenderCase) -> usize {
         let frame = compiler.compile_layout(layout, case.size);
         driver
             .render(&frame, previous)
-            .expect("virtual new tool batch");
+            .expect("virtual new tool batch")
+            .expect_drawn();
         *previous = frame;
     };
 
@@ -1462,7 +1464,8 @@ fn new_large_cement_append_cycle(mut case: RenderCase) -> usize {
             let frame = compiler.compile_layout(layout, case.size);
             driver
                 .render(&frame, &previous)
-                .expect("virtual new large-cement append");
+                .expect("virtual new large-cement append")
+                .expect_drawn();
             previous = frame;
         }
         set_input_with_registry(
@@ -1805,14 +1808,16 @@ mod tests {
         let initial = compiler.compile_with_registry(&screen, &registry, size);
         driver
             .render(&initial, &RenderFrame::default())
-            .expect("initial inline frame");
+            .expect("initial inline frame")
+            .expect_drawn();
         driver.backend_mut().drain_last();
 
         screen.open_model_picker();
         let picker = compiler.compile_with_registry(&screen, &registry, size);
         driver
             .render(&picker, &initial)
-            .expect("inline picker frame");
+            .expect("inline picker frame")
+            .expect_drawn();
         let open_ops = driver.backend_mut().drain_last();
         assert!(!open_ops.contains(&TermOp::ClearVisibleAndScrollback));
 
@@ -1820,7 +1825,8 @@ mod tests {
         let closed = compiler.compile_with_registry(&screen, &registry, size);
         driver
             .render(&closed, &picker)
-            .expect("closed inline picker frame");
+            .expect("closed inline picker frame")
+            .expect_drawn();
         let close_ops = driver.backend_mut().drain_last();
         assert!(!close_ops.contains(&TermOp::ClearVisibleAndScrollback));
 

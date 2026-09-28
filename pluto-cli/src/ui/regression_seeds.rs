@@ -25,7 +25,7 @@ use pluto_tui::backend::CrosstermBackend;
 use pluto_tui::driver::FrameDriver;
 use pluto_tui::frame::FrameCompiler;
 use pluto_tui::geometry::{Position, Size, inline_content_width};
-use pluto_tui::render::{Region, RenderFrame, RenderIntent, ReplayScope};
+use pluto_tui::render::{ReflowOutcome, Region, RenderFrame, RenderIntent, ReplayScope};
 use pluto_tui::term::{TermOp, VirtualTerminal};
 use pluto_tui::theme::Theme;
 use unicode_width::UnicodeWidthStr;
@@ -78,23 +78,22 @@ fn palette_open_close_restores_transcript_after_full_height_surface() {
         VirtualTerminal::new(size.width, size.height),
         size,
         Position::new(0, 2),
-        Some(10_000),
     );
     let mut previous = RenderFrame::default();
     let baseline = view::layout(&screen, size.width - 1, size.height, compiler.theme());
     let baseline = compiler.compile_layout(baseline, size);
-    driver.render(&baseline, &previous).unwrap();
+    driver.render(&baseline, &previous).unwrap().expect_drawn();
     previous = baseline;
 
     screen.set_input("/");
     let open = view::layout(&screen, size.width - 1, size.height, &Theme::dark());
     let open = compiler.compile_layout(open, size);
-    driver.render(&open, &previous).unwrap();
+    driver.render(&open, &previous).unwrap().expect_drawn();
     previous = open;
     screen.palette_dismiss();
     let closed = view::layout(&screen, size.width - 1, size.height, &Theme::dark());
     let closed = compiler.compile_layout(closed, size);
-    driver.render(&closed, &previous).unwrap();
+    driver.render(&closed, &previous).unwrap().expect_drawn();
     let visible = driver.backend().visible_lines();
     assert!(
         visible[0].contains("build breakout"),
@@ -105,6 +104,69 @@ fn palette_open_close_restores_transcript_after_full_height_surface() {
             .iter()
             .any(|line| line.contains("Edited  breakout.html")),
         "closing the palette lost the tool receipt: {visible:?}"
+    );
+}
+
+/// A blank cement row covered by a palette, then the row after it appended
+/// into the band above that palette: the append scrolls, the blank row is not
+/// in the band to be scrolled with it, and native scrollback ends up holding
+/// the rows either side of it with nothing between. Scrollback is append-only,
+/// so the close cannot repair that — it restored from an offset that no longer
+/// described what was there and drew `a` a second time.
+///
+/// Found by the sweep (seed `044926bf…`, width 12, height 26, Zen, verbose).
+/// The driver now repaints the band instead of scrolling it while an overlay is
+/// up, so nothing is evicted past a covered row.
+#[test]
+fn cement_under_a_palette_does_not_bank_past_the_rows_it_covers() {
+    let size = Size::new(12, 26);
+    let content_width = inline_content_width(size.width).expect("width has usable content");
+    let mut screen = Screen::new();
+    screen.set_layout(crate::ui::screen::statusline::UiLayout::Zen);
+    screen.set_activity_detail(ActivityDetail::Verbose);
+    let compiler = FrameCompiler::new(Theme::dark());
+    let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
+    let mut previous = RenderFrame::default();
+    let mut fixture = crate::ui::test_utils::Fixture::default();
+    let steps = [
+        crate::ui::test_utils::Step::ToolOk,
+        crate::ui::test_utils::Step::Text("a".into()),
+        crate::ui::test_utils::Step::OpenPicker(crate::ui::test_utils::PickerSurface::Palette),
+        crate::ui::test_utils::Step::Reason(String::new()),
+        crate::ui::test_utils::Step::Pop,
+    ];
+    let mut scrollback: Vec<String> = Vec::new();
+    for (seq, step) in steps.iter().enumerate() {
+        crate::ui::test_utils::apply(&mut screen, step, seq, &mut fixture);
+        let frame = compiler.compile_layout(
+            view::normalize(&mut screen, compiler.theme(), content_width, size.height),
+            size,
+        );
+        driver
+            .render(&frame, &previous)
+            .expect("virtual terminal render")
+            .expect_drawn();
+        let current = driver.backend().scrollback_lines();
+        assert!(
+            current.starts_with(scrollback.as_slice()),
+            "scrollback was rewritten after {step:?}:\n prev={scrollback:?}\n cur={current:?}"
+        );
+        scrollback = current;
+        previous = frame;
+    }
+
+    let observed: Vec<String> = driver
+        .backend()
+        .scrollback_lines()
+        .into_iter()
+        .chain(driver.backend().visible_lines())
+        .map(|row| row.trim_end().to_string())
+        .filter(|row| !row.is_empty())
+        .collect();
+    assert_eq!(
+        observed.iter().filter(|row| row.as_str() == "a").count(),
+        1,
+        "the palette close drew the cemented row twice: {observed:?}"
     );
 }
 
@@ -343,7 +405,7 @@ fn filtering_an_overflowing_palette_uses_an_absolute_repaint() {
     ) {
         let layout = state.render_frame(compiler.theme(), size.width, size.height);
         let frame = compiler.compile_layout(layout, size);
-        driver.render(&frame, previous).unwrap();
+        driver.render(&frame, previous).unwrap().expect_drawn();
         *previous = frame;
     }
 
@@ -357,7 +419,6 @@ fn filtering_an_overflowing_palette_uses_an_absolute_repaint() {
         VirtualTerminal::new(size.width, size.height),
         size,
         Position::new(0, 0),
-        Some(10_000),
     );
     let mut previous = RenderFrame::default();
 
@@ -882,7 +943,7 @@ fn multiline_approval_collapse_does_not_duplicate_growing_activity_rail() {
             view::normalize(screen, compiler.theme(), content_width, size.height),
             size,
         );
-        driver.render(&frame, previous).unwrap();
+        driver.render(&frame, previous).unwrap().expect_drawn();
         *previous = frame;
     }
 
@@ -1142,7 +1203,10 @@ fn theme_reflow_of_a_fresh_session_does_not_append_the_header_on_typing() {
         ),
         size,
     );
-    driver.render(&initial, &RenderFrame::default()).unwrap();
+    driver
+        .render(&initial, &RenderFrame::default())
+        .unwrap()
+        .expect_drawn();
 
     compiler.set_theme(Theme::light());
     let width = inline_content_width(size.width).expect("fixture has content width");
@@ -1167,7 +1231,7 @@ fn theme_reflow_of_a_fresh_session_does_not_append_the_header_on_typing() {
         view::normalize(&mut screen, compiler.theme(), width, size.height),
         size,
     );
-    driver.render(&typed, &repainted).unwrap();
+    driver.render(&typed, &repainted).unwrap().expect_drawn();
 
     let terminal = driver
         .backend()
@@ -1250,7 +1314,10 @@ fn hostile_tool_output_cannot_erase_the_screen_or_move_the_cursor() {
         let mut driver = FrameDriver::new(CrosstermBackend::with_writer(SharedWriter(Rc::clone(
             &bytes,
         ))));
-        driver.render(&frame, &RenderFrame::default()).unwrap();
+        driver
+            .render(&frame, &RenderFrame::default())
+            .unwrap()
+            .expect_drawn();
         let bytes = bytes.borrow().clone();
 
         let mut parser = vt100::Parser::new(size.height, size.width, 0);
@@ -1322,7 +1389,10 @@ fn inline_frame_never_sets_vt100_soft_wrap_or_enters_alternate_screen() {
     let output = Rc::new(RefCell::new(Vec::new()));
     let backend = CrosstermBackend::with_writer(SharedWriter(Rc::clone(&output)));
     let mut driver = FrameDriver::new(backend);
-    driver.render(&frame, &RenderFrame::default()).unwrap();
+    driver
+        .render(&frame, &RenderFrame::default())
+        .unwrap()
+        .expect_drawn();
     let bytes = output.borrow().clone();
     assert!(
         !bytes
@@ -1358,7 +1428,10 @@ fn durable_model_change_stays_adjacent_to_the_composer() {
         view::normalize(&mut screen, compiler.theme(), size.width - 1, size.height),
         size,
     );
-    driver.render(&initial, &RenderFrame::default()).unwrap();
+    driver
+        .render(&initial, &RenderFrame::default())
+        .unwrap()
+        .expect_drawn();
 
     screen.set_model("after".to_string());
     screen.cement_session_metadata_update(false);
@@ -1366,7 +1439,7 @@ fn durable_model_change_stays_adjacent_to_the_composer() {
         view::normalize(&mut screen, compiler.theme(), size.width - 1, size.height),
         size,
     );
-    driver.render(&changed, &initial).unwrap();
+    driver.render(&changed, &initial).unwrap().expect_drawn();
     let visible = driver.backend().visible_lines();
     let update = visible
         .iter()
@@ -1403,7 +1476,10 @@ fn palette_close_does_not_leave_a_gap_before_the_composer() {
         view::normalize(&mut screen, compiler.theme(), size.width - 1, size.height),
         size,
     );
-    driver.render(&initial, &RenderFrame::default()).unwrap();
+    driver
+        .render(&initial, &RenderFrame::default())
+        .unwrap()
+        .expect_drawn();
 
     screen.clear_input_and_dismiss();
     screen.set_model("after".to_string());
@@ -1412,7 +1488,7 @@ fn palette_close_does_not_leave_a_gap_before_the_composer() {
         view::normalize(&mut screen, compiler.theme(), size.width - 1, size.height),
         size,
     );
-    driver.render(&changed, &initial).unwrap();
+    driver.render(&changed, &initial).unwrap().expect_drawn();
     let visible = driver.backend().visible_lines();
     let update = visible
         .iter()
@@ -1446,7 +1522,10 @@ fn repeated_width_changes_while_thinking_leave_one_footer() {
         inline_content_width(initial_width).expect("fixture has usable inline width");
     let initial = view::normalize(&mut screen, compiler.theme(), initial_content_width, height);
     let mut previous = compiler.compile_layout(initial, Size::new(initial_width, height));
-    driver.render(&previous, &RenderFrame::default()).unwrap();
+    driver
+        .render(&previous, &RenderFrame::default())
+        .unwrap()
+        .expect_drawn();
     driver.backend_mut().drain_last();
 
     for width in [23, 61, 19, 48] {
@@ -1454,12 +1533,28 @@ fn repeated_width_changes_while_thinking_leave_one_footer() {
         driver.backend_mut().resize(width, height);
         driver.backend_mut().drain_last();
 
-        driver.on_resize();
-        driver.on_resize();
+        // Two notifications coalescing into one reconstruction is the
+        // coordinator's debounce, not the driver's; what is driver-level here is
+        // that the settled reconstruction purges once.
         let content_width = inline_content_width(width).expect("fixture has usable inline width");
-        let next = view::normalize(&mut screen, compiler.theme(), content_width, height);
-        let next = compiler.compile_layout(next, Size::new(width, height));
-        driver.render(&next, &previous).unwrap();
+        let mut live = view::normalize_live_with_registry(
+            &mut screen,
+            compiler.theme(),
+            content_width,
+            height,
+            &test_registry(),
+        );
+        let (mut history, emission, _, scope) =
+            view::render_history_tail(&screen, content_width, compiler.theme(), Some(10_000));
+        history.append(&mut live.lines);
+        live.lines = history;
+        let next = compiler.compile_layout(live, Size::new(width, height));
+        assert_eq!(
+            driver
+                .render_reflow_with_emission(&next, emission, scope)
+                .unwrap(),
+            ReflowOutcome::Reconstructed
+        );
         previous = next;
 
         let ops = driver.backend_mut().drain_last();
@@ -1553,7 +1648,6 @@ fn rapid_resize_stream_then_finish_replays_each_logical_block_once() {
         Size::new(80, 20),
     ] {
         driver.backend_mut().resize(size.width, size.height);
-        driver.on_resize();
         let width = inline_content_width(size.width).unwrap();
         let preview = view::layout_live_with_registry(
             &screen,
@@ -1564,13 +1658,9 @@ fn rapid_resize_stream_then_finish_replays_each_logical_block_once() {
         );
         let preview = compiler.compile_layout(preview, size);
         driver
-            .render_with_intent(
-                &preview,
-                &previous,
-                RenderIntent::ResizePreview,
-                Some(10_000),
-            )
-            .unwrap();
+            .render_with_intent(&preview, &previous, RenderIntent::ResizePreview)
+            .unwrap()
+            .expect_drawn();
         previous = preview;
     }
 
@@ -1677,7 +1767,7 @@ fn large_turn_complete_append_leaks_no_blank_rows_into_scrollback() {
         let layout =
             view::normalize_with_registry(screen, compiler.theme(), width, size.height, &registry);
         let frame = compiler.compile_layout(layout, size);
-        driver.render(&frame, previous).unwrap();
+        driver.render(&frame, previous).unwrap().expect_drawn();
         frame
     };
 
@@ -1809,7 +1899,7 @@ fn stream_into_terminal(
         let layout =
             view::normalize_with_registry(screen, compiler.theme(), width, size.height, &registry);
         let frame = compiler.compile_layout(layout, size);
-        driver.render(&frame, previous).unwrap();
+        driver.render(&frame, previous).unwrap().expect_drawn();
         frame
     };
 

@@ -2791,6 +2791,7 @@ name = "pluto-tui"
 version = "0.1.0"
 dependencies = [
  "crossterm",
+ "proptest",
  "pulldown-cmark",
  "serde",
  "serde_json",

@@ -26,7 +26,9 @@ use crate::ui::view;
 use pluto_tui::driver::FrameDriver;
 use pluto_tui::frame::{EmissionState, FrameCompiler, plan_scrollback};
 use pluto_tui::geometry::{Size, inline_content_width};
-use pluto_tui::render::{Region, RenderFrame, RenderLine};
+use pluto_tui::render::{
+    FrameOutcome, ReflowOutcome, Region, RenderFrame, RenderLine, ReplayScope,
+};
 use pluto_tui::term::VirtualTerminal;
 use pluto_tui::theme::Theme;
 
@@ -270,7 +272,24 @@ proptest! {
                 declared_cement.insert(norm(&line.plain_text()));
             }
 
-            driver.render(&frame, &previous).expect("virtual terminal render");
+            // The sweep stands in for the coordinator: a frame the driver
+            // cannot place is reconstructed and then drawn by the reconstruction
+            // itself, exactly as `ActiveRenderer::reconstruct` does. The
+            // canonical frame is the one just compiled, so `watermark` — which
+            // `plan_scrollback` advanced over all of its cement — is what the
+            // replay leaves in history.
+            let reconstructed = match driver
+                .render(&frame, &previous)
+                .expect("virtual terminal render")
+            {
+                FrameOutcome::Drawn => false,
+                FrameOutcome::ReconstructionRequired(_) => {
+                    driver
+                        .render_reflow_with_emission(&frame, watermark, ReplayScope::Complete)
+                        .expect("virtual reconstruction")
+                        == ReflowOutcome::Reconstructed
+                }
+            };
 
             // (6) Only cement reaches scrollback. A live row that scrolls
             // into native history can never be reclaimed by the next
@@ -306,10 +325,12 @@ proptest! {
             }
 
             // (1) Scrollback is append-only: rows already emitted are
-            // never modified, removed, or re-ordered.
+            // never modified, removed, or re-ordered. A reconstruction is the
+            // one sanctioned exception — it purges and replays — so it restarts
+            // the baseline instead of being compared against it.
             let scrollback = driver.backend().scrollback_lines();
             prop_assert!(
-                scrollback.starts_with(previous_scrollback.as_slice()),
+                reconstructed || scrollback.starts_with(previous_scrollback.as_slice()),
                 "scrollback mutated after {step:?}:\n prev={previous_scrollback:?}\n cur={scrollback:?}"
             );
             previous_scrollback = scrollback;

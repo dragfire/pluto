@@ -11,15 +11,17 @@ use pluto_engine::tools::ApprovalReason;
 
 use crate::ui::command::availability::AvailabilityFacts;
 use crate::ui::command::{CommandRegistry, builtin_registry};
+use crate::ui::contract::{Key, PlutoEvent, Reducer, UiEvent};
 use crate::ui::modal::approval::ApprovalAction;
 use crate::ui::screen::Screen;
+use crate::ui::state::UiState;
 use crate::ui::transcript::ActivityDetail;
 use crate::ui::view;
 use pluto_tui::backend::{Backend, TerminalCommand};
 use pluto_tui::driver::{FrameDriver, live_count};
 use pluto_tui::frame::{EmissionState, FrameCompiler, plan_scrollback};
-use pluto_tui::geometry::{Size, inline_content_width};
-use pluto_tui::render::{RenderFrame, RenderIntent, RenderLine, ReplayScope, encode_line};
+use pluto_tui::geometry::{Position, Size, inline_content_width};
+use pluto_tui::render::{Region, RenderFrame, RenderIntent, RenderLine, ReplayScope, encode_line};
 use pluto_tui::term::VirtualTerminal;
 use pluto_tui::theme::{Theme, ThemeCatalog};
 
@@ -139,7 +141,6 @@ pub fn profile_production_resize_workload(
             .backend_mut()
             .terminal
             .resize(size.width, size.height);
-        driver.on_resize();
         let started = Instant::now();
         let content_width =
             inline_content_width(size.width).context("resize profile width is too narrow")?;
@@ -152,8 +153,9 @@ pub fn profile_production_resize_workload(
         );
         let frame = compiler.compile_layout(layout, size);
         driver
-            .render_with_intent(&frame, &previous, RenderIntent::ResizePreview, Some(cap))
-            .context("production resize preview failed")?;
+            .render_with_intent(&frame, &previous, RenderIntent::ResizePreview)
+            .context("production resize preview failed")?
+            .expect_drawn();
         metrics.preview_duration += started.elapsed();
         metrics.preview_count += 1;
         previous = frame;
@@ -251,7 +253,8 @@ pub fn profile_busy_phases_workload(
         metrics.max_frame_rows = metrics.max_frame_rows.max(frame.lines.len());
         driver
             .render(&frame, previous)
-            .context("production phased live render failed")?;
+            .context("production phased live render failed")?
+            .expect_drawn();
         *previous = frame;
         metrics.frames += 1;
         Ok(())
@@ -324,7 +327,8 @@ pub fn profile_state_band_workload(registry: &CommandRegistry) -> Result<StateBa
         metrics.max_frame_rows = metrics.max_frame_rows.max(frame.lines.len());
         driver
             .render(&frame, previous)
-            .context("production state-band render failed")?;
+            .context("production state-band render failed")?
+            .expect_drawn();
         *previous = frame;
         metrics.frames += 1;
         Ok(())
@@ -468,12 +472,94 @@ pub fn profile_large_cement_append_workload(
             }
             driver
                 .render(&frame, &previous)
-                .context("production large-cement append failed")?;
+                .context("production large-cement append failed")?
+                .expect_drawn();
             previous = frame;
             metrics.frames += 1;
         }
     }
     std::hint::black_box(&previous);
+    let work = driver.backend_mut().take_work();
+    metrics.payload_bytes = work.payload_bytes;
+    metrics.line_breaks = work.line_breaks;
+    Ok(metrics)
+}
+
+#[derive(Debug, Default)]
+pub struct StartupFloorAppendMetrics {
+    pub frames: usize,
+    pub payload_bytes: usize,
+    /// Terminal scrolls spent placing cement above a surviving shell floor.
+    pub line_breaks: usize,
+    /// Shell rows the appends pushed into native scrollback.
+    pub banked_rows: usize,
+}
+
+/// Profile appending cement into a band that still holds the shell's own
+/// startup output.
+///
+/// This is the shape the first turns of every real session take: Pluto starts
+/// below whatever the shell printed, and the transcript grows into the rows
+/// between that output and the composer. The block descends past them while the
+/// pane has room, so the appends are written in place and cost no terminal
+/// scroll and no scrollback. Scrolling one shell row out per cemented row — the
+/// previous shape — spent a `NewLine` each time and moved visible shell output
+/// into native history to make room on a screen that was mostly empty.
+///
+/// `FrameDriver::with_viewport` is the production constructor the runtime uses
+/// when it knows where the shell left its cursor, and `CountingBackend` is fed
+/// through `FrameDriver::render` as everywhere else here; no test-only helper.
+pub fn profile_startup_floor_append_workload(
+    registry: &CommandRegistry,
+    turns: usize,
+) -> Result<StartupFloorAppendMetrics> {
+    let size = Size::new(120, 40);
+    let floor = 6;
+    let compiler = FrameCompiler::new(Theme::dark());
+    let content_width =
+        inline_content_width(size.width).context("startup floor profile width is too narrow")?;
+    let mut screen = Screen::new();
+    let mut backend = CountingBackend::new(size.width, size.height);
+    for row in 0..floor {
+        backend.command(TerminalCommand::MoveTo { column: 0, row })?;
+        backend.write(&RenderLine::new(
+            Region::Cement,
+            format!("shell startup row {row}"),
+        ))?;
+    }
+    backend.command(TerminalCommand::MoveTo {
+        column: 0,
+        row: floor,
+    })?;
+    backend.take_work();
+    let mut driver = FrameDriver::with_viewport(backend, size, Position::new(0, floor));
+    let mut previous = RenderFrame::default();
+    let mut metrics = StartupFloorAppendMetrics::default();
+
+    for turn in 0..turns {
+        set_input_with_registry(&mut screen, format!("profile floor turn {turn}"), registry);
+        screen.submit_input();
+        screen.on_text_chunk(format!("turn {turn} answer\n"));
+        screen.on_event(pluto_engine::agent::AgentEvent::PromptTurnComplete {
+            response: String::new(),
+        });
+        let layout = view::normalize_with_registry(
+            &mut screen,
+            compiler.theme(),
+            content_width,
+            size.height,
+            registry,
+        );
+        let frame = compiler.compile_layout(layout, size);
+        driver
+            .render(&frame, &previous)
+            .context("production startup-floor append failed")?
+            .expect_drawn();
+        previous = frame;
+        metrics.frames += 1;
+    }
+    std::hint::black_box(&previous);
+    metrics.banked_rows = driver.backend().terminal.scrollback_lines().len();
     let work = driver.backend_mut().take_work();
     metrics.payload_bytes = work.payload_bytes;
     metrics.line_breaks = work.line_breaks;
@@ -534,7 +620,8 @@ pub fn profile_theme_switch_workload(
     let frame = compiler.compile_layout(layout, size);
     driver
         .render(&frame, &RenderFrame::default())
-        .context("production pre-switch append failed")?;
+        .context("production pre-switch append failed")?
+        .expect_drawn();
     metrics.append_payload_bytes = driver.backend_mut().take_work().payload_bytes;
 
     compiler.set_theme(Theme::light());
@@ -606,7 +693,8 @@ pub fn profile_approval_workload(
     );
     driver
         .render(&initial, &RenderFrame::default())
-        .context("production approval initial render failed")?;
+        .context("production approval initial render failed")?
+        .expect_drawn();
 
     let mut previous = initial;
     let mut metrics = ApprovalWorkloadMetrics {
@@ -635,7 +723,8 @@ pub fn profile_approval_workload(
         );
         driver
             .render(&next, &previous)
-            .context("production approval navigation render failed")?;
+            .context("production approval navigation render failed")?
+            .expect_drawn();
         previous = next;
         metrics.frames += 1;
     }
@@ -680,7 +769,8 @@ pub fn profile_palette_reflow_workload(
     );
     driver
         .render(&initial, &RenderFrame::default())
-        .context("production palette initial render failed")?;
+        .context("production palette initial render failed")?
+        .expect_drawn();
 
     set_input_with_registry(&mut screen, "/", registry);
     let open = compiler.compile_layout(
@@ -695,7 +785,8 @@ pub fn profile_palette_reflow_workload(
     );
     driver
         .render(&open, &initial)
-        .context("production palette open render failed")?;
+        .context("production palette open render failed")?
+        .expect_drawn();
 
     screen.palette_dismiss();
     let closed = compiler.compile_layout(
@@ -710,7 +801,8 @@ pub fn profile_palette_reflow_workload(
     );
     driver
         .render(&closed, &open)
-        .context("production palette close render failed")?;
+        .context("production palette close render failed")?
+        .expect_drawn();
 
     let work = driver.backend_mut().take_work();
     Ok(ApprovalWorkloadMetrics {
@@ -718,6 +810,124 @@ pub fn profile_palette_reflow_workload(
         payload_bytes: work.payload_bytes,
         line_breaks: work.line_breaks,
     })
+}
+
+#[derive(Debug, Default)]
+pub struct PaletteCoverageMetrics {
+    pub frames: usize,
+    pub payload_bytes: usize,
+    /// Terminal scrolls spent while the palette covered the transcript.
+    pub covered_line_breaks: usize,
+    /// Bytes written into the band while the palette covered the transcript.
+    pub covered_payload_bytes: usize,
+    /// Terminal scrolls the close spent banking what no longer fits.
+    pub close_line_breaks: usize,
+    /// Whether the close rebuilt rather than redrawing the visible rows.
+    pub close_purge_count: usize,
+}
+
+/// Profile tool receipts cementing while a command palette covers the
+/// transcript — the shape `profile_palette_reflow_workload` cannot reach,
+/// because a quiescent open/close has nothing to append.
+///
+/// The workload records work while cement reaches the visible band under the
+/// palette, then measures the close separately. This distinguishes ordinary
+/// covered repaint from the cost of restoring the transcript after the overlay.
+/// It uses the same injected dependencies and public paths as production.
+pub fn profile_palette_coverage_append_workload(
+    registry: &CommandRegistry,
+    receipts: usize,
+) -> Result<PaletteCoverageMetrics> {
+    // Tall enough that the palette leaves a band above it, and enough history
+    // that the palette covers part of the transcript rather than none: those
+    // two together are what the filling-overlay workload cannot reach.
+    let size = Size::new(100, 40);
+    let content_width =
+        inline_content_width(size.width).context("palette profile width is too narrow")?;
+    let mut screen = Screen::new();
+    screen.start_session("profile-palette-coverage");
+    for index in 0..8 {
+        set_input_with_registry(
+            &mut screen,
+            format!("profile palette coverage history {index}"),
+            registry,
+        );
+        screen.submit_input();
+        screen.cement_live();
+    }
+    set_input_with_registry(&mut screen, "profile palette coverage", registry);
+    screen.submit_input();
+
+    let compiler = FrameCompiler::new(Theme::dark());
+    let mut driver = FrameDriver::new(CountingBackend::new(size.width, size.height));
+    let mut metrics = PaletteCoverageMetrics::default();
+    let compile = |screen: &mut Screen| {
+        compiler.compile_layout(
+            view::normalize_with_registry(
+                screen,
+                compiler.theme(),
+                content_width,
+                size.height,
+                registry,
+            ),
+            size,
+        )
+    };
+
+    let mut previous = compile(&mut screen);
+    driver
+        .render(&previous, &RenderFrame::default())
+        .context("production coverage initial render failed")?
+        .expect_drawn();
+    metrics.frames += 1;
+
+    set_input_with_registry(&mut screen, "/", registry);
+    let open = compile(&mut screen);
+    driver
+        .render(&open, &previous)
+        .context("production coverage palette open failed")?
+        .expect_drawn();
+    previous = open;
+    metrics.frames += 1;
+    metrics.payload_bytes += driver.backend_mut().take_work().payload_bytes;
+
+    for index in 0..receipts {
+        screen.on_event(AgentEvent::ToolStarted {
+            id: format!("coverage-{index}"),
+            name: "read_file".into(),
+            args: format!(r#"{{"absolute_path":"coverage-{index}.rs"}}"#),
+        });
+        screen.on_event(AgentEvent::ToolResult {
+            id: format!("coverage-{index}"),
+            name: "read_file".into(),
+            output: format!("read coverage-{index}.rs"),
+            status: ToolStatus::Ok,
+        });
+        let cemented = compile(&mut screen);
+        driver
+            .render(&cemented, &previous)
+            .context("production coverage append failed")?
+            .expect_drawn();
+        previous = cemented;
+        metrics.frames += 1;
+    }
+    let covered = driver.backend_mut().take_work();
+    metrics.payload_bytes += covered.payload_bytes;
+    metrics.covered_line_breaks = covered.line_breaks;
+    metrics.covered_payload_bytes = covered.payload_bytes;
+
+    screen.palette_dismiss();
+    let closed = compile(&mut screen);
+    driver
+        .render(&closed, &previous)
+        .context("production coverage palette close failed")?
+        .expect_drawn();
+    metrics.frames += 1;
+    let close = driver.backend_mut().take_work();
+    metrics.payload_bytes += close.payload_bytes;
+    metrics.close_line_breaks = close.line_breaks;
+    metrics.close_purge_count = close.purge_count;
+    Ok(metrics)
 }
 
 /// Profile the persistent status-line indicator used while automatic host
@@ -747,7 +957,8 @@ pub fn profile_auto_approve_status_workload(
     );
     driver
         .render(&previous, &RenderFrame::default())
-        .context("production auto-approve initial render failed")?;
+        .context("production auto-approve initial render failed")?
+        .expect_drawn();
     for input_tokens in 1..=frames {
         screen.tokens_mut().set_input_tokens(input_tokens as u64);
         let next = compiler.compile_layout(
@@ -762,7 +973,8 @@ pub fn profile_auto_approve_status_workload(
         );
         driver
             .render(&next, &previous)
-            .context("production auto-approve status render failed")?;
+            .context("production auto-approve status render failed")?
+            .expect_drawn();
         previous = next;
     }
     let work = driver.backend_mut().take_work();
@@ -836,7 +1048,8 @@ fn profile_compact_activity_workload_with_mode(
         metrics.max_frame_rows = metrics.max_frame_rows.max(frame.lines.len());
         driver
             .render(&frame, previous)
-            .context("production compact activity render failed")?;
+            .context("production compact activity render failed")?
+            .expect_drawn();
         *previous = frame;
         metrics.frames += 1;
         Ok(())
@@ -905,6 +1118,123 @@ fn profile_compact_activity_workload_with_mode(
     Ok(metrics)
 }
 
+#[derive(Debug, Default)]
+pub struct CoveredAppendMetrics {
+    pub frames: usize,
+    pub payload_bytes: usize,
+    /// Terminal scrolls spent while the palette covered the transcript.
+    pub covered_line_breaks: usize,
+    /// Purges the coordinator performed across the covered appends.
+    ///
+    /// The number this workload exists for. A refused frame costs one bounded
+    /// replay, so a count equal to the append count means correctness bought a
+    /// reconstruction per frame; a count of one means the first refusal restored
+    /// a canonical offset and the rest were ordinary.
+    pub covered_purges: usize,
+    /// Every terminal scroll the workload spent, the replay's included. Not rows
+    /// replayed: a purge-and-replay and a band scroll both land here, which is
+    /// what makes it a cost figure rather than a row count.
+    pub line_breaks: usize,
+}
+
+/// Profile appends arriving under a palette when native history holds only a
+/// bounded replay — the path a covered append now takes through the coordinator.
+///
+/// This is the cost the reconstruction request introduced. The driver refuses a
+/// frame it cannot place, and `ActiveRenderer` answers with a replay bounded by
+/// `resize_reflow_max_rows`; the question this measures is how often that
+/// happens, because a reconstruction per ordinary frame would be a bad trade for
+/// the ordering it buys.
+///
+/// Driven through the real `ActiveRenderer`, not a stand-in: the decision being
+/// measured is the coordinator's, and a profiler that re-implemented it would
+/// measure its own copy.
+pub fn profile_covered_append_under_bounded_history_workload(
+    registry: &CommandRegistry,
+    receipts: usize,
+    max_rows: usize,
+) -> Result<CoveredAppendMetrics> {
+    // A short pane, so a filtered palette hides transcript rows while still
+    // leaving a band: that is the state a covered append is refused in, and a
+    // tall pane never reaches it.
+    let size = Size::new(100, 14);
+    let mut state = UiState::new(std::sync::Arc::new(registry.clone()));
+    state.start_session("profile-covered-append");
+    // Through the reducer, which is how a prompt reaches the transcript in
+    // production: `UiState` deliberately exposes no way to mutate the model.
+    for index in 0..24 {
+        for character in format!("profile covered append history {index}").chars() {
+            state.reduce(UiEvent::Key(Key::Char(character)));
+        }
+        state.reduce(UiEvent::Key(Key::Enter));
+        state.reduce(UiEvent::App(PlutoEvent::Agent(
+            AgentEvent::PromptTurnComplete {
+                response: format!("history {index}"),
+            },
+        )));
+    }
+
+    let mut renderer = crate::runtime::renderer::ActiveRenderer::with_backend(
+        CountingBackend::new(size.width, size.height),
+        Theme::dark(),
+        size.width,
+        size.height,
+        Position::new(0, 0),
+        Some(max_rows),
+    );
+    let mut metrics = CoveredAppendMetrics::default();
+
+    // The bounded replay that leaves no canonical offset. Same entry point the
+    // settled resize uses.
+    renderer
+        .render(
+            &mut state,
+            size.width,
+            size.height,
+            RenderIntent::ResizeReflow,
+        )
+        .context("bounded reconstruction failed")?;
+    metrics.frames += 1;
+    let replay = renderer.backend_mut().take_work();
+    metrics.payload_bytes += replay.payload_bytes;
+    metrics.line_breaks += replay.line_breaks;
+
+    // A filtered palette: it hides transcript rows and still leaves a band, which
+    // is the state where a fresh row has somewhere to go and the append is refused.
+    for character in "/theme".chars() {
+        state.reduce(UiEvent::Key(Key::Char(character)));
+    }
+    renderer
+        .render(&mut state, size.width, size.height, RenderIntent::Update)
+        .context("palette open failed")?;
+    metrics.frames += 1;
+    metrics.payload_bytes += renderer.backend_mut().take_work().payload_bytes;
+
+    for index in 0..receipts {
+        state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::ToolStarted {
+            id: format!("covered-{index}"),
+            name: "read_file".into(),
+            args: format!(r#"{{"absolute_path":"covered-{index}.rs"}}"#),
+        })));
+        state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::ToolResult {
+            id: format!("covered-{index}"),
+            name: "read_file".into(),
+            output: format!("read covered-{index}.rs"),
+            status: ToolStatus::Ok,
+        })));
+        renderer
+            .render(&mut state, size.width, size.height, RenderIntent::Update)
+            .context("covered append failed")?;
+        metrics.frames += 1;
+    }
+    let covered = renderer.backend_mut().take_work();
+    metrics.payload_bytes += covered.payload_bytes;
+    metrics.covered_line_breaks = covered.line_breaks;
+    metrics.covered_purges = covered.purge_count;
+    metrics.line_breaks += covered.line_breaks;
+    Ok(metrics)
+}
+
 /// Profile the production resize-reflow workload and print a one-line summary.
 /// Intended for `pluto --profile-resize`.
 pub fn run_resize_profiler() -> Result<()> {
@@ -957,6 +1287,30 @@ pub fn run_resize_profiler() -> Result<()> {
         "source-backed palette reflow: frames={} bytes={} line-breaks={}",
         palette.frames, palette.payload_bytes, palette.line_breaks,
     );
+    let coverage = profile_palette_coverage_append_workload(&registry, 4)?;
+    println!(
+        "source-backed palette coverage: frames={} bytes={} covered-line-breaks={} \
+         close-line-breaks={}",
+        coverage.frames,
+        coverage.payload_bytes,
+        coverage.covered_line_breaks,
+        coverage.close_line_breaks,
+    );
+    println!(
+        "source-backed palette coverage close: purges={}",
+        coverage.close_purge_count,
+    );
+    let covered = profile_covered_append_under_bounded_history_workload(&registry, 6, 12)?;
+    println!(
+        "source-backed covered append under bounded history: frames={} appends={} \
+         purges={} line-breaks={} bytes={}",
+        covered.frames, 6, covered.covered_purges, covered.line_breaks, covered.payload_bytes,
+    );
+    let floor = profile_startup_floor_append_workload(&registry, 4)?;
+    println!(
+        "source-backed startup floor append: frames={} bytes={} line-breaks={} banked-rows={}",
+        floor.frames, floor.payload_bytes, floor.line_breaks, floor.banked_rows,
+    );
     Ok(())
 }
 
@@ -965,9 +1319,11 @@ mod tests {
     use super::{
         profile_approval_workload, profile_auto_approve_status_workload,
         profile_busy_phases_workload, profile_compact_activity_workload,
-        profile_compact_read_burst_workload, profile_large_cement_append_workload,
+        profile_compact_read_burst_workload, profile_covered_append_under_bounded_history_workload,
+        profile_large_cement_append_workload, profile_palette_coverage_append_workload,
         profile_palette_reflow_workload, profile_production_resize_workload,
-        profile_state_band_workload, profile_theme_switch_workload,
+        profile_startup_floor_append_workload, profile_state_band_workload,
+        profile_theme_switch_workload,
     };
     use crate::ui::command::test_registry;
 
@@ -1041,6 +1397,27 @@ mod tests {
         assert!(metrics.line_breaks > 0);
     }
 
+    /// Not `> 0`: while the pane has room above the composer, cement is written
+    /// into it rather than scrolled through it, so these turns cost the terminal
+    /// no scroll and put nothing in native scrollback. Every line break here
+    /// would be a row of the shell's own startup output pushed off a screen that
+    /// is mostly empty, and every banked row would be that output leaving the
+    /// display — which is how a blank row ended up in native history behind it.
+    #[test]
+    fn startup_floor_append_profile_neither_scrolls_nor_banks_while_the_pane_has_room() {
+        let metrics = profile_startup_floor_append_workload(&test_registry(), 4).unwrap();
+        assert_eq!(metrics.frames, 4);
+        assert!(metrics.payload_bytes > 0);
+        assert_eq!(
+            metrics.line_breaks, 0,
+            "appending below a startup floor scrolled the terminal: {metrics:?}"
+        );
+        assert_eq!(
+            metrics.banked_rows, 0,
+            "appending below a startup floor banked a row: {metrics:?}"
+        );
+    }
+
     #[test]
     fn palette_profile_covers_full_height_open_and_close() {
         let metrics = profile_palette_reflow_workload(&test_registry()).unwrap();
@@ -1054,6 +1431,79 @@ mod tests {
         assert_eq!(
             metrics.line_breaks, 0,
             "opening and closing a palette scrolled the terminal"
+        );
+    }
+
+    /// The cost the reconstruction request introduced, measured.
+    ///
+    /// The number that matters is purges per covered append. One bounded replay
+    /// restores a canonical offset, so the appends after the first are ordinary;
+    /// a purge per append would mean the ordering guarantee costs a
+    /// reconstruction every frame, which is the trade this asserts against.
+    /// What the reconstruction request costs, measured rather than reasoned about.
+    ///
+    /// Two configurations, because they answer different halves of the question.
+    /// Under the shipped row cap the replay is complete, so a canonical offset
+    /// exists and a covered append is an ordinary frame: nothing is refused and
+    /// the terminal is not scrolled at all. Under a cap small enough to bite,
+    /// each covered append that carries cement costs one bounded replay — never
+    /// more than one, which is what rules out a retry loop.
+    #[test]
+    fn a_covered_append_costs_nothing_under_the_shipped_cap_and_one_replay_under_a_biting_one() {
+        let appends = 12;
+        let shipped = profile_covered_append_under_bounded_history_workload(
+            &test_registry(),
+            appends,
+            // `UiConfig::default_resize_reflow_max_rows`.
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(
+            shipped.covered_purges, 0,
+            "the shipped cap made a covered append reconstruct: {shipped:?}"
+        );
+        assert_eq!(
+            shipped.covered_line_breaks, 0,
+            "appending under the palette scrolled the terminal: {shipped:?}"
+        );
+
+        let biting =
+            profile_covered_append_under_bounded_history_workload(&test_registry(), appends, 12)
+                .unwrap();
+        assert!(
+            biting.covered_purges >= 1,
+            "no append was refused, so this measures nothing: {biting:?}"
+        );
+        assert!(
+            biting.covered_purges <= appends,
+            "a covered append cost more than one reconstruction: {biting:?}"
+        );
+    }
+
+    #[test]
+    fn palette_coverage_keeps_the_band_live_and_the_close_cheap() {
+        let metrics = profile_palette_coverage_append_workload(&test_registry(), 4).unwrap();
+        assert_eq!(metrics.frames, 7);
+        assert!(metrics.payload_bytes > 0);
+        // The band above a shorter palette keeps taking cement as it arrives.
+        // Suppressing that would hide a durable notice until the palette
+        // closes, which is what the transcript is for.
+        assert!(
+            metrics.covered_payload_bytes > 0,
+            "cement arriving under a palette never reached the band"
+        );
+        // It reaches the band by repaint, not by scrolling. A scroll would bank
+        // a row from after the ones the palette hides, and native scrollback is
+        // append-only, so nothing short of a purge could take it back.
+        assert_eq!(
+            metrics.covered_line_breaks, 0,
+            "cement arriving under a palette scrolled the terminal"
+        );
+        // So the close costs nothing extra: scrollback is still a prefix of the
+        // transcript, and the visible rows are redrawn rather than rebuilt.
+        assert_eq!(
+            metrics.close_purge_count, 0,
+            "the close rebuilt when a restore would have done"
         );
     }
 

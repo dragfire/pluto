@@ -8,7 +8,7 @@ pub mod models;
 pub(crate) mod onboarding;
 pub mod providers;
 mod reload;
-mod renderer;
+pub(crate) mod renderer;
 mod session;
 
 pub use bootstrap::run as run_tui;

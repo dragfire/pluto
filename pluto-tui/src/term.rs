@@ -37,9 +37,22 @@ pub enum TermOp {
     Write(String),
 }
 
-/// An in-memory terminal emulator. Mirrors real-terminal semantics: natural
-/// main-buffer scrollback, double-width character folding, cursor visibility,
-/// and clear/scroll ops.
+/// An in-memory terminal emulator: natural main-buffer scrollback,
+/// double-width character folding, cursor visibility, and clear/scroll ops.
+///
+/// It is a **cache of tmux's behaviour, not an authority on a terminal's.**
+/// Every gate that cannot spawn a terminal runs on this, so where it disagrees
+/// with the terminal Pluto ships into it does not weaken those gates — it
+/// inverts them, certifying the defect they were written for. That has happened
+/// twice: the home-cell display erase was modelled as blanking cells until
+/// `0224c1b`, and a scroll region with a non-zero top was modelled as
+/// discarding its top row until `tmux_terminal_conformance` measured otherwise.
+///
+/// A behaviour asserted here about a real terminal needs a measurement beside
+/// it, in `pluto-cli/tests/tmux_terminal_conformance.rs`. Only tmux (3.6b) has
+/// ever been measured; iTerm2, Ghostty and Apple Terminal are unverified, and
+/// the conformance matrix over every `TerminalCommand` variant remains Phase 1
+/// of `docs/plans/TERMINAL_RENDERING_CONFIDENCE.md`.
 #[derive(Debug, Clone)]
 pub struct VirtualTerminal {
     width: u16,
@@ -202,9 +215,23 @@ impl VirtualTerminal {
                 bottom.saturating_sub(1) as usize,
                 vec![Cell::blank(); self.width as usize],
             );
-            if top == 0 {
-                self.scrollback.push(removed);
-            }
+            // A row scrolled off the top of a region goes into history — from
+            // *any* region, not only one starting at row zero. Measured against
+            // tmux 3.6b in `tmux_terminal_conformance`, which drives the
+            // production encoder into a bare pane: a scroll of `[1,4)`, of
+            // `[2,5)` and of `[0,3)` each left `history_size` at 1 holding the
+            // row that left.
+            //
+            // This condition used to be `top == 0`, which is what
+            // `alacritty_terminal` does (`grid::scroll_up` pushes only when
+            // `region.start == 0`) and what `docs/plans/
+            // TERMINAL_RENDERING_CONFIDENCE.md` recorded — from a measurement
+            // that only covered `top == 0`, where the two rules agree. The
+            // driver issues no region with a non-zero top, so nothing it does
+            // changes; what changed is that the model no longer certifies
+            // "scroll from row one to discard a row without banking it", which
+            // is a repair this work considered and the model would have approved.
+            self.scrollback.push(removed);
             self.cursor.1 = bottom.saturating_sub(1);
         } else {
             self.cursor.1 = self.cursor.1.saturating_add(1).min(self.height - 1);

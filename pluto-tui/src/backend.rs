@@ -263,7 +263,10 @@ mod encoder_tests {
             cursor: None,
             viewport: Size::new(40, 3),
         };
-        driver.render(&frame, &RenderFrame::default()).unwrap();
+        driver
+            .render(&frame, &RenderFrame::default())
+            .unwrap()
+            .expect_drawn();
 
         // render() flushed, so the bytes live in the inner writer.
         let bytes = std::mem::take(driver.backend_mut().out.get_mut());

@@ -258,13 +258,12 @@ mod tests {
             viewport: size,
             ..Default::default()
         };
-        let mut driver = FrameDriver::with_viewport(
-            VirtualTerminal::new(40, 8),
-            size,
-            Position::new(0, 0),
-            Some(100),
-        );
-        driver.render(&compiled, &previous).expect("virtual render");
+        let mut driver =
+            FrameDriver::with_viewport(VirtualTerminal::new(40, 8), size, Position::new(0, 0));
+        driver
+            .render(&compiled, &previous)
+            .expect("virtual render")
+            .expect_drawn();
 
         let rows = driver.backend().visible_lines().join("\n");
         assert!(rows.contains("[ ] #0 ship framework"), "{rows}");

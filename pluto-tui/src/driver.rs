@@ -6,11 +6,11 @@
 
 use crate::backend::{Backend, ClearMode, TerminalCommand};
 use crate::frame::{EmissionState, complete_emission_state, plan_scrollback};
-use crate::geometry::capped_u16;
 use crate::geometry::{InlineViewport, Position, Rect, Size};
+use crate::geometry::{capped_u16, live_top};
 use crate::render::{
-    CursorTarget, ReflowOutcome, Region, RenderFrame, RenderIntent, RenderLine, ReplayScope,
-    ScrollbackPlan, encode_line,
+    CursorTarget, FrameOutcome, ReconstructionReason, ReflowOutcome, Region, RenderFrame,
+    RenderIntent, RenderLine, ReplayScope, ScrollbackPlan, encode_line,
 };
 
 /// Renders a compiled frame onto any `Backend`. This
@@ -22,53 +22,202 @@ use crate::render::{
 /// `TerminalCommand::NewLine` between rows — never after the final row), while
 /// cursor/screen state goes through `Backend::command`. Tests bind it to
 /// `VirtualTerminal`; `CrosstermBackend` is the production shape.
+///
+/// # A render that fails ends this driver's lifecycle
+///
+/// An `Err` from any `render*` method means the frame stopped part-way, and the
+/// driver must not be rendered again. There is no recovery to offer:
+///
+/// - Native scrollback is append-only. A frame that had already scrolled a row
+///   into it cannot take that row back, so a second attempt at the same frame
+///   banks it twice.
+/// - A reconstruction that issued its purge and then failed has emptied
+///   scrollback. Only the frame that did not finish would have replayed it.
+/// - The caret is wherever the backend refused, and the cleanup on the way out
+///   moved it again, so no relative path has an anchor to measure from.
+///
+/// `pluto-cli` implements this: `event_loop` propagates the error, restores the
+/// terminal and exits. The contract is stated here because the alternative is
+/// silent corruption, and because a caller cannot infer it from the signature.
 #[derive(Debug)]
 pub struct FrameDriver<B> {
     backend: B,
     emission: EmissionState,
-    pending_resize: bool,
     viewport: InlineViewport,
-    resize_reflow_max_rows: Option<usize>,
     /// What the transcript looked like when a volatile overlay covered it.
     covered: Option<Coverage>,
-    /// How much of the transcript is already in native scrollback.
-    banked: BankedHistory,
+    /// Where the transcript's rows are: banked, displayed, or covered.
+    placement: TranscriptPlacement,
+    /// The shell's own rows still on screen above everything Pluto has drawn.
+    shell_rows: ShellRows,
 }
 
-/// What native scrollback holds, for the one question the restore asks of it:
-/// how much of the transcript is already there.
+/// Where the transcript's rows are. Every row placed so far is in native
+/// scrollback, in the band above the live block, or hidden by an overlay on one
+/// side of that band or the other, and the four partition them in order:
 ///
-/// `rows` is an offset into *the sequence the terminal actually holds*, which
+/// ```text
+/// placed = banked + covered_before + displayed + covered_after
+/// ```
+///
+/// `banked` rises when a scroll evicts, off the front of the band. The
+/// displayed run shrinks from the back when an overlay grows over it, and moves
+/// forward when a repaint places newer rows. Evicting and covering are
+/// different operations on the same sequence, which is why geometry alone
+/// cannot tell them apart: a live top that moved up means two evicted rows or
+/// two covered ones depending on which happened, and the difference is where
+/// the restore has to start.
+///
+/// `banked` is an offset into *the sequence the terminal actually holds*, which
 /// is the canonical transcript only while `canonical_prefix` is true. Ordinary
 /// appends keep that true — they extend the prefix. A bounded replay does not:
 /// `render_history_tail` keeps the root header and truncates the middle, so
 /// what the terminal holds is neither a prefix nor a suffix of the canonical
-/// rows, and `canonical[rows..]` names rows that are not the ones in history.
+/// rows, and `canonical[banked..]` names rows that are not the ones in history.
 ///
 /// Resetting the count at a purge is therefore not enough on its own. A purge
 /// that replays the whole transcript restores the prefix relationship; one that
 /// replays a bounded subset breaks it, and until something replays in full
 /// again no consumer may index the canonical transcript by this count.
+///
+/// Coverage is the second way to break it, and the reason the covered rows are
+/// split in two. An overlay hides rows either side of the band: the tail, when
+/// it grows upward over what was displayed, and then the middle, once cement
+/// arriving during coverage moves the band on to newer rows. What must never
+/// happen is a row reaching scrollback from *after* a hidden one — native
+/// scrollback would read `c01 c02 c03 c06` while a count of four claims
+/// `c01`-`c04`, and it is append-only, so nothing short of a purge takes that
+/// back. Nothing scrolls the band while an overlay is up; the band is
+/// repainted instead (`overlay_repaint`), which evicts nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct BankedHistory {
-    rows: usize,
+struct TranscriptPlacement {
+    banked: usize,
     canonical_prefix: bool,
+    /// Rows hidden between what scrollback holds and the band's first row.
+    covered_before: usize,
+    displayed: usize,
+    /// Rows hidden below the band's last row.
+    covered_after: usize,
 }
 
-impl Default for BankedHistory {
+impl Default for TranscriptPlacement {
     fn default() -> Self {
         // Empty scrollback is a prefix of every transcript.
         Self {
-            rows: 0,
+            banked: 0,
             canonical_prefix: true,
+            covered_before: 0,
+            displayed: 0,
+            covered_after: 0,
         }
     }
 }
 
-impl BankedHistory {
-    /// Rows evicted in scroll order, extending the sequence already there.
-    fn evicted(&mut self, rows: usize) {
-        self.rows = self.rows.saturating_add(rows);
+impl TranscriptPlacement {
+    /// `rows` transcript rows appended to the bottom of a band `height` tall,
+    /// one region scroll each. The band holds at most `height`, so whatever
+    /// overflows leaves the top in order — and a scroll that only reaches rows
+    /// above the transcript, a startup shell floor's for instance, evicts none
+    /// of it.
+    fn appended_through_band(&mut self, rows: usize, height: u16) {
+        let filled = self.displayed.saturating_add(rows);
+        self.banked = self
+            .banked
+            .saturating_add(filled.saturating_sub(height as usize));
+        self.displayed = filled.min(height as usize);
+    }
+
+    /// A band `height` tall scrolled up by `rows` with nothing written into it
+    /// (the shrink repair). The transcript sits at the bottom of the band, so
+    /// what survives is the shorter of what it held and what the band keeps.
+    fn scrolled_without_writing(&mut self, rows: u16, height: u16) {
+        let surviving = self.displayed.min(height.saturating_sub(rows) as usize);
+        self.banked = self
+            .banked
+            .saturating_add(self.displayed.saturating_sub(surviving));
+        self.displayed = surviving;
+    }
+
+    /// Rows written into the band and scrolled straight back out of it, so the
+    /// only rows the scroll evicts are ones it just wrote (`bank_rows`).
+    fn banked_directly(&mut self, rows: usize) {
+        self.banked = self.banked.saturating_add(rows);
+    }
+
+    /// Transcript rows written into rows the live block vacated, in place.
+    fn placed_inline(&mut self, rows: usize) {
+        self.displayed = self.displayed.saturating_add(rows);
+    }
+
+    /// The live block's top moved to `top` over rows it does not evict: an
+    /// overlay hides them, and its close redraws them from the canonical frame.
+    /// They leave the display without reaching scrollback.
+    ///
+    /// The run ends on the row below `previous_top`, so where it *starts* is
+    /// what decides how much of it the block now hides. Comparing the count
+    /// with `top` alone assumes it starts at row zero, which is wrong whenever
+    /// anything sits above it — a startup shell floor, most obviously, where a
+    /// one-row transcript at row three is entirely hidden by a block arriving
+    /// at row two while the count says one row still shows.
+    fn covered_above(&mut self, top: u16, previous_top: u16) {
+        let start = self.run_start(previous_top);
+        let remaining = (top as usize).saturating_sub(start).min(self.displayed);
+        let hidden = self.displayed.saturating_sub(remaining);
+        self.covered_after = self.covered_after.saturating_add(hidden);
+        self.displayed = remaining;
+    }
+
+    /// The screen row the displayed run begins on, given the live top it ends
+    /// below. Every site that writes the band leaves it ending there.
+    fn run_start(&self, live_top: u16) -> usize {
+        (live_top as usize).saturating_sub(self.displayed)
+    }
+
+    /// The band went from `previous` rows to `band` because the pane shrank.
+    ///
+    /// The run ended at the old band's bottom, so the rows past the new one went
+    /// with the pane. They are off the display and not in scrollback — the
+    /// terminal dropped them on resize rather than evicting them — and the close
+    /// redraws them from the canonical frame, which is what `covered_after`
+    /// already means.
+    ///
+    /// Without this the run is still counted as showing rows the pane no longer
+    /// has, and `run_start` then reads lower than where the shell's rows end.
+    /// That inverts the one ordering the band relies on, and the eviction bounded
+    /// by it stops short: the block paints over a shell row the count still
+    /// claims, and the next frame to evict "a shell row" banks a volatile one.
+    fn clipped_by_resize(&mut self, band: u16, previous: u16) {
+        // Derived from where the run sits rather than from the shrink's size, so
+        // the partition is preserved by construction: the run occupies
+        // `[previous - displayed, previous)`, and clipping keeps the part of it
+        // above the new last row. `band` never exceeds `previous` — the caller
+        // takes it as `previous.min(height)` — so `surviving` never exceeds
+        // `displayed`, and a clamp on the difference would be unreachable.
+        let start = (previous as usize).saturating_sub(self.displayed);
+        let surviving = (band as usize).saturating_sub(start);
+        self.covered_after = self
+            .covered_after
+            .saturating_add(self.displayed.saturating_sub(surviving));
+        self.displayed = surviving;
+    }
+
+    /// The band was repainted with the `shown` canonical rows ending the
+    /// transcript, out of the `placed` rows there are. Nothing was evicted, so
+    /// whatever no longer fits is hidden rather than banked — and it is hidden
+    /// ahead of the band now, not behind it.
+    fn redrawn_from_tail(&mut self, shown: usize, placed: usize) {
+        self.displayed = shown;
+        self.covered_after = 0;
+        self.covered_before = placed.saturating_sub(self.banked).saturating_sub(shown);
+    }
+
+    /// The overlay closed and the restore redrew `displayed` rows into the
+    /// band. Whatever did not fit went through `bank_rows`, which counted it,
+    /// and the gap is closed either way.
+    fn restored(&mut self, displayed: usize) {
+        self.displayed = displayed;
+        self.covered_before = 0;
+        self.covered_after = 0;
     }
 
     /// A purge emptied scrollback and replayed `replayed` rows, leaving
@@ -78,8 +227,48 @@ impl BankedHistory {
     /// bounded replay is compiled from already-truncated history, so its row
     /// count matches the frame's cement count exactly as a complete one does.
     fn reconstructed(&mut self, replayed: usize, scope: ReplayScope, on_screen: usize) {
-        self.rows = replayed.saturating_sub(on_screen);
+        self.banked = replayed.saturating_sub(on_screen);
+        self.displayed = on_screen;
+        self.covered_before = 0;
+        self.covered_after = 0;
         self.canonical_prefix = scope == ReplayScope::Complete;
+    }
+
+    /// Rows the band above the live block is responsible for: displayed now, or
+    /// hidden by an overlay and redrawn into that band when it closes.
+    ///
+    /// This is what the block's placement reserves. Counting only the displayed
+    /// rows would let the block climb to the top of the pane the moment an
+    /// overlay covered them, and the close would then have no band to put them
+    /// back into.
+    fn outstanding(&self) -> usize {
+        self.covered_before
+            .saturating_add(self.displayed)
+            .saturating_add(self.covered_after)
+    }
+
+    /// Rows an overlay is hiding, on either side of the band.
+    ///
+    /// The eviction hazard is exactly these: a row banked from *after* one of them
+    /// puts native scrollback out of canonical order, and scrollback is
+    /// append-only, so nothing short of a purge takes it back.
+    fn hidden(&self) -> usize {
+        self.covered_before.saturating_add(self.covered_after)
+    }
+
+    /// Rows hidden once a block arriving at `top` has covered what it covers.
+    ///
+    /// [`Self::hidden`] answers for the coverage that already exists, which is one
+    /// frame too late for a preflight: a frame that grows an overlay over band
+    /// rows *and* appends cement in the same render creates the coverage and the
+    /// eviction together, and a check that asked the old count saw none. This is
+    /// [`Self::covered_above`]'s arithmetic without its mutation, so the two
+    /// cannot disagree about which rows a block hides.
+    fn hidden_after(&self, top: u16, previous_top: u16) -> usize {
+        let start = self.run_start(previous_top);
+        let remaining = (top as usize).saturating_sub(start).min(self.displayed);
+        self.hidden()
+            .saturating_add(self.displayed.saturating_sub(remaining))
     }
 
     /// How much of `canonical` the restore may treat as already in history.
@@ -87,7 +276,44 @@ impl BankedHistory {
     /// `None` when scrollback holds a sequence the canonical rows cannot index,
     /// which is a reason to reconstruct rather than restore.
     fn canonical_offset(&self) -> Option<usize> {
-        self.canonical_prefix.then_some(self.rows)
+        self.canonical_prefix.then_some(self.banked)
+    }
+}
+
+/// Rows of the shell's own output still on screen, at the top.
+///
+/// This is the *surviving* count, not where startup happened. Every reader
+/// needs the difference: a row is worth scrolling into scrollback only while it
+/// still holds the shell's output, and the placement floor may only hold the
+/// live block down over rows the shell still occupies. A count of four says
+/// nothing on its own about whether those four rows are still there — the append
+/// band may have banked them long ago, leaving blanks a filtered overlay left
+/// behind. Banking those, or reserving a row for one, is the padding defect this
+/// all started from.
+///
+/// It only ever falls, by three rules. Every scroll of the band takes rows off
+/// its top, and the shell's are the topmost. A purge erases the display, so all
+/// of them go at once. A shrink drops every row past the new last one, so the
+/// shell cannot hold more than the pane has. Overwriting would be a fourth, but
+/// the two places that would have — the repaint growing its run upward, and an
+/// overlay growing over them — both scroll instead, precisely so the rows reach
+/// scrollback rather than being lost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct ShellRows(u16);
+
+impl ShellRows {
+    fn count(self) -> u16 {
+        self.0
+    }
+
+    /// `rows` left the top of the band.
+    fn scrolled(&mut self, rows: u16) {
+        self.0 = self.0.saturating_sub(rows);
+    }
+
+    /// The pane is `height` rows now. A shrink dropped everything below that.
+    fn resized(&mut self, height: u16) {
+        self.0 = self.0.min(height);
     }
 }
 
@@ -107,25 +333,25 @@ struct Coverage {
     cement_rows: usize,
 }
 
+#[derive(Debug)]
+enum FramePlacement {
+    Update,
+    Restore { banked: usize },
+}
+
 impl<B: Backend> FrameDriver<B> {
     pub fn new(backend: B) -> Self {
-        Self::with_viewport(backend, Size::new(1, 1), Position::new(0, 0), Some(10_000))
+        Self::with_viewport(backend, Size::new(1, 1), Position::new(0, 0))
     }
 
-    pub fn with_viewport(
-        backend: B,
-        size: Size,
-        cursor: Position,
-        resize_reflow_max_rows: Option<usize>,
-    ) -> Self {
+    pub fn with_viewport(backend: B, size: Size, cursor: Position) -> Self {
         Self {
             backend,
             emission: EmissionState::default(),
-            pending_resize: false,
             viewport: InlineViewport::new(size, cursor),
-            resize_reflow_max_rows,
             covered: None,
-            banked: BankedHistory::default(),
+            placement: TranscriptPlacement::default(),
+            shell_rows: ShellRows(cursor.row.min(size.height.max(1).saturating_sub(1))),
         }
     }
 
@@ -139,69 +365,48 @@ impl<B: Backend> FrameDriver<B> {
         &mut self.backend
     }
 
-    /// Coalesce resize events. Reconciliation is performed by the next render.
-    pub fn on_resize(&mut self) {
-        self.pending_resize = true;
+    /// Draw an ordinary frame.
+    pub fn render(
+        &mut self,
+        frame: &RenderFrame,
+        prev: &RenderFrame,
+    ) -> Result<FrameOutcome, B::Error> {
+        self.render_with_intent(frame, prev, RenderIntent::Update)
     }
 
-    pub fn render(&mut self, frame: &RenderFrame, prev: &RenderFrame) -> Result<(), B::Error> {
-        self.render_with_intent(
-            frame,
-            prev,
-            if self.pending_resize {
-                RenderIntent::ResizeReflow
-            } else {
-                RenderIntent::Update
-            },
-            self.resize_reflow_max_rows,
-        )
-    }
-
+    /// Draw a frame, or say why it cannot be drawn.
+    ///
+    /// Callers must not pass `RenderIntent::ResizeReflow` here. A reconstruction
+    /// replaces native history, so the caller that owns the replay policy issues
+    /// it through `render_reflow_with_emission`; a debug assertion checks this
+    /// requirement. This method used to promote an ordinary update into a
+    /// reconstruction after a resize, making the driver a second reconstruction
+    /// owner with a row cap of its own.
     pub fn render_with_intent(
         &mut self,
         frame: &RenderFrame,
         prev: &RenderFrame,
         intent: RenderIntent,
-        resize_reflow_max_rows: Option<usize>,
-    ) -> Result<(), B::Error> {
-        self.resize_reflow_max_rows = resize_reflow_max_rows;
-        let intent = if self.pending_resize && intent == RenderIntent::Update {
-            RenderIntent::ResizeReflow
-        } else {
-            intent
-        };
+    ) -> Result<FrameOutcome, B::Error> {
+        debug_assert_ne!(
+            intent,
+            RenderIntent::ResizeReflow,
+            "reconstruction is the caller's to issue, through render_reflow_with_emission"
+        );
         if intent == RenderIntent::ResizePreview {
-            return self.render_explicit(frame, &[], None);
-        }
-        if intent == RenderIntent::ResizeReflow {
-            if overlay_fills_viewport(frame) {
-                return self.defer_reflow(frame);
-            }
-            let history = frame
-                .lines
-                .iter()
-                .filter(|line| line.region == Region::Cement)
-                .collect::<Vec<_>>();
-            let history = match self.resize_reflow_max_rows {
-                Some(limit) => &history[history.len().saturating_sub(limit)..],
-                None => history.as_slice(),
-            };
-            // This branch applies its own row cap, so it knows directly
-            // whether it left anything out.
-            let scope = if history.len() == cement_rows(frame) {
-                ReplayScope::Complete
-            } else {
-                ReplayScope::Bounded
-            };
-            let result = self.render_explicit(frame, history, Some(scope));
-            if result.is_ok() {
-                self.emission = complete_emission_state(frame);
-                self.pending_resize = false;
-            }
-            return result;
+            return self
+                .render_explicit(frame, &[], None)
+                .map(|()| FrameOutcome::Drawn);
         }
 
         let plan = plan_scrollback(frame, self.emission);
+        // Asked before anything moves — not the emission watermark, not the
+        // coverage record, not the viewport — because a caller that reconstructs
+        // renders again from the state this frame found.
+        let placement = match self.plan_placement(frame, prev, &plan) {
+            Ok(placement) => placement,
+            Err(reason) => return Ok(FrameOutcome::ReconstructionRequired(reason)),
+        };
 
         let prev_live = live_lines(prev);
         let next_live = live_lines(frame);
@@ -241,33 +446,17 @@ impl<B: Backend> FrameDriver<B> {
         // Reflow only on the way back to a shorter tail: opening the surface
         // may legitimately append cement to native scrollback, but must not
         // purge that history.
-        let closes_overlay =
-            overlay_is_restored_on_close(prev_live) && !overlay_is_restored_on_close(next_live);
-        if closes_overlay {
+        if let FramePlacement::Restore { banked } = placement {
             let history = frame
                 .lines
                 .iter()
                 .filter(|line| line.region == Region::Cement)
                 .collect::<Vec<_>>();
-            if !history.is_empty() {
-                // Restoring places `history[banked..]`, which needs scrollback
-                // to be a prefix of these rows. After a bounded replay it holds
-                // a sequence they cannot index, and treating that as "nothing
-                // banked" redraws the retained history under itself. Rebuild
-                // instead: a purge is the one operation that does not depend on
-                // knowing what is already there.
-                let result = match self.banked.canonical_offset() {
-                    Some(banked) => self.render_visible_reflow(frame, &history, covered, banked),
-                    // Rebuilding from the canonical frame, so scrollback is a
-                    // prefix of it again afterwards.
-                    None => self.render_explicit(frame, &history, Some(ReplayScope::Complete)),
-                };
-                if result.is_ok() {
-                    self.emission = complete_emission_state(frame);
-                    self.pending_resize = false;
-                }
-                return result;
+            let result = self.render_visible_reflow(frame, &history, covered, banked);
+            if result.is_ok() {
+                self.emission = complete_emission_state(frame);
             }
+            return result.map(|()| FrameOutcome::Drawn);
         }
         // Both relative paths emit live rows separated by `NewLine`, outside any
         // scroll region. A live block taller than the viewport therefore scrolls
@@ -316,7 +505,6 @@ impl<B: Backend> FrameDriver<B> {
         }
 
         self.emission = plan.next_emission;
-        self.pending_resize = false;
         // Only the relative paths leave geometry the viewport has to infer;
         // `render_explicit` placed the block itself through `layout`, and
         // recording over that would forget the placement.
@@ -332,7 +520,7 @@ impl<B: Backend> FrameDriver<B> {
                 cursor.column,
             );
         }
-        Ok(())
+        Ok(FrameOutcome::Drawn)
     }
 
     pub fn render_reflow_with_emission(
@@ -341,15 +529,12 @@ impl<B: Backend> FrameDriver<B> {
         emission: EmissionState,
         scope: ReplayScope,
     ) -> Result<ReflowOutcome, B::Error> {
-        // Deferring hands the reconstruction to the caller, so the driver gives
-        // up its own pending reflow with it. Leaving it armed lets the next
-        // ordinary update promote itself into the driver's reflow branch, whose
-        // plain suffix of the frame's cement drops whatever the caller keeps
-        // outside its row cap — the reconstruction the caller then performs
-        // repairs that, but only after it has already happened.
+        // An overlay filling the viewport leaves no band to replay into, so the
+        // replay would write nothing and the purge would discard history for
+        // nothing. The caller keeps the request and reissues it; the driver has no
+        // schedule of its own to leave armed.
         if overlay_fills_viewport(frame) {
             self.render_explicit(frame, &[], None)?;
-            self.pending_resize = false;
             return Ok(ReflowOutcome::Deferred);
         }
         let history = frame
@@ -359,8 +544,81 @@ impl<B: Backend> FrameDriver<B> {
             .collect::<Vec<_>>();
         self.render_explicit(frame, &history, Some(scope))?;
         self.emission = emission;
-        self.pending_resize = false;
         Ok(ReflowOutcome::Reconstructed)
+    }
+
+    /// Decide placement before output or state changes. A restore carries the
+    /// canonical offset it needs; otherwise the caller must reconstruct.
+    fn plan_placement(
+        &self,
+        frame: &RenderFrame,
+        prev: &RenderFrame,
+        plan: &ScrollbackPlan,
+    ) -> Result<FramePlacement, ReconstructionReason> {
+        let offset = self.placement.canonical_offset();
+        let next_live = live_lines(frame);
+        let prev_live = live_lines(prev);
+        // Cement arriving under an overlay that hides rows. The repaint that keeps
+        // the append in canonical order places `canonical[banked..]`, which needs
+        // the offset; without it the alternatives are to evict past a hidden row
+        // or to freeze the band and lose the notice until the close. Neither is
+        // acceptable, and only the caller may replace history.
+        //
+        // The coverage asked about is the coverage *this frame leaves*, not the
+        // coverage it found. One frame can grow the overlay over band rows and
+        // append cement at once — a filtered palette widening while a tool receipt
+        // cements is exactly that — and then it creates the hidden row and banks
+        // past it in the same render. Asking `hidden()` saw nothing and drew it.
+        if offset.is_none()
+            && !plan.append.is_empty()
+            && overlay_is_restored_on_close(next_live)
+            && self.hidden_after_placing(frame, next_live, plan) > 0
+        {
+            return Err(ReconstructionReason::CoveredAppendWithoutOffset);
+        }
+        // An overlay closing. The restore has to know which of the rows it owes
+        // are already in scrollback; with no offset it cannot, and redrawing them
+        // shows them twice.
+        if overlay_is_restored_on_close(prev_live)
+            && !overlay_is_restored_on_close(next_live)
+            && frame.lines.iter().any(|line| line.region == Region::Cement)
+        {
+            return offset
+                .map(|banked| FramePlacement::Restore { banked })
+                .ok_or(ReconstructionReason::OverlayCloseWithoutOffset);
+        }
+        Ok(FramePlacement::Update)
+    }
+
+    /// What this frame puts above the live block: the shell's surviving rows, the
+    /// transcript rows the band owes, and the rows about to be placed into it.
+    ///
+    /// One owner, because the preflight has to agree with the layout about it.
+    fn rows_above(&self, height: u16, placed: usize) -> usize {
+        self.shell_rows.count().min(height) as usize + self.placement.outstanding() + placed
+    }
+
+    /// Rows this frame will leave hidden, taken before it is drawn.
+    ///
+    /// The live top is predicted rather than estimated: this is the same
+    /// expression `render_explicit` uses, which is the path an appending frame
+    /// takes, so the answer is where the block actually lands and not a bound on
+    /// it. A bound would be wrong in the direction that matters — a block placed
+    /// lower hides *more* rows, so the highest possible top under-counts exactly
+    /// the case this exists to catch.
+    fn hidden_after_placing(
+        &self,
+        frame: &RenderFrame,
+        next_live: &[RenderLine],
+        plan: &ScrollbackPlan,
+    ) -> usize {
+        let height = frame.viewport.height.max(1);
+        let top = live_top(
+            height,
+            next_live.len(),
+            self.rows_above(height, plan.append.len()),
+        );
+        self.placement.hidden_after(top, self.viewport.area().y)
     }
 
     /// Scroll `rows` into native scrollback, a screenful at a time.
@@ -372,7 +630,15 @@ impl<B: Backend> FrameDriver<B> {
     /// volatile rows were on it.
     ///
     /// The caller repaints the viewport afterwards; this leaves it scrolled.
-    fn bank_rows(&mut self, rows: &[&RenderLine], viewport: Size) -> Result<(), B::Error> {
+    ///
+    /// The accounting is the caller's: a purge states its whole replay at once
+    /// through `reconstructed`, so it writes with this and adds nothing, while
+    /// every other caller extends what is already banked and uses `bank_rows`.
+    fn write_rows_into_history(
+        &mut self,
+        rows: &[&RenderLine],
+        viewport: Size,
+    ) -> Result<(), B::Error> {
         if rows.is_empty() {
             return Ok(());
         }
@@ -403,30 +669,19 @@ impl<B: Backend> FrameDriver<B> {
                 self.backend.command(TerminalCommand::NewLine)?;
             }
         }
-        self.banked.evicted(rows.len());
+        self.shell_rows.scrolled(capped_u16(rows.len()));
         self.backend.command(TerminalCommand::ResetScrollRegion)
     }
 
-    /// Repaint an overlay at the new size and leave the resize pending.
-    ///
-    /// The reflow purges native scrollback and replays the transcript into the
-    /// rows above the live block. An overlay filling the viewport leaves none,
-    /// so the replay writes nothing and the purged history is not restored.
-    /// The frame that closes the overlay has room, and `pending_resize`
-    /// promotes it to the reflow this one skipped.
-    fn defer_reflow(&mut self, frame: &RenderFrame) -> Result<(), B::Error> {
-        let result = self.render_explicit(frame, &[], None);
-        if result.is_ok() {
-            self.pending_resize = true;
-        }
-        result
+    /// `write_rows_into_history`, for rows that extend what is already banked.
+    fn bank_rows(&mut self, rows: &[&RenderLine], viewport: Size) -> Result<(), B::Error> {
+        self.write_rows_into_history(rows, viewport)?;
+        self.placement.banked_directly(rows.len());
+        Ok(())
     }
 
-    /// Restore the visible canonical transcript after a full-height volatile
-    /// overlay closes, without clearing or appending native scrollback. The
-    /// surface may already have pushed cement rows into scrollback; direct
-    /// writes to the visible rows rebuild the screen while preserving that
-    /// append-only history.
+    /// Restore the transcript after an overlay closes. Already-banked rows are
+    /// skipped; covered rows that no longer fit are banked before repainting.
     fn render_visible_reflow(
         &mut self,
         frame: &RenderFrame,
@@ -436,6 +691,7 @@ impl<B: Backend> FrameDriver<B> {
     ) -> Result<(), B::Error> {
         let live = live_lines(frame);
         let old_area = self.viewport.area();
+        self.shell_rows.resized(frame.viewport.height.max(1));
         // The recorded placement describes only the transcript it was taken
         // over. Cement that arrived while the overlay was up makes that
         // transcript shorter than the one being restored, and returning the
@@ -462,29 +718,55 @@ impl<B: Backend> FrameDriver<B> {
             live.len(),
             placeable.len(),
             anchor,
+            self.shell_rows.count(),
         );
         let area = self.viewport.area();
-        let floor = self.viewport.shell_floor().min(area.y);
-        // What fits above the live block. The rest was covered and has no
-        // other way back — the exemption that stops those rows being evicted
-        // on the way up is what makes this restore responsible for them — so
-        // it is banked rather than dropped.
-        let capacity = area.y.saturating_sub(floor) as usize;
-        let banked_now = placeable.len().saturating_sub(capacity);
+        // The band has to hold the transcript rows this restore owes and
+        // whatever the shell still occupies above them. When it cannot hold
+        // both, the shell's rows go first: they are the topmost, so a
+        // transcript row banked ahead of one would put native scrollback out of
+        // order, and they cannot be painted over because nothing redraws them.
+        //
+        // The rest of the transcript was covered and has no other way back —
+        // the exemption that stops those rows being evicted on the way up is
+        // what makes this restore responsible for them — so it is banked rather
+        // than dropped. That only happens once the band is wholly transcript,
+        // which is what lets `bank_rows` below write over its top rows.
+        let shown = placeable.len().min(area.y as usize);
+        let spare = capped_u16(area.y as usize - shown);
+        let shell_evicted = self.shell_rows.count().min(area.y).saturating_sub(spare);
+        let banked_now = placeable.len() - shown;
         let overflowed = placeable[..banked_now].to_vec();
         let visible_history = placeable[banked_now..].iter();
-        let history_top = area
-            .y
-            .saturating_sub(capped_u16(placeable.len() - banked_now))
-            .max(floor);
+        // The restore decides the band's contents outright: what it draws is
+        // displayed, and `bank_rows` below counts what did not fit. Everything
+        // the overlay covered is back in one of the two.
+        self.placement.restored(shown);
+        let history_top = spare;
         let clear_top = old_area.y.min(area.y).min(history_top);
         let clear_bottom = frame.viewport.height.max(1);
 
         self.transaction(|this| {
             // Before the repaint: banking scrolls the viewport, so anything
-            // drawn first would be carried into history with it.
+            // drawn first would be carried into history with it. The shell's
+            // rows go before that, in scroll order, so they reach history ahead
+            // of the transcript rows that displaced them.
+            if shell_evicted > 0 && area.y > 0 {
+                this.backend.command(TerminalCommand::SetScrollRegion {
+                    top: 0,
+                    bottom: area.y,
+                })?;
+                this.backend.command(TerminalCommand::MoveTo {
+                    column: 0,
+                    row: area.y.saturating_sub(1),
+                })?;
+                for _ in 0..shell_evicted {
+                    this.backend.command(TerminalCommand::NewLine)?;
+                }
+                this.backend.command(TerminalCommand::ResetScrollRegion)?;
+                this.shell_rows.scrolled(shell_evicted);
+            }
             this.bank_rows(&overflowed, frame.viewport)?;
-
             for row in clear_top..clear_bottom {
                 this.backend
                     .command(TerminalCommand::MoveTo { column: 0, row })?;
@@ -523,15 +805,73 @@ impl<B: Backend> FrameDriver<B> {
     ) -> Result<(), B::Error> {
         let live = live_lines(frame);
         let old_area = self.viewport.area();
+        let height = frame.viewport.height.max(1);
+        self.shell_rows.resized(height);
+        // The old live top can sit below the pane after a shrink, and a scroll
+        // region whose bottom reaches past the last row is refused outright —
+        // which leaves the `NewLine`s below scrolling the whole screen instead of
+        // the band, banking whatever happens to be on it.
+        let old_band = old_area.y.min(height);
+        self.placement.clipped_by_resize(old_band, old_area.y);
         let purging = purge.is_some();
         let mut clipped = if purging {
             self.viewport
                 .layout_after_purge(frame.viewport, live.len(), history.len())
         } else {
-            self.viewport
-                .layout(frame.viewport, live.len(), history.len())
+            // What this frame leaves above the live block: the shell's
+            // surviving rows, the transcript rows the band owes, and the rows
+            // about to be placed into it. `layout_from_anchor` clamps to what
+            // the pane holds, and whatever does not fit is evicted below.
+            self.viewport.layout(
+                frame.viewport,
+                live.len(),
+                self.rows_above(height, history.len()),
+            )
         };
         let mut area = self.viewport.area();
+        let restored_when_it_closes = overlay_is_restored_on_close(live);
+        // Cement arriving while an overlay is up does not scroll through the
+        // band. The rows the overlay hides sit between what scrollback already
+        // holds and anything appended now, so an eviction after such an append
+        // banks a row out of canonical order — and scrollback is append-only,
+        // so only a purge could take it back. Repaint the band with the
+        // canonical rows that fit instead: it evicts nothing, and the newest
+        // cement is still on screen as it arrives, which is what a durable
+        // notice landing mid-turn depends on.
+        // A bounded replay has no canonical offset. The preflight permits its
+        // append scroll only when no covered row would be skipped; otherwise
+        // the coordinator must reconstruct.
+        let overlay_repaint = restored_when_it_closes
+            && !purging
+            && !history.is_empty()
+            && self.placement.canonical_offset().is_some();
+        let banded: &[&RenderLine] = if overlay_repaint { &[] } else { history };
+        // Where the displayed run begins on screen, taken before this frame
+        // moves anything: it ends below the previous live top, so this is the
+        // boundary between the band rows the transcript owns and the ones it
+        // never wrote — the shell's output at startup, or blanks.
+        let run_start = capped_u16(self.placement.run_start(old_band));
+        // An overlay must not evict the transcript it covers, because the close
+        // redraws those rows. The shell's own rows are not the transcript and
+        // nothing redraws them, so letting the sweep below erase them loses
+        // them outright. Scroll the ones the block is about to cover into
+        // scrollback instead. `run_start` bounds it for the same reason it
+        // bounds the lift: it should never bind, and it is what stops an
+        // over-stated `shell_rows` reaching a transcript row.
+        //
+        // Nothing downstream needs `run_start` adjusted for this scroll:
+        // `shell_covered` is bounded by `run_start`, so a frame that scrolls
+        // any shell row is one whose block arrives above where the run starts.
+        // The run is then wholly covered and the repaint's own bound is
+        // `area.y`, neither of which `run_start` can reach past.
+        let shell_covered = if restored_when_it_closes && !purging {
+            self.shell_rows
+                .count()
+                .min(run_start)
+                .saturating_sub(area.y)
+        } else {
+            0
+        };
         // A palette close can shrink the live region by several rows while a
         // model-change event adds only one or two cement rows. The ordinary
         // anchor reserves that entire vacated band, producing visible blanks
@@ -541,9 +881,9 @@ impl<B: Backend> FrameDriver<B> {
         let inline_rows = if purging {
             0
         } else {
-            cement_inline_rows(history.len(), area.y, old_area.y)
+            cement_inline_rows(banded.len(), area.y, old_band)
         };
-        let compact_top = old_area.y.saturating_add(capped_u16(inline_rows));
+        let compact_top = old_band.saturating_add(capped_u16(inline_rows));
         if inline_rows > 0 && compact_top < area.y {
             clipped =
                 self.viewport
@@ -555,11 +895,17 @@ impl<B: Backend> FrameDriver<B> {
         // is re-established rather than dropped: a palette filtered below the
         // viewport reconstructs here and then grows back over the result.
         if let Some(scope) = purge {
+            // `ClearVisibleAndScrollback` erases the display as well as the
+            // scrollback, so the shell's own rows are gone with everything else.
+            // Leaving the count standing makes every later reader — the repaint's
+            // lift, an overlay growing over the top of the band — scroll rows it
+            // believes hold the shell's output, and they hold blanks.
+            self.shell_rows = ShellRows::default();
             // Scrollback was emptied and this sequence replayed into it. When
             // it is the whole transcript the prefix relationship holds again;
             // when a caller bounded it, no canonical offset describes what the
             // terminal now holds.
-            self.banked.reconstructed(
+            self.placement.reconstructed(
                 history.len(),
                 scope,
                 area.y.min(capped_u16(history.len())) as usize,
@@ -579,7 +925,7 @@ impl<B: Backend> FrameDriver<B> {
                     .command(TerminalCommand::ClearVisibleAndScrollback)?;
             }
 
-            if !purging && !history.is_empty() {
+            if !purging && !banded.is_empty() {
                 for row in old_area.y
                     ..old_area
                         .y
@@ -605,25 +951,49 @@ impl<B: Backend> FrameDriver<B> {
             // here is not the transcript leaving the screen but a copy of it
             // being kept — and the restore then draws a second, one per
             // open/close cycle.
-            let restored_when_it_closes = overlay_is_restored_on_close(live);
             let shrink_rows = if purging || restored_when_it_closes {
                 0
             } else {
-                old_area.y.saturating_sub(area.y)
+                old_band.saturating_sub(area.y)
             };
-            if shrink_rows > 0 && old_area.y > 0 {
+            if shell_covered > 0 && old_band > 0 {
                 this.backend.command(TerminalCommand::SetScrollRegion {
                     top: 0,
-                    bottom: old_area.y,
+                    bottom: old_band,
                 })?;
                 this.backend.command(TerminalCommand::MoveTo {
                     column: 0,
-                    row: old_area.y.saturating_sub(1),
+                    row: old_band.saturating_sub(1),
+                })?;
+                for _ in 0..shell_covered {
+                    this.backend.command(TerminalCommand::NewLine)?;
+                }
+                this.backend.command(TerminalCommand::ResetScrollRegion)?;
+                this.shell_rows.scrolled(shell_covered);
+            }
+            if restored_when_it_closes && !purging {
+                // The block took rows the shrink repair is exempt from
+                // evicting. They are covered: off the display, out of
+                // scrollback, and redrawn from the canonical frame at the
+                // close.
+                this.placement.covered_above(area.y, old_band);
+            }
+            if shrink_rows > 0 && old_band > 0 {
+                this.backend.command(TerminalCommand::SetScrollRegion {
+                    top: 0,
+                    bottom: old_band,
+                })?;
+                this.backend.command(TerminalCommand::MoveTo {
+                    column: 0,
+                    row: old_band.saturating_sub(1),
                 })?;
                 for _ in 0..shrink_rows {
                     this.backend.command(TerminalCommand::NewLine)?;
                 }
                 this.backend.command(TerminalCommand::ResetScrollRegion)?;
+                this.shell_rows.scrolled(shrink_rows);
+                this.placement
+                    .scrolled_without_writing(shrink_rows, old_band);
             }
 
             // Growth repair: when the live block shrank, the region absorbed
@@ -631,23 +1001,35 @@ impl<B: Backend> FrameDriver<B> {
             // into that vacated band in place (no scroll) so no eviction can
             // emit blank rows, and only scroll for the remaining lines, whose
             // evictions are genuine cement in scroll order.
-            for (index, line) in history.iter().take(inline_rows).enumerate() {
+            for (index, line) in banded.iter().take(inline_rows).enumerate() {
                 this.backend.command(TerminalCommand::MoveTo {
                     column: 0,
-                    row: old_area.y.saturating_add(capped_u16(index)),
+                    row: old_band.saturating_add(capped_u16(index)),
                 })?;
                 this.backend.write(line)?;
             }
-            let scrolled = &history[inline_rows..];
+            this.placement.placed_inline(inline_rows);
+            let scrolled = &banded[inline_rows..];
 
             // A live block filling the viewport leaves no band above it to
             // scroll cement through, but the watermark advances regardless, so
             // skipping the emission loses those rows for good. Scroll them
             // through the whole viewport instead and flush the tail past row
             // zero, then let the live write below repaint over the blanks.
-            // An overlay is exempt: its covered rows are redrawn on close.
-            if !scrolled.is_empty() && area.y == 0 && !restored_when_it_closes && !purging {
-                this.bank_rows(scrolled, frame.viewport)?;
+            // An overlay never reaches here: `banded` is empty whenever one is
+            // up and there is cement to place, so its rows go to the repaint
+            // below instead.
+            //
+            // A reconstruction has the same problem and no watermark to blame:
+            // it emptied native scrollback itself, so a replay it cannot place
+            // is a replay nothing will emit again. `reconstructed` above has
+            // already counted these rows as banked, which is what they become.
+            if !scrolled.is_empty() && area.y == 0 {
+                if purging {
+                    this.write_rows_into_history(scrolled, frame.viewport)?;
+                } else {
+                    this.bank_rows(scrolled, frame.viewport)?;
+                }
             }
 
             if !scrolled.is_empty() && area.y > 0 {
@@ -673,16 +1055,19 @@ impl<B: Backend> FrameDriver<B> {
                     this.backend.write(line)?;
                 }
                 if !purging {
-                    // One `NewLine` per row written, each evicting the oldest
-                    // row the band still held, in scroll order.
-                    this.banked.evicted(scrolled.len());
+                    // One `NewLine` per row written, each evicting the top row
+                    // of the band. Only the rows the transcript occupied there
+                    // are banked; a scroll that reaches no further than the
+                    // rows above it — a startup shell floor's — banks nothing.
+                    this.shell_rows.scrolled(capped_u16(scrolled.len()));
+                    this.placement.appended_through_band(scrolled.len(), area.y);
                 }
             }
             this.backend.command(TerminalCommand::ResetScrollRegion)?;
 
             let (clear_top, clear_bottom) = if purging {
                 (area.y, area.y.saturating_add(area.height))
-            } else if !history.is_empty() {
+            } else if !banded.is_empty() {
                 // Top-anchored live block: sweep every volatile row from the
                 // current live top down to the terminal bottom so stale rows
                 // (the previous frame's live block or earlier blank space)
@@ -704,6 +1089,72 @@ impl<B: Backend> FrameDriver<B> {
                     .command(TerminalCommand::MoveTo { column: 0, row })?;
                 this.backend
                     .command(TerminalCommand::Clear(ClearMode::CurrentLine))?;
+            }
+
+            if overlay_repaint {
+                let canonical = cement_lines(frame);
+                let banked = this.placement.banked;
+                let shown = (area.y as usize).min(canonical.len().saturating_sub(banked));
+                let top = area.y.saturating_sub(capped_u16(shown));
+                // Rows the run is about to take that hold the shell's own
+                // startup output. Scroll those out rather than paint over
+                // them: that is what the append path does with them, and
+                // evicting a row that is not transcript cannot put one out of
+                // canonical order.
+                //
+                // `shell_rows` is the bound that decides this: "above the
+                // run" is not the same as "the shell's", because filtering an
+                // overlay leaves blank rows above the run too, and banking
+                // those is the padding defect this plan started from.
+                //
+                // `run_start` is kept as a second bound rather than trusted as
+                // the first. The shell's rows always sit above the transcript's,
+                // so it should never bind — but if `shell_rows` ever over-states
+                // what is left, this is what keeps the mistake to banking a
+                // blank row instead of banking a transcript row out of
+                // canonical order, which is the failure this whole section
+                // exists to prevent.
+                let lift = this
+                    .shell_rows
+                    .count()
+                    .min(run_start)
+                    .min(area.y)
+                    .saturating_sub(top);
+                if lift > 0 && area.y > 0 {
+                    this.backend.command(TerminalCommand::SetScrollRegion {
+                        top: 0,
+                        bottom: area.y,
+                    })?;
+                    this.backend.command(TerminalCommand::MoveTo {
+                        column: 0,
+                        row: area.y.saturating_sub(1),
+                    })?;
+                    for _ in 0..lift {
+                        this.backend.command(TerminalCommand::NewLine)?;
+                    }
+                    this.backend.command(TerminalCommand::ResetScrollRegion)?;
+                    this.shell_rows.scrolled(lift);
+                }
+                // The other direction: the run now starts lower than it did,
+                // and the rows it vacates are stale transcript nothing else
+                // sweeps, because the band is not bottom-aligned while an
+                // overlay is up.
+                for row in run_start.min(top)..top {
+                    this.backend
+                        .command(TerminalCommand::MoveTo { column: 0, row })?;
+                    this.backend
+                        .command(TerminalCommand::Clear(ClearMode::CurrentLine))?;
+                }
+                for (offset, line) in canonical[canonical.len() - shown..].iter().enumerate() {
+                    this.backend.command(TerminalCommand::MoveTo {
+                        column: 0,
+                        row: top.saturating_add(capped_u16(offset)),
+                    })?;
+                    this.backend
+                        .command(TerminalCommand::Clear(ClearMode::CurrentLine))?;
+                    this.backend.write(line)?;
+                }
+                this.placement.redrawn_from_tail(shown, canonical.len());
             }
 
             for (row_offset, line) in live.iter().skip(clipped).enumerate() {
@@ -932,6 +1383,15 @@ fn cement_rows(frame: &RenderFrame) -> usize {
         .count()
 }
 
+/// The whole canonical transcript this frame carries, in order.
+fn cement_lines(frame: &RenderFrame) -> Vec<&RenderLine> {
+    frame
+        .lines
+        .iter()
+        .filter(|line| line.region == Region::Cement)
+        .collect()
+}
+
 fn overlay_is_restored_on_close(live: &[RenderLine]) -> bool {
     live.iter().any(|line| line.region.is_volatile_overlay())
 }
@@ -1025,9 +1485,821 @@ mod tests {
     use crate::frame::{EmissionState, complete_emission_state};
     use crate::geometry::{Position, Size};
     use crate::render::{
-        CursorTarget, ReflowOutcome, Region, RenderFrame, RenderLine, ReplayScope,
+        CursorTarget, FrameOutcome, ReconstructionReason, ReflowOutcome, Region, RenderFrame,
+        RenderLine, ReplayScope,
     };
     use crate::term::VirtualTerminal;
+
+    // The repaint grows the transcript's run upward into band rows the
+    // transcript never wrote — the shell's own output at startup. Those rows
+    // are scrolled out, not painted over: that is what the append path does
+    // with them, and evicting a row that is not transcript cannot put one out
+    // of canonical order. Painting over them simply loses them.
+    #[test]
+    fn an_overlay_repaint_scrolls_shell_rows_out_rather_than_painting_over_them() {
+        let size = Size::new(40, 12);
+        let mut terminal = VirtualTerminal::new(size.width, size.height);
+        for row in 0..4 {
+            terminal
+                .command(TerminalCommand::MoveTo { column: 0, row })
+                .unwrap();
+            terminal
+                .write(&RenderLine::new(Region::Cement, format!("shell{row}")))
+                .unwrap();
+        }
+        // The driver is told where the shell left its cursor; the model has to
+        // agree, or the first relative repaint writes from the wrong row.
+        terminal
+            .command(TerminalCommand::MoveTo { column: 0, row: 4 })
+            .unwrap();
+        let mut driver = FrameDriver::with_viewport(terminal, size, Position::new(0, 4));
+        // Four shell rows, four transcript rows and a four-row block fill the
+        // twelve-row pane exactly, so the fifth transcript row is the first one
+        // whose run has nowhere to grow but into the shell's rows. With a band
+        // to spare the block descends instead and nothing is evicted, which
+        // would leave this test passing for the wrong reason.
+        let idle = transcript_frame(size, 4, &["composer"], false);
+        let overlay = transcript_frame(size, 4, &["p1", "p2", "p3", "p4"], true);
+        let appended = transcript_frame(size, 5, &["p1", "p2", "p3", "p4"], true);
+
+        driver
+            .render(&idle, &RenderFrame::default())
+            .unwrap()
+            .expect_drawn();
+        driver.render(&overlay, &idle).unwrap().expect_drawn();
+        driver.render(&appended, &overlay).unwrap().expect_drawn();
+
+        let (history, screen) = terminal_state(&driver);
+        assert_eq!(
+            history,
+            ["shell0"],
+            "the row the transcript needed went to scrollback, as a scroll would have put it"
+        );
+        assert_eq!(
+            screen,
+            [
+                "shell1", "shell2", "shell3", "c01", "c02", "c03", "c04", "c05", "p1", "p2", "p3",
+                "p4"
+            ],
+            "the rest of the shell's output is still on screen"
+        );
+        assert_placement_matches_terminal(&driver, &appended, "a repaint over shell output");
+    }
+
+    // The repaint places `canonical[banked..]`, so it needs `banked` to index the
+    // canonical rows, and after a bounded replay it does not. Where the overlay
+    // hides nothing the ordinary scroll is still safe — it evicts only rows the
+    // band itself holds, in order — so the frame is drawn rather than refused.
+    // The refusal is for the case below, where a hidden row sits between what
+    // scrollback holds and what the append would bank.
+    #[test]
+    fn an_overlay_hiding_nothing_still_scrolls_with_no_offset() {
+        let size = Size::new(40, 6);
+        let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
+        let canonical = accounting_frame(size, 1, 10, 3, false);
+        let replayed = accounting_frame(size, 7, 10, 3, false);
+
+        driver
+            .render_reflow_with_emission(
+                &replayed,
+                complete_emission_state(&canonical),
+                ReplayScope::Bounded,
+            )
+            .unwrap();
+        assert!(driver.placement.canonical_offset().is_none());
+
+        let overlay = transcript_frame(size, 10, &["p1"], true);
+        let appended = transcript_frame(size, 11, &["p1"], true);
+        driver.render(&overlay, &replayed).unwrap().expect_drawn();
+        assert_eq!(driver.placement.hidden(), 0);
+        driver.render(&appended, &overlay).unwrap().expect_drawn();
+
+        let (history, screen) = terminal_state(&driver);
+        assert_eq!(history, ["c07"]);
+        assert_eq!(
+            screen,
+            ["c08", "c09", "c10", "c11", "p1", ""],
+            "the row that just arrived is on screen while the overlay is open"
+        );
+
+        let closed = transcript_frame(size, 11, &["composer"], false);
+        assert_eq!(
+            driver.render(&closed, &appended).unwrap(),
+            FrameOutcome::ReconstructionRequired(ReconstructionReason::OverlayCloseWithoutOffset),
+            "the close still cannot tell which owed rows scrollback holds"
+        );
+        driver
+            .render_reflow_with_emission(
+                &closed,
+                complete_emission_state(&closed),
+                ReplayScope::Complete,
+            )
+            .unwrap();
+
+        let (history, screen) = terminal_state(&driver);
+        assert_eq!(
+            history,
+            ["c01", "c02", "c03", "c04", "c05", "c06"],
+            "the caller's rebuild replaced the bounded rows with canonical ones"
+        );
+        assert_eq!(
+            screen,
+            ["c07", "c08", "c09", "c10", "c11", "composer"],
+            "and every canonical row is on screen once"
+        );
+        assert_placement_matches_terminal(&driver, &closed, "after the rebuild");
+    }
+
+    // One frame that both grows the overlay over band rows and appends cement.
+    // The coverage and the eviction are created together, so a preflight that
+    // asked what was *already* hidden saw nothing and drew it: `c10` left the
+    // display without reaching scrollback while `c11` was banked behind `c09`,
+    // putting native history out of canonical order permanently.
+    #[test]
+    fn a_frame_that_covers_and_appends_at_once_is_refused_before_any_output() {
+        let size = Size::new(40, 6);
+        let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
+        let canonical = accounting_frame(size, 1, 10, 1, false);
+        let replayed = accounting_frame(size, 8, 10, 1, false);
+        driver
+            .render_reflow_with_emission(
+                &replayed,
+                complete_emission_state(&canonical),
+                ReplayScope::Bounded,
+            )
+            .unwrap();
+        assert!(driver.placement.canonical_offset().is_none());
+        assert_eq!(
+            driver.placement.hidden(),
+            0,
+            "nothing is hidden yet: the frame under test is what hides a row"
+        );
+
+        // Four palette rows where there was one live row, and three fresh cement
+        // rows, in one render.
+        let combined = transcript_frame(size, 13, &["p1", "p2", "p3", "p4"], true);
+        let before = terminal_state(&driver);
+        let emission = driver.emission;
+        assert_eq!(
+            driver.render(&combined, &replayed).unwrap(),
+            FrameOutcome::ReconstructionRequired(ReconstructionReason::CoveredAppendWithoutOffset)
+        );
+        assert_eq!(
+            terminal_state(&driver),
+            before,
+            "the refusal came before any output"
+        );
+        assert_eq!(
+            driver.emission, emission,
+            "the refused frame advanced the emission watermark"
+        );
+
+        driver
+            .render_reflow_with_emission(
+                &combined,
+                complete_emission_state(&combined),
+                ReplayScope::Complete,
+            )
+            .unwrap();
+        let (history, screen) = terminal_state(&driver);
+        let seen: Vec<&String> = history.iter().chain(screen.iter()).collect();
+        for id in 1..=13u64 {
+            let row = format!("c{id:02}");
+            assert_eq!(
+                seen.iter().filter(|seen| ***seen == row).count(),
+                1,
+                "c{id:02} was lost or duplicated by the caller's replay: {seen:?}"
+            );
+        }
+        assert!(
+            history
+                .iter()
+                .zip(history.iter().skip(1))
+                .all(|(a, b)| a < b),
+            "the replayed rows reached scrollback out of order: {history:?}"
+        );
+    }
+
+    // The hazard itself: cement arrives while an overlay hides rows and no offset
+    // describes what scrollback holds. Banking the new row would put it past a
+    // hidden one, and scrollback is append-only, so only a purge could take it
+    // back — which is not the driver's to issue. It refuses instead, before any
+    // output, and the caller replaces history.
+    #[test]
+    fn a_covered_append_with_no_offset_is_refused_before_any_output() {
+        let size = Size::new(40, 6);
+        let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
+        let canonical = accounting_frame(size, 1, 10, 1, false);
+        let replayed = accounting_frame(size, 8, 10, 1, false);
+
+        driver
+            .render_reflow_with_emission(
+                &replayed,
+                complete_emission_state(&canonical),
+                ReplayScope::Bounded,
+            )
+            .unwrap();
+        assert!(driver.placement.canonical_offset().is_none());
+
+        // Four palette rows over a six-row pane, so the overlay grew over rows the
+        // band was showing and the close owes them back.
+        let overlay = transcript_frame(size, 10, &["p1", "p2", "p3", "p4"], true);
+        driver.render(&overlay, &replayed).unwrap().expect_drawn();
+        assert!(
+            driver.placement.hidden() > 0,
+            "the overlay must hide a row for this to be the hazardous case"
+        );
+
+        let before = terminal_state(&driver);
+        let emission = driver.emission;
+        let placement = driver.placement;
+        let area = driver.viewport.area();
+        let appended = transcript_frame(size, 11, &["p1", "p2", "p3", "p4"], true);
+        assert_eq!(
+            driver.render(&appended, &overlay).unwrap(),
+            FrameOutcome::ReconstructionRequired(ReconstructionReason::CoveredAppendWithoutOffset)
+        );
+        assert_eq!(
+            terminal_state(&driver),
+            before,
+            "the refusal came before any output"
+        );
+        // Nor did it record any of the frame as done. A watermark advanced here
+        // says the appended rows are in scrollback; a caller that reconstructs
+        // overwrites it and never notices, and one that renders again skips them.
+        assert_eq!(
+            driver.emission, emission,
+            "the refused frame advanced the emission watermark"
+        );
+        assert_eq!(
+            driver.placement, placement,
+            "the refused frame changed the placement it reported on"
+        );
+        assert_eq!(
+            driver.viewport.area(),
+            area,
+            "the refused frame moved the live block"
+        );
+
+        driver
+            .render_reflow_with_emission(
+                &appended,
+                complete_emission_state(&appended),
+                ReplayScope::Complete,
+            )
+            .unwrap();
+        let (history, screen) = terminal_state(&driver);
+        let seen: Vec<&String> = history.iter().chain(screen.iter()).collect();
+        for id in 1..=11u64 {
+            let row = format!("c{id:02}");
+            assert_eq!(
+                seen.iter().filter(|seen| ***seen == row).count(),
+                1,
+                "c{id:02} was lost or duplicated by the caller's replay: {seen:?}"
+            );
+        }
+        assert!(
+            history
+                .iter()
+                .zip(history.iter().skip(1))
+                .all(|(a, b)| a < b),
+            "the replayed rows reached scrollback out of order: {history:?}"
+        );
+        assert_placement_matches_terminal(&driver, &appended, "after the caller's replay");
+    }
+
+    // An overlay that shrinks back gives the band its rows again, but not its
+    // contents: nothing redraws the transcript until the overlay closes. The
+    // room the block vacated is not displayed transcript, so the count may not
+    // grow to fill it.
+    #[test]
+    fn an_overlay_shrinking_back_does_not_reclaim_rows_it_never_redrew() {
+        let size = Size::new(40, 8);
+        let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
+        let settled = transcript_frame(size, 5, &["composer"], false);
+        // Taller than the pane, so the frame after it takes the absolute path
+        // rather than a relative repaint that would leave the placement alone.
+        let tall = transcript_frame(
+            size,
+            5,
+            &["p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9", "p10"],
+            true,
+        );
+        let short = transcript_frame(size, 5, &["p1", "p2", "p3"], true);
+
+        driver
+            .render(&settled, &RenderFrame::default())
+            .unwrap()
+            .expect_drawn();
+        assert_eq!(driver.placement.displayed, 5);
+
+        driver.render(&tall, &settled).unwrap().expect_drawn();
+        assert_eq!(
+            driver.placement.displayed, 0,
+            "the block took the whole pane"
+        );
+        assert_eq!(driver.placement.covered_after, 5);
+
+        driver.render(&short, &tall).unwrap().expect_drawn();
+
+        let (history, screen) = terminal_state(&driver);
+        assert_eq!(history, Vec::<String>::new(), "none of this banks a row");
+        assert_eq!(
+            screen,
+            ["", "", "", "", "", "p1", "p2", "p3"],
+            "the vacated rows are blank, not transcript"
+        );
+        assert_eq!(
+            driver.placement.displayed, 0,
+            "so nothing may be counted as displayed there"
+        );
+        assert_eq!(driver.placement.covered_after, 5);
+        assert_placement_matches_terminal(&driver, &short, "an overlay shrinking back");
+    }
+
+    // A pane that shrinks past the displayed run drops rows the run was showing.
+    // They are off the display and not in scrollback — the terminal dropped them
+    // on resize — so the partition has to move them from `displayed` to
+    // `covered_after`, where the close redraws them from the canonical frame.
+    //
+    // The shrink here is larger than the run, which is what separates a count
+    // derived from the run's position from one clamped by its length: the two
+    // agree while the shrink is the smaller of the two.
+    #[test]
+    fn a_shrink_past_the_run_moves_exactly_what_it_dropped_into_coverage() {
+        let size = Size::new(40, 8);
+        let mut driver = FrameDriver::with_viewport(
+            VirtualTerminal::new(size.width, size.height),
+            size,
+            Position::new(0, 3),
+        );
+        let settled = transcript_frame(size, 1, &["composer"], false);
+        let overlay = transcript_frame(size, 1, &["p1", "composer"], true);
+
+        driver
+            .render(&settled, &RenderFrame::default())
+            .unwrap()
+            .expect_drawn();
+        driver.render(&overlay, &settled).unwrap().expect_drawn();
+        assert_eq!(
+            driver.placement.displayed, 1,
+            "the row is on screen at row 3"
+        );
+        assert_eq!(driver.viewport.area().y, 4, "below three shell rows and it");
+
+        // Two rows: the overlay fills the pane, so the caller's reconstruction
+        // defers and the transcript row's screen row is gone with the rest.
+        let shrunk = Size::new(40, 2);
+        driver.backend_mut().resize(shrunk.width, shrunk.height);
+        let deferred = transcript_frame(shrunk, 1, &["p1", "composer"], true);
+        assert_eq!(
+            driver
+                .render_reflow_with_emission(
+                    &deferred,
+                    complete_emission_state(&deferred),
+                    ReplayScope::Complete,
+                )
+                .unwrap(),
+            ReflowOutcome::Deferred,
+        );
+
+        assert_eq!(
+            (
+                driver.placement.banked,
+                driver.placement.covered_before,
+                driver.placement.displayed,
+                driver.placement.covered_after,
+            ),
+            (0, 0, 0, 1),
+            "the dropped row is covered, not banked and not still displayed"
+        );
+        assert_placement_matches_terminal(&driver, &deferred, "a shrink past the run");
+    }
+
+    // Covering compares the block's new top with where the run *starts*, not
+    // with how long it is. A one-row transcript sitting at row four because four
+    // shell rows hold it there is entirely hidden by a block arriving at row
+    // two; a count-only comparison reports it still showing.
+    #[test]
+    fn covering_a_run_that_starts_below_row_zero_hides_all_of_it() {
+        let size = Size::new(40, 10);
+        let mut driver = FrameDriver::with_viewport(
+            VirtualTerminal::new(size.width, size.height),
+            size,
+            Position::new(0, 4),
+        );
+        let before = transcript_frame(size, 1, &["composer"], false);
+        let overlay = transcript_frame(
+            size,
+            1,
+            &["p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8"],
+            true,
+        );
+
+        driver
+            .render(&before, &RenderFrame::default())
+            .unwrap()
+            .expect_drawn();
+        let (_, screen) = terminal_state(&driver);
+        assert_eq!(
+            screen,
+            ["", "", "", "", "c01", "composer", "", "", "", ""],
+            "the run sits at row four, below the four rows the shell holds"
+        );
+        assert_eq!(driver.placement.displayed, 1);
+
+        driver.render(&overlay, &before).unwrap().expect_drawn();
+
+        let (_, screen) = terminal_state(&driver);
+        assert_eq!(
+            screen,
+            ["", "", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8"],
+            "the block arrives at row two, so nothing of the run is left showing"
+        );
+        assert_eq!(driver.placement.displayed, 0);
+        assert_eq!(driver.placement.covered_after, 1);
+        assert_placement_matches_terminal(&driver, &overlay, "covering a run above a floor");
+    }
+
+    // An overlay growing over the shell's own startup rows, with cement
+    // arriving in the same frame. The transcript it covers is redrawn at the
+    // close, so evicting that would duplicate it — but nothing redraws the
+    // shell's rows, so erasing those loses them outright. They go to
+    // scrollback, which is where the append band has always put them.
+    #[test]
+    fn an_overlay_growing_over_shell_rows_scrolls_them_out_rather_than_erasing_them() {
+        let size = Size::new(40, 8);
+        let mut terminal = VirtualTerminal::new(size.width, size.height);
+        for row in 0..4 {
+            terminal
+                .command(TerminalCommand::MoveTo { column: 0, row })
+                .unwrap();
+            terminal
+                .write(&RenderLine::new(Region::Cement, format!("shell{row}")))
+                .unwrap();
+        }
+        terminal
+            .command(TerminalCommand::MoveTo { column: 0, row: 4 })
+            .unwrap();
+        let mut driver = FrameDriver::with_viewport(terminal, size, Position::new(0, 4));
+        let idle = transcript_frame(size, 0, &["composer"], false);
+        let overlay = transcript_frame(size, 0, &["p1", "p2"], true);
+        // The overlay grows from two rows to six as the cement arrives, so the
+        // block takes three band rows in the same frame that needs one.
+        let appended = transcript_frame(size, 1, &["p1", "p2", "p3", "p4", "p5", "p6"], true);
+
+        driver
+            .render(&idle, &RenderFrame::default())
+            .unwrap()
+            .expect_drawn();
+        driver.render(&overlay, &idle).unwrap().expect_drawn();
+        let (history, screen) = terminal_state(&driver);
+        assert_eq!(history, Vec::<String>::new());
+        assert_eq!(
+            screen,
+            ["shell0", "shell1", "shell2", "shell3", "p1", "p2", "", ""],
+            "a two-row overlay reaches none of the shell's rows"
+        );
+
+        driver.render(&appended, &overlay).unwrap().expect_drawn();
+
+        let (history, screen) = terminal_state(&driver);
+        assert_eq!(
+            history,
+            ["shell0", "shell1", "shell2"],
+            "the rows the block and the transcript took are in scrollback, in order"
+        );
+        assert_eq!(
+            screen,
+            ["shell3", "c01", "p1", "p2", "p3", "p4", "p5", "p6"],
+            "and the rest of the shell's output is still on screen"
+        );
+        assert_placement_matches_terminal(&driver, &appended, "an overlay over shell rows");
+    }
+
+    // An overlay that fills the pane covers every shell row at once. They go to
+    // scrollback in order, and a later repaint places the transcript into the
+    // band they left without banking anything further.
+    #[test]
+    fn a_filling_overlay_banks_every_shell_row_it_covers_exactly_once() {
+        let size = Size::new(40, 8);
+        let mut terminal = VirtualTerminal::new(size.width, size.height);
+        for row in 0..4 {
+            terminal
+                .command(TerminalCommand::MoveTo { column: 0, row })
+                .unwrap();
+            terminal
+                .write(&RenderLine::new(Region::Cement, format!("shell{row}")))
+                .unwrap();
+        }
+        terminal
+            .command(TerminalCommand::MoveTo { column: 0, row: 4 })
+            .unwrap();
+        let mut driver = FrameDriver::with_viewport(terminal, size, Position::new(0, 4));
+        let idle = transcript_frame(size, 0, &["composer"], false);
+        let filling = transcript_frame(
+            size,
+            0,
+            &["p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8"],
+            true,
+        );
+        let covered = transcript_frame(
+            size,
+            2,
+            &["p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8"],
+            true,
+        );
+        let shrunk = transcript_frame(size, 2, &["p1", "p2", "p3"], true);
+        let appended = transcript_frame(size, 3, &["p1", "p2", "p3"], true);
+
+        driver
+            .render(&idle, &RenderFrame::default())
+            .unwrap()
+            .expect_drawn();
+        driver.render(&filling, &idle).unwrap().expect_drawn();
+        driver.render(&covered, &filling).unwrap().expect_drawn();
+        driver.render(&shrunk, &covered).unwrap().expect_drawn();
+        let (history, _) = terminal_state(&driver);
+        assert_eq!(
+            history,
+            ["shell0", "shell1", "shell2", "shell3"],
+            "the filling overlay put every shell row it covered into scrollback"
+        );
+
+        driver.render(&appended, &shrunk).unwrap().expect_drawn();
+
+        let (history, screen) = terminal_state(&driver);
+        assert_eq!(
+            history,
+            ["shell0", "shell1", "shell2", "shell3"],
+            "and the repaint adds nothing to them"
+        );
+        assert_eq!(
+            screen,
+            ["c01", "c02", "c03", "p1", "p2", "p3", "", ""],
+            "and the band holds every row the transcript has, with no row reserved \
+             above it for shell output that is no longer there"
+        );
+        assert_placement_matches_terminal(&driver, &appended, "a repaint past a stale floor");
+    }
+
+    // Filtering an overlay leaves blank rows above the run, and a repaint that
+    // treated everything above it as the shell's would scroll those into
+    // scrollback — one blank per cycle, which is the padding defect this all
+    // started from. Only `[0, shell_floor)` was ever the shell's.
+    #[test]
+    fn a_repaint_after_filtering_banks_no_blank_padding() {
+        let size = Size::new(40, 8);
+        let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
+        let before = transcript_frame(size, 5, &["composer"], false);
+        let tall = transcript_frame(
+            size,
+            5,
+            &["p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9", "p10"],
+            true,
+        );
+        let short = transcript_frame(size, 5, &["p1", "p2", "p3"], true);
+        let appended = transcript_frame(size, 6, &["p1", "p2", "p3"], true);
+
+        driver
+            .render(&before, &RenderFrame::default())
+            .unwrap()
+            .expect_drawn();
+        driver.render(&tall, &before).unwrap().expect_drawn();
+        driver.render(&short, &tall).unwrap().expect_drawn();
+        let (_, screen) = terminal_state(&driver);
+        assert_eq!(
+            screen,
+            ["", "", "", "", "", "p1", "p2", "p3"],
+            "filtering leaves the band blank; nothing has redrawn it"
+        );
+
+        driver.render(&appended, &short).unwrap().expect_drawn();
+
+        let (history, screen) = terminal_state(&driver);
+        assert_eq!(
+            history,
+            Vec::<String>::new(),
+            "blank rows the renderer made are not the shell's output"
+        );
+        assert_eq!(
+            screen,
+            ["c02", "c03", "c04", "c05", "c06", "p1", "p2", "p3"],
+            "and the repaint fills the band with the rows that fit"
+        );
+        assert_placement_matches_terminal(&driver, &appended, "a repaint after filtering");
+    }
+
+    // The coverage path reads what remains for the same reason the repaint does.
+    // Once the append band has banked every shell row, a growing overlay is
+    // covering blanks; scrolling those in would put padding into scrollback
+    // behind the real shell output.
+    #[test]
+    fn a_growing_overlay_banks_no_padding_once_the_shell_rows_are_already_gone() {
+        let size = Size::new(40, 8);
+        let mut terminal = VirtualTerminal::new(size.width, size.height);
+        for row in 0..4 {
+            terminal
+                .command(TerminalCommand::MoveTo { column: 0, row })
+                .unwrap();
+            terminal
+                .write(&RenderLine::new(Region::Cement, format!("shell{row}")))
+                .unwrap();
+        }
+        terminal
+            .command(TerminalCommand::MoveTo { column: 0, row: 4 })
+            .unwrap();
+        let mut driver = FrameDriver::with_viewport(terminal, size, Position::new(0, 4));
+        // Eight transcript rows and a composer in an eight-row pane, so the band
+        // has to evict all four shell rows and a transcript row besides. Fewer
+        // would leave some of the shell's rows on screen, and the growth below
+        // would then be covering real output rather than the blanks this is
+        // about.
+        let settled = transcript_frame(size, 8, &["composer"], false);
+        let tall = transcript_frame(
+            size,
+            8,
+            &["p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9", "p10"],
+            true,
+        );
+        let short = transcript_frame(size, 8, &["p1", "p2", "p3"], true);
+        let regrown = transcript_frame(size, 8, &["p1", "p2", "p3", "p4", "p5", "p6", "p7"], true);
+
+        driver
+            .render(&settled, &RenderFrame::default())
+            .unwrap()
+            .expect_drawn();
+        assert_eq!(
+            driver.shell_rows.count(),
+            0,
+            "the append band banked them all"
+        );
+
+        driver.render(&tall, &settled).unwrap().expect_drawn();
+        driver.render(&short, &tall).unwrap().expect_drawn();
+        let (_, screen) = terminal_state(&driver);
+        assert_eq!(
+            screen,
+            ["", "", "", "", "", "p1", "p2", "p3"],
+            "filtering leaves the band blank"
+        );
+
+        driver.render(&regrown, &short).unwrap().expect_drawn();
+
+        let (history, screen) = terminal_state(&driver);
+        assert_eq!(
+            history,
+            ["shell0", "shell1", "shell2", "shell3", "c01"],
+            "growing back over those blanks banks none of them"
+        );
+        assert_eq!(
+            screen,
+            ["", "p1", "p2", "p3", "p4", "p5", "p6", "p7"],
+            "the overlay simply takes the rows"
+        );
+        assert_placement_matches_terminal(&driver, &regrown, "regrowing over spent rows");
+    }
+
+    // The same, when it is the overlay rather than the append band that banked
+    // them. A ten-row overlay covers every shell row at once and scrolls them
+    // into scrollback; the band it later leaves behind is blank, and a repaint
+    // that still believed four shell rows were sitting there would scroll those
+    // blanks in behind the real ones.
+    #[test]
+    fn a_repaint_banks_no_padding_once_an_overlay_has_banked_the_shell_rows() {
+        let size = Size::new(40, 8);
+        let mut terminal = VirtualTerminal::new(size.width, size.height);
+        for row in 0..4 {
+            terminal
+                .command(TerminalCommand::MoveTo { column: 0, row })
+                .unwrap();
+            terminal
+                .write(&RenderLine::new(Region::Cement, format!("shell{row}")))
+                .unwrap();
+        }
+        terminal
+            .command(TerminalCommand::MoveTo { column: 0, row: 4 })
+            .unwrap();
+        let mut driver = FrameDriver::with_viewport(terminal, size, Position::new(0, 4));
+        let idle = transcript_frame(size, 0, &["composer"], false);
+        let tall = transcript_frame(
+            size,
+            0,
+            &["p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9", "p10"],
+            true,
+        );
+        let short = transcript_frame(size, 0, &["p1", "p2", "p3"], true);
+        let appended = transcript_frame(size, 1, &["p1", "p2", "p3"], true);
+
+        driver
+            .render(&idle, &RenderFrame::default())
+            .unwrap()
+            .expect_drawn();
+        assert_eq!(driver.shell_rows.count(), 4);
+
+        driver.render(&tall, &idle).unwrap().expect_drawn();
+        let (history, _) = terminal_state(&driver);
+        assert_eq!(
+            history,
+            ["shell0", "shell1", "shell2", "shell3"],
+            "the overlay banked every shell row it covered"
+        );
+        assert_eq!(driver.shell_rows.count(), 0, "none of them are left");
+
+        driver.render(&short, &tall).unwrap().expect_drawn();
+        driver.render(&appended, &short).unwrap().expect_drawn();
+
+        let (history, screen) = terminal_state(&driver);
+        assert_eq!(
+            history,
+            ["shell0", "shell1", "shell2", "shell3"],
+            "so the repaint adds no padding behind them"
+        );
+        assert_eq!(
+            screen,
+            ["c01", "p1", "p2", "p3", "", "", "", ""],
+            "and places the one row there is at the top, because the four rows the \
+             shell held are in scrollback and nothing reserves their place"
+        );
+        assert_placement_matches_terminal(&driver, &appended, "a repaint after an overlay banked");
+    }
+
+    // The startup floor records where startup happened and never moves, so it
+    // goes on naming four rows long after the append band has banked all four.
+    // Filtering an overlay then leaves the band full of blanks, and a lift
+    // measured against the floor scrolls those into scrollback behind the real
+    // shell output — four blank rows for one appended cement row.
+    //
+    // What the lift needs is what remains, which is what `ShellRows` tracks.
+    #[test]
+    fn a_repaint_banks_no_padding_once_the_shell_rows_are_already_gone() {
+        let size = Size::new(40, 8);
+        let mut terminal = VirtualTerminal::new(size.width, size.height);
+        for row in 0..4 {
+            terminal
+                .command(TerminalCommand::MoveTo { column: 0, row })
+                .unwrap();
+            terminal
+                .write(&RenderLine::new(Region::Cement, format!("shell{row}")))
+                .unwrap();
+        }
+        terminal
+            .command(TerminalCommand::MoveTo { column: 0, row: 4 })
+            .unwrap();
+        let mut driver = FrameDriver::with_viewport(terminal, size, Position::new(0, 4));
+        // Eight transcript rows and a composer in an eight-row pane, so the band
+        // has to evict all four shell rows before the filtering below can leave
+        // blanks where they were.
+        let settled = transcript_frame(size, 8, &["composer"], false);
+        let tall = transcript_frame(
+            size,
+            8,
+            &["p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9", "p10"],
+            true,
+        );
+        let short = transcript_frame(size, 8, &["p1", "p2", "p3"], true);
+        let appended = transcript_frame(size, 9, &["p1", "p2", "p3"], true);
+
+        driver
+            .render(&settled, &RenderFrame::default())
+            .unwrap()
+            .expect_drawn();
+        let (history, screen) = terminal_state(&driver);
+        assert_eq!(
+            history,
+            ["shell0", "shell1", "shell2", "shell3", "c01"],
+            "the append band banked every shell row to make room, and one transcript row"
+        );
+        assert_eq!(
+            screen,
+            ["c02", "c03", "c04", "c05", "c06", "c07", "c08", "composer"]
+        );
+        assert_eq!(driver.shell_rows.count(), 0, "none of them are left");
+
+        driver.render(&tall, &settled).unwrap().expect_drawn();
+        driver.render(&short, &tall).unwrap().expect_drawn();
+        let (_, screen) = terminal_state(&driver);
+        assert_eq!(
+            screen,
+            ["", "", "", "", "", "p1", "p2", "p3"],
+            "filtering leaves the band blank, and those blanks are not the shell's"
+        );
+
+        driver.render(&appended, &short).unwrap().expect_drawn();
+
+        let (history, screen) = terminal_state(&driver);
+        assert_eq!(
+            history,
+            ["shell0", "shell1", "shell2", "shell3", "c01"],
+            "so the repaint adds nothing behind them"
+        );
+        assert_eq!(
+            screen,
+            ["c05", "c06", "c07", "c08", "c09", "p1", "p2", "p3"],
+            "and fills the band with the rows that fit"
+        );
+        assert_placement_matches_terminal(&driver, &appended, "a repaint past a spent floor");
+    }
 
     // Transition-level checks: exact history and exact screen either side of
     // one change, plus what the driver believes it banked.
@@ -1083,7 +2355,10 @@ mod tests {
         let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
         let frame = transcript_frame(size, 8, &["composer"], false);
 
-        driver.render(&frame, &RenderFrame::default()).unwrap();
+        driver
+            .render(&frame, &RenderFrame::default())
+            .unwrap()
+            .expect_drawn();
 
         let (history, screen) = terminal_state(&driver);
         assert_eq!(history, ["c01", "c02", "c03"], "history after the append");
@@ -1092,7 +2367,11 @@ mod tests {
             ["c04", "c05", "c06", "c07", "c08", "composer"],
             "screen after the append"
         );
-        assert_eq!(driver.banked.rows, 3, "rows the driver believes it banked");
+        assert_eq!(
+            driver.placement.banked, 3,
+            "rows the driver believes it banked"
+        );
+        assert_placement_matches_terminal(&driver, &frame, "after the append");
     }
 
     // Growing the live block displaces transcript rows. They belong in history,
@@ -1104,7 +2383,10 @@ mod tests {
         let settled = transcript_frame(size, 4, &["composer"], false);
         let grown = transcript_frame(size, 4, &["a", "b", "c", "d"], false);
 
-        driver.render(&settled, &RenderFrame::default()).unwrap();
+        driver
+            .render(&settled, &RenderFrame::default())
+            .unwrap()
+            .expect_drawn();
         let (history, screen) = terminal_state(&driver);
         assert_eq!(
             history,
@@ -1116,9 +2398,9 @@ mod tests {
             ["c01", "c02", "c03", "c04", "composer", ""],
             "before growth"
         );
-        assert_eq!(driver.banked.rows, 0);
+        assert_eq!(driver.placement.banked, 0);
 
-        driver.render(&grown, &settled).unwrap();
+        driver.render(&grown, &settled).unwrap().expect_drawn();
 
         let (history, screen) = terminal_state(&driver);
         assert_eq!(history, ["c01", "c02"], "rows the growth displaced");
@@ -1127,7 +2409,11 @@ mod tests {
             ["c03", "c04", "a", "b", "c", "d"],
             "screen after growth"
         );
-        assert_eq!(driver.banked.rows, 2, "rows the driver believes it banked");
+        assert_eq!(
+            driver.placement.banked, 2,
+            "rows the driver believes it banked"
+        );
+        assert_placement_matches_terminal(&driver, &grown, "after growth");
     }
 
     // Covering is not eviction. An overlay leaves history exactly as it was;
@@ -1139,9 +2425,12 @@ mod tests {
         let settled = transcript_frame(size, 8, &["composer"], false);
         let covered = transcript_frame(size, 8, &["p1", "p2", "p3", "p4", "p5", "p6"], true);
 
-        driver.render(&settled, &RenderFrame::default()).unwrap();
+        driver
+            .render(&settled, &RenderFrame::default())
+            .unwrap()
+            .expect_drawn();
 
-        driver.render(&covered, &settled).unwrap();
+        driver.render(&covered, &settled).unwrap().expect_drawn();
 
         let (history, screen) = terminal_state(&driver);
         // Stated, not carried over from the previous capture: comparing output
@@ -1152,7 +2441,11 @@ mod tests {
             "covering must not bank the rows it hides"
         );
         assert_eq!(screen, ["p1", "p2", "p3", "p4", "p5", "p6"]);
-        assert_eq!(driver.banked.rows, 3, "the count is unchanged by covering");
+        assert_eq!(
+            driver.placement.banked, 3,
+            "the count is unchanged by covering"
+        );
+        assert_placement_matches_terminal(&driver, &covered, "while covered");
     }
 
     // Closing puts back exactly what was covered, and nothing that is already
@@ -1164,9 +2457,12 @@ mod tests {
         let settled = transcript_frame(size, 8, &["composer"], false);
         let covered = transcript_frame(size, 8, &["p1", "p2", "p3", "p4", "p5", "p6"], true);
 
-        driver.render(&settled, &RenderFrame::default()).unwrap();
-        driver.render(&covered, &settled).unwrap();
-        driver.render(&settled, &covered).unwrap();
+        driver
+            .render(&settled, &RenderFrame::default())
+            .unwrap()
+            .expect_drawn();
+        driver.render(&covered, &settled).unwrap().expect_drawn();
+        driver.render(&settled, &covered).unwrap().expect_drawn();
 
         let (history, screen) = terminal_state(&driver);
         assert_eq!(
@@ -1179,12 +2475,15 @@ mod tests {
             ["c04", "c05", "c06", "c07", "c08", "composer"],
             "the close restores what it covered"
         );
-        assert_eq!(driver.banked.rows, 3, "the close banks nothing");
+        assert_eq!(driver.placement.banked, 3, "the close banks nothing");
+        assert_placement_matches_terminal(&driver, &settled, "after the close");
     }
 
     // A nonzero startup floor means rows above the block belong to the shell.
-    // Scrolling them into history is allowed; counting them as transcript is
-    // not — the restore then skips that many real rows.
+    // Counting them as transcript is not allowed — the restore then skips that
+    // many real rows — and neither is scrolling them out while the screen still
+    // has room below: the block descends past them instead. This pane has eight
+    // rows for two shell rows, five transcript rows and a composer.
     #[test]
     fn transition_a_startup_floor_banks_no_transcript_rows() {
         let size = Size::new(40, 8);
@@ -1192,25 +2491,30 @@ mod tests {
             VirtualTerminal::new(size.width, size.height),
             size,
             Position::new(0, 2),
-            None,
         );
         let frame = transcript_frame(size, 5, &["composer"], false);
 
-        driver.render(&frame, &RenderFrame::default()).unwrap();
+        driver
+            .render(&frame, &RenderFrame::default())
+            .unwrap()
+            .expect_drawn();
 
         let (history, screen) = terminal_state(&driver);
         assert_eq!(
             screen,
-            ["c01", "c02", "c03", "c04", "c05", "composer", "", ""],
-            "every transcript row fits above the block"
+            ["", "", "c01", "c02", "c03", "c04", "c05", "composer"],
+            "the shell's two rows keep their place and every transcript row fits below them"
         );
-        // Exact: `all(is_empty)` also accepts an empty history, which would be
-        // a different behaviour passing the same assertion.
-        assert_eq!(history, ["", ""], "the two shell rows, and nothing else");
         assert_eq!(
-            driver.banked.rows, 0,
+            history,
+            Vec::<String>::new(),
+            "nothing was evicted, so the shell's blank rows are not in history either"
+        );
+        assert_eq!(
+            driver.placement.banked, 0,
             "no transcript row reached history, so none may be counted"
         );
+        assert_placement_matches_terminal(&driver, &frame, "a nonzero startup floor");
     }
 
     // Cement can arrive while an overlay fills the pane. Those rows were never
@@ -1224,9 +2528,12 @@ mod tests {
         let cemented = transcript_frame(size, 4, &["p1", "p2", "p3", "p4", "p5", "p6"], true);
         let closed = transcript_frame(size, 4, &["composer"], false);
 
-        driver.render(&idle, &RenderFrame::default()).unwrap();
-        driver.render(&covered, &idle).unwrap();
-        driver.render(&cemented, &covered).unwrap();
+        driver
+            .render(&idle, &RenderFrame::default())
+            .unwrap()
+            .expect_drawn();
+        driver.render(&covered, &idle).unwrap().expect_drawn();
+        driver.render(&cemented, &covered).unwrap().expect_drawn();
 
         // Covered is the third state: these rows are on neither side, and the
         // count must not claim them.
@@ -1234,11 +2541,11 @@ mod tests {
         assert_eq!(history, Vec::<String>::new(), "covered rows are not banked");
         assert_eq!(screen, ["p1", "p2", "p3", "p4", "p5", "p6"]);
         assert_eq!(
-            driver.banked.rows, 0,
+            driver.placement.banked, 0,
             "nothing reached history while covered"
         );
 
-        driver.render(&closed, &cemented).unwrap();
+        driver.render(&closed, &cemented).unwrap().expect_drawn();
 
         let (history, screen) = terminal_state(&driver);
         assert_eq!(
@@ -1251,7 +2558,287 @@ mod tests {
             ["c01", "c02", "c03", "c04", "composer", ""],
             "the close places them in order"
         );
-        assert_eq!(driver.banked.rows, 0);
+        assert_eq!(driver.placement.banked, 0);
+        assert_placement_matches_terminal(&driver, &closed, "after the close");
+    }
+
+    // More cement arrives under the filling overlay than the band can hold when
+    // it closes. The close has to bank the head and display the rest, and the
+    // two counts are what say which rows went where.
+    #[test]
+    fn transition_cement_outgrowing_the_band_under_an_overlay_is_split_by_the_close() {
+        let size = Size::new(40, 6);
+        let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
+        let idle = transcript_frame(size, 0, &["composer"], false);
+        let covered = transcript_frame(size, 0, &["p1", "p2", "p3", "p4", "p5", "p6"], true);
+        let cemented = transcript_frame(size, 8, &["p1", "p2", "p3", "p4", "p5", "p6"], true);
+        let closed = transcript_frame(size, 8, &["composer"], false);
+
+        driver
+            .render(&idle, &RenderFrame::default())
+            .unwrap()
+            .expect_drawn();
+        driver.render(&covered, &idle).unwrap().expect_drawn();
+        driver.render(&cemented, &covered).unwrap().expect_drawn();
+
+        assert_eq!(driver.placement.banked, 0);
+        assert_eq!(
+            driver.placement.covered_before, 8,
+            "all eight are hidden ahead of an empty band"
+        );
+        assert_placement_matches_terminal(&driver, &cemented, "covered and uncounted");
+
+        driver.render(&closed, &cemented).unwrap().expect_drawn();
+
+        let (history, screen) = terminal_state(&driver);
+        assert_eq!(
+            history,
+            ["c01", "c02", "c03"],
+            "the close banks what the band cannot hold"
+        );
+        assert_eq!(
+            screen,
+            ["c04", "c05", "c06", "c07", "c08", "composer"],
+            "and displays the rest"
+        );
+        assert_eq!(driver.placement.banked, 3);
+        assert_eq!(driver.placement.displayed, 5);
+        assert_placement_matches_terminal(&driver, &closed, "after the close");
+    }
+
+    // An overlay tall enough to hide rows freezes the band above it; one that
+    // hides none does not. The distinction is the whole point: a pane with room
+    // for both keeps showing the transcript as it arrives, which is what a
+    // durable notice landing mid-turn depends on.
+    #[test]
+    fn an_overlay_that_hides_no_rows_still_takes_cement_into_the_band() {
+        let size = Size::new(40, 10);
+        let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
+        let settled = transcript_frame(size, 2, &["composer"], false);
+        // Four live rows in a ten-row pane leave six above the block, so the
+        // two transcript rows keep their places.
+        let open = transcript_frame(size, 2, &["p1", "p2", "p3", "p4"], true);
+        let cemented = transcript_frame(size, 3, &["p1", "p2", "p3", "p4"], true);
+
+        driver
+            .render(&settled, &RenderFrame::default())
+            .unwrap()
+            .expect_drawn();
+        driver.render(&open, &settled).unwrap().expect_drawn();
+
+        assert_eq!(
+            driver.placement.covered_after, 0,
+            "the overlay hides nothing"
+        );
+        assert_eq!(driver.placement.displayed, 2);
+
+        driver.render(&cemented, &open).unwrap().expect_drawn();
+
+        let (history, screen) = terminal_state(&driver);
+        assert_eq!(
+            history,
+            Vec::<String>::new(),
+            "it still fits, so nothing banks"
+        );
+        assert_eq!(
+            screen,
+            ["c01", "c02", "c03", "p1", "p2", "p3", "p4", "", "", ""],
+            "the new row is on screen as it arrives, not held until the close"
+        );
+        assert_eq!(driver.placement.displayed, 3);
+        assert_placement_matches_terminal(&driver, &cemented, "an overlay hiding nothing");
+    }
+
+    // The repaint over a transcript that is already partly in scrollback, into
+    // a band with room to spare. It may only place what is left — redrawing a
+    // banked row shows it twice — and it owns the rows above what it places,
+    // which still hold the band's previous contents.
+    //
+    // The live block is grown and shrunk first because that is what leaves more
+    // rows banked than the band's height accounts for; while the two agree,
+    // placing the tail and placing everything left are the same thing.
+    #[test]
+    fn an_overlay_repaint_over_a_partly_banked_transcript_places_only_what_is_left() {
+        let size = Size::new(40, 8);
+        let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
+        let settled = transcript_frame(size, 6, &["composer"], false);
+        let grown = transcript_frame(size, 6, &["l0", "l1", "l2", "l3", "l4", "l5"], false);
+        let overlay = transcript_frame(size, 6, &["p1", "p2", "p3", "p4"], true);
+        let cemented = transcript_frame(size, 7, &["p1", "p2", "p3", "p4"], true);
+
+        driver
+            .render(&settled, &RenderFrame::default())
+            .unwrap()
+            .expect_drawn();
+        driver.render(&grown, &settled).unwrap().expect_drawn();
+
+        let (history, screen) = terminal_state(&driver);
+        assert_eq!(history, ["c01", "c02", "c03", "c04"]);
+        assert_eq!(screen, ["c05", "c06", "l0", "l1", "l2", "l3", "l4", "l5"]);
+        assert_eq!(driver.placement.banked, 4);
+
+        driver.render(&overlay, &grown).unwrap().expect_drawn();
+        driver.render(&cemented, &overlay).unwrap().expect_drawn();
+
+        let (history, screen) = terminal_state(&driver);
+        assert_eq!(
+            history,
+            ["c01", "c02", "c03", "c04"],
+            "the repaint banks nothing"
+        );
+        assert_eq!(
+            screen,
+            ["c05", "c06", "c07", "p1", "p2", "p3", "p4", ""],
+            "three rows are left to place, and the band reserves room for those three \
+             rather than for every row the transcript has ever had"
+        );
+        assert_eq!(driver.placement.banked, 4);
+        assert_eq!(driver.placement.displayed, 3);
+        assert_eq!(
+            driver.placement.covered_before, 0,
+            "nothing is hidden: what is not on screen is in scrollback"
+        );
+        assert_placement_matches_terminal(&driver, &cemented, "a repaint with room to spare");
+    }
+
+    // The shrink repair over a band that still holds shell rows above the
+    // transcript. What the scroll evicts is the shell's, so nothing is banked
+    // and the transcript row stays on screen — one row further up.
+    //
+    // A transcript shorter than the startup floor is what leaves those rows
+    // there; with a full band the repair's two candidate bounds agree, which is
+    // why this case has to be driven separately.
+    #[test]
+    fn a_shrink_that_scrolls_only_shell_rows_banks_nothing() {
+        let size = Size::new(40, 10);
+        let mut driver = FrameDriver::with_viewport(
+            VirtualTerminal::new(size.width, size.height),
+            size,
+            Position::new(0, 4),
+        );
+        let settled = transcript_frame(size, 1, &["composer"], false);
+        let grown = transcript_frame(size, 1, &["a", "b", "c", "d", "e", "f", "g"], false);
+
+        driver
+            .render(&settled, &RenderFrame::default())
+            .unwrap()
+            .expect_drawn();
+        let (history, screen) = terminal_state(&driver);
+        assert_eq!(
+            history,
+            Vec::<String>::new(),
+            "the block descends past the shell's rows rather than evicting one"
+        );
+        assert_eq!(
+            screen,
+            ["", "", "", "", "c01", "composer", "", "", "", ""],
+            "all four shell rows still sit above the transcript"
+        );
+        assert_eq!(driver.placement.banked, 0);
+        assert_eq!(driver.placement.displayed, 1);
+
+        driver.render(&grown, &settled).unwrap().expect_drawn();
+
+        let (history, screen) = terminal_state(&driver);
+        assert_eq!(
+            history,
+            ["", ""],
+            "the repair scrolled out the two shell rows the block now needs"
+        );
+        assert_eq!(
+            screen,
+            ["", "", "c01", "a", "b", "c", "d", "e", "f", "g"],
+            "the transcript row moved up rather than leaving"
+        );
+        assert_eq!(
+            driver.placement.banked, 0,
+            "no transcript row reached scrollback, so none may be counted"
+        );
+        assert_eq!(driver.placement.displayed, 1);
+        assert_placement_matches_terminal(&driver, &grown, "a shrink over shell rows");
+    }
+
+    // A shorter overlay covers the tail of the transcript and leaves its head
+    // displayed, so there is still a band above it when cement arrives. The
+    // band must not scroll: the hidden rows come between what scrollback holds
+    // and anything appended now, so the eviction after such an append would
+    // bank `c06` straight after `c03` and leave `c04` and `c05` with nowhere to
+    // be. Scrollback is append-only, so that is not repairable afterwards.
+    //
+    // Nine rows are driven because the divergence needs the band to turn over,
+    // and scrollback must stay empty at every one of them.
+    #[test]
+    fn transition_cement_under_a_short_overlay_is_repainted_rather_than_scrolled() {
+        let size = Size::new(40, 6);
+        let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
+        let settled = transcript_frame(size, 5, &["composer"], false);
+        let covered = transcript_frame(size, 5, &["p1", "p2", "p3"], true);
+
+        driver
+            .render(&settled, &RenderFrame::default())
+            .unwrap()
+            .expect_drawn();
+        driver.render(&covered, &settled).unwrap().expect_drawn();
+
+        let (history, screen) = terminal_state(&driver);
+        assert_eq!(history, Vec::<String>::new(), "covering evicts nothing");
+        assert_eq!(
+            screen,
+            ["c01", "c02", "c03", "p1", "p2", "p3"],
+            "c04 and c05 are covered; c01-c03 stay displayed"
+        );
+        assert_eq!(driver.placement.banked, 0);
+        assert_eq!(driver.placement.displayed, 3);
+        assert_eq!(driver.placement.covered_after, 2, "c04 and c05 are hidden");
+        assert_placement_matches_terminal(&driver, &covered, "the overlay covers the tail");
+
+        let mut previous = covered;
+        for cement in 6..=9 {
+            let growing = transcript_frame(size, cement, &["p1", "p2", "p3"], true);
+            driver.render(&growing, &previous).unwrap().expect_drawn();
+            previous = growing;
+            let (history, _) = terminal_state(&driver);
+            assert_eq!(
+                history,
+                Vec::<String>::new(),
+                "nothing may reach scrollback while rows are hidden from it"
+            );
+            assert_placement_matches_terminal(&driver, &previous, "appending under the overlay");
+        }
+
+        let (_, screen) = terminal_state(&driver);
+        assert_eq!(
+            screen,
+            ["c07", "c08", "c09", "p1", "p2", "p3"],
+            "the band shows the newest rows, repainted rather than scrolled into"
+        );
+        assert_eq!(
+            driver.placement.canonical_offset(),
+            Some(0),
+            "and scrollback is still a prefix of the transcript: the empty one"
+        );
+        assert_eq!(
+            driver.placement.covered_before, 6,
+            "c01-c06 are hidden ahead of the band, not banked"
+        );
+
+        let closed = transcript_frame(size, 9, &["composer"], false);
+        driver.render(&closed, &previous).unwrap().expect_drawn();
+
+        let (history, screen) = terminal_state(&driver);
+        assert_eq!(
+            history,
+            ["c01", "c02", "c03", "c04"],
+            "the close banks the head that no longer fits, in order"
+        );
+        assert_eq!(
+            screen,
+            ["c05", "c06", "c07", "c08", "c09", "composer"],
+            "and places the rest once each"
+        );
+        assert_eq!(driver.placement.banked, 4);
+        assert_eq!(driver.placement.displayed, 5);
+        assert_placement_matches_terminal(&driver, &closed, "after the close");
     }
 
     // A reconstruction replaces what scrollback holds, so the count describes
@@ -1266,9 +2853,12 @@ mod tests {
         // reset that never happens passes.
         let grown = transcript_frame(size, 12, &["composer"], false);
 
-        driver.render(&settled, &RenderFrame::default()).unwrap();
+        driver
+            .render(&settled, &RenderFrame::default())
+            .unwrap()
+            .expect_drawn();
         assert_eq!(
-            driver.banked.rows, 3,
+            driver.placement.banked, 3,
             "three rows banked before the rebuild"
         );
 
@@ -1288,10 +2878,10 @@ mod tests {
         );
         assert_eq!(screen, ["c08", "c09", "c10", "c11", "c12", "composer"]);
         assert_eq!(
-            driver.banked.rows, 7,
+            driver.placement.banked, 7,
             "counted against the replay, not carried over from the three before"
         );
-        assert!(driver.banked.canonical_offset().is_some());
+        assert!(driver.placement.canonical_offset().is_some());
     }
 
     // The accounting spec, contributed in review. Each of these reproduces a
@@ -1330,21 +2920,20 @@ mod tests {
     #[test]
     fn startup_floor_blanks_are_not_counted_as_transcript_rows() {
         let size = Size::new(40, 12);
-        let mut driver = FrameDriver::with_viewport(
-            VirtualTerminal::new(40, 12),
-            size,
-            Position::new(0, 2),
-            None,
-        );
+        let mut driver =
+            FrameDriver::with_viewport(VirtualTerminal::new(40, 12), size, Position::new(0, 2));
         let frame = accounting_frame(size, 1, 5, 1, false);
-        driver.render(&frame, &RenderFrame::default()).unwrap();
+        driver
+            .render(&frame, &RenderFrame::default())
+            .unwrap()
+            .expect_drawn();
         eprintln!(
             "banked={:?} history={:?} screen={:?}",
-            driver.banked,
+            driver.placement,
             driver.backend().scrollback_lines(),
             driver.backend().visible_lines()
         );
-        assert_banked_matches_scrollback(&driver, "initial shell floor");
+        assert_placement_matches_terminal(&driver, &frame, "initial shell floor");
     }
 
     #[test]
@@ -1353,46 +2942,61 @@ mod tests {
         let mut driver = FrameDriver::new(VirtualTerminal::new(40, 6));
         let initial = accounting_frame(size, 1, 4, 1, false);
         let grown = accounting_frame(size, 1, 4, 4, false);
-        driver.render(&initial, &RenderFrame::default()).unwrap();
-        driver.render(&grown, &initial).unwrap();
+        driver
+            .render(&initial, &RenderFrame::default())
+            .unwrap()
+            .expect_drawn();
+        driver.render(&grown, &initial).unwrap().expect_drawn();
         eprintln!(
             "banked={:?} history={:?}",
-            driver.banked,
+            driver.placement,
             driver.backend().scrollback_lines()
         );
-        assert_banked_matches_scrollback(&driver, "after live growth");
+        assert_placement_matches_terminal(&driver, &grown, "after live growth");
     }
 
     #[test]
-    fn an_unknown_offset_reconstructs_instead_of_restoring() {
+    fn an_unknown_offset_asks_the_caller_to_reconstruct_on_close() {
         let size = Size::new(40, 6);
         let mut driver = FrameDriver::new(VirtualTerminal::new(40, 6));
-        let frame = accounting_frame(size, 1, 10, 1, false);
+        let canonical = accounting_frame(size, 1, 10, 1, false);
+        let bounded = accounting_frame(size, 3, 10, 1, false);
         driver
-            .render_with_intent(
-                &frame,
-                &RenderFrame::default(),
-                crate::render::RenderIntent::ResizeReflow,
-                Some(8),
+            .render_reflow_with_emission(
+                &bounded,
+                complete_emission_state(&canonical),
+                ReplayScope::Bounded,
             )
             .unwrap();
         assert!(
-            driver.banked.canonical_offset().is_none(),
+            driver.placement.canonical_offset().is_none(),
             "a bounded replay leaves no offset into the canonical rows"
         );
 
         let covered = accounting_frame(size, 1, 10, 6, true);
-        driver.render(&covered, &frame).unwrap();
-        driver.render(&frame, &covered).unwrap();
+        driver.render(&covered, &bounded).unwrap().expect_drawn();
+        assert_eq!(
+            driver.render(&canonical, &covered).unwrap(),
+            FrameOutcome::ReconstructionRequired(ReconstructionReason::OverlayCloseWithoutOffset),
+            "a close with no offset cannot tell which owed rows are already banked"
+        );
+
+        driver
+            .render_reflow_with_emission(
+                &canonical,
+                complete_emission_state(&canonical),
+                ReplayScope::Complete,
+            )
+            .unwrap();
 
         let after = driver.backend().scrollback_lines();
         assert_eq!(after.iter().filter(|row| row.trim() == "c03").count(), 1);
-        // The close rebuilt from the canonical frame, so scrollback is a prefix
-        // of it again. Without this the branch can declare its own
-        // reconstruction bounded and every later close rebuilds too: the rows
-        // above are already correct, so nothing else here notices.
+        // The rebuild made scrollback a prefix of the canonical rows again.
+        // Without this the driver can declare its own reconstruction bounded and
+        // every later close rebuilds too: the rows above are already correct, so
+        // nothing else here notices.
         assert_eq!(
-            driver.banked.canonical_offset(),
+            driver.placement.canonical_offset(),
             Some(5),
             "a full rebuild restores the canonical offset"
         );
@@ -1415,7 +3019,7 @@ mod tests {
                 ReplayScope::Bounded,
             )
             .unwrap();
-        assert!(driver.banked.canonical_offset().is_none());
+        assert!(driver.placement.canonical_offset().is_none());
 
         driver
             .render_reflow_with_emission(
@@ -1425,7 +3029,7 @@ mod tests {
             )
             .unwrap();
         assert!(
-            driver.banked.canonical_offset().is_some(),
+            driver.placement.canonical_offset().is_some(),
             "a complete replay leaves scrollback a prefix of the transcript again"
         );
     }
@@ -1445,10 +3049,41 @@ mod tests {
             .unwrap();
         eprintln!(
             "banked={:?} history={:?}",
-            driver.banked,
+            driver.placement,
             driver.backend().scrollback_lines()
         );
-        assert!(driver.banked.canonical_offset().is_none());
+        assert!(driver.placement.canonical_offset().is_none());
+    }
+
+    // A live block filling the pane leaves a reconstruction no band to replay
+    // into. The deferral covers the overlay case; an ordinary block that tall —
+    // a streamed answer — reaches this one, and the purge has already emptied
+    // native scrollback, so rows it cannot place are rows nothing emits again.
+    #[test]
+    fn a_reconstruction_with_no_band_banks_its_replay_instead_of_dropping_it() {
+        let size = Size::new(40, 6);
+        let mut driver = FrameDriver::new(VirtualTerminal::new(40, 6));
+        let frame = accounting_frame(size, 1, 5, 6, false);
+
+        driver
+            .render_reflow_with_emission(
+                &frame,
+                complete_emission_state(&frame),
+                ReplayScope::Complete,
+            )
+            .unwrap();
+
+        let (history, screen) = terminal_state(&driver);
+        assert_eq!(
+            history,
+            ["c01", "c02", "c03", "c04", "c05"],
+            "the replay reaches native scrollback"
+        );
+        assert_eq!(
+            screen,
+            ["live0", "live1", "live2", "live3", "live4", "live5"]
+        );
+        assert_placement_matches_terminal(&driver, &frame, "a reconstruction with no band");
     }
 
     #[test]
@@ -1458,10 +3093,13 @@ mod tests {
         let initial = accounting_frame(size, 1, 4, 1, false);
         let grown = accounting_frame(size, 1, 4, 4, false);
         let overlay = accounting_frame(size, 1, 4, 6, true);
-        driver.render(&initial, &RenderFrame::default()).unwrap();
-        driver.render(&grown, &initial).unwrap();
-        driver.render(&overlay, &grown).unwrap();
-        driver.render(&grown, &overlay).unwrap();
+        driver
+            .render(&initial, &RenderFrame::default())
+            .unwrap()
+            .expect_drawn();
+        driver.render(&grown, &initial).unwrap().expect_drawn();
+        driver.render(&overlay, &grown).unwrap().expect_drawn();
+        driver.render(&grown, &overlay).unwrap().expect_drawn();
         let history = driver.backend().scrollback_lines();
         eprintln!("history={history:?}");
         assert_eq!(history.iter().filter(|row| row.trim() == "c01").count(), 1);
@@ -1483,7 +3121,10 @@ mod tests {
             viewport: Size::new(80, 24),
         };
         let mut driver = FrameDriver::new(TestBackend::new());
-        driver.render(&frame, &RenderFrame::default()).unwrap();
+        driver
+            .render(&frame, &RenderFrame::default())
+            .unwrap()
+            .expect_drawn();
 
         let backend = driver.backend();
         let texts: Vec<String> = backend
@@ -1531,11 +3172,14 @@ mod tests {
             ..initial.clone()
         };
         let mut driver = FrameDriver::new(TestBackend::new());
-        driver.render(&initial, &RenderFrame::default()).unwrap();
+        driver
+            .render(&initial, &RenderFrame::default())
+            .unwrap()
+            .expect_drawn();
         let command_count = driver.backend().commands.len();
         let write_count = driver.backend().lines.len();
 
-        driver.render(&updated, &initial).unwrap();
+        driver.render(&updated, &initial).unwrap().expect_drawn();
 
         let commands = &driver.backend().commands[command_count..];
         let writes = &driver.backend().lines[write_count..];
@@ -1591,10 +3235,13 @@ mod tests {
             viewport: size,
         };
         let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
-        driver.render(&baseline, &RenderFrame::default()).unwrap();
-        driver.render(&full, &baseline).unwrap();
+        driver
+            .render(&baseline, &RenderFrame::default())
+            .unwrap()
+            .expect_drawn();
+        driver.render(&full, &baseline).unwrap().expect_drawn();
         let scrollback = driver.backend().scrollback_lines();
-        driver.render(&baseline, &full).unwrap();
+        driver.render(&baseline, &full).unwrap().expect_drawn();
 
         let visible = driver.backend().visible_lines();
         assert_eq!(driver.backend().scrollback_lines(), scrollback);
@@ -1647,15 +3294,18 @@ mod tests {
         ]);
 
         let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
-        driver.render(&before, &RenderFrame::default()).unwrap();
+        driver
+            .render(&before, &RenderFrame::default())
+            .unwrap()
+            .expect_drawn();
         let banked = driver.backend().scrollback_lines().len();
-        driver.render(&overlay, &before).unwrap();
+        driver.render(&overlay, &before).unwrap().expect_drawn();
         assert_eq!(
             driver.backend().scrollback_lines().len(),
             banked,
             "opening the overlay scrolled the transcript it only covers"
         );
-        driver.render(&after, &overlay).unwrap();
+        driver.render(&after, &overlay).unwrap().expect_drawn();
 
         let seen: Vec<String> = driver
             .backend()
@@ -1721,17 +3371,26 @@ mod tests {
 
         let mut driver =
             FrameDriver::new(VirtualTerminal::new(before_size.width, before_size.height));
-        driver.render(&before, &RenderFrame::default()).unwrap();
-        driver.render(&overlay(before_size), &before).unwrap();
+        driver
+            .render(&before, &RenderFrame::default())
+            .unwrap()
+            .expect_drawn();
+        driver
+            .render(&overlay(before_size), &before)
+            .unwrap()
+            .expect_drawn();
 
-        driver.on_resize();
         driver
             .backend_mut()
             .resize(after_size.width, after_size.height);
         driver
             .render(&overlay(after_size), &overlay(before_size))
-            .unwrap();
-        driver.render(&after, &overlay(after_size)).unwrap();
+            .unwrap()
+            .expect_drawn();
+        driver
+            .render(&after, &overlay(after_size))
+            .unwrap()
+            .expect_drawn();
 
         let seen: Vec<String> = driver
             .backend()
@@ -1795,17 +3454,26 @@ mod tests {
 
         let mut driver =
             FrameDriver::new(VirtualTerminal::new(before_size.width, before_size.height));
-        driver.render(&before, &RenderFrame::default()).unwrap();
-        driver.render(&overlay(before_size), &before).unwrap();
+        driver
+            .render(&before, &RenderFrame::default())
+            .unwrap()
+            .expect_drawn();
+        driver
+            .render(&overlay(before_size), &before)
+            .unwrap()
+            .expect_drawn();
 
-        driver.on_resize();
         driver
             .backend_mut()
             .resize(after_size.width, after_size.height);
         driver
             .render(&overlay(after_size), &overlay(before_size))
-            .unwrap();
-        driver.render(&after, &overlay(after_size)).unwrap();
+            .unwrap()
+            .expect_drawn();
+        driver
+            .render(&after, &overlay(after_size))
+            .unwrap()
+            .expect_drawn();
 
         let seen: Vec<String> = driver
             .backend()
@@ -1825,11 +3493,11 @@ mod tests {
     }
 
     // The caller of `render_reflow_with_emission` prepares its own bounded
-    // history, which may keep rows outside the row cap that the driver's plain
-    // suffix truncation would drop. A deferral must therefore be reported, not
-    // resumed by the driver.
+    // history, which may keep rows outside the row cap that a plain suffix
+    // truncation would drop. A deferral is therefore reported and left with the
+    // caller; the driver keeps no schedule that could replay it.
     #[test]
-    fn a_deferred_reflow_does_not_resume_through_the_drivers_own_history_policy() {
+    fn a_deferred_reflow_is_reported_and_not_replayed_by_the_driver() {
         fn cement(index: u64) -> RenderLine {
             RenderLine {
                 cement_id: Some(index),
@@ -1861,45 +3529,98 @@ mod tests {
         };
 
         let mut driver = FrameDriver::new(TestBackend::new());
-        // The resize notification is what arms the driver's own reflow, so
-        // without it this cannot observe the driver taking the handoff over.
-        driver.on_resize();
         let outcome = driver
             .render_reflow_with_emission(&overlay, EmissionState::default(), ReplayScope::Complete)
             .unwrap();
         assert_eq!(outcome, ReflowOutcome::Deferred);
 
         let emitted = driver.backend().commands.len();
-        driver.render(&closed, &overlay).unwrap();
+        let outcome = driver.render(&closed, &overlay).unwrap();
         assert!(
             !driver.backend().commands[emitted..]
                 .contains(&TerminalCommand::ClearVisibleAndScrollback),
-            "the driver resumed the caller's reflow with its own replay policy"
+            "the driver replayed the caller's deferred reflow with a policy of its own"
         );
+        // Either the close placed itself or it asked the caller to reconstruct.
+        // What it may not do is purge, which is the only way the deferred replay
+        // could have been resumed here.
+        assert!(matches!(
+            outcome,
+            FrameOutcome::Drawn | FrameOutcome::ReconstructionRequired(_)
+        ));
     }
 
-    // `banked.rows` counts evictions and the restore indexes the transcript
-    // with it. Anything that scrolls the main buffer evicts — ordinary appends
-    // through the band above the live block, the flush, the repair scrolls — so
-    // counting only the sites that bank deliberately makes it a proxy again,
-    // which is how `Coverage` and `old_area.y` were wrong.
+    // The placement, checked against the terminal and the canonical frame —
+    // never against the sites that maintain it. Anything that scrolls the main
+    // buffer moves rows between the three states, so agreeing with the sites
+    // that bank deliberately makes it a proxy again, which is how `Coverage`
+    // and `old_area.y` were both wrong.
     //
-    // Checked against the terminal rather than against those sites: while
-    // scrollback is a canonical prefix, its length is what the count must equal.
-    fn assert_banked_matches_scrollback(driver: &FrameDriver<VirtualTerminal>, at: &str) {
-        if !driver.banked.canonical_prefix {
+    // Both counts name *rows*, not lengths. A count that is right about how
+    // many and wrong about which passes a length comparison and then loses the
+    // transcript at the next restore, which is exactly how the geometry-derived
+    // candidate failed; comparing the rows themselves is what rules that out.
+    // Blank cement rows are kept on both sides, so they cannot be mistaken for
+    // shell rows or for pane padding.
+    fn assert_placement_matches_terminal(
+        driver: &FrameDriver<VirtualTerminal>,
+        frame: &RenderFrame,
+        at: &str,
+    ) {
+        let canonical: Vec<String> = frame
+            .lines
+            .iter()
+            .filter(|line| line.region == Region::Cement)
+            .map(|line| line.plain_text().trim_end().to_string())
+            .collect();
+        let placement = driver.placement;
+        let live_top = driver.viewport.area().y as usize;
+        assert!(
+            placement.displayed <= live_top,
+            "{at}: {} displayed rows do not fit the {live_top} above the live block",
+            placement.displayed
+        );
+
+        if !placement.canonical_prefix {
             return;
         }
-        let actual = driver
+        assert_eq!(
+            placement.banked
+                + placement.covered_before
+                + placement.displayed
+                + placement.covered_after,
+            canonical.len(),
+            "{at}: {placement:?} does not partition the {} rows placed",
+            canonical.len()
+        );
+        let screen = driver.backend().visible_lines();
+        let band: Vec<String> = screen[live_top - placement.displayed..live_top]
+            .iter()
+            .map(|row| row.trim_end().to_string())
+            .collect();
+        let band_start = placement.banked + placement.covered_before;
+        assert_eq!(
+            band,
+            canonical[band_start..band_start + placement.displayed],
+            "{at}: the band above the live block does not hold the rows `displayed` names"
+        );
+
+        let history: Vec<String> = driver
             .backend()
             .scrollback_lines()
             .iter()
-            .filter(|row| !row.trim().is_empty())
-            .count();
+            .map(|row| row.trim_end().to_string())
+            .collect();
+        assert!(
+            history.len() >= placement.banked,
+            "{at}: {} rows claimed banked, native scrollback holds {}",
+            placement.banked,
+            history.len()
+        );
         assert_eq!(
-            driver.banked.rows, actual,
-            "{at}: counted {} evictions, native scrollback holds {actual} rows",
-            driver.banked.rows
+            history[history.len() - placement.banked..],
+            canonical[..placement.banked],
+            "{at}: native scrollback does not end with the rows `banked` names"
         );
     }
 
@@ -1927,8 +3648,12 @@ mod tests {
                 cursor: None,
                 viewport: size,
             };
-            driver.render(&frame, &previous).unwrap();
-            assert_banked_matches_scrollback(&driver, &format!("after {count} cement rows"));
+            driver.render(&frame, &previous).unwrap().expect_drawn();
+            assert_placement_matches_terminal(
+                &driver,
+                &frame,
+                &format!("after {count} cement rows"),
+            );
             previous = frame;
         }
     }
@@ -1957,12 +3682,15 @@ mod tests {
         );
 
         let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
-        driver.render(&before, &RenderFrame::default()).unwrap();
-        assert_banked_matches_scrollback(&driver, "before the overlay");
-        driver.render(&overlay, &before).unwrap();
-        assert_banked_matches_scrollback(&driver, "while covered");
-        driver.render(&before, &overlay).unwrap();
-        assert_banked_matches_scrollback(&driver, "after the close");
+        driver
+            .render(&before, &RenderFrame::default())
+            .unwrap()
+            .expect_drawn();
+        assert_placement_matches_terminal(&driver, &before, "before the overlay");
+        driver.render(&overlay, &before).unwrap().expect_drawn();
+        assert_placement_matches_terminal(&driver, &overlay, "while covered");
+        driver.render(&before, &overlay).unwrap().expect_drawn();
+        assert_placement_matches_terminal(&driver, &before, "after the close");
     }
 
     // Cement can arrive while an overlay is up, and if the overlay is shorter
@@ -2005,11 +3733,14 @@ mod tests {
         };
 
         let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
-        driver.render(&idle, &RenderFrame::default()).unwrap();
-        driver.render(&covered, &idle).unwrap();
-        driver.render(&cemented, &covered).unwrap();
+        driver
+            .render(&idle, &RenderFrame::default())
+            .unwrap()
+            .expect_drawn();
+        driver.render(&covered, &idle).unwrap().expect_drawn();
+        driver.render(&cemented, &covered).unwrap().expect_drawn();
 
-        assert_banked_matches_scrollback(&driver, "cement appended under an overlay");
+        assert_placement_matches_terminal(&driver, &cemented, "cement appended under an overlay");
     }
 
     // Banking writes each row over whatever the frame being replaced left in
@@ -2039,9 +3770,12 @@ mod tests {
         let closed = frame(Region::Live, 4);
 
         let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
-        driver.render(&before, &RenderFrame::default()).unwrap();
-        driver.render(&covered, &before).unwrap();
-        driver.render(&closed, &covered).unwrap();
+        driver
+            .render(&before, &RenderFrame::default())
+            .unwrap()
+            .expect_drawn();
+        driver.render(&covered, &before).unwrap().expect_drawn();
+        driver.render(&closed, &covered).unwrap().expect_drawn();
 
         let history: Vec<String> = driver
             .backend()
@@ -2095,9 +3829,12 @@ mod tests {
         );
 
         let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
-        driver.render(&before, &RenderFrame::default()).unwrap();
-        driver.render(&overlay, &before).unwrap();
-        driver.render(&after, &overlay).unwrap();
+        driver
+            .render(&before, &RenderFrame::default())
+            .unwrap()
+            .expect_drawn();
+        driver.render(&overlay, &before).unwrap().expect_drawn();
+        driver.render(&after, &overlay).unwrap().expect_drawn();
 
         let seen: Vec<String> = driver
             .backend()
@@ -2140,10 +3877,13 @@ mod tests {
         };
 
         let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
-        driver.render(&frame, &RenderFrame::default()).unwrap();
+        driver
+            .render(&frame, &RenderFrame::default())
+            .unwrap()
+            .expect_drawn();
         // A second identical frame: the watermark has advanced, so nothing is
         // re-appended and whatever the first frame failed to emit is gone.
-        driver.render(&frame, &frame).unwrap();
+        driver.render(&frame, &frame).unwrap().expect_drawn();
 
         let history: Vec<String> = driver
             .backend()
@@ -2206,17 +3946,20 @@ mod tests {
         ]);
 
         let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
-        driver.render(&before, &RenderFrame::default()).unwrap();
+        driver
+            .render(&before, &RenderFrame::default())
+            .unwrap()
+            .expect_drawn();
         let banked = driver.backend().scrollback_lines().len();
 
-        driver.render(&overlay, &before).unwrap();
+        driver.render(&overlay, &before).unwrap().expect_drawn();
         assert_eq!(
             driver.backend().scrollback_lines().len(),
             banked,
             "opening the overlay scrolled the transcript it only covers"
         );
 
-        driver.render(&after, &overlay).unwrap();
+        driver.render(&after, &overlay).unwrap().expect_drawn();
         let seen: Vec<String> = driver
             .backend()
             .scrollback_lines()
@@ -2234,11 +3977,11 @@ mod tests {
         }
     }
 
-    // The caller's bounded replay may keep rows the driver's row cap would
-    // drop — the runtime replays the root header outside it. A deferral must
-    // therefore leave no driver-owned reflow armed, or the next update purges
-    // and replays a plain suffix, losing the header until the caller's
-    // reconstruction repairs it.
+    // The caller's bounded replay keeps rows a plain suffix truncation would
+    // drop — the runtime replays the root header outside its row cap. A deferral
+    // must therefore leave no reflow the driver can finish on its own, or the
+    // next update purges and replays that suffix, losing the header until the
+    // caller's reconstruction repairs it.
     #[test]
     fn a_deferral_preserves_history_the_callers_replay_kept_outside_its_cap() {
         fn cement(index: u64, text: &str) -> RenderLine {
@@ -2275,9 +4018,7 @@ mod tests {
             VirtualTerminal::new(size.width, size.height),
             size,
             Position::new(0, 0),
-            Some(2),
         );
-        driver.on_resize();
         assert_eq!(
             driver
                 .render_reflow_with_emission(
@@ -2289,7 +4030,7 @@ mod tests {
             ReflowOutcome::Deferred
         );
 
-        driver.render(&closed, &overlay).unwrap();
+        driver.render(&closed, &overlay).unwrap().expect_drawn();
 
         let seen: Vec<String> = driver
             .backend()
@@ -2342,12 +4083,21 @@ mod tests {
         ]);
 
         let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
-        driver.render(&before, &RenderFrame::default()).unwrap();
-        driver.render(&palette(10), &before).unwrap();
+        driver
+            .render(&before, &RenderFrame::default())
+            .unwrap()
+            .expect_drawn();
+        driver.render(&palette(10), &before).unwrap().expect_drawn();
         // Shorter than the original live block, so the placement moves.
-        driver.render(&palette(2), &palette(10)).unwrap();
-        driver.render(&palette(10), &palette(2)).unwrap();
-        driver.render(&after, &palette(10)).unwrap();
+        driver
+            .render(&palette(2), &palette(10))
+            .unwrap()
+            .expect_drawn();
+        driver
+            .render(&palette(10), &palette(2))
+            .unwrap()
+            .expect_drawn();
+        driver.render(&after, &palette(10)).unwrap().expect_drawn();
 
         let seen: Vec<String> = driver
             .backend()
@@ -2409,25 +4159,36 @@ mod tests {
 
         let mut driver =
             FrameDriver::new(VirtualTerminal::new(before_size.width, before_size.height));
-        driver.render(&before, &RenderFrame::default()).unwrap();
-        driver.render(&palette(12, before_size), &before).unwrap();
+        driver
+            .render(&before, &RenderFrame::default())
+            .unwrap()
+            .expect_drawn();
+        driver
+            .render(&palette(12, before_size), &before)
+            .unwrap()
+            .expect_drawn();
 
-        driver.on_resize();
         driver
             .backend_mut()
             .resize(after_size.width, after_size.height);
         driver
             .render(&palette(12, after_size), &palette(12, before_size))
-            .unwrap();
+            .unwrap()
+            .expect_drawn();
         // Filtering shrinks the palette below the viewport, so the deferred
         // reconstruction runs while the overlay is still open.
         driver
             .render(&palette(4, after_size), &palette(12, after_size))
-            .unwrap();
+            .unwrap()
+            .expect_drawn();
         driver
             .render(&palette(12, after_size), &palette(4, after_size))
-            .unwrap();
-        driver.render(&after, &palette(12, after_size)).unwrap();
+            .unwrap()
+            .expect_drawn();
+        driver
+            .render(&after, &palette(12, after_size))
+            .unwrap()
+            .expect_drawn();
 
         let seen: Vec<String> = driver
             .backend()
@@ -2471,11 +4232,14 @@ mod tests {
         let shorter = frame(5, size);
         let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
 
-        driver.render(&filled, &RenderFrame::default()).unwrap();
+        driver
+            .render(&filled, &RenderFrame::default())
+            .unwrap()
+            .expect_drawn();
         // The block shrinks by a row and grows back, the shape a spinner row
         // arriving and leaving produces mid-stream. Both are relative repaints.
-        driver.render(&shorter, &filled).unwrap();
-        driver.render(&filled, &shorter).unwrap();
+        driver.render(&shorter, &filled).unwrap().expect_drawn();
+        driver.render(&filled, &shorter).unwrap().expect_drawn();
 
         let leaked: Vec<String> = driver
             .backend()
@@ -2522,7 +4286,10 @@ mod tests {
             viewport: size,
         };
         let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
-        driver.render(&initial, &RenderFrame::default()).unwrap();
+        driver
+            .render(&initial, &RenderFrame::default())
+            .unwrap()
+            .expect_drawn();
 
         let resized = RenderFrame {
             lines: vec![
@@ -2539,9 +4306,8 @@ mod tests {
             }),
             viewport: size,
         };
-        driver.on_resize();
-        driver.render(&resized, &initial).unwrap();
-        driver.render(&resized, &resized).unwrap();
+        driver.render(&resized, &initial).unwrap().expect_drawn();
+        driver.render(&resized, &resized).unwrap().expect_drawn();
 
         let rows = driver
             .backend()
@@ -2639,7 +4405,6 @@ mod tests {
             FailingBackend::default(),
             frame.viewport,
             Position::new(0, 0),
-            Some(10_000),
         );
         successful
             .render_reflow_with_emission(
@@ -2655,7 +4420,6 @@ mod tests {
                 FailingBackend::failing_at(fail_at),
                 frame.viewport,
                 Position::new(0, 0),
-                Some(10_000),
             );
             let error = driver
                 .render_reflow_with_emission(

@@ -2,11 +2,52 @@
 
 ## Status
 
-Proposed. Implementation brief for Claude; no work in this plan is complete.
+Phase 2 is **done**. Phases 1, 3, 4, 5 and 6 are proposed and not implemented.
 
-This plan is based on the renderer, driver, geometry, history formatter, and
-tests reviewed in this conversation. It does not certify the latest worktree.
-Before implementation, reconcile it with concurrent edits and preserve them.
+Phase 2 landed on `wip/transcript-preservation-property`; what it took, the tests
+that hold it, the mutations they catch and the cost it added are recorded in
+`TERMINAL_RENDERING_CONFIDENCE.md` under "One reconstruction owner, and what it
+took". In outline:
+
+- `FrameDriver::render*` returns `FrameOutcome::{Drawn, ReconstructionRequired}`
+  with a typed reason, asked before any output and before the emission watermark,
+  the coverage record or the viewport move.
+- `on_resize`, `pending_resize` and the driver's `resize_reflow_max_rows` are
+  deleted, not renamed. Reconstruction is issued through
+  `render_reflow_with_emission`; callers must not pass `ResizeReflow` to
+  `render_with_intent`, which checks this with a debug assertion.
+- `ActiveRenderer` answers every refusal with `state.reflow_frame` under its own
+  retention bound and reports the `ReplayScope` that call produced — one policy
+  for the reconstruction it schedules and the one a refused frame asks for.
+- A deferral is reported, the timer disarms rather than retrying, and the first
+  frame that uncovers the transcript re-arms the request. A refusal arriving while
+  the request is already blocked draws the volatile block and places no history,
+  rather than formatting the bounded history again to rediscover the same overlay —
+  disarming the timer stops the scheduled retry, not this one.
+- A reconstruction that ran discharges the request whichever door it came through.
+  Discharging only in the event loop's scheduled path left a refusal-driven replay
+  with a timer armed for a duplicate purge, and a completed replay with `blocked`
+  still set.
+- `ActiveRenderer` is generic over its backend so the coordination itself is
+  tested at the coordinator (`runtime::renderer::coordination_tests`), because no
+  driver test can show which history answered a refusal.
+
+One preflight belongs to the driver rather than to this phase, and it is the
+subtle part: the refusal has to be decided from the coverage the frame *leaves*,
+not the coverage it finds. A frame that grows an overlay over band rows and appends
+cement at once creates both together, and a check reading the old count draws it.
+`geometry::live_top` and `FrameDriver::rows_above` are single owners for that
+prediction so the preflight cannot disagree with the layout.
+
+The `reflow_deferred` boolean this phase's brief suggested removing is still
+there: the event loop reads it to decide whether to record the reflow as done,
+and the outcome is not otherwise in scope at that point. Phase 3 replaces both it
+and the remaining lifecycle flags with one typed state, which is where that
+belongs.
+
+The status above records Phase 2 as completed in this worktree. The remaining
+phases are proposed and must be reconciled with the renderer and concurrent edits
+before they begin.
 
 The immediate goal is to make resize and overlay transitions correct by
 construction at their coordination boundary. This complements
@@ -16,9 +57,10 @@ transcript sweep remain separate work, not implicitly completed by this plan.
 ## Problem and intended behavior
 
 The application owns canonical transcript content and its replay policy. The
-terminal driver owns emission and physical placement. Currently both can decide
-to reconstruct history: the runtime schedules a bounded replay, while the driver
-can promote an ordinary update to a reconstruction using its own row cap.
+terminal driver owns emission and physical placement. Both used to decide whether
+to reconstruct history: the runtime scheduled a bounded replay, while the driver
+could promote an ordinary update to a reconstruction using its own row cap. Phase
+2 removed the second owner; the rest of this section is the problem it solved.
 
 That creates contradictory states. The runtime can regard reconstruction as
 blocked while the driver still considers resize pending. On overlay dismissal,
@@ -149,6 +191,9 @@ Exit criterion: the test exposes the erroneous handoff on the affected baseline,
 with an assertion about output or retained content, not just an internal flag.
 
 ## Phase 2 — Give the coordinator exclusive reconstruction authority
+
+**Done.** See the status block above; the brief below is kept as the record of
+what was asked for.
 
 Remove the driver's ability to promote an ordinary update into reconstruction.
 Audit `on_resize`, `pending_resize`, `render`, `render_with_intent`, and

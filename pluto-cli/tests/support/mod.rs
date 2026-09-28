@@ -1,4 +1,7 @@
 #![cfg(unix)]
+// Each test file uses a different slice of the harness; the conformance probe
+// uses almost none of the session side, and vice versa.
+#![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -580,6 +583,181 @@ impl TmuxSession {
 impl Drop for TmuxSession {
     fn drop(&mut self) {
         let _ = self.run(&["kill-server"]);
+    }
+}
+
+/// A bare tmux pane that renders a byte stream and nothing else.
+///
+/// Distinct from [`TmuxSession`], which launches Pluto: a conformance
+/// measurement has to compare the terminal's state against a model's, so the
+/// pane must contain exactly the bytes under test. There is no shell prompt and
+/// no echo — the pane runs `cat` on a file directly, so what the emulator
+/// receives is the production encoder's output and nothing besides.
+#[derive(Debug)]
+pub struct TmuxProbe {
+    socket: String,
+    pane: String,
+    height: u16,
+    _root: tempfile::TempDir,
+}
+
+impl TmuxProbe {
+    /// A detached pane of exactly `width` by `height` cells.
+    ///
+    /// The geometry is read back and checked rather than assumed: a status line
+    /// or a minimum size would otherwise silently shift every row the
+    /// measurement is about.
+    pub fn start(width: u16, height: u16) -> Result<Self, String> {
+        let root = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let socket = format!(
+            "pluto-probe-{}-{}",
+            std::process::id(),
+            NEXT_SOCKET.fetch_add(1, Ordering::Relaxed)
+        );
+        let mut probe = Self {
+            socket,
+            pane: String::new(),
+            height,
+            _root: root,
+        };
+        probe.run_checked(&[
+            "new-session",
+            "-d",
+            "-x",
+            &width.to_string(),
+            "-y",
+            &height.to_string(),
+            "sleep",
+            "600",
+        ])?;
+        // The status line belongs to the client, but a configured one can still
+        // take a row from the window; turning it off makes the pane the window.
+        probe.run_checked(&["set-option", "-g", "status", "off"])?;
+        let ids = probe.run_checked(&["list-panes", "-a", "-F", "#{pane_id}"])?;
+        let pane = String::from_utf8_lossy(&ids.stdout).trim().to_string();
+        if pane.is_empty() {
+            return Err("tmux reported no pane for the probe".to_string());
+        }
+        probe.pane = pane;
+        let geometry = probe.run_checked(&[
+            "display-message",
+            "-p",
+            "-t",
+            &probe.pane,
+            "#{pane_width} #{pane_height}",
+        ])?;
+        let geometry = String::from_utf8_lossy(&geometry.stdout).trim().to_string();
+        let expected = format!("{width} {height}");
+        if geometry != expected {
+            return Err(format!(
+                "probe pane is {geometry:?}, not the {expected:?} the measurement assumes"
+            ));
+        }
+        Ok(probe)
+    }
+
+    fn run(&self, args: &[&str]) -> std::io::Result<Output> {
+        Command::new("tmux")
+            .arg("-L")
+            .arg(&self.socket)
+            .arg("-f")
+            .arg("/dev/null")
+            .args(args)
+            .output()
+    }
+
+    fn run_checked(&self, args: &[&str]) -> Result<Output, String> {
+        let output = self.run(args).map_err(|error| error.to_string())?;
+        if !output.status.success() {
+            return Err(format!(
+                "tmux {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        Ok(output)
+    }
+
+    /// Deliver `bytes` and wait for repeated identical pane snapshots.
+    ///
+    /// The marker confirms the writer finished; matching captures are a settling
+    /// heuristic, not proof that all emulator work is complete. A timeout reports
+    /// the last observed state.
+    pub fn feed(&self, bytes: &[u8]) -> Result<(), String> {
+        let root = self._root.path();
+        // A marker from startup or a previous feed must not satisfy this writer.
+        let done = root.join(format!(
+            "done-{}",
+            NEXT_SOCKET.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(root.join("bytes"), bytes).map_err(|error| error.to_string())?;
+        self.run_checked(&["respawn-pane", "-k", "-t", &self.pane, "sh", "-c", &{
+            format!(
+                "cat {}; : > {}; exec sleep 600",
+                shell_quote_path(&root.join("bytes")),
+                shell_quote_path(&done)
+            )
+        }])?;
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done.exists() {
+            if Instant::now() >= deadline {
+                return Err("the probe's writer never finished".to_string());
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        }
+        let mut last = None;
+        while Instant::now() < deadline {
+            let current = self.read_state()?;
+            if last.as_ref() == Some(&current) {
+                return Ok(());
+            }
+            last = Some(current);
+            std::thread::sleep(POLL_INTERVAL);
+        }
+        Err(format!(
+            "the probe's pane never settled; last read was {last:?}"
+        ))
+    }
+
+    /// The pane's ordered history and its visible rows, each trailing-trimmed.
+    ///
+    /// The visible rows are padded to the pane height: tmux omits trailing blank
+    /// rows from a capture, and a comparison against a model that always reports
+    /// every row would otherwise fail on the padding rather than on the content.
+    pub fn state(&self) -> Result<(Vec<String>, Vec<String>), String> {
+        self.read_state()
+    }
+
+    fn read_state(&self) -> Result<(Vec<String>, Vec<String>), String> {
+        let history = self.capture("-10000", "-1")?;
+        let mut screen = self.capture("0", &(self.height.saturating_sub(1)).to_string())?;
+        screen.resize(self.height as usize, String::new());
+        Ok((history, screen))
+    }
+
+    fn capture(&self, start: &str, end: &str) -> Result<Vec<String>, String> {
+        let output = self.run_checked(&[
+            "capture-pane",
+            "-p",
+            "-t",
+            &self.pane,
+            "-S",
+            start,
+            "-E",
+            end,
+        ])?;
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(|row| row.trim_end().to_string())
+            .collect())
+    }
+}
+
+impl Drop for TmuxProbe {
+    fn drop(&mut self) {
+        if let Err(error) = self.run_checked(&["kill-server"]) {
+            eprintln!("failed to stop tmux probe server {}: {error}", self.socket);
+        }
     }
 }
 

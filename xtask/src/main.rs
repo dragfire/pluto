@@ -14,14 +14,20 @@ use std::time::Instant;
 
 /// `pluto-cli` integration targets that drive a real terminal through tmux.
 ///
-/// Held out of `FAST` on cost alone, not importance: these four are about 31 of
-/// the 32 seconds `-p pluto-cli` adds over `--lib`, and a gate that takes a
-/// minute gets bypassed. They run in `FULL`, as part of `cli all tests`.
-const CLI_TERMINAL_TESTS: [&str; 4] = [
+/// Held out of `FAST` on cost alone, not importance: these are about 31 of the
+/// 32 seconds `-p pluto-cli` adds over `--lib`, and a gate that takes a minute
+/// gets bypassed. They run in `FULL`, as part of `cli all tests`.
+///
+/// `tmux_terminal_conformance` is the odd one: it drives no application, only
+/// the production encoder into a bare pane, to measure the terminal behaviours
+/// `VirtualTerminal` claims. It belongs here because it needs tmux, not because
+/// it is slow.
+const CLI_TERMINAL_TESTS: [&str; 5] = [
     "tmux_interrupts",
     "tmux_resize_reflow",
     "tmux_task_panel",
     "tmux_plan_handoff",
+    "tmux_terminal_conformance",
 ];
 
 /// One command in a stage, with the reason it is in the gate.

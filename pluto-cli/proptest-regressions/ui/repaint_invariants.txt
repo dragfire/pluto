@@ -9,3 +9,4 @@ cc ddd4f7cf631b82d4b7b6a890a2aeb52f8bcedc44653cd02f2949ad5d50e54120 # shrinks to
 cc edc7b86c32f458925a799331343897ae02a4178fa1e181fd46803bce1d42148f # shrinks to steps = [OpenPicker(Model), Text("a")], width = 10, height = 18, layout = Transcript, detail = Compact
 cc 0b2b8ca181a25de2aed4853890f8c33b91c2484e2fc21b320fadaa51cf46355f # shrinks to steps = [Push('/'), Text(""), Error("boom"), Pop], width = 40, height = 29, layout = Transcript, detail = Compact
 cc 4e5ea5f9bcfb69e0130cf0dd428e635dfcc9f50a7437092413fc10744cac952b # shrinks to steps = [Text("a"), Error("boom"), ToolOk, Text("a"), OpenPicker(Palette), Pop], width = 10, height = 10, layout = Transcript, detail = Compact
+cc 044926bfe895c7e4d3509f74baa262712f6a28aad2f9406d65a3916259c2b6a9 # shrinks to steps = [ToolOk, Text("a"), OpenPicker(Palette), Reason(""), Pop], width = 12, height = 26, layout = Zen, detail = Verbose
