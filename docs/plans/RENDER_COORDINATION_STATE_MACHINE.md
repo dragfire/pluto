@@ -6,8 +6,8 @@ Phase 2 is **done**. Phases 1, 3, 4, 5 and 6 are proposed and not implemented.
 
 Phase 2 landed on `wip/transcript-preservation-property`; what it took, the tests
 that hold it, the mutations they catch and the cost it added are recorded in
-`TERMINAL_RENDERING_CONFIDENCE.md` under "One reconstruction owner, and what it
-took". In outline:
+`done/TERMINAL_RENDERING_CONFIDENCE.md` under "One reconstruction owner, and
+what it took". In outline:
 
 - `FrameDriver::render*` returns `FrameOutcome::{Drawn, ReconstructionRequired}`
   with a typed reason, asked before any output and before the emission watermark,
@@ -51,8 +51,9 @@ before they begin.
 
 The immediate goal is to make resize and overlay transitions correct by
 construction at their coordination boundary. This complements
-`TERMINAL_RENDERING_CONFIDENCE.md`: the tmux conformance gate and ordered
-transcript sweep remain separate work, not implicitly completed by this plan.
+`done/TERMINAL_RENDERING_CONFIDENCE.md`, which has since completed: its tmux
+conformance gate and ordered transcript sweep are separate work, not implicitly
+completed by this plan, and completing them did not implement these phases.
 
 ## Problem and intended behavior
 

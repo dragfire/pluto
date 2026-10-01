@@ -526,11 +526,13 @@ four times and bank four rows. The new command counter includes cursor moves
 and erases, whose cost is invisible to the existing payload/newline counters.
 
 Only tmux 3.6b was measured. iTerm2, Ghostty and Apple Terminal remain
-unverified; that is Phase 6.
+unverified, and Phase 6 found that none of them can be measured
+automatically — see "Single-emulator limit" in `pluto-tui/AGENTS.md`.
 
 ### What remains
 
-- Phase 6.
+- Nothing in this plan. The items below are stated behaviours and known
+  limits, not open work.
 - Filtering an overlay shorter does not redraw the transcript into the rows it
   vacates, and a block that shrinks back does not descend again; the transcript
   returns at the close. That is existing intended behaviour
@@ -771,13 +773,14 @@ complete the broader conformance or emulator work here. It also completes Phase
 2 of `RENDER_COORDINATION_STATE_MACHINE.md`; that plan's other phases remain
 proposed.
 
-Next in this plan: Phase 6.
+Next in this plan: nothing.
 
 ## Status
 
-Phases 1 through 5 are done; Phase 6 is open. Phase 2 of
-`RENDER_COORDINATION_STATE_MACHINE.md` is also done; its other phases remain
-proposed.
+**Complete (2026-09-30).** Phases 1 through 5 are implemented; Phase 6 was
+investigated and closed without an adapter, because no second emulator can be
+driven headlessly. Phase 2 of `RENDER_COORDINATION_STATE_MACHINE.md` is also
+done; that plan's other phases remain proposed and are the live follow-up work.
 
 Proposed on 2026-09-19 after four rendering defects were fixed on
 `polish_round_1`:
@@ -1306,16 +1309,39 @@ are, with the argument. Estimate: half a day for the audit.
 
 ### Phase 6 — A second real emulator, if it can be automated
 
-tmux is the only emulator this repository can currently drive headlessly. Limit
-the initial feasibility investigation to half a day; adding a working adapter
-gets its own estimate after the automation boundary is understood:
+**Status (2026-09-30): investigated; no second emulator is automatable.** The
+limit and what was checked are now recorded under "Single-emulator limit" in
+`pluto-tui/AGENTS.md`, and `VirtualTerminal`'s doc comment points at it. No
+adapter was written.
 
-- Ghostty and WezTerm both ship CLI/IPC surfaces that may allow scripted panes.
-- Failing that, record the byte stream with `script(1)` — already proven in this
-  session — and replay it into each emulator manually at release time, checking
-  the two behaviours in the table above.
-- If neither is practical, say so in `pluto-tui/AGENTS.md` and keep the
-  single-emulator limit written down where the model's comment already states it.
+A candidate has to do three things: run with no display, read ordered
+scrollback separately from the visible grid, and report the cursor. The last
+one is not optional — half of Phase 4's restoration contracts assert caret
+placement, and an emulator that cannot report it can only re-check the
+assertions tmux already covers.
+
+| Candidate | Headless | Ordered scrollback | Cursor | Verdict |
+| --- | --- | --- | --- | --- |
+| tmux 3.6b | yes | `capture-pane -S` with `#{history_size}` | yes | the gate |
+| Ghostty 1.3.1 | n/a | no action reads a pane's text | no | ruled out |
+| Alacritty 0.16.1 | n/a | IPC is window and config only | no | ruled out |
+| kitty | **no** — requires OpenGL 3.3 | `@ get-text --extent=all` | `--add-cursor` | ruled out |
+| WezTerm | `wezterm-mux-server` | `cli get-text --start-line -N` | **no** — absent from `cli list --format json` | partial only |
+
+Ghostty and Alacritty were checked by running them; kitty and WezTerm from
+their published CLI references. WezTerm is the only partial candidate, and two
+questions were left unanswered because they only matter if the cursor gap is
+first closed: whether a headless pane can be given an exact rows × cols
+geometry, and whether it can be resized A -> B -> A. `adjust-pane-size` takes a
+delta, not a size.
+
+Replacing the model with a terminal crate is separately ruled out above: both
+`vt100` and `alacritty_terminal` disagree with tmux on the scroll-region rule
+the cement design rests on, and all three share the `CSI J` blind spot.
+
+The remaining check is manual and not a gate: record the byte stream with
+`script(1)` and replay it into a GUI emulator at release time, looking at the
+two behaviours in the table above.
 
 ## Candidate rules for AGENTS.md
 

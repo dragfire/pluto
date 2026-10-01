@@ -49,10 +49,11 @@ pub enum TermOp {
 /// discarding its top row until `tmux_terminal_conformance` measured otherwise.
 ///
 /// A behaviour asserted here about a real terminal needs a measurement beside
-/// it, in `pluto-cli/tests/tmux_terminal_conformance.rs`. Only tmux (3.6b) has
-/// ever been measured; iTerm2, Ghostty and Apple Terminal are unverified, and
-/// the conformance matrix over every `TerminalCommand` variant remains Phase 1
-/// of `docs/plans/TERMINAL_RENDERING_CONFIDENCE.md`.
+/// it, in `pluto-cli/tests/tmux_terminal_conformance.rs`, which crosses every
+/// `TerminalCommand` variant with the cursor contexts the layout produces.
+/// Only tmux (3.6b) has ever been measured; iTerm2, Ghostty and Apple Terminal
+/// are unverified. No second emulator can be driven headlessly — see
+/// "Single-emulator limit" in `pluto-tui/AGENTS.md` for what was checked.
 #[derive(Debug, Clone)]
 pub struct VirtualTerminal {
     width: u16,
@@ -231,7 +232,7 @@ impl VirtualTerminal {
             //
             // This condition used to be `top == 0`, which is what
             // `alacritty_terminal` does (`grid::scroll_up` pushes only when
-            // `region.start == 0`) and what `docs/plans/
+            // `region.start == 0`) and what `docs/plans/done/
             // TERMINAL_RENDERING_CONFIDENCE.md` recorded — from a measurement
             // that only covered `top == 0`, where the two rules agree. The
             // driver issues no region with a non-zero top, so nothing it does
