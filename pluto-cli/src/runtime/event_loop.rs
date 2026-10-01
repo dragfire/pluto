@@ -10,7 +10,7 @@ use pluto_engine::history::{History, HistoryEntry, SessionSummary};
 use tokio::sync::{mpsc, watch};
 
 use super::effects::{EffectDeps, EffectParts, ExecutionOutcome, HostState};
-use super::renderer::ActiveRenderer;
+use super::renderer::{ActiveRenderer, FrameRequest};
 use super::session::RuntimeSession;
 use crate::config::CliConfig;
 use crate::mock;
@@ -25,8 +25,8 @@ use crate::ui::provider_setup::ProviderOption;
 use crate::ui::screen::statusline::UiLayout;
 use crate::ui::state::{ConfigDefaults, UiState};
 use crate::ui::transcript::ActivityDetail;
-use pluto_tui::geometry::{Position, Size, inline_content_width};
-use pluto_tui::render::RenderIntent;
+use pluto_tui::geometry::{Position, Size};
+use pluto_tui::render::ReflowOutcome;
 use pluto_tui::theme::{Theme, ThemeCatalog};
 
 /// Dependencies for the interactive UI loop.
@@ -245,7 +245,7 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
     );
     if let Err(error) = host
         .renderer
-        .render(&mut state, width, height, RenderIntent::Update)
+        .render(&mut state, width, height, FrameRequest::Update)
     {
         // Best-effort: `error` is what the caller needs, but a terminal left
         // in raw mode outlives this process, so a failure to restore it is
@@ -499,7 +499,7 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
                 LoopTimer::Preview if host.renderer.preview_due(std::time::Instant::now()) => {
                     let (width, height) = state.size();
                     host.renderer
-                        .render(&mut state, width, height, RenderIntent::ResizePreview)?;
+                        .render(&mut state, width, height, FrameRequest::ResizePreview)?;
                     host.renderer.mark_previewed();
                 }
                 LoopTimer::Reflow if host.renderer.reflow_due(std::time::Instant::now()) => {
@@ -517,30 +517,22 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
                         );
                         continue;
                     }
-                    if inline_content_width(reported.0).is_none() {
-                        host.renderer.postpone_reflow(std::time::Instant::now());
-                        continue;
-                    }
-                    host.renderer.render(
-                        &mut state,
-                        reported.0,
-                        reported.1,
-                        RenderIntent::ResizeReflow,
-                    )?;
-                    // An overlay filling the viewport left nothing replayed, so
-                    // this is not a reconstruction to record. The renderer
-                    // disarms the timer and re-arms on the first frame that
-                    // uncovers the transcript; retrying here would reformat the
-                    // bounded history every quiet period for as long as the
-                    // overlay stays open.
-                    if host.renderer.reflow_deferred() {
-                        continue;
-                    }
-                    host.renderer
-                        .mark_reflowed(Size::new(reported.0, reported.1));
-                    if host.renderer.take_followup_recheck() {
-                        followup_recheck_at =
-                            Some(tokio::time::Instant::now() + RESIZE_FOLLOWUP_DELAY);
+                    let outcome =
+                        host.renderer
+                            .reconstruct_now(&mut state, reported.0, reported.1)?;
+                    match outcome {
+                        // Nothing was replayed — an overlay filling the
+                        // viewport, or a pane too narrow to lay a frame out.
+                        // The coordinator keeps the request and decides when it
+                        // becomes due again; recording a reconstruction here
+                        // would discard it.
+                        ReflowOutcome::Deferred => continue,
+                        // One recheck per reconstruction: the reported size can
+                        // still be stale at the moment the quiet period expires.
+                        ReflowOutcome::Reconstructed => {
+                            followup_recheck_at =
+                                Some(tokio::time::Instant::now() + RESIZE_FOLLOWUP_DELAY);
+                        }
                     }
                 }
                 LoopTimer::FollowupRecheck => {
@@ -563,7 +555,7 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
                 LoopTimer::None if needs_draw && !host.renderer.resize_pending() => {
                     let (width, height) = state.size();
                     host.renderer
-                        .render(&mut state, width, height, RenderIntent::Update)?;
+                        .render(&mut state, width, height, FrameRequest::Update)?;
                 }
                 LoopTimer::None | LoopTimer::Preview | LoopTimer::Reflow => {}
             }
@@ -655,7 +647,7 @@ fn render_final_frame(state: &mut UiState, host: &mut HostState) {
     let (width, height) = state.size();
     if let Err(error) = host
         .renderer
-        .render(state, width, height, RenderIntent::Update)
+        .render(state, width, height, FrameRequest::Update)
     {
         tracing::warn!(%error, "could not draw the final frame before exiting");
     }

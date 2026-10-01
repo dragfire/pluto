@@ -24,10 +24,6 @@ pub(crate) struct ActiveRenderer<B: Backend = CrosstermBackend<std::io::Stdout>>
     previous: RenderFrame,
     reflow: TranscriptReflowState,
     resize_reflow_max_rows: Option<usize>,
-    /// Set when the last reflow found an overlay filling the viewport and
-    /// replayed nothing. The loop must reissue the reflow rather than mark it
-    /// done, so the bounded history this renderer prepares is the one replayed.
-    reflow_deferred: bool,
     /// How many times `reconstruct` has been entered.
     ///
     /// The cost of a reconstruction is a bounded history formatted and replayed,
@@ -38,19 +34,68 @@ pub(crate) struct ActiveRenderer<B: Backend = CrosstermBackend<std::io::Stdout>>
     reconstruction_entries: usize,
 }
 
+/// What the coordinator may be asked to draw.
+///
+/// Reconstruction is deliberately absent: it is `reconstruct_now`, which
+/// returns the outcome its caller must handle. Routing one through the
+/// ordinary draw path is therefore a type error rather than a convention, and
+/// `RenderIntent::ResizeReflow` has no way to reach `render`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FrameRequest {
+    Update,
+    ResizePreview,
+}
+
+impl From<FrameRequest> for RenderIntent {
+    fn from(request: FrameRequest) -> Self {
+        match request {
+            FrameRequest::Update => RenderIntent::Update,
+            FrameRequest::ResizePreview => RenderIntent::ResizePreview,
+        }
+    }
+}
+
+/// Whether a reconstruction is owed, and if so whether it can be attempted.
+///
+/// One representation. Three used to describe it — a deadline, a `blocked`
+/// flag beside it, and a `reflow_deferred` boolean on the renderer — and they
+/// could disagree: `schedule_immediate_reflow` armed the deadline without
+/// clearing `blocked`, so a theme switch under a full-height overlay left the
+/// request both scheduled and blocked, and the refusal route read only the
+/// flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReflowLifecycle {
+    /// Nothing is owed.
+    Idle,
+    /// A reconstruction is owed at `due`. `preview_owed` is whether the live
+    /// block still has to be redrawn at the observed size before then.
+    Scheduled { due: Instant, preview_owed: bool },
+    /// A reconstruction is owed, and the last attempt found the viewport
+    /// covered and replayed nothing. Deliberately carries no deadline: every
+    /// retry would format the bounded history again only to rediscover the
+    /// same overlay. The first frame that uncovers the transcript, or any
+    /// event that schedules a fresh request, leaves this state.
+    Blocked,
+}
+
+/// The reconstruction request, plus the geometry and stream facts that outlive
+/// it.
+///
+/// The three remaining fields are not lifecycle duplicates:
+/// `last_observed_size` and `last_reflowed_size` answer "which geometry"
+/// rather than "owed or not", and both are read while the lifecycle is `Idle`;
+/// `resize_during_stream` records that a resize happened during a turn, which
+/// outlives the reconstruction that resize scheduled.
+///
+/// A fourth, `followup_recheck_pending`, was removed with this type: it was set
+/// by the completion call and taken by the next statement, so it could never be
+/// anything but true where it was read.
 #[derive(Debug)]
 struct TranscriptReflowState {
+    lifecycle: ReflowLifecycle,
     last_observed_size: Option<Size>,
     last_reflowed_size: Option<Size>,
-    pending_until: Option<Instant>,
-    preview_dirty: bool,
     resize_during_stream: bool,
-    followup_recheck_pending: bool,
-    /// A reflow found the viewport covered and replayed nothing. The timer is
-    /// disarmed while this holds: every retry would format the bounded history
-    /// again only to discover the same overlay. The first frame that uncovers
-    /// the transcript re-arms it.
-    blocked: bool,
 }
 
 const RESIZE_QUIET_PERIOD: Duration = Duration::from_millis(75);
@@ -58,72 +103,79 @@ const RESIZE_QUIET_PERIOD: Duration = Duration::from_millis(75);
 impl TranscriptReflowState {
     fn new() -> Self {
         Self {
+            lifecycle: ReflowLifecycle::Idle,
             last_observed_size: None,
             last_reflowed_size: None,
-            pending_until: None,
-            preview_dirty: false,
             resize_during_stream: false,
-            followup_recheck_pending: false,
-            blocked: false,
         }
     }
 
     fn observe_resize(&mut self, size: Size, stream_active: bool, now: Instant) {
-        if self.last_observed_size == Some(size) {
-            if self.pending_until.is_some() {
-                self.pending_until = Some(now + RESIZE_QUIET_PERIOD);
-                self.preview_dirty = true;
-                self.resize_during_stream |= stream_active;
-            } else if self.last_reflowed_size != Some(size) {
-                self.pending_until = Some(now + RESIZE_QUIET_PERIOD);
-                self.preview_dirty = true;
-                self.resize_during_stream |= stream_active;
-                self.followup_recheck_pending = false;
-            }
+        let repeat = self.last_observed_size == Some(size);
+        if repeat && !self.is_scheduled() && self.last_reflowed_size == Some(size) {
+            // The size is already on screen and nothing is owed. A duplicate
+            // notification for it is not a new request.
             return;
         }
-        self.last_observed_size = Some(size);
-        self.pending_until = Some(now + RESIZE_QUIET_PERIOD);
-        self.preview_dirty = true;
         self.resize_during_stream |= stream_active;
-        self.followup_recheck_pending = false;
+        self.last_observed_size = Some(size);
+        self.lifecycle = ReflowLifecycle::Scheduled {
+            due: now + RESIZE_QUIET_PERIOD,
+            preview_owed: true,
+        };
+    }
+
+    fn is_scheduled(&self) -> bool {
+        matches!(self.lifecycle, ReflowLifecycle::Scheduled { .. })
+    }
+
+    fn is_blocked(&self) -> bool {
+        self.lifecycle == ReflowLifecycle::Blocked
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        match self.lifecycle {
+            ReflowLifecycle::Scheduled { due, .. } => Some(due),
+            ReflowLifecycle::Idle | ReflowLifecycle::Blocked => None,
+        }
     }
 
     fn preview_due(&self, _now: Instant) -> bool {
-        self.preview_dirty && self.pending_until.is_some()
+        matches!(
+            self.lifecycle,
+            ReflowLifecycle::Scheduled {
+                preview_owed: true,
+                ..
+            }
+        )
     }
 
     fn reflow_due(&self, now: Instant) -> bool {
-        self.pending_until.is_some_and(|deadline| deadline <= now)
+        self.deadline().is_some_and(|due| due <= now)
     }
 
     fn mark_previewed(&mut self) {
-        self.preview_dirty = false;
+        if let ReflowLifecycle::Scheduled { preview_owed, .. } = &mut self.lifecycle {
+            *preview_owed = false;
+        }
     }
 
     fn mark_preview_dirty(&mut self) {
-        if self.pending_until.is_some() {
-            self.preview_dirty = true;
+        if let ReflowLifecycle::Scheduled { preview_owed, .. } = &mut self.lifecycle {
+            *preview_owed = true;
         }
     }
 
     /// A reconstruction ran, however it was issued.
     ///
-    /// The request is discharged in full: the timer disarms, no preview is owed,
-    /// and a block is over — a replay is the thing a blocked request was waiting
-    /// for, so leaving `blocked` set holds a request that has already been met.
-    /// Reached from both entry points, because a refused frame reconstructs
-    /// without the event loop's scheduled path ever running.
+    /// The request is discharged in full — a replay is the thing a blocked
+    /// request was waiting for, so leaving the block standing holds a request
+    /// that has already been met. Reached from both entry points, because a
+    /// refused frame reconstructs without the event loop's scheduled path ever
+    /// running.
     fn mark_reconstructed(&mut self, size: Size) {
         self.last_reflowed_size = Some(size);
-        self.pending_until = None;
-        self.preview_dirty = false;
-        self.blocked = false;
-    }
-
-    fn mark_reflowed(&mut self, size: Size) {
-        self.mark_reconstructed(size);
-        self.followup_recheck_pending = true;
+        self.lifecycle = ReflowLifecycle::Idle;
     }
 
     fn take_stream_finish_reflow(&mut self) -> bool {
@@ -135,23 +187,61 @@ impl TranscriptReflowState {
         true
     }
 
+    /// Ask for a reconstruction now: a theme swap, a transcript clear, or a
+    /// turn that ended after a resize.
+    ///
+    /// A blocked request absorbs this one. It is already owed, and none of
+    /// these events changes the coverage that blocked it, so arming a deadline
+    /// would buy exactly one formatting of the bounded history for the same
+    /// overlay to refuse again. Nothing is lost by waiting: the reconstruction
+    /// that eventually runs formats from current state, so the new theme or
+    /// the cleared transcript is what it replays.
+    ///
+    /// A resize is the exception and does not come through here — it changes
+    /// the geometry the coverage was measured against, so it must be allowed
+    /// to re-evaluate.
     fn schedule_immediate_reflow(&mut self) {
-        self.pending_until = Some(Instant::now());
+        if self.is_blocked() {
+            return;
+        }
+        self.arm_now();
+    }
+
+    /// Schedule a reconstruction with no quiet period. Keeps an owed preview
+    /// owed: the size has not changed, so nothing discharges it.
+    fn arm_now(&mut self) {
+        let preview_owed = matches!(
+            self.lifecycle,
+            ReflowLifecycle::Scheduled {
+                preview_owed: true,
+                ..
+            }
+        );
+        self.lifecycle = ReflowLifecycle::Scheduled {
+            due: Instant::now(),
+            preview_owed,
+        };
     }
 
     fn mark_blocked(&mut self) {
-        self.pending_until = None;
-        self.preview_dirty = false;
-        self.blocked = true;
+        self.lifecycle = ReflowLifecycle::Blocked;
+    }
+
+    /// Push a scheduled reconstruction back by one quiet period, for a frame
+    /// the coordinator cannot draw yet. Only a scheduled request can be
+    /// postponed: there is no deadline to move otherwise.
+    fn postpone(&mut self, now: Instant) {
+        if let ReflowLifecycle::Scheduled { due, .. } = &mut self.lifecycle {
+            *due = now + RESIZE_QUIET_PERIOD;
+        }
     }
 
     /// Re-arm a blocked reflow now that a frame has uncovered the transcript.
     fn observe_uncovered(&mut self) -> bool {
-        if !self.blocked {
+        if !self.is_blocked() {
             return false;
         }
-        self.blocked = false;
-        self.schedule_immediate_reflow();
+        self.arm_now();
         true
     }
 }
@@ -197,7 +287,6 @@ impl<B: Backend<Error = std::io::Error>> ActiveRenderer<B> {
             previous: RenderFrame::default(),
             reflow: TranscriptReflowState::new(),
             resize_reflow_max_rows,
-            reflow_deferred: false,
             #[cfg(test)]
             reconstruction_entries: 0,
         }
@@ -249,7 +338,7 @@ impl<B: Backend<Error = std::io::Error>> ActiveRenderer<B> {
     }
 
     pub(super) fn resize_deadline(&self) -> Option<Instant> {
-        self.reflow.pending_until
+        self.reflow.deadline()
     }
 
     pub(super) fn mark_previewed(&mut self) {
@@ -260,14 +349,6 @@ impl<B: Backend<Error = std::io::Error>> ActiveRenderer<B> {
         self.reflow.mark_preview_dirty();
     }
 
-    pub(super) fn mark_reflowed(&mut self, size: Size) {
-        self.reflow.mark_reflowed(size);
-    }
-
-    pub(super) fn take_followup_recheck(&mut self) -> bool {
-        std::mem::take(&mut self.reflow.followup_recheck_pending)
-    }
-
     pub(super) fn last_reflowed_size(&self) -> Option<Size> {
         self.reflow.last_reflowed_size
     }
@@ -276,16 +357,8 @@ impl<B: Backend<Error = std::io::Error>> ActiveRenderer<B> {
         self.reflow.take_stream_finish_reflow()
     }
 
-    pub(crate) fn reflow_deferred(&self) -> bool {
-        self.reflow_deferred
-    }
-
     pub(super) fn resize_pending(&self) -> bool {
-        self.reflow.pending_until.is_some()
-    }
-
-    pub(super) fn postpone_reflow(&mut self, now: Instant) {
-        self.reflow.pending_until = Some(now + RESIZE_QUIET_PERIOD);
+        self.reflow.is_scheduled()
     }
 
     /// Normalize/cement once, then emit through the frame driver.
@@ -305,35 +378,36 @@ impl<B: Backend<Error = std::io::Error>> ActiveRenderer<B> {
         self.driver.backend_mut()
     }
 
+    /// Draw an ordinary frame.
+    ///
+    /// `FrameRequest` has no reconstruction variant, so no caller can route one
+    /// through here by passing an intent: reconstruction is `reconstruct_now`,
+    /// which returns the outcome its caller has to handle. A refusal from the
+    /// driver still reconstructs — that is this coordinator's decision to make,
+    /// and it is made below, not asked for by the caller.
     pub(crate) fn render(
         &mut self,
         state: &mut UiState,
         width: u16,
         height: u16,
-        intent: RenderIntent,
+        request: FrameRequest,
     ) -> Result<()> {
         if inline_content_width(width).is_none() {
             return Ok(());
         }
 
-        if intent == RenderIntent::ResizeReflow {
-            return self.reconstruct(state, width, height);
-        }
-
-        let normalized = match intent {
-            RenderIntent::ResizePreview => {
+        let normalized = match request {
+            FrameRequest::ResizePreview => {
                 state.preview_frame(self.compiler.theme(), width, height)
             }
-            RenderIntent::Update | RenderIntent::ResizeReflow => {
-                state.render_frame(self.compiler.theme(), width, height)
-            }
+            FrameRequest::Update => state.render_frame(self.compiler.theme(), width, height),
         };
         let frame = self
             .compiler
             .compile_layout(normalized, Size::new(width, height));
-        let outcome = self
-            .driver
-            .render_with_intent(&frame, &self.previous, intent)?;
+        let outcome =
+            self.driver
+                .render_with_intent(&frame, &self.previous, RenderIntent::from(request))?;
         if !overlay_fills_viewport(&frame) {
             self.reflow.observe_uncovered();
         }
@@ -350,7 +424,7 @@ impl<B: Backend<Error = std::io::Error>> ActiveRenderer<B> {
         // the retry `mark_blocked` exists to stop, reached by the refusal route
         // instead of by the timer. Draw the volatile block, place no history, and
         // leave the request where it is.
-        if self.reflow.blocked {
+        if self.reflow.is_blocked() {
             tracing::debug!(
                 ?refused,
                 "deferring: the frame cannot be placed and there is nothing to replay into"
@@ -369,6 +443,28 @@ impl<B: Backend<Error = std::io::Error>> ActiveRenderer<B> {
             ?refused,
             "reconstructing: the frame cannot be placed as it is"
         );
+        self.reconstruct(state, width, height).map(|_| ())
+    }
+
+    /// Run the reconstruction the coordinator has scheduled.
+    ///
+    /// The scheduled door. Returns what the replay did, because the caller has
+    /// to know: a deferral leaves the request owed, and recording the
+    /// reconstruction as done would discard it.
+    pub(crate) fn reconstruct_now(
+        &mut self,
+        state: &mut UiState,
+        width: u16,
+        height: u16,
+    ) -> Result<ReflowOutcome> {
+        if inline_content_width(width).is_none() {
+            // Too narrow to lay a frame out at all. The request stays owed and
+            // its deadline moves, so this does not spin on a pane that is one
+            // column wide; a replay into a width that cannot hold a row would
+            // purge history to write nothing.
+            self.reflow.postpone(Instant::now());
+            return Ok(ReflowOutcome::Deferred);
+        }
         self.reconstruct(state, width, height)
     }
 
@@ -402,7 +498,12 @@ impl<B: Backend<Error = std::io::Error>> ActiveRenderer<B> {
     /// reports the `ReplayScope` that describes it. Provenance comes from the call
     /// that applied the bound: counting rendered rows here cannot tell a complete
     /// header-only replay from a truncated one.
-    fn reconstruct(&mut self, state: &mut UiState, width: u16, height: u16) -> Result<()> {
+    fn reconstruct(
+        &mut self,
+        state: &mut UiState,
+        width: u16,
+        height: u16,
+    ) -> Result<ReflowOutcome> {
         #[cfg(test)]
         {
             self.reconstruction_entries += 1;
@@ -420,21 +521,21 @@ impl<B: Backend<Error = std::io::Error>> ActiveRenderer<B> {
             .driver
             .render_reflow_with_emission(&frame, emission, scope)?;
         self.previous = frame;
-        // A deferral keeps the request: an overlay filling the viewport leaves
-        // nothing to replay into, so the timer disarms and the first frame that
-        // uncovers the transcript re-arms it. No retry loop, no repeated
-        // formatting, and the request is not lost.
-        self.reflow_deferred = outcome == ReflowOutcome::Deferred;
-        if self.reflow_deferred {
-            self.reflow.mark_blocked();
-        } else {
-            // Discharged here rather than only in the event loop's scheduled path:
-            // a refused frame reconstructs without that path running, and the
-            // request it satisfies — a re-armed timer, a block the replay just
-            // ended — would otherwise stay live and buy a second purge.
-            self.reflow.mark_reconstructed(Size::new(width, height));
+        match outcome {
+            // A deferral keeps the request: an overlay filling the viewport
+            // leaves nothing to replay into, so the timer disarms and the first
+            // frame that uncovers the transcript re-arms it. No retry loop, no
+            // repeated formatting, and the request is not lost.
+            ReflowOutcome::Deferred => self.reflow.mark_blocked(),
+            // Discharged here rather than only in the event loop's scheduled
+            // path: a refused frame reconstructs without that path running, and
+            // the request it satisfies — a re-armed timer, a block the replay
+            // just ended — would otherwise stay live and buy a second purge.
+            ReflowOutcome::Reconstructed => {
+                self.reflow.mark_reconstructed(Size::new(width, height));
+            }
         }
-        Ok(())
+        Ok(outcome)
     }
 }
 
@@ -472,9 +573,9 @@ mod resize_state_tests {
     fn resize_during_stream_requests_completion_reflow() {
         let mut state = TranscriptReflowState::new();
         state.observe_resize(Size::new(40, 10), true, Instant::now());
-        state.mark_reflowed(Size::new(40, 10));
+        state.mark_reconstructed(Size::new(40, 10));
         assert!(state.take_stream_finish_reflow());
-        assert!(state.pending_until.is_some());
+        assert!(state.is_scheduled());
         assert!(!state.take_stream_finish_reflow());
     }
 
@@ -496,18 +597,18 @@ mod resize_state_tests {
         let now = Instant::now();
         let final_size = Size::new(100, 30);
         state.observe_resize(final_size, false, now);
-        state.mark_reflowed(Size::new(80, 20));
+        state.mark_reconstructed(Size::new(80, 20));
 
         state.observe_resize(final_size, false, now);
 
         assert_eq!(state.last_observed_size, Some(final_size));
         assert_eq!(state.last_reflowed_size, Some(Size::new(80, 20)));
-        assert!(state.pending_until.is_some());
+        assert!(state.is_scheduled());
     }
 
     /// Pins the Change-1 trigger without building an `ActiveRenderer`, which
     /// would need a live terminal: `set_theme`'s whole contribution is this
-    /// call, and the event loop keys off `pending_until` alone.
+    /// call, and the event loop keys off the scheduled deadline alone.
     #[test]
     fn an_immediate_reflow_is_due_at_once() {
         let mut state = TranscriptReflowState::new();
@@ -516,7 +617,7 @@ mod resize_state_tests {
 
         state.schedule_immediate_reflow();
 
-        assert!(state.pending_until.is_some());
+        assert!(state.is_scheduled());
         assert!(state.reflow_due(Instant::now()));
     }
 
@@ -548,39 +649,30 @@ mod resize_state_tests {
         state.mark_blocked();
         state.observe_uncovered();
 
-        assert!(state.pending_until.is_some());
+        assert!(state.is_scheduled());
         assert_eq!(state.last_reflowed_size, None);
         // Re-arming is one-shot: a later uncovered frame is not another reflow.
         assert!(!state.observe_uncovered());
     }
 
-    /// A reflow that completed ends a block. `mark_blocked` holds a request for a
-    /// replay and `mark_reflowed` says one ran, so the two cannot both stand — and
-    /// a block that outlives the replay satisfying it re-arms the timer on the next
+    /// A reflow that completed ends a block: a replay is what the block was
+    /// waiting for. A block that outlives it re-arms the timer on the next
     /// uncovered frame, for a reconstruction of history that was just rebuilt.
     #[test]
     fn a_completed_reflow_ends_a_block() {
         let mut state = TranscriptReflowState::new();
         state.observe_resize(Size::new(80, 20), false, Instant::now());
         state.mark_blocked();
-        assert!(state.blocked);
+        assert!(state.is_blocked());
 
-        state.mark_reflowed(Size::new(80, 20));
+        state.mark_reconstructed(Size::new(80, 20));
 
-        assert!(!state.blocked);
+        assert!(!state.is_blocked());
         assert!(
             !state.observe_uncovered(),
             "a discharged block re-armed the timer"
         );
-        assert!(state.pending_until.is_none());
-    }
-
-    #[test]
-    fn reflow_schedules_exactly_one_late_size_recheck() {
-        let mut state = TranscriptReflowState::new();
-        state.mark_reflowed(Size::new(80, 20));
-        assert!(std::mem::take(&mut state.followup_recheck_pending));
-        assert!(!std::mem::take(&mut state.followup_recheck_pending));
+        assert!(!state.is_scheduled());
     }
 
     /// `/clear` goes through the same immediate-reflow trigger as `set_theme`,
@@ -615,14 +707,14 @@ mod resize_state_tests {
 /// history the answer replays, and whether a blocked request survives.
 #[cfg(test)]
 mod coordination_tests {
-    use super::ActiveRenderer;
+    use super::{ActiveRenderer, FrameRequest};
     use crate::ui::command::test_registry;
     use crate::ui::contract::{Key, Reducer, UiEvent};
     use crate::ui::screen::test_api::ScreenTestExt;
     use crate::ui::state::UiState;
     use crate::ui::transcript::{CementedItem, LiveContent};
-    use pluto_tui::geometry::{Position, Size};
-    use pluto_tui::render::RenderIntent;
+    use pluto_tui::geometry::Position;
+    use pluto_tui::render::ReflowOutcome;
     use pluto_tui::term::VirtualTerminal;
     use pluto_tui::theme::Theme;
     use std::time::{Duration, Instant};
@@ -682,7 +774,7 @@ mod coordination_tests {
         let mut state = session(8);
         let mut renderer = renderer(Some(6));
         renderer
-            .render(&mut state, WIDTH, HEIGHT, RenderIntent::ResizeReflow)
+            .reconstruct_now(&mut state, WIDTH, HEIGHT)
             .expect("initial bounded reconstruction");
         let initial_entries = renderer.reconstruction_entries;
         let history_before_resize = renderer.backend_mut().scrollback_lines();
@@ -724,7 +816,7 @@ mod coordination_tests {
             "the clipped old frame unexpectedly still has its status row"
         );
         renderer
-            .render(&mut state, width, height, RenderIntent::ResizePreview)
+            .render(&mut state, width, height, FrameRequest::ResizePreview)
             .expect("live-only resize preview");
         renderer.mark_previewed();
         let history_after_preview = renderer.backend_mut().scrollback_lines();
@@ -757,7 +849,7 @@ mod coordination_tests {
 
         let entries_before_update = renderer.reconstruction_entries;
         renderer
-            .render(&mut state, width, height, RenderIntent::Update)
+            .render(&mut state, width, height, FrameRequest::Update)
             .expect("ordinary update between preview and settled reflow");
         assert_eq!(
             renderer.reconstruction_entries, entries_before_update,
@@ -770,7 +862,7 @@ mod coordination_tests {
         );
 
         renderer
-            .render(&mut state, width, height, RenderIntent::ResizeReflow)
+            .reconstruct_now(&mut state, width, height)
             .expect("settled resize reconstruction");
         assert_eq!(
             renderer.reconstruction_entries,
@@ -797,11 +889,11 @@ mod coordination_tests {
         let mut state = session(8);
         let mut renderer = renderer(Some(4));
         renderer
-            .render(&mut state, WIDTH, HEIGHT, RenderIntent::ResizeReflow)
+            .reconstruct_now(&mut state, WIDTH, HEIGHT)
             .expect("bounded reconstruction");
         state.screen_mut().open_model_picker();
         renderer
-            .render(&mut state, WIDTH, HEIGHT, RenderIntent::Update)
+            .render(&mut state, WIDTH, HEIGHT, FrameRequest::Update)
             .expect("picker open");
         state
             .screen_mut()
@@ -811,10 +903,10 @@ mod coordination_tests {
                 LiveContent::Echo("blockednotice".to_string()),
             ));
         renderer
-            .render(&mut state, WIDTH, HEIGHT, RenderIntent::Update)
+            .render(&mut state, WIDTH, HEIGHT, FrameRequest::Update)
             .expect("covered append with no band");
         assert!(
-            renderer.reflow_deferred() && renderer.reflow.blocked,
+            renderer.reflow.is_blocked(),
             "the fixture did not reach a blocked request"
         );
         (state, renderer)
@@ -832,7 +924,7 @@ mod coordination_tests {
         let before = renderer.reconstruction_entries;
         for _ in 0..3 {
             renderer
-                .render(&mut state, WIDTH, HEIGHT, RenderIntent::Update)
+                .render(&mut state, WIDTH, HEIGHT, FrameRequest::Update)
                 .expect("covered update");
         }
         assert_eq!(
@@ -840,7 +932,7 @@ mod coordination_tests {
             "three covered updates re-entered a reconstruction that is already blocked"
         );
         assert!(
-            renderer.reflow.blocked,
+            renderer.reflow.is_blocked(),
             "the request was discharged without being replayed"
         );
         // The frames were still drawn: the picker fills the viewport, so a
@@ -851,6 +943,60 @@ mod coordination_tests {
             "the deferred frames were not drawn: {:?}",
             terminal(&renderer)
         );
+    }
+
+    /// A theme swap under a filling overlay coalesces into the block rather
+    /// than arming a deadline of its own.
+    ///
+    /// Three representations used to describe one request — a deadline, a
+    /// `blocked` flag beside it, and a `reflow_deferred` boolean on the
+    /// renderer. `set_theme` armed the deadline and cleared neither flag, so
+    /// the request was scheduled and blocked at once and the timer spent a
+    /// bounded-history formatting on an overlay that was always going to
+    /// refuse it. Nothing about coverage changed, so there is nothing to
+    /// re-evaluate until a frame uncovers the transcript.
+    #[test]
+    fn a_theme_swap_while_blocked_arms_no_deadline_of_its_own() {
+        let (mut state, mut renderer) = blocked_by_a_filling_overlay();
+        let before = renderer.reconstruction_entries;
+
+        renderer.set_theme(Theme::light());
+
+        assert!(
+            renderer.reflow.is_blocked(),
+            "the theme swap replaced the block with a deadline"
+        );
+        assert!(
+            !renderer.reflow_due(Instant::now() + super::RESIZE_QUIET_PERIOD * 100),
+            "the theme swap armed a retry into the same overlay"
+        );
+
+        // The request survives and the swap reaches the terminal: closing the
+        // picker uncovers the transcript, which re-arms, and the replay that
+        // runs is formatted with the theme installed above.
+        state.reduce(UiEvent::Key(Key::Esc));
+        renderer
+            .render(&mut state, WIDTH, HEIGHT, FrameRequest::Update)
+            .expect("picker closed");
+        assert_eq!(
+            renderer.reconstruction_entries,
+            before + 1,
+            "the theme swap was discarded with the block"
+        );
+    }
+
+    /// A resize while blocked is the exception: it changes the geometry the
+    /// coverage was measured against, so the request becomes due again.
+    #[test]
+    fn a_resize_while_blocked_schedules_a_fresh_attempt() {
+        let (_state, mut renderer) = blocked_by_a_filling_overlay();
+        let now = Instant::now();
+
+        renderer.observe_resize(WIDTH, HEIGHT + 4, false, now);
+
+        assert!(!renderer.reflow.is_blocked());
+        assert!(renderer.resize_pending());
+        assert!(renderer.reflow_due(now + super::RESIZE_QUIET_PERIOD));
     }
 
     /// A reconstruction that ran discharges the request, whichever door it came
@@ -865,7 +1011,7 @@ mod coordination_tests {
         state.reduce(UiEvent::Key(Key::Esc));
         let before = renderer.reconstruction_entries;
         renderer
-            .render(&mut state, WIDTH, HEIGHT, RenderIntent::Update)
+            .render(&mut state, WIDTH, HEIGHT, FrameRequest::Update)
             .expect("picker closed");
 
         assert_eq!(
@@ -873,8 +1019,7 @@ mod coordination_tests {
             before + 1,
             "the uncovered frame was not reconstructed"
         );
-        assert!(!renderer.reflow_deferred());
-        assert!(!renderer.reflow.blocked);
+        assert!(!renderer.reflow.is_blocked());
         assert!(
             !renderer.resize_pending(),
             "a completed reconstruction left a timer armed for a duplicate"
@@ -888,18 +1033,17 @@ mod coordination_tests {
         let (mut state, mut renderer) = blocked_by_a_filling_overlay();
         renderer.observe_resize(WIDTH, HEIGHT, false, Instant::now());
         state.reduce(UiEvent::Key(Key::Esc));
-        renderer
-            .render(&mut state, WIDTH, HEIGHT, RenderIntent::ResizeReflow)
+        let outcome = renderer
+            .reconstruct_now(&mut state, WIDTH, HEIGHT)
             .expect("scheduled reconstruction");
-        renderer.mark_reflowed(Size::new(WIDTH, HEIGHT));
 
-        assert!(!renderer.reflow_deferred());
+        assert_eq!(outcome, ReflowOutcome::Reconstructed);
         assert!(
-            !renderer.reflow.blocked,
+            !renderer.reflow.is_blocked(),
             "a successful scheduled replay left the old blocked request alive"
         );
         renderer
-            .render(&mut state, WIDTH, HEIGHT, RenderIntent::Update)
+            .render(&mut state, WIDTH, HEIGHT, FrameRequest::Update)
             .expect("ordinary update");
         assert!(
             !renderer.resize_pending(),
@@ -920,7 +1064,7 @@ mod coordination_tests {
         // and the next covered append has to be refused.
         let mut renderer = renderer(Some(4));
         renderer
-            .render(&mut state, WIDTH, HEIGHT, RenderIntent::ResizeReflow)
+            .reconstruct_now(&mut state, WIDTH, HEIGHT)
             .expect("bounded reconstruction");
 
         // A palette over the transcript: tall enough to hide rows, short enough to
@@ -930,7 +1074,7 @@ mod coordination_tests {
             .screen_mut()
             .set_input_with_registry("/theme", &test_registry());
         renderer
-            .render(&mut state, WIDTH, HEIGHT, RenderIntent::Update)
+            .render(&mut state, WIDTH, HEIGHT, FrameRequest::Update)
             .expect("palette open");
 
         state
@@ -941,7 +1085,7 @@ mod coordination_tests {
                 LiveContent::Echo("uniquenotice".to_string()),
             ));
         renderer
-            .render(&mut state, WIDTH, HEIGHT, RenderIntent::Update)
+            .render(&mut state, WIDTH, HEIGHT, FrameRequest::Update)
             .expect("covered append");
 
         // The claim is not that every canonical row is here — the bounded policy
@@ -968,7 +1112,7 @@ mod coordination_tests {
         // row it was covering.
         state.reduce(UiEvent::Key(Key::Esc));
         renderer
-            .render(&mut state, WIDTH, HEIGHT, RenderIntent::Update)
+            .render(&mut state, WIDTH, HEIGHT, FrameRequest::Update)
             .expect("palette closed");
         let rows = terminal(&renderer);
         assert_no_row_twice(&rows);
@@ -1018,7 +1162,7 @@ mod coordination_tests {
         let mut state = session(8);
         let mut renderer = renderer(Some(2));
         renderer
-            .render(&mut state, WIDTH, HEIGHT, RenderIntent::ResizeReflow)
+            .reconstruct_now(&mut state, WIDTH, HEIGHT)
             .expect("bounded reconstruction");
 
         let rows = terminal(&renderer);
@@ -1051,18 +1195,19 @@ mod coordination_tests {
         // no band to replay into.
         state.screen_mut().open_model_picker();
         renderer
-            .render(&mut state, WIDTH, HEIGHT, RenderIntent::Update)
+            .render(&mut state, WIDTH, HEIGHT, FrameRequest::Update)
             .expect("picker open");
 
         let now = Instant::now();
         renderer.observe_resize(WIDTH, HEIGHT - 1, false, now);
         assert!(renderer.reflow_due(now + super::RESIZE_QUIET_PERIOD));
 
-        renderer
-            .render(&mut state, WIDTH, HEIGHT, RenderIntent::ResizeReflow)
+        let outcome = renderer
+            .reconstruct_now(&mut state, WIDTH, HEIGHT)
             .expect("deferred reconstruction");
-        assert!(
-            renderer.reflow_deferred(),
+        assert_eq!(
+            outcome,
+            ReflowOutcome::Deferred,
             "the deferral was not reported, so the loop would mark the reflow done"
         );
         assert!(
@@ -1076,7 +1221,7 @@ mod coordination_tests {
             "the picker is still up"
         );
         renderer
-            .render(&mut state, WIDTH, HEIGHT, RenderIntent::Update)
+            .render(&mut state, WIDTH, HEIGHT, FrameRequest::Update)
             .expect("picker closed");
         assert!(
             renderer.reflow_due(Instant::now()),

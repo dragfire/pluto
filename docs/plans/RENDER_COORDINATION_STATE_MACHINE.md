@@ -2,7 +2,8 @@
 
 ## Status
 
-Phase 2 is **done**. Phases 1, 3, 4, 5 and 6 are proposed and not implemented.
+Phases 1, 2 and 3 are **done**. Phases 4, 5 and 6 are proposed and not
+implemented.
 
 Phase 2 landed on `wip/transcript-preservation-property`; what it took, the tests
 that hold it, the mutations they catch and the cost it added are recorded in
@@ -39,11 +40,10 @@ cement at once creates both together, and a check reading the old count draws it
 `geometry::live_top` and `FrameDriver::rows_above` are single owners for that
 prediction so the preflight cannot disagree with the layout.
 
-The `reflow_deferred` boolean this phase's brief suggested removing is still
-there: the event loop reads it to decide whether to record the reflow as done,
-and the outcome is not otherwise in scope at that point. Phase 3 replaces both it
-and the remaining lifecycle flags with one typed state, which is where that
-belongs.
+The `reflow_deferred` boolean this phase's brief suggested removing survived
+Phase 2: the event loop read it to decide whether to record the reflow as
+done. Phase 3 removed it with the rest of the lifecycle flags; the event loop
+now matches the `ReflowOutcome` that `reconstruct_now` returns.
 
 The status above records Phase 2 as completed in this worktree. The remaining
 phases are proposed and must be reconciled with the renderer and concurrent edits
@@ -145,6 +145,40 @@ last observation, not a successful capture.
 
 ## Phase 1 — Reconcile the source and capture the failing handoff
 
+**Status (2026-09-30): satisfied by Phase 2's landing.** The regression this
+phase asks for is `runtime::renderer::coordination_tests`, which drives the
+real coordinator over a `VirtualTerminal`: `blocked_by_a_filling_overlay`
+builds the bounded replay, full-height picker and covered append; three tests
+then cover deferral, controlled-time quiet (`reconstruction_entries` does not
+move across repeated covered updates, and the deadline stays disarmed),
+dismissal through the real `UiEvent::Key(Key::Esc)` path, and the absence of a
+second purge afterwards. No separate pre-Phase-2 baseline test was written,
+because Phase 2 had already removed the defect by the time this phase was
+reached; the mutations recorded under Phase 3 take its place.
+
+The transition analysis this phase asks for, as the state existed before
+Phase 3:
+
+| Field | Set by | Cleared by | Read by |
+| --- | --- | --- | --- |
+| `pending_until` | `observe_resize`, `schedule_immediate_reflow`, `postpone_reflow` | `mark_reconstructed`, `mark_blocked` | `reflow_due`, `resize_pending`, `resize_deadline`, `preview_due` |
+| `preview_dirty` | `observe_resize`, `mark_preview_dirty` | `mark_previewed`, `mark_reconstructed`, `mark_blocked` | `preview_due` |
+| `blocked` | `mark_blocked` | `observe_uncovered`, `mark_reconstructed` | `render`'s refusal guard |
+| `reflow_deferred` (on the renderer) | `reconstruct` | `reconstruct` | the event loop's `Reflow` arm |
+| `followup_recheck_pending` | `mark_reflowed` | `observe_resize`, `take_followup_recheck` | the event loop's `Reflow` arm |
+
+Three of those describe one fact. The contradictions they allowed:
+
+- `schedule_immediate_reflow` armed `pending_until` without clearing
+  `blocked`, so a theme swap or `/clear` under a full-height overlay left the
+  request scheduled *and* blocked. The timer then spent one bounded-history
+  formatting on an overlay guaranteed to refuse it, while the refusal route —
+  reading only `blocked` — still deferred.
+- `reflow_deferred` was a second copy of `blocked`, written in the same
+  statement and read by a different caller.
+- `followup_recheck_pending` was set by `mark_reflowed` and taken by the next
+  statement in the same arm, so it could never read anything but `true`.
+
 Read root and crate-scoped instructions, inspect the current diff, and identify
 which fixes and regression tests already exist. Do not duplicate tests merely
 because this plan names their scenarios.
@@ -230,6 +264,53 @@ Exit criterion: no driver update path can purge native history, and all explicit
 reconstruction callers provide or deliberately select their own replay policy.
 
 ## Phase 3 — Represent the lifecycle explicitly and suspend without polling
+
+**Status (2026-09-30): done.**
+
+`ReflowLifecycle` is the single private state: `Idle`, `Scheduled { due,
+preview_owed }`, `Blocked`. `pending_until`, `preview_dirty`, `blocked` and
+the renderer's `reflow_deferred` are gone — the deadline and the owed preview
+are payloads of `Scheduled`, so "scheduled and blocked at once" is now
+unrepresentable. `followup_recheck_pending` is deleted outright; the event
+loop schedules its one recheck directly on the `Reconstructed` outcome.
+
+The remaining three fields are independent, not duplicates:
+`last_observed_size` and `last_reflowed_size` answer "which geometry" rather
+than "owed or not" and are read while the lifecycle is `Idle`;
+`resize_during_stream` records that a resize happened during a turn, which
+outlives the reconstruction that resize scheduled.
+
+Two behavioural changes fell out of removing the contradiction:
+
+- A theme swap, `/clear` or a stream-completion request arriving while blocked
+  now **coalesces into the block** instead of arming a deadline. None of them
+  changes the coverage that blocked the request, so the old deadline bought
+  exactly one bounded-history formatting for the same overlay to refuse. The
+  request is not lost: `reflow_frame` formats from current state, so the
+  reconstruction that runs when a frame uncovers the transcript replays the
+  new theme or the cleared transcript.
+- A **resize** while blocked is the exception and still schedules, because it
+  changes the geometry the coverage was measured against.
+
+Reconstruction left the ordinary draw path. `ActiveRenderer::render` takes
+`FrameRequest { Update, ResizePreview }`, which has no reconstruction variant,
+so routing one through the draw path is a type error rather than a convention;
+`reconstruct_now` is the scheduled door and returns `ReflowOutcome` for the
+caller to match exhaustively. The "pane too narrow to lay out" guard moved
+from the event loop into `reconstruct_now`, so one owner decides when the
+request becomes due again.
+
+Mutations, both restored:
+
+| Mutation | Failing test |
+| --- | --- |
+| `schedule_immediate_reflow` arms a deadline regardless of the block (the pre-Phase-3 behaviour) | `a_theme_swap_while_blocked_arms_no_deadline_of_its_own` |
+| `reflow_due`'s `due <= now` weakened to `due < now` (drawn from the code, not the defect list) | five, including `trailing_deadline_moves_and_observed_is_not_reflowed` and `a_resize_while_blocked_schedules_a_fresh_attempt` |
+
+Gates: `cargo test --workspace`, `PROPTEST_CASES=1024 repaint_invariants`,
+`cargo fmt --check`, and clippy with warnings denied on both crates are clean.
+
+The brief this phase was written from follows.
 
 Replace overlapping lifecycle flags with one private, typed state. A sensible
 starting shape is idle, scheduled, and blocked by coverage; exact variants and

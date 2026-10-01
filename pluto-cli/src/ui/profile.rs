@@ -9,6 +9,7 @@ use anyhow::{Context, Result};
 use pluto_engine::agent::{AgentEvent, ApprovalCall, ToolBatchCall, ToolStatus};
 use pluto_engine::tools::ApprovalReason;
 
+use crate::runtime::renderer::{ActiveRenderer, FrameRequest};
 use crate::ui::command::availability::AvailabilityFacts;
 use crate::ui::command::{CommandRegistry, builtin_registry};
 use crate::ui::contract::{Key, PlutoEvent, Reducer, UiEvent};
@@ -1232,7 +1233,7 @@ pub fn profile_covered_append_under_bounded_history_workload(
         )));
     }
 
-    let mut renderer = crate::runtime::renderer::ActiveRenderer::with_backend(
+    let mut renderer = ActiveRenderer::with_backend(
         CountingBackend::new(size.width, size.height),
         Theme::dark(),
         size.width,
@@ -1245,12 +1246,7 @@ pub fn profile_covered_append_under_bounded_history_workload(
     // The bounded replay that leaves no canonical offset. Same entry point the
     // settled resize uses.
     renderer
-        .render(
-            &mut state,
-            size.width,
-            size.height,
-            RenderIntent::ResizeReflow,
-        )
+        .reconstruct_now(&mut state, size.width, size.height)
         .context("bounded reconstruction failed")?;
     metrics.frames += 1;
     let replay = renderer.backend_mut().take_work();
@@ -1263,7 +1259,7 @@ pub fn profile_covered_append_under_bounded_history_workload(
         state.reduce(UiEvent::Key(Key::Char(character)));
     }
     renderer
-        .render(&mut state, size.width, size.height, RenderIntent::Update)
+        .render(&mut state, size.width, size.height, FrameRequest::Update)
         .context("palette open failed")?;
     metrics.frames += 1;
     metrics.payload_bytes += renderer.backend_mut().take_work().payload_bytes;
@@ -1281,7 +1277,7 @@ pub fn profile_covered_append_under_bounded_history_workload(
             status: ToolStatus::Ok,
         })));
         renderer
-            .render(&mut state, size.width, size.height, RenderIntent::Update)
+            .render(&mut state, size.width, size.height, FrameRequest::Update)
             .context("covered append failed")?;
         metrics.frames += 1;
     }
