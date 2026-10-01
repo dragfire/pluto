@@ -13,6 +13,16 @@ use crate::render::{
     RenderIntent, RenderLine, ReplayScope, ScrollbackPlan, encode_line,
 };
 
+fn physical_scroll_bottom(logical_bottom: u16, pane_height: u16) -> u16 {
+    // DECSTBM needs two rows. Borrow the first volatile row; every caller
+    // repaints that row before ending the synchronized transaction.
+    if logical_bottom == 1 && pane_height > 1 {
+        2
+    } else {
+        logical_bottom
+    }
+}
+
 /// Renders a compiled frame onto any `Backend`. This
 /// selects a surgical in-place update when the live block is stable; otherwise
 /// it redraws (rewind → emit append++live_tail, erasing row by row → park).
@@ -752,13 +762,14 @@ impl<B: Backend> FrameDriver<B> {
             // rows go before that, in scroll order, so they reach history ahead
             // of the transcript rows that displaced them.
             if shell_evicted > 0 && area.y > 0 {
+                let scroll_bottom = physical_scroll_bottom(area.y, frame.viewport.height);
                 this.backend.command(TerminalCommand::SetScrollRegion {
                     top: 0,
-                    bottom: area.y,
+                    bottom: scroll_bottom,
                 })?;
                 this.backend.command(TerminalCommand::MoveTo {
                     column: 0,
-                    row: area.y.saturating_sub(1),
+                    row: scroll_bottom.saturating_sub(1),
                 })?;
                 for _ in 0..shell_evicted {
                     this.backend.command(TerminalCommand::NewLine)?;
@@ -957,13 +968,14 @@ impl<B: Backend> FrameDriver<B> {
                 old_band.saturating_sub(area.y)
             };
             if shell_covered > 0 && old_band > 0 {
+                let scroll_bottom = physical_scroll_bottom(old_band, frame.viewport.height);
                 this.backend.command(TerminalCommand::SetScrollRegion {
                     top: 0,
-                    bottom: old_band,
+                    bottom: scroll_bottom,
                 })?;
                 this.backend.command(TerminalCommand::MoveTo {
                     column: 0,
-                    row: old_band.saturating_sub(1),
+                    row: scroll_bottom.saturating_sub(1),
                 })?;
                 for _ in 0..shell_covered {
                     this.backend.command(TerminalCommand::NewLine)?;
@@ -979,13 +991,14 @@ impl<B: Backend> FrameDriver<B> {
                 this.placement.covered_above(area.y, old_band);
             }
             if shrink_rows > 0 && old_band > 0 {
+                let scroll_bottom = physical_scroll_bottom(old_band, frame.viewport.height);
                 this.backend.command(TerminalCommand::SetScrollRegion {
                     top: 0,
-                    bottom: old_band,
+                    bottom: scroll_bottom,
                 })?;
                 this.backend.command(TerminalCommand::MoveTo {
                     column: 0,
-                    row: old_band.saturating_sub(1),
+                    row: scroll_bottom.saturating_sub(1),
                 })?;
                 for _ in 0..shrink_rows {
                     this.backend.command(TerminalCommand::NewLine)?;
@@ -1033,9 +1046,10 @@ impl<B: Backend> FrameDriver<B> {
             }
 
             if !scrolled.is_empty() && area.y > 0 {
+                let scroll_bottom = physical_scroll_bottom(area.y, frame.viewport.height);
                 this.backend.command(TerminalCommand::SetScrollRegion {
                     top: 0,
-                    bottom: area.y,
+                    bottom: scroll_bottom,
                 })?;
                 let start_row = if purging && scrolled.len() < area.y as usize {
                     area.y.saturating_sub(capped_u16(scrolled.len()))
@@ -1048,11 +1062,28 @@ impl<B: Backend> FrameDriver<B> {
                     column: 0,
                     row: start_row,
                 })?;
-                for (index, line) in scrolled.iter().enumerate() {
-                    if index > 0 || !purging {
-                        this.backend.command(TerminalCommand::NewLine)?;
+                if area.y == 1 && frame.viewport.height > 1 {
+                    for (index, line) in scrolled.iter().enumerate() {
+                        if index > 0 || !purging {
+                            this.backend.command(TerminalCommand::MoveTo {
+                                column: 0,
+                                row: scroll_bottom.saturating_sub(1),
+                            })?;
+                            this.backend.command(TerminalCommand::NewLine)?;
+                        }
+                        this.backend
+                            .command(TerminalCommand::MoveTo { column: 0, row: 0 })?;
+                        this.backend
+                            .command(TerminalCommand::Clear(ClearMode::CurrentLine))?;
+                        this.backend.write(line)?;
                     }
-                    this.backend.write(line)?;
+                } else {
+                    for (index, line) in scrolled.iter().enumerate() {
+                        if index > 0 || !purging {
+                            this.backend.command(TerminalCommand::NewLine)?;
+                        }
+                        this.backend.write(line)?;
+                    }
                 }
                 if !purging {
                     // One `NewLine` per row written, each evicting the top row
@@ -1121,13 +1152,14 @@ impl<B: Backend> FrameDriver<B> {
                     .min(area.y)
                     .saturating_sub(top);
                 if lift > 0 && area.y > 0 {
+                    let scroll_bottom = physical_scroll_bottom(area.y, frame.viewport.height);
                     this.backend.command(TerminalCommand::SetScrollRegion {
                         top: 0,
-                        bottom: area.y,
+                        bottom: scroll_bottom,
                     })?;
                     this.backend.command(TerminalCommand::MoveTo {
                         column: 0,
-                        row: area.y.saturating_sub(1),
+                        row: scroll_bottom.saturating_sub(1),
                     })?;
                     for _ in 0..lift {
                         this.backend.command(TerminalCommand::NewLine)?;
@@ -2344,6 +2376,39 @@ mod tests {
                 .collect(),
             cursor: None,
             viewport: size,
+        }
+    }
+
+    #[test]
+    fn one_row_band_banks_batch_appends_and_reconstruction_in_order() {
+        let size = Size::new(8, 4);
+        for replay in [false, true] {
+            let mut driver = FrameDriver::with_viewport(
+                VirtualTerminal::new(size.width, size.height),
+                size,
+                Position::new(0, 0),
+            );
+            let first = transcript_frame(size, 1, &["a", "b", "c"], false);
+            let next = transcript_frame(size, 4, &["a", "b", "c"], false);
+            driver
+                .render(&first, &RenderFrame::default())
+                .unwrap()
+                .expect_drawn();
+            if replay {
+                driver
+                    .render_reflow_with_emission(
+                        &next,
+                        EmissionState::default(),
+                        ReplayScope::Complete,
+                    )
+                    .unwrap();
+            } else {
+                driver.render(&next, &first).unwrap().expect_drawn();
+            }
+            let (history, screen) = terminal_state(&driver);
+            assert_eq!(history, ["c01", "c02", "c03"], "replay={replay}");
+            assert_eq!(screen, ["c04", "a", "b", "c"], "replay={replay}");
+            assert_placement_matches_terminal(&driver, &next, "one-row band");
         }
     }
 

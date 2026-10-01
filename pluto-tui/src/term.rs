@@ -59,6 +59,7 @@ pub struct VirtualTerminal {
     height: u16,
     cursor: (u16, u16),
     screen: Vec<Vec<Cell>>,
+    screen_written: Vec<bool>,
     scrollback: Vec<Vec<Cell>>,
     cursor_hidden: bool,
     scroll_region: (u16, u16),
@@ -132,6 +133,7 @@ impl VirtualTerminal {
             height,
             cursor: (0, 0),
             screen: vec![vec![Cell::blank(); width as usize]; height as usize],
+            screen_written: vec![false; height as usize],
             scrollback: Vec::new(),
             cursor_hidden: false,
             scroll_region: (0, height),
@@ -197,6 +199,8 @@ impl VirtualTerminal {
         self.screen.truncate(height as usize);
         self.screen
             .resize_with(height as usize, || vec![Cell::blank(); width as usize]);
+        self.screen_written.truncate(height as usize);
+        self.screen_written.resize(height as usize, false);
         self.cursor.0 = self.cursor.0.min(width - 1);
         self.cursor.1 = self.cursor.1.min(height - 1);
         self.scroll_region = (0, height);
@@ -215,6 +219,9 @@ impl VirtualTerminal {
                 bottom.saturating_sub(1) as usize,
                 vec![Cell::blank(); self.width as usize],
             );
+            self.screen_written.remove(top as usize);
+            self.screen_written
+                .insert(bottom.saturating_sub(1) as usize, false);
             // A row scrolled off the top of a region goes into history — from
             // *any* region, not only one starting at row zero. Measured against
             // tmux 3.6b in `tmux_terminal_conformance`, which drives the
@@ -236,6 +243,20 @@ impl VirtualTerminal {
         } else {
             self.cursor.1 = self.cursor.1.saturating_add(1).min(self.height - 1);
         }
+    }
+
+    fn bank_written_screen_and_clear(&mut self) {
+        let rows = self
+            .screen_written
+            .iter()
+            .rposition(|written| *written)
+            .map_or(0, |last| last + 1);
+        self.scrollback
+            .extend(self.screen.iter().take(rows).cloned());
+        for row in &mut self.screen {
+            row.fill(Cell::blank());
+        }
+        self.screen_written.fill(false);
     }
 
     /// Append a zero-width mark to the cell the cursor sits after.
@@ -311,6 +332,7 @@ impl VirtualTerminal {
                         self.screen.len(),
                         self.height
                     );
+                    self.screen_written[self.cursor.1 as usize] = true;
                     self.screen[self.cursor.1 as usize][self.cursor.0 as usize] =
                         Cell::of(character);
                     for offset in 1..character_width {
@@ -341,10 +363,19 @@ impl VirtualTerminal {
             TermOp::MoveTo { column, row } => {
                 self.cursor = ((*column).min(self.width - 1), (*row).min(self.height - 1));
             }
-            TermOp::MoveUp(rows) => self.cursor.1 = self.cursor.1.saturating_sub(*rows),
+            TermOp::MoveUp(rows) => {
+                let (top, bottom) = self.scroll_region;
+                let minimum = if self.cursor.1 >= top && self.cursor.1 < bottom {
+                    top
+                } else {
+                    0
+                };
+                self.cursor.1 = self.cursor.1.saturating_sub(*rows).max(minimum);
+            }
             TermOp::MoveToColumn(column) => self.cursor.0 = (*column).min(self.width - 1),
             TermOp::SetScrollRegion { top, bottom } => {
-                if *top < *bottom && *bottom <= self.height {
+                // A one-row band encodes equal DECSTBM bounds, which tmux ignores.
+                if top.saturating_add(1) < *bottom && *bottom <= self.height {
                     self.scroll_region = (*top, *bottom);
                     self.cursor = (0, 0);
                 }
@@ -354,38 +385,26 @@ impl VirtualTerminal {
                 self.cursor = (0, 0);
             }
             TermOp::ClearVisible => {
-                for row in &mut self.screen {
-                    row.fill(Cell::blank());
-                }
+                self.bank_written_screen_and_clear();
                 self.cursor = (0, 0);
             }
             TermOp::ClearVisibleAndScrollback => {
                 for row in &mut self.screen {
                     row.fill(Cell::blank());
                 }
+                self.screen_written.fill(false);
                 self.scrollback.clear();
                 self.cursor = (0, 0);
                 self.scroll_region = (0, self.height);
             }
             TermOp::Newline => self.newline(),
             TermOp::ClearFromCursorDown => {
-                // An erase that covers the *entire* display is not a discard:
-                // the terminal moves the visible rows into scrollback first,
-                // which is what leaves a screen readable above a `clear`.
-                // Measured against tmux, which is what the real-terminal gate
-                // runs: history grows by the pane height for `CSI J` at the
-                // home cell, and by nothing at all one row or one column away
-                // from it. Other emulators in the family were not measured, so
-                // the home cell is the only case modelled here. Treating it as
-                // a pure blank certified a leak that shipped — the driver
-                // rewinds to row zero whenever the live block fills the pane.
+                // At home, tmux banks through the last used row; explicitly
+                // written spaces count, but fully erased rows do not.
+                // Other cursor positions only erase, and other emulators have
+                // not been measured.
                 if self.cursor == (0, 0) {
-                    for row in std::mem::replace(
-                        &mut self.screen,
-                        vec![vec![Cell::blank(); self.width as usize]; self.height as usize],
-                    ) {
-                        self.scrollback.push(row);
-                    }
+                    self.bank_written_screen_and_clear();
                     return Ok(());
                 }
                 for cell in &mut self.screen[self.cursor.1 as usize][self.cursor.0 as usize..] {
@@ -394,11 +413,16 @@ impl VirtualTerminal {
                 for row in self.screen.iter_mut().skip(self.cursor.1 as usize + 1) {
                     row.fill(Cell::blank());
                 }
+                if self.cursor.0 == 0 {
+                    self.screen_written[self.cursor.1 as usize] = false;
+                }
+                self.screen_written[self.cursor.1 as usize + 1..].fill(false);
             }
             TermOp::ClearLine => {
                 // `ClearType::CurrentLine` erases the ENTIRE row (`ESC[2K`),
                 // not just the cells from the cursor right.
                 self.screen[self.cursor.1 as usize].fill(Cell::blank());
+                self.screen_written[self.cursor.1 as usize] = false;
             }
             TermOp::Write(text) => self.write_text(text),
         }
@@ -447,7 +471,7 @@ impl Backend for VirtualTerminal {
 #[cfg(test)]
 mod tests {
     use super::{TermOp, VirtualTerminal};
-    use crate::backend::{Backend, TerminalCommand};
+    use crate::backend::{Backend, ClearMode, TerminalCommand};
     use crate::render::{Region, RenderLine};
 
     /// R21. This emulator is used as an oracle for geometry, so where it
@@ -569,6 +593,148 @@ mod tests {
 
         assert_eq!(terminal.visible_lines()[0], "          ");
         assert_eq!(terminal.visible_lines()[1], "          ");
+    }
+
+    #[test]
+    fn display_clear_banks_only_the_prefix_through_the_last_written_row() {
+        let mut terminal = VirtualTerminal::new(8, 4);
+        terminal
+            .write(&RenderLine::new(Region::Cement, "r0"))
+            .unwrap();
+        terminal.command(TerminalCommand::NewLine).unwrap();
+        terminal
+            .write(&RenderLine::new(Region::Cement, "r1"))
+            .unwrap();
+        terminal.command(TerminalCommand::ClearVisible).unwrap();
+
+        assert_eq!(terminal.scrollback_lines(), ["r0      ", "r1      "]);
+        assert_eq!(terminal.visible_lines(), ["        "; 4]);
+        assert_eq!(terminal.cursor(), (0, 0));
+    }
+
+    #[test]
+    fn display_clear_preserves_blank_rows_inside_an_explicitly_written_prefix() {
+        let mut terminal = VirtualTerminal::new(8, 4);
+        terminal
+            .write(&RenderLine::new(Region::Cement, "r0"))
+            .unwrap();
+        terminal
+            .command(TerminalCommand::MoveTo { column: 0, row: 3 })
+            .unwrap();
+        terminal
+            .write(&RenderLine::new(Region::Cement, "   "))
+            .unwrap();
+        terminal.command(TerminalCommand::ClearVisible).unwrap();
+
+        assert_eq!(
+            terminal.scrollback_lines(),
+            ["r0      ", "        ", "        ", "        "]
+        );
+        assert_eq!(terminal.visible_lines(), ["        "; 4]);
+    }
+
+    #[test]
+    fn clear_from_home_banks_the_written_prefix_not_the_blank_tail() {
+        let mut terminal = VirtualTerminal::new(8, 4);
+        terminal
+            .write(&RenderLine::new(Region::Cement, "r0"))
+            .unwrap();
+        terminal.command(TerminalCommand::NewLine).unwrap();
+        terminal
+            .write(&RenderLine::new(Region::Cement, "r1"))
+            .unwrap();
+        terminal
+            .command(TerminalCommand::MoveTo { column: 0, row: 0 })
+            .unwrap();
+        terminal
+            .command(TerminalCommand::Clear(ClearMode::FromCursorDown))
+            .unwrap();
+
+        assert_eq!(terminal.scrollback_lines(), ["r0      ", "r1      "]);
+        assert_eq!(terminal.visible_lines(), ["        "; 4]);
+        assert_eq!(terminal.cursor(), (0, 0));
+    }
+
+    #[test]
+    fn display_clear_does_not_bank_fully_erased_tail_rows() {
+        for clear in [ClearMode::CurrentLine, ClearMode::FromCursorDown] {
+            let mut terminal = VirtualTerminal::new(8, 4);
+            terminal
+                .command(TerminalCommand::MoveTo { column: 0, row: 3 })
+                .unwrap();
+            terminal
+                .write(&RenderLine::new(Region::Cement, "X"))
+                .unwrap();
+            terminal
+                .command(TerminalCommand::MoveTo { column: 0, row: 3 })
+                .unwrap();
+            terminal.command(TerminalCommand::Clear(clear)).unwrap();
+            terminal.command(TerminalCommand::ClearVisible).unwrap();
+            assert!(terminal.scrollback_lines().is_empty(), "{clear:?}");
+        }
+    }
+
+    #[test]
+    fn partial_erase_keeps_blank_prefix_but_discards_later_used_rows() {
+        let mut terminal = VirtualTerminal::new(8, 4);
+        for row in [2, 3] {
+            terminal
+                .command(TerminalCommand::MoveTo { column: 5, row })
+                .unwrap();
+            terminal
+                .write(&RenderLine::new(Region::Cement, "X"))
+                .unwrap();
+        }
+        terminal
+            .command(TerminalCommand::MoveTo { column: 3, row: 2 })
+            .unwrap();
+        terminal
+            .command(TerminalCommand::Clear(ClearMode::FromCursorDown))
+            .unwrap();
+        terminal.command(TerminalCommand::ClearVisible).unwrap();
+        assert_eq!(terminal.scrollback_lines(), ["        "; 3]);
+    }
+
+    #[test]
+    fn resize_discards_clipped_row_usage_and_does_not_mark_padded_rows_used() {
+        let mut terminal = VirtualTerminal::new(8, 4);
+        terminal
+            .command(TerminalCommand::MoveTo { column: 0, row: 3 })
+            .unwrap();
+        terminal
+            .write(&RenderLine::new(Region::Cement, "X"))
+            .unwrap();
+        terminal.resize(8, 2);
+        terminal.resize(8, 4);
+        terminal.command(TerminalCommand::ClearVisible).unwrap();
+        assert!(terminal.scrollback_lines().is_empty());
+    }
+
+    #[test]
+    fn a_one_row_scroll_region_advances_past_its_bottom_without_banking() {
+        let mut terminal = VirtualTerminal::new(8, 4);
+        for row in 0..4 {
+            terminal
+                .command(TerminalCommand::MoveTo { column: 0, row })
+                .unwrap();
+            terminal
+                .write(&RenderLine::new(Region::Cement, format!("r{row}")))
+                .unwrap();
+        }
+        terminal
+            .command(TerminalCommand::SetScrollRegion { top: 0, bottom: 1 })
+            .unwrap();
+        terminal
+            .command(TerminalCommand::MoveTo { column: 0, row: 0 })
+            .unwrap();
+        terminal.command(TerminalCommand::NewLine).unwrap();
+
+        assert!(terminal.scrollback_lines().is_empty());
+        assert_eq!(
+            terminal.visible_lines(),
+            ["r0      ", "r1      ", "r2      ", "r3      "]
+        );
+        assert_eq!(terminal.cursor(), (0, 1));
     }
 
     #[test]

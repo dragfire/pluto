@@ -38,6 +38,7 @@ fn set_input_with_registry(
 
 #[derive(Debug, Default)]
 struct Work {
+    commands: usize,
     payload_bytes: usize,
     line_breaks: usize,
     purge_count: usize,
@@ -66,6 +67,7 @@ impl Backend for CountingBackend {
     type Error = std::io::Error;
 
     fn command(&mut self, command: TerminalCommand) -> std::result::Result<(), Self::Error> {
+        self.work.commands += 1;
         if matches!(command, TerminalCommand::NewLine) {
             self.work.payload_bytes += 2;
             self.work.line_breaks += 1;
@@ -493,6 +495,62 @@ pub struct StartupFloorAppendMetrics {
     pub line_breaks: usize,
     /// Shell rows the appends pushed into native scrollback.
     pub banked_rows: usize,
+}
+
+#[derive(Debug, Default)]
+pub struct NarrowBandAppendMetrics {
+    pub frames: usize,
+    pub commands: usize,
+    pub payload_bytes: usize,
+    pub line_breaks: usize,
+    pub banked_rows: usize,
+}
+
+/// Profile the driver's one-row transcript band through its public frame API.
+/// Command counts include the cursor moves and erases needed when a scroll
+/// borrows a volatile row; payload and newline counts alone miss that cost.
+pub fn profile_narrow_band_append_workload(appends: usize) -> Result<NarrowBandAppendMetrics> {
+    let size = Size::new(40, 4);
+    let mut driver = FrameDriver::with_viewport(
+        CountingBackend::new(size.width, size.height),
+        size,
+        Position::new(0, 0),
+    );
+    let mut previous = RenderFrame::default();
+    for count in 1..=appends.saturating_add(1) {
+        let frame = RenderFrame {
+            lines: (1..=count)
+                .map(|id| RenderLine {
+                    cement_id: Some(id as u64),
+                    ..RenderLine::new(Region::Cement, format!("cement {id}"))
+                })
+                .chain(
+                    ["live", "status", "composer"]
+                        .into_iter()
+                        .map(|text| RenderLine::new(Region::Live, text)),
+                )
+                .collect(),
+            cursor: None,
+            viewport: size,
+        };
+        driver
+            .render(&frame, &previous)
+            .context("narrow-band append failed")?
+            .expect_drawn();
+        previous = frame;
+        if count == 1 {
+            driver.backend_mut().take_work();
+        }
+    }
+    let banked_rows = driver.backend().terminal.scrollback_lines().len();
+    let work = driver.backend_mut().take_work();
+    Ok(NarrowBandAppendMetrics {
+        frames: appends,
+        commands: work.commands,
+        payload_bytes: work.payload_bytes,
+        line_breaks: work.line_breaks,
+        banked_rows,
+    })
 }
 
 /// Profile appending cement into a band that still holds the shell's own
@@ -1311,6 +1369,15 @@ pub fn run_resize_profiler() -> Result<()> {
         "source-backed startup floor append: frames={} bytes={} line-breaks={} banked-rows={}",
         floor.frames, floor.payload_bytes, floor.line_breaks, floor.banked_rows,
     );
+    let narrow = profile_narrow_band_append_workload(4)?;
+    println!(
+        "narrow-band append: frames={} commands={} bytes={} line-breaks={} banked-rows={}",
+        narrow.frames,
+        narrow.commands,
+        narrow.payload_bytes,
+        narrow.line_breaks,
+        narrow.banked_rows,
+    );
     Ok(())
 }
 
@@ -1326,6 +1393,16 @@ mod tests {
         profile_theme_switch_workload,
     };
     use crate::ui::command::test_registry;
+
+    #[test]
+    fn narrow_band_profile_counts_scroll_repair_commands() {
+        let metrics = super::profile_narrow_band_append_workload(4).unwrap();
+        assert_eq!(metrics.frames, 4);
+        assert_eq!(metrics.banked_rows, 4);
+        assert_eq!(metrics.line_breaks, 4);
+        assert_eq!(metrics.commands, 108, "{metrics:?}");
+        assert!(metrics.payload_bytes > 0);
+    }
 
     #[test]
     fn theme_switch_profile_records_a_full_purge_and_replay() {

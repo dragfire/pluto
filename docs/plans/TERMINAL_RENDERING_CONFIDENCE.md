@@ -474,12 +474,20 @@ to bound, which is what the cap is for.
 `pluto-cli/tests/tmux_terminal_conformance.rs` drives the production encoder
 into a bare tmux pane — `cat` on a byte file, no shell prompt and no echo — and
 compares tmux's ordered history and visible rows against `VirtualTerminal` fed
-the same semantic commands. It synchronizes on the writer finishing and the
-capture agreeing twice, and checks the pane's geometry rather than assuming it.
+the same semantic commands. A unique OSC title at the end of each byte stream
+is the completion marker; the test polls for tmux to parse it before capture.
+Captures preserve trailing spaces, pad by display width, and are checked against
+`history_size`, exact geometry, cursor position and visibility. Each probe feeds
+once into a fresh pane so a respawn cannot masquerade as a continuation.
 
-It is **not** Phase 1. Phase 1 crosses every `TerminalCommand` variant with
-every cursor position the layout produces; this measures the three scroll-region
-shapes this work relies on. Phase 1 remains open.
+The scoped matrix covers all 14 `TerminalCommand`/clear-mode effects at seven
+layout-produced cursor contexts: 98 command/context cases, plus explicit text,
+clear-shape, margin, and persistent-sequence controls. The matrix passes on
+tmux 3.6b. The real `FrameDriver` fixture exposed a production defect:
+appending cement through a one-row logical band lost the new row without
+banking the previous cement row. The driver now borrows a second physical row
+for that scroll and repaints it inside the same synchronized transaction.
+The logical band, placement accounting and reconstruction policy stay unchanged.
 
 It found that the model was wrong. tmux banks the row that leaves a scroll
 region **whatever the region's bounds** — measured at `[1,4)`, `[2,5)` and
@@ -488,18 +496,41 @@ region **whatever the region's bounds** — measured at `[1,4)`, `[2,5)` and
 `alacritty_terminal` does and what the table further down this document recorded
 — from a measurement that only covered `top == 0`, where the two rules agree.
 
-Nothing the driver emits changes: it issues no region with a non-zero top. What
-the measurement bought is that a repair this work actively weighed — scroll from
-row one to drop renderer-made padding without banking it — is now known to be
-wrong, and the model would have certified it. That is the failure mode this
-document was written about, caught this time before it shipped.
+The same matrix found two additional rules the model had not represented:
+tmux ignores an equal-bound, one-row DECSTBM request, so a newline in the
+`[0,1)` band advances into row one rather than scrolling row zero; and a clear
+at home banks only the screen prefix through its last written row. An explicitly
+written row of spaces and blank rows inside that prefix are retained, while an
+untouched or fully erased blank tail is not. Partial erases retain the used-row
+flag even when the surviving prefix is blank. Five erase-then-clear sequences
+measure that distinction; the model also clips and pads its row flags alongside
+its deterministic resize grid. It also clamps `MoveUp` to the top margin when the
+cursor is inside an active scroll region; the boundary sequence was what
+exposed the prior model's move into row zero. `VirtualTerminal` now models these
+measured rules. The one-row rule is production-reachable in the driver append
+path. Eight driver transition fixtures cover batched append, reconstruction,
+live growth, shell coverage, overlay append lift, close eviction, and pane
+heights one and two. They compare exact model and tmux history and screen rows,
+and verify that every borrowed volatile row is repainted.
+
+Mutation checks restored the ignored one-row scroll defect (unit and tmux
+failures), skipped the second reconstruction scroll (missing `c01`), changed
+the physical-height boundary from `> 1` to `> 2` (two-row pane failure), and
+retained flags on erased rows (both focused unit guards failed). Earlier matrix
+mutations restored blank-only `ClearVisible` and shortened its banked prefix
+by one; both were caught. All mutations were restored.
+
+`profile_narrow_band_append_workload` measures the production driver API at
+this boundary. Four appends issue 108 commands, write 112 payload bytes, scroll
+four times and bank four rows. The new command counter includes cursor moves
+and erases, whose cost is invisible to the existing payload/newline counters.
 
 Only tmux 3.6b was measured. iTerm2, Ghostty and Apple Terminal remain
 unverified; that is Phase 6.
 
 ### What remains
 
-- Phase 1's conformance matrix, and Phase 3, 4 and 6.
+- Phase 6.
 - Filtering an overlay shorter does not redraw the transcript into the rows it
   vacates, and a block that shrinks back does not descend again; the transcript
   returns at the close. That is existing intended behaviour
@@ -735,17 +766,16 @@ pins in both directions.
 It drops blank rows on both sides, so it does not establish blank-row
 preservation, and order is checked over cement only.
 
-Phases 2 and 5 are the phases this work completes in this plan. It does not
+Phases 2 through 5 are the phases this work completes in this plan. It does not
 complete the broader conformance or emulator work here. It also completes Phase
 2 of `RENDER_COORDINATION_STATE_MACHINE.md`; that plan's other phases remain
 proposed.
 
-Next in this plan: Phase 3 (cheap once its comparison helper exists), then Phase
-1, the rest of Phase 4, and Phase 6.
+Next in this plan: Phase 6.
 
 ## Status
 
-Phase 2 and Phase 5 are done; Phases 1, 3, 4 and 6 are open. Phase 2 of
+Phases 1 through 5 are done; Phase 6 is open. Phase 2 of
 `RENDER_COORDINATION_STATE_MACHINE.md` is also done; its other phases remain
 proposed.
 
@@ -837,14 +867,29 @@ class `0224c1b` belongs to: `overtall_unsplittable_stream_leaks_no_live_rows_int
 All three **passed against the shipped defect**.
 
 They passed because `VirtualTerminal` modelled `ClearMode::FromCursorDown` as
-blanking cells. In tmux an erase covering the entire display moves the visible
-rows into scrollback first. Measured, in a 10-row pane:
+blanking cells. In tmux an erase at the home cell can move visible rows into
+scrollback first. The original 10-row probe recorded:
 
 | Cursor when `CSI J` is issued | tmux `history_size` after |
 | --- | --- |
 | row 0, column 0 | 10 |
 | row 1, column 0 | 0 |
 | row 0, column 3 | 0 |
+
+That probe did not record the used-row shape. Phase 1 added exact 8×4 fixtures;
+both `ClearVisible` and `Clear.FromCursorDown` at home produced:
+
+| Screen before clear | `history_size` | Ordered history |
+| --- | ---: | --- |
+| untouched | 0 | empty |
+| `r0`, `r1`, then unused tail | 2 | `r0`, `r1` |
+| `r0` through `r3` | 4 | `r0` through `r3` |
+| `r0`, cleared blank row, `r2`, unused tail | 3 | `r0`, blank, `r2` |
+| `r0`, `r1`, then row 3 explicitly written as spaces | 4 | `r0`, `r1`, blank, blank |
+
+The explicit-space control matters: tmux retains written blank rows and blanks
+inside the used prefix, but does not bank an untouched blank tail. `CSI J` at
+row 1, column 0 or row 0, column 3 leaves history unchanged.
 
 The model's own doc comment had said for months that it "is used as an oracle
 for geometry, so where it disagrees with a real terminal it certifies the wrong
@@ -975,6 +1020,12 @@ unbounded allowance for defects the new tests discover.
 
 ### Phase 1 — Pin the model to tmux with a conformance gate
 
+**Status (2026-09-29):** complete. The recovered final-source workspace run and
+final-source scoped checks passed. The 1,024-case UI sweep, 60,000-case
+generated preservation sweep, focused tmux matrix and mutation checks passed.
+Geometry, history and cursor state are measured; styling and synchronized
+presentation timing remain outside this phase's contract.
+
 The model keeps its job as the fast in-memory backend: the `repaint_invariants`
 sweep runs 1024 cases and cannot spawn tmux. What it loses is the authority to
 decide what a terminal does. It becomes a cache of tmux's behaviour, kept honest
@@ -1062,18 +1113,23 @@ reasoning retention and settlement described above.
 Both terminal defects were small-pane-only, and the palette one changed shape
 between 10, 12 and 14 rows: at 14 the transcript fit and only the eviction
 mattered; at 12 rows were already banked and the restore anchor mattered too.
-Every tmux test currently pins one size.
+At the start of this phase, the application tests used individual fixed-size
+scenarios.
 
-- Drive one canned session through real key routing at heights just below, at,
-  and above the overlay's full-height threshold. Derive those cases from the
-  fixture's actual layout at each chosen width; include a width that wraps the
-  transcript. Retain the measured 10-, 12-, and 14-row regression cases.
-- Cross those boundaries with transcript that fits on screen and transcript
-  already partly in history. Exercise repeated open/repaint/close cycles and
-  apply the appropriate Phase 2 contract at each checkpoint.
-- For a shorter overlay, assert transcript content, order, and multiplicity;
-  do not silently make the known tall-pane placement shift an accepted
-  full-height restoration behavior. Keep that placement issue tracked below.
+- Drive real application sessions through key routing at heights just below,
+  at, and above the overlay's full-height threshold. Derive those cases from
+  the fixture's actual layout at each chosen width; include a width that wraps
+  the transcript. Retain the measured 10-, 12-, and 14-row regression cases.
+- Cross those boundaries with a fitting startup transcript and a dense
+  transcript already partly in history. Exercise repeated open/repaint/close
+  cycles and apply the appropriate Phase 2 contract at each checkpoint.
+- For a shorter overlay, assert unchanged native history and the baseline rows
+  left exposed above it. After every quiescent close, assert full content,
+  order, multiplicity, placement, and cursor restoration.
+- The real application palette's volatile block measures 28 rows at both 80
+  and 110 columns, counting the leading transcript separator through the
+  composer status row. The selected heights are therefore 10, 12, 14, 27, 28,
+  and 29 at each width; 80 columns wraps the fixture's dense transcript.
 - Keep the existing single-size tests and their content/order assertions.
 - Exit criteria: every selected geometry and history-state branch is reached
   through the application, and failure reports identify the size and scenario.
@@ -1081,30 +1137,148 @@ Every tmux test currently pins one size.
   Measure the resulting runtime; the four terminal targets were reported at
   about 31 seconds when this plan was proposed.
 
+**Status (2026-09-29): complete.** The full CLI and workspace gates passed.
+The combined command `cargo test -p pluto-cli && cargo test --workspace`
+completed successfully, including all doc tests. The CLI resize/reflow target
+passed all seven tests in 78.22 seconds; its 14-test conformance target passed
+in 11.36 seconds. The workspace resize/reflow target passed all seven tests in
+78.31 seconds. Scoped formatting, all-targets bench check, all-targets bench
+clippy with warnings denied, and diff checks passed.
+
+**Phase 3 evidence (2026-09-29):** Tall real-app
+captures measured the palette block at 28 rows at widths 80 and 110, from the
+blank separator through the composer status. The matrix covers heights
+10, 12, 14, 27, 28, and 29 at each width. It runs three startup/header cycles
+and three dense-transcript cycles at every geometry; startup stays out of
+history, while the dense response has native history at every geometry. Width
+80 verifies a physical wrapped row. The final-source focused matrix passed in
+83.03 seconds. The restoration-defect mutation (overlay restoration predicate
+always false) failed on history pollution at 80x10; an independent restore
+bound mutation (`shown = min(placeable.len(), area.y - 1)`) failed on the
+calibration close by banking the session header. Both mutations were restored
+before the final-source run. This phase changes test capture and fixtures only,
+so `profile.rs`, `bench.rs`, and the benchmark targets needed no changes.
+
 ### Phase 4 — Verify restoration and reconstruction separately
 
-For reversible coverage at a fixed size, capture a settled state, open the
-surface, repaint it, close it through the real entry point, and compare content,
-history, placement, and cursor against the restoration contract. Keep time and
-background events controlled so unrelated changes do not contaminate the
-comparison. Cover:
+**Status (2026-09-30): complete.** Every operation below has a stated contract
+and a terminal test at the boundary where it is observable.
 
-- palette open then close (landed, tmux)
-- approval modal open then dismiss, accounting for any semantic effect of the
-  dismissal rather than assuming it is a pure visual operation
-- task panel expand then collapse, with its placement policy stated explicitly
+The approval terminal test covers open, selection repaint, and Escape rejection
+with structured history, screen, and cursor captures. Its focused pass includes
+the final cursor and denial-receipt assertions. A dense baseline reply also
+proves that at least one identifiable marker visible before the request remains
+covered by the open modal. A forced-false overlay-restoration predicate fails
+this assertion because the baseline rows are banked instead. An independent
+`shown = min(..., area.y - 1)` mutation duplicates expected history markers.
+Both mutations were restored, and `pluto-tui/src/driver.rs` returned to SHA-256
+`72d01e021bf86d7bc7f4c3e66f0750ea35477ed5ecb7c8d3f6c8fe7b69536fcc`. The clean
+focused terminal test passes in 2.72 seconds.
 
-Resize A -> B -> A is a reconstruction scenario. The runtime calls
-`render_reflow_with_emission`, which purges and replays, and limits replay rows.
-Specify retained content and final geometry before asserting equality. Test both
-below and beyond the configured replay limit and drive the real resize preview
-and settled reflow path. `VirtualTerminal::resize` uses clip/pad semantics, so
-an in-memory resize test alone cannot certify the real terminal behavior.
+At a fixed size, capture a settled state, drive the real key path, and compare
+the content, history, placement, and cursor required by that operation. Keep
+provider responses and other background events controlled so unrelated changes
+do not contaminate the comparison.
 
-For a theme switch and switch back, inspect the runtime path and choose the
-restoration or reconstruction contract it implements. Verify restored styles
-with an escape-aware capture where needed; Phase 1's text geometry comparison
-does not prove style fidelity.
+- **Palette:** opening, filtering, repainting, and Escape are visual operations.
+  The native history stays byte-for-byte unchanged while the palette is open,
+  and closing it restores the prior visible transcript and composer placement.
+  The existing palette cycles exercise the real key path and retain the
+  separate, documented tall-block placement behavior.
+- **Approval:** Escape is a semantic denial, not a visual inverse. While the
+  request is held, Up/Down repaints the selected action without starting more
+  provider work; the exposed rows and native history remain unchanged. Escape
+  denies host execution, which adds a visible rejection receipt and a tool
+  result to the next provider request. Assert that the command did not run, the
+  model received the denied result and returned its follow-up, and the prior
+  history prefix plus the new output remain ordered with their expected
+  multiplicities. The modal has no composer caret: its final full-width border
+  leaves the terminal cursor at the end of that border. After the semantic
+  follow-up settles, assert an empty composer with the cursor at column four on
+  its input row between the box borders; its absolute pane row follows the
+  retained transcript and live content.
+- **Task panel:** there is no manual expand/collapse input; `update_plan` events
+  grow, replace, and clear the list. While a plan is live, its state-band rows
+  stay volatile. Any cement displaced as the panel grows reaches native
+  history in order, and each later history is an exact prefix extension of the
+  earlier one. Clearing the panel is semantic: it cements the last nonempty
+  revision as one snapshot, with no superseded task rows or panel chrome. The
+  inline viewport follows the content and may move upward as the panel shrinks;
+  assert the composer and caret relative to their borders and the retained
+  transcript instead of requiring a fixed bottom row.
+
+**Task panel evidence (2026-09-30):** The two-test tmux target passed in 3.48
+seconds. The lifecycle fixture drives seed, growth from three pending tasks to
+eight, a draft repaint, shrink back to three, and semantic clear through the
+real key path. Settled captures require an empty composer and no busy status;
+each native-history snapshot preserves the previous history as an exact prefix,
+while the live panel heading and task rows stay out of scrollback. Clearing
+cements only the final shortened revision, including one `Updated plan` marker,
+with no superseded task rows. The inline caret moves up five rows on shrink and
+sits three rows after the final snapshot on clear. A `visible_indices` bound
+mutation dropped the third initial task, and skipping clear-time cement dropped
+`Updated plan`; both were restored.
+
+Resize A -> B -> A separates the preview from the quiet-period reconstruction.
+The preview does not purge or replay canonical history: it redraws the live,
+status, and caret content at the target size, and leaves the reconstruction
+count unchanged. If shrinking the live band invokes shrink repair, previously
+visible cement that no longer fits is appended to native scrollback. The
+preview history contract is append-only: preserve the prior history prefix, and
+make any new history rows exactly the ordered prefix of pre-preview visible
+cement displaced by the shrink; volatile rows never enter history. Renderer
+tests can check preview accounting and quiet-period coordination, while a real
+tmux pane is needed to verify native history and the settled terminal frame.
+`VirtualTerminal::resize` uses clip/pad semantics and cannot certify real
+terminal reflow. The later A -> B -> A case must assert the final geometry,
+retained transcript suffix, and composer placement after the settled
+`render_reflow_with_emission` path.
+
+The replay cap applies to physical transcript rows after the session header.
+In the configured-cap fixture (`resize_reflow_max_rows = 3`), the A -> B -> A
+result is the newest three physical content rows, preserving the repeated tail
+row twice; the initial header remains once outside that suffix, and older
+content rows are absent. A second fixture with the cap set above the fixture's
+own row count covers replay below the cap. Keep both bounds explicit rather
+than counting the header as one of the retained content rows.
+
+**Resize evidence (2026-09-30):** `resize_a_to_b_to_a_replays_the_configured_physical_tail`
+drives 80x12 -> 56x10 -> 80x12 at a cap of three and asserts the retained tail,
+the absence of every older row and of the submitted prompt, one session header,
+and the composer placement and caret at each geometry. At the narrow width it
+also asserts that the clipped first physical row of the wrapped item is not
+what the cap retained.
+`resize_a_to_b_to_a_below_the_replay_cap_restores_native_history` runs the same
+geometries at a cap of twelve against an eleven-row tail and requires the
+returned state to equal the initial one exactly — native history, visible
+placement, and cursor.
+
+A theme change uses the same capped reconstruction path as resize: the header
+remains outside the cap, retained transcript rows are the newest physical
+suffix, and only their colors change. Switching back must restore the original
+colors without changing that content or its order. The resize scenario measures
+the shared replay-cap behavior; the theme case verifies the style change and
+restoration across the same reconstruction path.
+
+**Theme evidence (2026-09-30):** `theme_switch_a_to_b_to_a_repaints_cemented_native_history`
+runs at 100x14, the tallest pane that still banks the prompt echo — taller, and
+native history is empty, so nothing there distinguishes a repaint of scrollback
+from a repaint of the visible rows. Native history is captured with escapes at
+each step and must carry theme A's prompt color, then only theme B's, then only
+theme A's again. The reconstruction also re-anchors the live block to the pane
+bottom, which moves one cemented row out of native history: the settled
+pre-switch frame leaves the pane's last row unused. The comparison is therefore
+over the ordered transcript rows above the composer, which that re-anchoring
+does not change, plus the exact post-reconstruction composer placement and the
+requirement that the switch-back state equal the theme-B state exactly. Both
+reconstructions, so that last comparison is not weakened by the re-anchor.
+
+Two mutations were drawn for it. Dropping `schedule_immediate_reflow` from
+`ActiveRenderer::set_theme` left native history painted in theme A and failed
+the escape-aware history check. Starting the purge replay at physical row one
+instead of row zero failed the history-prefix check. A third, changing
+`purging && scrolled.len() < area.y` to `<=`, survived every gate and is
+equivalent: at the boundary both branches compute row zero. All were restored.
 
 - Exit criteria: each operation has a stated retention and placement contract
   and a test at the boundary where its behavior is observable. Unexpected loss,

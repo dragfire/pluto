@@ -8,6 +8,7 @@ use std::process::{Command, Output};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+use unicode_width::UnicodeWidthStr;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(40);
 static NEXT_SOCKET: AtomicU64 = AtomicU64::new(0);
@@ -283,6 +284,32 @@ pub struct TmuxSession {
     permitted_failures: std::sync::Mutex<Vec<&'static str>>,
 }
 
+/// A terminal snapshot split at tmux's native history boundary.
+///
+/// Rows keep internal whitespace and are padded only to the pane width, so
+/// callers can compare placement as well as ordered transcript content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TmuxAppState {
+    pub history: Vec<String>,
+    pub screen: Vec<String>,
+    pub cursor: (u16, u16),
+    pub cursor_visible: bool,
+    pub history_size: usize,
+    pub history_limit: usize,
+    pub geometry: (u16, u16),
+}
+
+impl TmuxAppState {
+    pub fn transcript_text(&self) -> String {
+        self.history
+            .iter()
+            .chain(&self.screen)
+            .map(|row| row.trim_end())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
 impl TmuxSession {
     /// The isolated `$HOME` this session runs against, for tests that assert
     /// on the files Pluto did — or did not — write.
@@ -437,6 +464,137 @@ impl TmuxSession {
 
     pub fn capture(&self) -> String {
         self.capture_pane(false)
+    }
+
+    /// Capture native scrollback and the visible grid separately, along with
+    /// the placement state needed for open/close restoration assertions.
+    pub fn capture_state(&self) -> Result<TmuxAppState, String> {
+        let format = "#{history_size}|#{history_limit}|#{pane_width}|#{pane_height}|#{cursor_x}|#{cursor_y}|#{cursor_flag}";
+        let output = self.run_checked(&["display-message", "-p", "-t", &self.pane, format])?;
+        let output = String::from_utf8(output.stdout)
+            .map_err(|error| format!("tmux pane metadata was not UTF-8: {error}"))?;
+        let fields = output.trim_end().split('|').collect::<Vec<_>>();
+        if fields.len() != 7 {
+            return Err(format!("unexpected tmux pane metadata {output:?}"));
+        }
+        let parse = |index: usize, name: &str| {
+            fields[index]
+                .parse::<u16>()
+                .map_err(|error| format!("invalid {name} {:?}: {error}", fields[index]))
+        };
+        let history_size = fields[0]
+            .parse::<usize>()
+            .map_err(|error| format!("invalid history_size {:?}: {error}", fields[0]))?;
+        let history_limit = fields[1]
+            .parse::<usize>()
+            .map_err(|error| format!("invalid history_limit {:?}: {error}", fields[1]))?;
+        let geometry = (parse(2, "pane_width")?, parse(3, "pane_height")?);
+        let cursor = (parse(4, "cursor_x")?, parse(5, "cursor_y")?);
+        let cursor_visible = match fields[6] {
+            "0" => false,
+            "1" => true,
+            value => return Err(format!("invalid tmux cursor flag {value:?}")),
+        };
+        let history = if history_size == 0 {
+            Vec::new()
+        } else {
+            self.capture_rows(&format!("-{history_size}"), "-1", geometry.0)?
+        };
+        if history.len() != history_size {
+            return Err(format!(
+                "capture-pane returned {} history rows while history_size is {history_size} at {}x{}",
+                history.len(),
+                geometry.0,
+                geometry.1
+            ));
+        }
+        let screen =
+            self.capture_rows("0", &geometry.1.saturating_sub(1).to_string(), geometry.0)?;
+        if screen.len() != geometry.1 as usize {
+            return Err(format!(
+                "capture-pane returned {} visible rows for height {} at width {}",
+                screen.len(),
+                geometry.1,
+                geometry.0
+            ));
+        }
+        let captured_text = history
+            .iter()
+            .chain(&screen)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.reject_application_failure(&captured_text);
+        Ok(TmuxAppState {
+            history,
+            screen,
+            cursor,
+            cursor_visible,
+            history_size,
+            history_limit,
+            geometry,
+        })
+    }
+
+    /// Wait until a structured state has reached `ready` and then remained
+    /// identical for four polls at the shared tmux polling interval.
+    pub fn capture_state_when_stable(
+        &self,
+        timeout: Duration,
+        ready: impl Fn(&TmuxAppState) -> bool,
+    ) -> Result<TmuxAppState, String> {
+        const STABLE_POLLS: usize = 4;
+        let deadline = Instant::now() + timeout;
+        let mut last: Option<TmuxAppState> = None;
+        let mut repeats = 0usize;
+        loop {
+            let state = self.capture_state()?;
+            if ready(&state) && last.as_ref() == Some(&state) {
+                repeats += 1;
+                if repeats >= STABLE_POLLS {
+                    return Ok(state);
+                }
+            } else {
+                repeats = 0;
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "pane state never settled within {timeout:?} \
+                     (ready={}, identical captures={repeats}):\n{state:?}",
+                    ready(&state)
+                ));
+            }
+            last = Some(state);
+            std::thread::sleep(POLL_INTERVAL);
+        }
+    }
+
+    fn capture_rows(&self, start: &str, end: &str, width: u16) -> Result<Vec<String>, String> {
+        let output = self.run_checked(&[
+            "capture-pane",
+            "-p",
+            "-N",
+            "-t",
+            &self.pane,
+            "-S",
+            start,
+            "-E",
+            end,
+        ])?;
+        let output = String::from_utf8(output.stdout)
+            .map_err(|error| format!("tmux capture-pane output was not UTF-8: {error}"))?;
+        Ok(output
+            .lines()
+            .map(|row| {
+                let mut row = row.strip_suffix('\r').unwrap_or(row).to_string();
+                let columns = UnicodeWidthStr::width(row.as_str());
+                row.extend(std::iter::repeat_n(
+                    ' ',
+                    (width as usize).saturating_sub(columns),
+                ));
+                row
+            })
+            .collect())
     }
 
     pub fn capture_until(&self, timeout: Duration, settled: impl Fn(&str) -> bool) -> String {
@@ -595,10 +753,37 @@ impl Drop for TmuxSession {
 /// receives is the production encoder's output and nothing besides.
 #[derive(Debug)]
 pub struct TmuxProbe {
-    socket: String,
+    socket: PathBuf,
     pane: String,
+    width: u16,
     height: u16,
+    history_limit: usize,
+    tmux_version: String,
+    locale: &'static str,
+    fed: bool,
     _root: tempfile::TempDir,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TmuxPaneState {
+    pub history: Vec<String>,
+    pub screen: Vec<String>,
+    pub cursor: (u16, u16),
+    pub cursor_visible: bool,
+    pub history_size: usize,
+    pub history_limit: usize,
+    pub geometry: (u16, u16),
+    pub title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TmuxPaneMetadata {
+    history_size: usize,
+    history_limit: usize,
+    geometry: (u16, u16),
+    cursor: (u16, u16),
+    cursor_visible: bool,
+    title: String,
 }
 
 impl TmuxProbe {
@@ -609,15 +794,28 @@ impl TmuxProbe {
     /// measurement is about.
     pub fn start(width: u16, height: u16) -> Result<Self, String> {
         let root = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let socket = format!(
-            "pluto-probe-{}-{}",
-            std::process::id(),
-            NEXT_SOCKET.fetch_add(1, Ordering::Relaxed)
-        );
+        let locale = "C.UTF-8";
+        let socket = root.path().join("tmux.sock");
+        let version = Command::new("tmux")
+            .env("LC_ALL", locale)
+            .arg("-V")
+            .output()
+            .map_err(|error| error.to_string())?;
+        if !version.status.success() {
+            return Err(format!(
+                "tmux -V failed: {}",
+                String::from_utf8_lossy(&version.stderr)
+            ));
+        }
         let mut probe = Self {
             socket,
             pane: String::new(),
+            width,
             height,
+            history_limit: 10_000,
+            tmux_version: String::from_utf8_lossy(&version.stdout).trim().to_string(),
+            locale,
+            fed: false,
             _root: root,
         };
         probe.run_checked(&[
@@ -630,15 +828,41 @@ impl TmuxProbe {
             "sleep",
             "600",
         ])?;
-        // The status line belongs to the client, but a configured one can still
-        // take a row from the window; turning it off makes the pane the window.
-        probe.run_checked(&["set-option", "-g", "status", "off"])?;
-        let ids = probe.run_checked(&["list-panes", "-a", "-F", "#{pane_id}"])?;
-        let pane = String::from_utf8_lossy(&ids.stdout).trim().to_string();
-        if pane.is_empty() {
+        let initial_ids = probe.run_checked(&["list-panes", "-a", "-F", "#{pane_id}"])?;
+        let initial_pane = String::from_utf8_lossy(&initial_ids.stdout)
+            .trim()
+            .to_string();
+        if initial_pane.is_empty() {
             return Err("tmux reported no pane for the probe".to_string());
         }
-        probe.pane = pane;
+        probe.pane = initial_pane.clone();
+        probe.run_checked(&["set-option", "-g", "history-limit", "10000"])?;
+        probe.run_checked(&["set-option", "-g", "default-terminal", "screen"])?;
+        probe.run_checked(&["set-option", "-g", "status", "off"])?;
+        let session = probe.run_checked(&[
+            "display-message",
+            "-p",
+            "-t",
+            &initial_pane,
+            "#{session_id}",
+        ])?;
+        let session = String::from_utf8_lossy(&session.stdout).trim().to_string();
+        let new_pane = probe.run_checked(&[
+            "new-window",
+            "-d",
+            "-P",
+            "-F",
+            "#{pane_id}",
+            "-t",
+            &session,
+            "sleep",
+            "600",
+        ])?;
+        probe.pane = String::from_utf8_lossy(&new_pane.stdout).trim().to_string();
+        if probe.pane.is_empty() {
+            return Err("tmux reported no pane for the conformance window".to_string());
+        }
+        probe.run_checked(&["kill-window", "-t", &initial_pane])?;
         let geometry = probe.run_checked(&[
             "display-message",
             "-p",
@@ -653,12 +877,20 @@ impl TmuxProbe {
                 "probe pane is {geometry:?}, not the {expected:?} the measurement assumes"
             ));
         }
+        let configured_history_limit = probe.metadata()?.history_limit;
+        if configured_history_limit != probe.history_limit {
+            return Err(format!(
+                "tmux window history-limit is {configured_history_limit}, expected {}",
+                probe.history_limit,
+            ));
+        }
         Ok(probe)
     }
 
     fn run(&self, args: &[&str]) -> std::io::Result<Output> {
         Command::new("tmux")
-            .arg("-L")
+            .env("LC_ALL", self.locale)
+            .arg("-S")
             .arg(&self.socket)
             .arg("-f")
             .arg("/dev/null")
@@ -677,68 +909,171 @@ impl TmuxProbe {
         Ok(output)
     }
 
-    /// Deliver `bytes` and wait for repeated identical pane snapshots.
-    ///
-    /// The marker confirms the writer finished; matching captures are a settling
-    /// heuristic, not proof that all emulator work is complete. A timeout reports
-    /// the last observed state.
-    pub fn feed(&self, bytes: &[u8]) -> Result<(), String> {
+    fn option(&self, name: &str) -> Result<String, String> {
+        let output = self.run_checked(&["show-option", "-g", "-v", name])?;
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    }
+
+    fn metadata(&self) -> Result<TmuxPaneMetadata, String> {
+        let format = "#{history_size}|#{history_limit}|#{pane_width}|#{pane_height}|#{cursor_x}|#{cursor_y}|#{cursor_flag}|#{pane_title}";
+        let output = self.run_checked(&["display-message", "-p", "-t", &self.pane, format])?;
+        let output = String::from_utf8(output.stdout)
+            .map_err(|error| format!("tmux pane metadata was not UTF-8: {error}"))?;
+        let fields = output.trim_end().splitn(8, '|').collect::<Vec<_>>();
+        if fields.len() != 8 {
+            return Err(format!("unexpected tmux pane metadata {output:?}"));
+        }
+        let history_size = fields[0]
+            .parse::<usize>()
+            .map_err(|error| format!("invalid history_size {:?}: {error}", fields[0]))?;
+        let history_limit = fields[1]
+            .parse::<usize>()
+            .map_err(|error| format!("invalid history_limit {:?}: {error}", fields[1]))?;
+        let width = fields[2]
+            .parse::<u16>()
+            .map_err(|error| format!("invalid pane_width {:?}: {error}", fields[2]))?;
+        let height = fields[3]
+            .parse::<u16>()
+            .map_err(|error| format!("invalid pane_height {:?}: {error}", fields[3]))?;
+        let cursor_x = fields[4]
+            .parse::<u16>()
+            .map_err(|error| format!("invalid cursor_x {:?}: {error}", fields[4]))?;
+        let cursor_y = fields[5]
+            .parse::<u16>()
+            .map_err(|error| format!("invalid cursor_y {:?}: {error}", fields[5]))?;
+        Ok(TmuxPaneMetadata {
+            history_size,
+            history_limit,
+            geometry: (width, height),
+            cursor: (cursor_x, cursor_y),
+            cursor_visible: match fields[6] {
+                "0" => false,
+                "1" => true,
+                value => return Err(format!("invalid tmux cursor flag {value:?}")),
+            },
+            title: fields[7].to_string(),
+        })
+    }
+
+    fn pad_rows(&self, rows: Vec<String>) -> Vec<String> {
+        rows.into_iter()
+            .map(|mut row| {
+                let columns = UnicodeWidthStr::width(row.as_str());
+                row.extend(std::iter::repeat_n(
+                    ' ',
+                    (self.width as usize).saturating_sub(columns),
+                ));
+                row
+            })
+            .collect()
+    }
+
+    pub fn diagnostics(&self) -> Result<String, String> {
+        let default_terminal = self.option("default-terminal")?;
+        let status = self.option("status")?;
+        let terminal_overrides = self.option("terminal-overrides")?;
+        Ok(format!(
+            "tmux={}, geometry={}x{}, history_limit={}, locale={}, default-terminal={default_terminal:?}, status={status:?}, terminal-overrides={terminal_overrides:?}",
+            self.tmux_version, self.width, self.height, self.history_limit, self.locale
+        ))
+    }
+
+    /// Deliver one sequence and wait until tmux parses its trailing OSC title marker.
+    pub fn feed(&mut self, bytes: &[u8]) -> Result<(), String> {
+        if self.fed {
+            return Err("a TmuxProbe accepts one sequence; start a fresh probe".to_string());
+        }
+        self.fed = true;
         let root = self._root.path();
-        // A marker from startup or a previous feed must not satisfy this writer.
-        let done = root.join(format!(
-            "done-{}",
+        let token = format!(
+            "pluto-probe-{}-{}",
+            std::process::id(),
             NEXT_SOCKET.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::write(root.join("bytes"), bytes).map_err(|error| error.to_string())?;
+        );
+        let mut stream = bytes.to_vec();
+        stream.extend_from_slice(format!("\x1b]2;{token}\x07").as_bytes());
+        std::fs::write(root.join("bytes"), stream).map_err(|error| error.to_string())?;
         self.run_checked(&["respawn-pane", "-k", "-t", &self.pane, "sh", "-c", &{
             format!(
-                "cat {}; : > {}; exec sleep 600",
-                shell_quote_path(&root.join("bytes")),
-                shell_quote_path(&done)
+                "cat {}; exec sleep 600",
+                shell_quote_path(&root.join("bytes"))
             )
         }])?;
 
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !done.exists() {
-            if Instant::now() >= deadline {
-                return Err("the probe's writer never finished".to_string());
-            }
-            std::thread::sleep(POLL_INTERVAL);
-        }
-        let mut last = None;
         while Instant::now() < deadline {
-            let current = self.read_state()?;
-            if last.as_ref() == Some(&current) {
+            let metadata = self.metadata()?;
+            if metadata.title == token {
                 return Ok(());
             }
-            last = Some(current);
             std::thread::sleep(POLL_INTERVAL);
         }
+        let last_state = match self.read_state() {
+            Ok(state) => format!("{state:?}"),
+            Err(error) => format!("unavailable: {error}"),
+        };
         Err(format!(
-            "the probe's pane never settled; last read was {last:?}"
+            "tmux did not parse completion marker {token:?}; {}; last state={:?}",
+            self.diagnostics()?,
+            last_state
         ))
     }
 
-    /// The pane's ordered history and its visible rows, each trailing-trimmed.
-    ///
-    /// The visible rows are padded to the pane height: tmux omits trailing blank
-    /// rows from a capture, and a comparison against a model that always reports
-    /// every row would otherwise fail on the padding rather than on the content.
-    pub fn state(&self) -> Result<(Vec<String>, Vec<String>), String> {
+    pub fn state(&self) -> Result<TmuxPaneState, String> {
         self.read_state()
     }
 
-    fn read_state(&self) -> Result<(Vec<String>, Vec<String>), String> {
-        let history = self.capture("-10000", "-1")?;
-        let mut screen = self.capture("0", &(self.height.saturating_sub(1)).to_string())?;
-        screen.resize(self.height as usize, String::new());
-        Ok((history, screen))
+    fn read_state(&self) -> Result<TmuxPaneState, String> {
+        let metadata = self.metadata()?;
+        if metadata.geometry != (self.width, self.height) {
+            return Err(format!(
+                "pane resized from {}x{} to {}x{}; {}",
+                self.width,
+                self.height,
+                metadata.geometry.0,
+                metadata.geometry.1,
+                self.diagnostics()?
+            ));
+        }
+        let history = if metadata.history_size == 0 {
+            Vec::new()
+        } else {
+            self.capture(&format!("-{}", metadata.history_size), "-1")?
+        };
+        if history.len() != metadata.history_size {
+            return Err(format!(
+                "capture-pane returned {} history rows while history_size is {}; {}",
+                history.len(),
+                metadata.history_size,
+                self.diagnostics()?
+            ));
+        }
+        let screen = self.capture("0", &(self.height - 1).to_string())?;
+        if screen.len() != self.height as usize {
+            return Err(format!(
+                "capture-pane returned {} visible rows for height {}; {}",
+                screen.len(),
+                self.height,
+                self.diagnostics()?
+            ));
+        }
+        Ok(TmuxPaneState {
+            history: self.pad_rows(history),
+            screen: self.pad_rows(screen),
+            cursor: metadata.cursor,
+            cursor_visible: metadata.cursor_visible,
+            history_size: metadata.history_size,
+            history_limit: metadata.history_limit,
+            geometry: metadata.geometry,
+            title: metadata.title,
+        })
     }
 
     fn capture(&self, start: &str, end: &str) -> Result<Vec<String>, String> {
         let output = self.run_checked(&[
             "capture-pane",
             "-p",
+            "-N",
             "-t",
             &self.pane,
             "-S",
@@ -746,9 +1081,11 @@ impl TmuxProbe {
             "-E",
             end,
         ])?;
-        Ok(String::from_utf8_lossy(&output.stdout)
+        let output = String::from_utf8(output.stdout)
+            .map_err(|error| format!("tmux capture-pane output was not UTF-8: {error}"))?;
+        Ok(output
             .lines()
-            .map(|row| row.trim_end().to_string())
+            .map(|row| row.strip_suffix('\r').unwrap_or(row).to_string())
             .collect())
     }
 }
@@ -756,7 +1093,10 @@ impl TmuxProbe {
 impl Drop for TmuxProbe {
     fn drop(&mut self) {
         if let Err(error) = self.run_checked(&["kill-server"]) {
-            eprintln!("failed to stop tmux probe server {}: {error}", self.socket);
+            eprintln!(
+                "failed to stop tmux probe server {}: {error}",
+                self.socket.display()
+            );
         }
     }
 }

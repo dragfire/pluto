@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use support::{IsolatedHome, LaunchSpec, TmuxSession, require_tmux};
+use support::{IsolatedHome, LaunchSpec, TmuxAppState, TmuxSession, require_tmux};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -964,47 +964,390 @@ async fn escape_at_approval_rejects_the_call_and_allows_the_turn_to_finish() {
     let mock_server = MockServer::start().await;
     let marker_dir = tempfile::tempdir().unwrap();
     let marker = marker_dir.path().join("must-not-exist");
-    mount_tool_then_reply(
-        &mock_server,
-        format!("printf executed > {}", marker.display()),
-    )
-    .await;
+    let command = format!("printf executed > {}", marker.display());
+    let mut history_markers = (0..160)
+        .map(|index| format!("approval-history-{index:03}"))
+        .collect::<Vec<_>>();
+    history_markers.insert(43, history_markers[42].clone());
+    let dense_answer = history_markers.join(" ");
+    let baseline_markers = (0..64)
+        .map(|index| format!("approval-baseline-{index:03}"))
+        .collect::<Vec<_>>();
+    let dense_baseline = format!("approval baseline complete {}", baseline_markers.join(" "));
+    let requested_command = command.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(move |_: &wiremock::Request| {
+            let response = match calls.fetch_add(1, Ordering::Relaxed) {
+                0 => text_reply_sse(&dense_answer),
+                1 => text_reply_sse(&dense_baseline),
+                2 => tool_call_sse(&requested_command),
+                _ => text_reply_sse("rejection acknowledged"),
+            };
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(response)
+        })
+        .mount(&mock_server)
+        .await;
     let session = launch_openai(
         IsolatedHome::openai(&format!("{}/v1", mock_server.uri())),
         workspace(),
         Vec::new(),
     );
     wait_for_initial_composer(&session);
+
+    session.send_text("seed approval history").unwrap();
+    session.send_enter().unwrap();
+    wait_for_request_count(&mock_server, 1, &session).await;
+    let first_turn = session
+        .capture_state_when_stable(TIMEOUT, |state| {
+            let text = state.transcript_text();
+            text.contains("approval-history-159")
+                && text.contains("│ ❯")
+                && !contains_busy_status(&text)
+        })
+        .expect("first approval-history turn should settle");
+    assert_ordered_markers(&first_turn, &history_markers, "first turn");
+
+    // A second prompt cements the dense answer into native scrollback before
+    // the approval opens, giving the modal restoration a nonempty prefix.
+    session.send_text("complete approval history").unwrap();
+    session.send_enter().unwrap();
+    wait_for_request_count(&mock_server, 2, &session).await;
+    let baseline = session
+        .capture_state_when_stable(TIMEOUT, |state| {
+            let text = state.transcript_text();
+            text.contains("approval-baseline-063")
+                && text.contains("│ ❯")
+                && !contains_busy_status(&text)
+        })
+        .expect("approval baseline should settle");
+    assert!(
+        baseline.history_size > 0,
+        "baseline has no native history: {baseline:?}"
+    );
+    assert!(
+        baseline.history_size.saturating_add(128) < baseline.history_limit,
+        "baseline leaves too little native-history capacity for this scenario: {baseline:?}"
+    );
+    assert_ordered_markers(&baseline, &history_markers, "baseline");
+    assert_ordered_markers(&baseline, &baseline_markers, "baseline reply");
+    let visible_baseline_markers = baseline_markers
+        .iter()
+        .filter(|marker| {
+            baseline
+                .screen
+                .iter()
+                .any(|row| row.contains(marker.as_str()))
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        !visible_baseline_markers.is_empty(),
+        "dense baseline reply left no identifiable marker in the visible grid: {baseline:?}"
+    );
+    assert_eq!(
+        baseline.transcript_text().matches("✨ ").count(),
+        1,
+        "baseline session header must occur exactly once: {baseline:?}"
+    );
+
     session
         .send_text("request a command that I will reject")
         .unwrap();
     session.send_enter().unwrap();
-    let approval = session.capture_until(TIMEOUT, |pane| pane.contains("Run this command?"));
+    wait_for_request_count(&mock_server, 3, &session).await;
+    let approval = session
+        .capture_state_when_stable(TIMEOUT, |state| {
+            let heading_visible = state
+                .screen
+                .iter()
+                .any(|row| row.contains("Run this command?"));
+            let default_action_selected = state
+                .screen
+                .iter()
+                .any(|row| row.contains("▸ 1. Approve once"));
+            heading_visible && default_action_selected
+        })
+        .expect("approval modal should open and settle");
     assert!(
-        approval.contains("Run this command?"),
-        "approval did not appear:\n{approval}"
+        approval
+            .screen
+            .iter()
+            .any(|row| row.contains("Run this command?")),
+        "approval heading is not in the visible screen:\n{approval:?}"
+    );
+    assert!(
+        !approval
+            .history
+            .iter()
+            .any(|row| row.contains("Run this command?")),
+        "volatile approval content reached native scrollback:\n{approval:?}"
+    );
+    assert!(
+        !approval.screen.iter().any(|row| row.contains("│ ❯")),
+        "the approval modal left the composer available:\n{approval:?}"
+    );
+    assert!(
+        approval.history.len() >= baseline.history.len(),
+        "approval opening discarded native history; baseline={baseline:?}; open={approval:?}"
+    );
+    assert_eq!(
+        &approval.history[..baseline.history.len()],
+        baseline.history.as_slice(),
+        "approval opening changed the already-banked history prefix"
+    );
+    assert_approval_cursor(&approval, "open");
+
+    let title_row = approval
+        .screen
+        .iter()
+        .position(|row| row.contains("Run this command?"))
+        .expect("approval heading row");
+    let covered_baseline_markers = visible_baseline_markers
+        .iter()
+        .filter(|marker| {
+            !approval
+                .screen
+                .iter()
+                .any(|row| row.contains(marker.as_str()))
+                && !approval
+                    .history
+                    .iter()
+                    .any(|row| row.contains(marker.as_str()))
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        !covered_baseline_markers.is_empty(),
+        "approval did not cover any baseline marker that was visible before the request; baseline={baseline:?}; open={approval:?}"
+    );
+    session.send_down().unwrap();
+    let moved_down = session
+        .capture_state_when_stable(TIMEOUT, |state| {
+            state
+                .screen
+                .iter()
+                .any(|row| row.contains("▸ 2. Approve for this session"))
+        })
+        .expect("approval selection should repaint after Down");
+    assert_eq!(
+        approval.history, moved_down.history,
+        "Down changed native history"
+    );
+    assert_eq!(
+        &approval.screen[..title_row],
+        &moved_down.screen[..title_row],
+        "Down changed the exposed rows above the approval modal"
+    );
+    assert_eq!(
+        moved_down
+            .screen
+            .iter()
+            .position(|row| row.contains("Run this command?")),
+        Some(title_row),
+        "approval repaint moved the modal"
+    );
+    assert_approval_cursor(&moved_down, "after Down");
+
+    session.send_up().unwrap();
+    let moved_up = session
+        .capture_state_when_stable(TIMEOUT, |state| {
+            state
+                .screen
+                .iter()
+                .any(|row| row.contains("▸ 1. Approve once"))
+        })
+        .expect("approval selection should repaint after Up");
+    assert_eq!(
+        approval.history, moved_up.history,
+        "Up changed native history"
+    );
+    assert_eq!(
+        &approval.screen[..title_row],
+        &moved_up.screen[..title_row],
+        "Up changed the exposed rows above the approval modal"
+    );
+    assert_eq!(
+        moved_up
+            .screen
+            .iter()
+            .position(|row| row.contains("Run this command?")),
+        Some(title_row),
+        "approval repaint moved the modal"
+    );
+    assert_approval_cursor(&moved_up, "after Up");
+    assert_eq!(
+        moved_up, approval,
+        "restoring the default selection changed the approval frame"
+    );
+    assert_eq!(
+        chat_request_count(&mock_server).await,
+        3,
+        "navigating the approval must not start provider work"
     );
 
     session.send_escape().unwrap();
-    wait_for_request_count(&mock_server, 2, &session).await;
-    let settled = session.capture_until(TIMEOUT, |pane| {
-        pane.contains("rejection acknowledged")
-            && pane.contains("│ ❯")
-            && !pane.contains("Run this command?")
-            && !pane.contains("Cancelling")
-    });
+    wait_for_request_count(&mock_server, 4, &session).await;
+    let requests = mock_server.received_requests().await.unwrap();
+    let followup: serde_json::Value = serde_json::from_slice(&requests[3].body).unwrap();
+    let followup = followup.to_string();
     assert!(
-        settled.contains("rejection acknowledged")
-            && settled.contains("│ ❯")
-            && !settled.contains("Run this command?")
-            && !settled.contains("Cancelling"),
-        "Escape did not reject and finish the turn:\n{settled}"
+        followup.contains("user denied host execution"),
+        "the follow-up request omitted the rejected tool result: {followup}"
+    );
+    let mut followup_markers = vec!["seed approval history".to_string()];
+    followup_markers.extend(history_markers.iter().cloned());
+    let followup_baseline_markers = std::iter::once("approval baseline complete".to_string())
+        .chain(baseline_markers.iter().cloned())
+        .collect::<Vec<_>>();
+    followup_markers.extend(["complete approval history".to_string()]);
+    followup_markers.extend(followup_baseline_markers.clone());
+    followup_markers.extend([
+        "request a command that I will reject".to_string(),
+        command.clone(),
+        "user denied host execution".to_string(),
+    ]);
+    assert_ordered_text_markers(&followup, &followup_markers, "provider follow-up");
+    let settled = session
+        .capture_state_when_stable(TIMEOUT, |state| {
+            let text = state.transcript_text();
+            text.contains("rejection acknowledged")
+                && text.contains("│ ❯")
+                && !text.contains("Run this command?")
+                && !contains_busy_status(&text)
+        })
+        .expect("rejected approval turn should finish and restore the composer");
+    let settled_text = settled.transcript_text();
+    assert!(
+        settled_text.contains("request a command that I will reject")
+            && settled_text.contains("rejection acknowledged")
+            && !settled_text.contains("Run this command?")
+            && !contains_busy_status(&settled_text),
+        "Escape did not reject and finish the turn:\n{settled:?}"
+    );
+    let mut settled_markers = vec!["✨ ".to_string(), "seed approval history".to_string()];
+    settled_markers.extend(history_markers.iter().cloned());
+    settled_markers.extend(["complete approval history".to_string()]);
+    settled_markers.extend(followup_baseline_markers);
+    settled_markers.extend([
+        "request a command that I will reject".to_string(),
+        "Rejected: Running: printf executed >".to_string(),
+        "user denied host execution".to_string(),
+        "rejection acknowledged".to_string(),
+    ]);
+    assert_ordered_markers(&settled, &settled_markers, "settled rejection");
+    assert!(
+        settled.history.len() >= moved_up.history.len(),
+        "semantic rejection discarded native history; open={moved_up:?}; settled={settled:?}"
+    );
+    assert_eq!(
+        &settled.history[..moved_up.history.len()],
+        moved_up.history,
+        "semantic output changed the native history prefix produced while approval was open"
+    );
+    assert_eq!(settled.geometry, baseline.geometry);
+    assert_eq!(settled.history_limit, baseline.history_limit);
+    assert!(
+        settled.history_size.saturating_add(128) < settled.history_limit,
+        "settled native history approached its configured limit: {settled:?}"
+    );
+    assert!(
+        settled.cursor_visible,
+        "settled composer cursor is hidden: {settled:?}"
+    );
+    let cursor_row = settled
+        .screen
+        .get(settled.cursor.1 as usize)
+        .expect("settled cursor row is on-screen");
+    assert!(
+        cursor_row.contains("│ ❯"),
+        "settled cursor is not parked on the editable composer: {settled:?}"
+    );
+    let composer_content = cursor_row
+        .split_once("│ ❯")
+        .and_then(|(_, tail)| tail.split_once('│').map(|(content, _)| content));
+    assert!(
+        composer_content.is_some_and(|content| content.trim().is_empty()),
+        "settled composer was not empty: {settled:?}"
+    );
+    let composer_y = settled.cursor.1 as usize;
+    assert!(composer_y > 0 && composer_y + 1 < settled.screen.len());
+    assert!(
+        settled.screen[composer_y - 1].trim_start().starts_with('╭')
+            && settled.screen[composer_y + 1].trim_start().starts_with('╰'),
+        "settled caret is not on the composer content row between its borders: {settled:?}"
+    );
+    assert_eq!(
+        settled.cursor.0, 4,
+        "empty composer cursor should be after the prompt marker: {settled:?}"
     );
     assert!(
         !marker.exists(),
         "Escape at approval executed the rejected command"
     );
+    assert_eq!(
+        chat_request_count(&mock_server).await,
+        4,
+        "rejecting the call should produce exactly one provider follow-up"
+    );
     exit_cleanly(&session);
+}
+
+fn assert_ordered_markers(state: &TmuxAppState, markers: &[String], context: &str) {
+    assert_ordered_text_markers(&state.transcript_text(), markers, context);
+}
+
+fn assert_ordered_text_markers(text: &str, markers: &[String], context: &str) {
+    for (index, marker) in markers.iter().enumerate() {
+        if markers[..index].contains(marker) {
+            continue;
+        }
+        let expected = markers
+            .iter()
+            .filter(|candidate| *candidate == marker)
+            .count();
+        let occurrences = text.match_indices(marker).collect::<Vec<_>>();
+        assert_eq!(
+            occurrences.len(),
+            expected,
+            "{context}: expected {expected} occurrences of {marker:?}, found {}:\n{text}",
+            occurrences.len()
+        );
+    }
+    let mut offset = 0;
+    for marker in markers {
+        let position = text
+            .get(offset..)
+            .and_then(|remaining| remaining.find(marker))
+            .map(|relative| offset + relative)
+            .unwrap_or_else(|| panic!("{context}: marker {marker:?} is out of order:\n{text}"));
+        offset = position + marker.len();
+    }
+}
+
+fn contains_busy_status(text: &str) -> bool {
+    [
+        "◇ writing",
+        "◇ Working",
+        "◇ Still working",
+        "◇ Thinking",
+        "Cancelling",
+    ]
+    .iter()
+    .any(|status| text.contains(status))
+}
+
+fn assert_approval_cursor(state: &TmuxAppState, context: &str) {
+    assert!(
+        state.cursor_visible,
+        "{context}: approval cursor is hidden: {state:?}"
+    );
+    assert_eq!(
+        state.cursor,
+        (state.geometry.0 - 1, state.geometry.1 - 1),
+        "{context}: approval frame has no composer caret, so its final full-width rule leaves the cursor at the bottom-right: {state:?}"
+    );
 }
 
 /// R20. Directory discovery propagated the first per-file error into startup,

@@ -625,7 +625,7 @@ mod coordination_tests {
     use pluto_tui::render::RenderIntent;
     use pluto_tui::term::VirtualTerminal;
     use pluto_tui::theme::Theme;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     const WIDTH: u16 = 60;
     const HEIGHT: u16 = 12;
@@ -672,6 +672,123 @@ mod coordination_tests {
 
     fn occurrences(rows: &[String], needle: &str) -> usize {
         rows.iter().filter(|row| row.contains(needle)).count()
+    }
+
+    /// The preview may bank cement displaced by a smaller live band, but does
+    /// not replay history; bounded reconstruction waits for the quiet deadline.
+    /// This does not observe event-loop timer dispatch.
+    #[test]
+    fn resize_preview_preserves_history_and_defers_replay_until_settled() {
+        let mut state = session(8);
+        let mut renderer = renderer(Some(6));
+        renderer
+            .render(&mut state, WIDTH, HEIGHT, RenderIntent::ResizeReflow)
+            .expect("initial bounded reconstruction");
+        let initial_entries = renderer.reconstruction_entries;
+        let history_before_resize = renderer.backend_mut().scrollback_lines();
+        let visible_before_resize = renderer.backend_mut().visible_lines();
+        assert!(
+            !history_before_resize.is_empty(),
+            "the initial frame must put cemented rows in native history"
+        );
+        let (width, height) = (WIDTH, HEIGHT - 2);
+        let old_composer_top = visible_before_resize
+            .iter()
+            .position(|row| row.trim_start().starts_with('╭'))
+            .expect("initial frame has a visible composer");
+        let new_composer_top = height as usize - 4;
+        let displaced_rows = old_composer_top.saturating_sub(new_composer_top);
+        assert_eq!(
+            displaced_rows, 2,
+            "fixture must shrink the live band by two rows"
+        );
+        let expected_banked = &visible_before_resize[..displaced_rows];
+        let now = Instant::now();
+
+        state.reduce(UiEvent::Resize { width, height });
+        renderer.backend_mut().resize(width, height);
+        renderer.observe_resize(width, height, false, now);
+        assert!(renderer.preview_due(now));
+        let before_deadline = now + super::RESIZE_QUIET_PERIOD - Duration::from_millis(1);
+        let deadline = now + super::RESIZE_QUIET_PERIOD;
+        assert!(!renderer.reflow_due(before_deadline));
+
+        let history_before_preview = renderer.backend_mut().scrollback_lines();
+        assert_eq!(history_before_preview, history_before_resize);
+        assert!(
+            !renderer
+                .backend_mut()
+                .visible_lines()
+                .iter()
+                .any(|row| row.contains("transcript ·")),
+            "the clipped old frame unexpectedly still has its status row"
+        );
+        renderer
+            .render(&mut state, width, height, RenderIntent::ResizePreview)
+            .expect("live-only resize preview");
+        renderer.mark_previewed();
+        let history_after_preview = renderer.backend_mut().scrollback_lines();
+        assert!(
+            history_after_preview.starts_with(&history_before_preview),
+            "resize preview changed rows already in native history: {history_after_preview:?}"
+        );
+        assert_eq!(
+            &history_after_preview[history_before_preview.len()..],
+            expected_banked,
+            "resize preview must bank only the visible cement displaced by its smaller band"
+        );
+        assert_eq!(
+            renderer.reconstruction_entries, initial_entries,
+            "resize preview entered the reconstruction path"
+        );
+        let preview_rows = renderer.backend_mut().visible_lines();
+        assert!(
+            preview_rows.iter().any(|row| row.contains("transcript ·")),
+            "resize preview did not draw the new status row: {preview_rows:?}"
+        );
+        assert_eq!(
+            renderer.backend_mut().cursor().1,
+            height - 3,
+            "resize preview did not move the caret into the resized composer"
+        );
+        assert!(!renderer.preview_due(before_deadline));
+        assert!(!renderer.reflow_due(before_deadline));
+        assert!(renderer.reflow_due(deadline));
+
+        let entries_before_update = renderer.reconstruction_entries;
+        renderer
+            .render(&mut state, width, height, RenderIntent::Update)
+            .expect("ordinary update between preview and settled reflow");
+        assert_eq!(
+            renderer.reconstruction_entries, entries_before_update,
+            "resize preview caused an ordinary frame to reconstruct history"
+        );
+        assert_eq!(
+            occurrences(&terminal(&renderer), "uniquerow07"),
+            1,
+            "resize preview changed the emission watermark and duplicated the newest row"
+        );
+
+        renderer
+            .render(&mut state, width, height, RenderIntent::ResizeReflow)
+            .expect("settled resize reconstruction");
+        assert_eq!(
+            renderer.reconstruction_entries,
+            initial_entries + 1,
+            "settled resize did not enter reconstruction exactly once"
+        );
+        assert_eq!(renderer.backend_mut().dimensions(), (width, height));
+        assert!(!renderer.reflow_due(deadline));
+        assert_eq!(
+            occurrences(&terminal(&renderer), "uniquerow07"),
+            1,
+            "settled reconstruction did not retain the newest cemented row"
+        );
+        assert_eq!(
+            occurrences(&terminal(&renderer), "uniquerow00"),
+            0,
+            "settled reconstruction ignored the configured physical-row cap"
+        );
     }
 
     /// The state a blocked request lives in: a bounded replay, a full-height
