@@ -1,9 +1,9 @@
 # Terminal rendering: make the oracle trustworthy and the invariants total
 
 > Phase numbers in this repository's rendering work refer to this document.
-> `RENDER_COORDINATION_STATE_MACHINE.md` is a separate plan; its Phase 2 —
-> one reconstruction owner — is now done, and its status block says so. Nothing
-> here completes its other phases.
+> `done/RENDER_COORDINATION_STATE_MACHINE.md` is a separate plan with its own
+> numbering; both are now complete. Nothing here completed its phases, or the
+> reverse.
 
 ## An executable specification, and what it found
 
@@ -770,8 +770,8 @@ preservation, and order is checked over cement only.
 
 Phases 2 through 5 are the phases this work completes in this plan. It does not
 complete the broader conformance or emulator work here. It also completes Phase
-2 of `RENDER_COORDINATION_STATE_MACHINE.md`; that plan's other phases remain
-proposed.
+2 of `done/RENDER_COORDINATION_STATE_MACHINE.md`; that plan's other phases
+landed separately.
 
 Next in this plan: nothing.
 
@@ -779,8 +779,8 @@ Next in this plan: nothing.
 
 **Complete (2026-09-30).** Phases 1 through 5 are implemented; Phase 6 was
 investigated and closed without an adapter, because no second emulator can be
-driven headlessly. Phase 2 of `RENDER_COORDINATION_STATE_MACHINE.md` is also
-done; that plan's other phases remain proposed and are the live follow-up work.
+driven headlessly. `done/RENDER_COORDINATION_STATE_MACHINE.md` is complete
+too, so nothing in either plan is open.
 
 Proposed on 2026-09-19 after four rendering defects were fixed on
 `polish_round_1`:

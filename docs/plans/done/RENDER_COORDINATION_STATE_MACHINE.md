@@ -2,8 +2,10 @@
 
 ## Status
 
-Phases 1, 2 and 3 are **done**. Phases 4, 5 and 6 are proposed and not
-implemented.
+**Complete (2026-09-30).** All six phases are resolved. Phase 4 changed no
+code — its substance landed with Phase 2 — and recorded one finding:
+`Coverage.top` is load-bearing in no test, for an arithmetic reason given
+under that phase. It is a candidate for removal by a separate decision.
 
 Phase 2 landed on `wip/transcript-preservation-property`; what it took, the tests
 that hold it, the mutations they catch and the cost it added are recorded in
@@ -351,6 +353,54 @@ idle pane does no reconstruction work merely because time passes.
 
 ## Phase 4 — Give covered placement an explicit lifetime
 
+**Status (2026-09-30): satisfied by Phase 2, with one finding.** No code
+changed in this phase; the audit is below.
+
+`covered_top` as a loose driver field is gone. `TranscriptPlacement` owns the
+partition `placed = banked + covered_before + displayed + covered_after`, and
+every transition is a named method on it — `appended_through_band`,
+`covered_above`, `clipped_by_resize`, `redrawn_from_tail`, `restored`,
+`reconstructed`. Only `banked_directly` is called from outside that impl. The
+four lifecycle requirements map onto real operations:
+
+- Beginning coverage records `Coverage { top, cement_rows }`, keyed on an
+  overlay appearing over a frame already on screen.
+- Filtering and regrowing keep it, because the key is the overlay appearing,
+  not its height.
+- `render_explicit`'s purge branch re-establishes it from the reconstructed
+  placement when an overlay is still up, rather than clearing it.
+- The close reads it and the same frame sets `self.covered = None`, so no
+  later frame can reuse it.
+
+A row number alone was already known to be insufficient: `cement_rows` exists
+so a record taken before cement arrived under the overlay is discarded rather
+than applied to a longer transcript. There is no unused generation field.
+
+Both named regressions are present and pass:
+`filtering_an_overlay_after_a_resize_keeps_the_transcript` and
+`filtering_an_overlay_without_a_resize_keeps_the_transcript`. This phase adds
+`a_shorter_overlay_returns_the_live_block_to_the_row_it_covered`, the
+"transcript longer than the pane" case the brief asks for alongside the
+fitting one — a non-filling overlay over a banked transcript, asserting the
+restored block's row as well as content.
+
+**Finding: `Coverage.top` is load-bearing in no test.** Replacing the restore
+anchor with `None` outright passes `cargo test --workspace`, the proptest
+sweep and every tmux target. The reason is arithmetic, not missing coverage:
+the anchor is consulted only when `layout_from_anchor` puts the block *below*
+the covered top, and it is discarded whenever `cement_rows != history.len()`.
+With no cement arriving during coverage, `placeable.len()` equals the band
+height the overlay covered, so the recomputed anchor reproduces `covered_top`
+exactly; with cement arriving, the filter drops the record. The duplication
+the geometry comment describes is prevented by the `already_banked` count that
+replaced the earlier proxies, which the comment there half-says already.
+
+The code is left as it stands. Deleting `Coverage.top` looks correct on this
+argument but it is one reading of a path with a documented historical bug, and
+removing a safety net on an argument derived in one sitting is the wrong
+trade. It is a candidate for removal with a separate decision, not a silent
+one.
+
 Keep placement ownership in the framework's driver/geometry layer. The runtime
 must not calculate covered row numbers or import layout repair details.
 
@@ -390,6 +440,51 @@ Exit criterion: placement transitions are centralized and both directions remain
 correct without requiring callers to repair a raw anchor manually.
 
 ## Phase 5 — Verify sequences at the boundary they cross
+
+**Status (2026-09-30): done, with two surviving mutations recorded.**
+
+Every row of the matrix below has a test. Two were added here; the rest
+landed with Phases 2 to 4 and are named rather than duplicated.
+
+| Scenario | Test |
+| --- | --- |
+| Full overlay → resize → close | `a_deferred_reconstruction_stays_pending_and_is_re_armed_when_uncovered`, `resizing_under_an_open_palette_loses_no_transcript_row` (tmux) |
+| Covered idle after deferral | `a_blocked_request_is_not_re_entered_by_a_refused_update` |
+| Resize → filter → regrow → close | `filtering_an_overlay_after_a_resize_keeps_the_transcript` |
+| Filter → regrow → close without resize | `filtering_an_overlay_without_a_resize_keeps_the_transcript` |
+| Repeated resize while blocked | `repeated_resizes_while_blocked_coalesce_into_one_reconstruction` **(new)** |
+| Theme or clear while covered | `a_theme_swap_while_blocked_arms_no_deadline_of_its_own` |
+| Header plus tail beyond replay cap | `the_reconstruction_replays_this_renderers_bounded_history` |
+| Update after completion | `a_scheduled_reconstruction_discharges_a_block_it_replayed_past` |
+| Output failure during reconstruction | `an_output_failure_during_reconstruction_does_not_discharge_the_request` **(new)** |
+| Open → resize → dismiss in tmux | `palette_round_trip_preserves_transcript_across_terminal_size_matrix` |
+
+The output-failure test is the coordinator half of invariant 8; the driver
+half — cleanup attempted at every failing boundary — is
+`every_reflow_backend_failure_attempts_terminal_cleanup`. Neither claims
+terminal rollback: bytes may already have reached the pane. What is asserted
+is that the lifecycle did not reach `Idle` and no reconstructed size was
+committed.
+
+### Mutations
+
+| # | Mutation | Result |
+| --- | --- | --- |
+| 1 | A refused frame is not answered by the coordinator (`render` returns `Ok(())` instead of reconstructing) | six coordination tests failed |
+| 2 | Generic suffix truncation: `render_history_tail` stops retaining the root header | five failed, including `history_tail_keeps_the_initial_header_before_a_bounded_suffix` |
+| 3 | `mark_blocked` re-arms the deadline instead of blocking | eight failed, plus `a_blocked_request_costs_nothing_until_the_transcript_is_uncovered` |
+| 4 | Coverage record keyed on the full-height threshold (`overlay_fills_viewport`) rather than on an overlay appearing | **survived every gate** |
+| 5 | Reconstruction clears the coverage record instead of re-establishing it | **survived every gate** |
+| 6 | `reflow_due`'s `due <= now` weakened to `due < now` (drawn from the code) | five failed |
+
+Mutations 4 and 5 both concern `Coverage.top`, and the Phase 4 finding above
+explains why they survive: the field has no observable effect given the
+`already_banked` count. They are recorded as surviving rather than
+rationalised away — the code comment at the keying site asserts the
+distinction matters, and no test holds it to that.
+
+All mutations were restored. `pluto-tui/src/driver.rs` ends this phase with
+only the new test added and no production line changed.
 
 Use a focused scenario matrix, not a full Cartesian product. Every test must
 name the behavior it proves and observe the relevant boundary.
@@ -433,6 +528,46 @@ agent is editing the worktree. Do not count an unrelated compilation error as
 proof that a behavioral regression test discriminates the defect.
 
 ## Phase 6 — Measure the new path and complete the gates
+
+**Status (2026-09-30): done.**
+
+`profile_blocked_reflow_workload` is the new workload: a 24-turn transcript in
+a twelve-row pane, a model picker that fills it, a resize that schedules the
+request, the attempt that blocks, six covered navigations, a minute of
+injected time, the close, and an ordinary update after the reconstruction
+settles. Time is injected rather than slept through. `bench.rs` and
+`benches/` needed no change — the workload measures a coordinator decision,
+which is not a layout or compile cost.
+
+It counts **replay preparations, not purges**. A deferred attempt formats the
+bounded history and discards it without writing to the terminal, so a backend
+counting `ClearVisibleAndScrollback` reports zero for exactly the retry loop
+this measures. `ActiveRenderer::reconstruction_entries` is therefore no longer
+`#[cfg(test)]`; the profiler is the producer that consumes it.
+
+`a_blocked_request_costs_nothing_until_the_transcript_is_uncovered` asserts
+the invariant: `blocked_replays == 0`, `resumed_replays == 1`,
+`settled_replays == 0`, and `blocked_payload_bytes > 0` so a workload that
+drew nothing cannot pass. Re-arming the deadline in `mark_blocked` fails it on
+the first assertion. The first version of this test counted purges and
+survived that mutation.
+
+Gates run for this phase, all clean:
+
+```sh
+cargo test --workspace                              # 27 targets, 0 failures
+PROPTEST_CASES=1024 cargo test -p pluto-cli repaint_invariants
+cargo test -p pluto-tui --all-features --all-targets
+cargo check -p pluto-cli --all-targets --features bench
+cargo clippy -p pluto-cli --all-targets --features bench -- -D warnings
+cargo clippy -p pluto-tui --all-targets -- -D warnings
+cargo fmt --check
+rg -n '\b(Screen|CommandRegistry|cement_live_separator)\b' pluto-tui/src   # no matches
+```
+
+No snapshot changed.
+
+The brief this phase was written from follows.
 
 Inspect and update the affected workloads in `pluto-cli/src/ui/profile.rs`,
 `pluto-cli/src/ui/bench.rs`, and `pluto-cli/benches/`. The deferred lifecycle is a

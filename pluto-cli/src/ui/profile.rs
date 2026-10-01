@@ -1196,6 +1196,154 @@ pub struct CoveredAppendMetrics {
     pub line_breaks: usize,
 }
 
+#[derive(Debug, Default)]
+pub struct BlockedReflowMetrics {
+    pub frames: usize,
+    /// Replay preparations spent while the request was blocked. The invariant
+    /// this workload exists for: blocked time costs none, however long it
+    /// lasts and however much the user navigates under the overlay.
+    ///
+    /// Preparations, not purges. A deferred attempt formats the bounded
+    /// history and then discards it, writing nothing to the terminal, so a
+    /// backend counting purges reports zero for the retry loop this measures.
+    pub blocked_replays: usize,
+    /// Bytes written while blocked. Not zero — the overlay still repaints —
+    /// but it must not scale with the replay the request is waiting for.
+    pub blocked_payload_bytes: usize,
+    /// Replay preparations spent once the transcript was uncovered. One, or
+    /// the request was served twice.
+    pub resumed_replays: usize,
+    pub resumed_payload_bytes: usize,
+    /// Replay preparations spent by the ordinary update after the
+    /// reconstruction settled. A stale request shows up here.
+    pub settled_replays: usize,
+}
+
+/// Profile the blocked-and-resumed reconstruction lifecycle: a long transcript
+/// under a full-height overlay, resized, navigated while covered, waited out,
+/// then uncovered.
+///
+/// The deferred lifecycle is a recurring interaction state and the independent
+/// resize and palette workloads do not reach it: both measure a reconstruction
+/// that runs, and the cost in question is the one a *blocked* request must not
+/// spend. Time is injected rather than slept through, so the quiet period
+/// elapsing is part of what is measured.
+///
+/// Driven through the real `ActiveRenderer` for the same reason the covered
+/// append workload is: the decision is the coordinator's.
+pub fn profile_blocked_reflow_workload(
+    registry: &CommandRegistry,
+    covered_navigations: usize,
+    max_rows: usize,
+) -> Result<BlockedReflowMetrics> {
+    // Short enough that the model picker fills it, which is the state with no
+    // band to replay into.
+    let size = Size::new(100, 12);
+    let mut state = UiState::new(std::sync::Arc::new(registry.clone()));
+    state.start_session("profile-blocked-reflow");
+    for index in 0..24 {
+        for character in format!("profile blocked reflow history {index}").chars() {
+            state.reduce(UiEvent::Key(Key::Char(character)));
+        }
+        state.reduce(UiEvent::Key(Key::Enter));
+        state.reduce(UiEvent::App(PlutoEvent::Agent(
+            AgentEvent::PromptTurnComplete {
+                response: format!("history {index}"),
+            },
+        )));
+    }
+
+    let mut renderer = ActiveRenderer::with_backend(
+        CountingBackend::new(size.width, size.height),
+        Theme::dark(),
+        size.width,
+        size.height,
+        Position::new(0, 0),
+        Some(max_rows),
+    );
+    let mut metrics = BlockedReflowMetrics::default();
+
+    renderer
+        .render(&mut state, size.width, size.height, FrameRequest::Update)
+        .context("settled frame failed")?;
+    metrics.frames += 1;
+    for character in "/model".chars() {
+        state.reduce(UiEvent::Key(Key::Char(character)));
+    }
+    state.reduce(UiEvent::Key(Key::Enter));
+    renderer
+        .render(&mut state, size.width, size.height, FrameRequest::Update)
+        .context("opening the picker failed")?;
+    metrics.frames += 1;
+    let _ = renderer.backend_mut().take_work();
+    let replays_before_block = renderer.reconstruction_entries();
+
+    // The resize that schedules the request, and the attempt that discovers
+    // the overlay and blocks.
+    let start = Instant::now();
+    renderer.observe_resize(size.width, size.height - 1, false, start);
+    renderer
+        .reconstruct_now(&mut state, size.width, size.height)
+        .context("blocked reconstruction failed")?;
+    metrics.frames += 1;
+    // The attempt that discovers the overlay is the one the request is
+    // entitled to. Everything after it, until a frame uncovers the
+    // transcript, is the retry this measures.
+    let blocked_baseline = renderer.reconstruction_entries();
+    anyhow::ensure!(
+        blocked_baseline == replays_before_block + 1,
+        "the blocked-reflow fixture never reached a blocked request"
+    );
+
+    // Navigation under the overlay, then time passing. Neither is allowed to
+    // prepare a replay.
+    for _ in 0..covered_navigations {
+        state.reduce(UiEvent::Key(Key::Down));
+        renderer
+            .render(&mut state, size.width, size.height, FrameRequest::Update)
+            .context("covered navigation failed")?;
+        metrics.frames += 1;
+    }
+    let waited = start + std::time::Duration::from_secs(60);
+    if renderer.reflow_due(waited) {
+        renderer
+            .reconstruct_now(&mut state, size.width, size.height)
+            .context("idle blocked reconstruction failed")?;
+        metrics.frames += 1;
+    }
+    metrics.blocked_replays = renderer.reconstruction_entries() - blocked_baseline;
+    metrics.blocked_payload_bytes = renderer.backend_mut().take_work().payload_bytes;
+    let resumed_baseline = renderer.reconstruction_entries();
+
+    // Uncovering re-arms the request; the event loop's reflow arm is what
+    // serves it, so the workload runs both steps in that order. A close that
+    // the driver refuses would reconstruct inside the draw instead, and the
+    // purge count is the same either way — which is the point of counting
+    // purges rather than calls.
+    state.reduce(UiEvent::Key(Key::Esc));
+    renderer
+        .render(&mut state, size.width, size.height, FrameRequest::Update)
+        .context("closing the picker failed")?;
+    metrics.frames += 1;
+    if renderer.reflow_due(Instant::now()) {
+        renderer
+            .reconstruct_now(&mut state, size.width, size.height)
+            .context("resumed reconstruction failed")?;
+        metrics.frames += 1;
+    }
+    metrics.resumed_replays = renderer.reconstruction_entries() - resumed_baseline;
+    metrics.resumed_payload_bytes = renderer.backend_mut().take_work().payload_bytes;
+    let settled_baseline = renderer.reconstruction_entries();
+
+    state.reduce(UiEvent::Key(Key::Char('x')));
+    renderer
+        .render(&mut state, size.width, size.height, FrameRequest::Update)
+        .context("settled update after the reconstruction failed")?;
+    metrics.frames += 1;
+    metrics.settled_replays = renderer.reconstruction_entries() - settled_baseline;
+    Ok(metrics)
+}
+
 /// Profile appends arriving under a palette when native history holds only a
 /// bounded replay — the path a covered append now takes through the coordinator.
 ///
@@ -1360,6 +1508,17 @@ pub fn run_resize_profiler() -> Result<()> {
          purges={} line-breaks={} bytes={}",
         covered.frames, 6, covered.covered_purges, covered.line_breaks, covered.payload_bytes,
     );
+    let blocked = profile_blocked_reflow_workload(&registry, 6, 12)?;
+    println!(
+        "source-backed blocked reflow: frames={} blocked-replays={} blocked-bytes={} \
+         resumed-replays={} resumed-bytes={} settled-replays={}",
+        blocked.frames,
+        blocked.blocked_replays,
+        blocked.blocked_payload_bytes,
+        blocked.resumed_replays,
+        blocked.resumed_payload_bytes,
+        blocked.settled_replays,
+    );
     let floor = profile_startup_floor_append_workload(&registry, 4)?;
     println!(
         "source-backed startup floor append: frames={} bytes={} line-breaks={} banked-rows={}",
@@ -1381,8 +1540,9 @@ pub fn run_resize_profiler() -> Result<()> {
 mod tests {
     use super::{
         profile_approval_workload, profile_auto_approve_status_workload,
-        profile_busy_phases_workload, profile_compact_activity_workload,
-        profile_compact_read_burst_workload, profile_covered_append_under_bounded_history_workload,
+        profile_blocked_reflow_workload, profile_busy_phases_workload,
+        profile_compact_activity_workload, profile_compact_read_burst_workload,
+        profile_covered_append_under_bounded_history_workload,
         profile_large_cement_append_workload, profile_palette_coverage_append_workload,
         profile_palette_reflow_workload, profile_production_resize_workload,
         profile_startup_floor_append_workload, profile_state_band_workload,
@@ -1550,6 +1710,35 @@ mod tests {
         assert!(
             biting.covered_purges <= appends,
             "a covered append cost more than one reconstruction: {biting:?}"
+        );
+    }
+
+    /// Blocked time is free and eligibility costs exactly one reconstruction.
+    ///
+    /// Covered navigation and a minute of elapsed time must prepare no replay:
+    /// the whole point of the blocked state is that neither the timer nor the
+    /// refusal route re-enters the path. The frame that uncovers the
+    /// transcript serves the request, and the ordinary update after it must
+    /// not find a stale one.
+    #[test]
+    fn a_blocked_request_costs_nothing_until_the_transcript_is_uncovered() {
+        let metrics = profile_blocked_reflow_workload(&test_registry(), 6, 12).unwrap();
+
+        assert_eq!(
+            metrics.blocked_replays, 0,
+            "a blocked request prepared a replay while covered: {metrics:?}"
+        );
+        assert_eq!(
+            metrics.resumed_replays, 1,
+            "uncovering did not buy exactly one reconstruction: {metrics:?}"
+        );
+        assert_eq!(
+            metrics.settled_replays, 0,
+            "a stale request reconstructed again after it was served: {metrics:?}"
+        );
+        assert!(
+            metrics.blocked_payload_bytes > 0,
+            "the covered frames were not drawn, so this measures nothing: {metrics:?}"
         );
     }
 

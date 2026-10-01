@@ -26,11 +26,12 @@ pub(crate) struct ActiveRenderer<B: Backend = CrosstermBackend<std::io::Stdout>>
     resize_reflow_max_rows: Option<usize>,
     /// How many times `reconstruct` has been entered.
     ///
-    /// The cost of a reconstruction is a bounded history formatted and replayed,
-    /// and entering the path is what spends it — so a test for "a blocked request
-    /// is not retried" has to count entries, not purges: a deferred attempt
-    /// formats the replay and purges nothing. Nothing outside tests reads it.
-    #[cfg(test)]
+    /// The cost of a reconstruction is a bounded history formatted and
+    /// replayed, and entering the path is what spends it — so "a blocked
+    /// request is not retried" has to be counted here, not at the terminal: a
+    /// deferred attempt formats the replay and purges nothing, so a backend
+    /// counting purges cannot see it. Read by the coordination tests and by
+    /// `profile_blocked_reflow_workload`.
     reconstruction_entries: usize,
 }
 
@@ -287,9 +288,13 @@ impl<B: Backend<Error = std::io::Error>> ActiveRenderer<B> {
             previous: RenderFrame::default(),
             reflow: TranscriptReflowState::new(),
             resize_reflow_max_rows,
-            #[cfg(test)]
             reconstruction_entries: 0,
         }
+    }
+
+    /// Replay preparations this renderer has entered, deferred ones included.
+    pub(crate) fn reconstruction_entries(&self) -> usize {
+        self.reconstruction_entries
     }
 
     pub(super) fn set_theme(&mut self, theme: Theme) {
@@ -504,10 +509,7 @@ impl<B: Backend<Error = std::io::Error>> ActiveRenderer<B> {
         width: u16,
         height: u16,
     ) -> Result<ReflowOutcome> {
-        #[cfg(test)]
-        {
-            self.reconstruction_entries += 1;
-        }
+        self.reconstruction_entries += 1;
         let (layout, emission, _, scope) = state.reflow_frame(
             self.compiler.theme(),
             width,
@@ -713,8 +715,9 @@ mod coordination_tests {
     use crate::ui::screen::test_api::ScreenTestExt;
     use crate::ui::state::UiState;
     use crate::ui::transcript::{CementedItem, LiveContent};
-    use pluto_tui::geometry::Position;
-    use pluto_tui::render::ReflowOutcome;
+    use pluto_tui::backend::{Backend, TerminalCommand};
+    use pluto_tui::geometry::{Position, Size};
+    use pluto_tui::render::{ReflowOutcome, RenderLine};
     use pluto_tui::term::VirtualTerminal;
     use pluto_tui::theme::Theme;
     use std::time::{Duration, Instant};
@@ -750,6 +753,71 @@ mod coordination_tests {
             Position::new(0, 0),
             max_rows,
         )
+    }
+
+    /// A backend whose writes always fail, for the one invariant a working
+    /// terminal cannot show: a transaction that failed must not be recorded as
+    /// a reconstruction. Commands and flushes succeed so the failure lands
+    /// mid-replay rather than before it starts.
+    #[derive(Debug, Default)]
+    struct FailingBackend;
+
+    impl Backend for FailingBackend {
+        type Error = std::io::Error;
+
+        fn command(&mut self, _command: TerminalCommand) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn write(&mut self, _line: &RenderLine) -> Result<(), Self::Error> {
+            Err(std::io::Error::other("injected write failure"))
+        }
+
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+    }
+
+    /// A failed output transaction leaves the request owed.
+    ///
+    /// The lifecycle must not reach `Idle`: the replay did not land, so the
+    /// next eligible frame still has to run it. This claims nothing about the
+    /// terminal — some bytes may already have reached the pane — only that the
+    /// coordinator did not record a reconstruction that failed.
+    #[test]
+    fn an_output_failure_during_reconstruction_does_not_discharge_the_request() {
+        let mut state = session(8);
+        let mut renderer = ActiveRenderer::with_backend(
+            FailingBackend,
+            Theme::dark(),
+            WIDTH,
+            HEIGHT,
+            Position::new(0, 0),
+            Some(4),
+        );
+        let now = Instant::now();
+        renderer.observe_resize(WIDTH, HEIGHT, false, now);
+        let due = now + super::RESIZE_QUIET_PERIOD;
+        assert!(renderer.reflow_due(due));
+
+        let error = renderer
+            .reconstruct_now(&mut state, WIDTH, HEIGHT)
+            .expect_err("the failing backend must propagate");
+        assert!(error.to_string().contains("injected write failure"));
+
+        assert!(
+            renderer.reflow_due(due),
+            "a failed reconstruction was recorded as done"
+        );
+        assert!(
+            !renderer.reflow.is_blocked(),
+            "the failure was not coverage"
+        );
+        assert_eq!(
+            renderer.last_reflowed_size(),
+            None,
+            "a failed reconstruction committed a reconstructed size"
+        );
     }
 
     fn terminal(renderer: &ActiveRenderer<VirtualTerminal>) -> Vec<String> {
@@ -983,6 +1051,49 @@ mod coordination_tests {
             before + 1,
             "the theme swap was discarded with the block"
         );
+    }
+
+    /// Repeated resizes while blocked coalesce into one request at the latest
+    /// dimensions, and one reconstruction runs once the transcript is
+    /// uncovered.
+    #[test]
+    fn repeated_resizes_while_blocked_coalesce_into_one_reconstruction() {
+        let (mut state, mut renderer) = blocked_by_a_filling_overlay();
+        let final_height = HEIGHT + 6;
+        let now = Instant::now();
+        let last = now + Duration::from_millis(20);
+        renderer.observe_resize(WIDTH, HEIGHT + 2, false, now);
+        renderer.observe_resize(WIDTH, HEIGHT + 4, false, now + Duration::from_millis(10));
+        renderer.observe_resize(WIDTH, final_height, false, last);
+
+        assert!(
+            !renderer.reflow_due(now + super::RESIZE_QUIET_PERIOD),
+            "an earlier notification's deadline survived a later one"
+        );
+        assert!(renderer.reflow_due(last + super::RESIZE_QUIET_PERIOD));
+
+        let before = renderer.reconstruction_entries;
+        state.reduce(UiEvent::Resize {
+            width: WIDTH,
+            height: final_height,
+        });
+        state.reduce(UiEvent::Key(Key::Esc));
+        let outcome = renderer
+            .reconstruct_now(&mut state, WIDTH, final_height)
+            .expect("reconstruction once eligible");
+
+        assert_eq!(outcome, ReflowOutcome::Reconstructed);
+        assert_eq!(
+            renderer.reconstruction_entries,
+            before + 1,
+            "three coalesced resizes did not produce exactly one reconstruction"
+        );
+        assert_eq!(
+            renderer.last_reflowed_size(),
+            Some(Size::new(WIDTH, final_height)),
+            "the reconstruction recorded a size other than the latest observed"
+        );
+        assert!(!renderer.resize_pending());
     }
 
     /// A resize while blocked is the exception: it changes the geometry the

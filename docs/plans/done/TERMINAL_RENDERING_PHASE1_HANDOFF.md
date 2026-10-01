@@ -158,7 +158,7 @@ Each mutation was applied separately and restored before final verification:
 
 ## Remaining scope
 
-Phase 1 has no pending verification. Phases 3 and 4 of the rendering plan have
-since completed; Phase 6 remains open. The separate
-`RENDER_COORDINATION_STATE_MACHINE.md` has only its Phase 2 completed; do not
-conflate the plans' phase numbers.
+Phase 1 has no pending verification. The rest of the rendering plan has since
+completed, Phase 6 as an investigation rather than an adapter. The separate
+`done/RENDER_COORDINATION_STATE_MACHINE.md` is also complete; do not conflate
+the plans' phase numbers.

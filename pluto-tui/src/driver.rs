@@ -4042,6 +4042,92 @@ mod tests {
         }
     }
 
+    // A non-filling overlay still owns a placement record. The live block
+    // shrinks while it is up — the state band goes as the composer takes focus
+    // — so an anchor recomputed at the close puts the block one row lower than
+    // the overlay found it, and the transcript shifts under the user.
+    //
+    // `already_banked` is what stops that becoming a duplicated row, so the
+    // observable difference is placement alone; the content check below is a
+    // guard, not the subject.
+    #[test]
+    fn a_shorter_overlay_returns_the_live_block_to_the_row_it_covered() {
+        fn cement(index: u64) -> RenderLine {
+            RenderLine {
+                cement_id: Some(index),
+                ..RenderLine::new(Region::Cement, format!("uniquecement{index:02}"))
+            }
+        }
+
+        let size = Size::new(40, 12);
+        let transcript: Vec<RenderLine> = (1..=20).map(cement).collect();
+        let frame_with = |live: Vec<RenderLine>| RenderFrame {
+            lines: transcript.iter().cloned().chain(live).collect(),
+            cursor: None,
+            viewport: size,
+        };
+        let before = frame_with(vec![
+            RenderLine::new(Region::StateBand, "band"),
+            RenderLine::new(Region::InputChrome, "composer"),
+            RenderLine::new(Region::Status, "status"),
+        ]);
+        let overlay = frame_with(
+            (1..=6)
+                .map(|row| RenderLine::new(Region::Palette, format!("palette-{row}")))
+                .chain([
+                    RenderLine::new(Region::InputChrome, "composer"),
+                    RenderLine::new(Region::Status, "status"),
+                ])
+                .collect(),
+        );
+        // The state band is gone once the composer takes focus, so the live
+        // block the close returns is shorter than the one the overlay covered.
+        let after = frame_with(vec![
+            RenderLine::new(Region::InputChrome, "composer"),
+            RenderLine::new(Region::Status, "status"),
+        ]);
+
+        let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
+        driver
+            .render(&before, &RenderFrame::default())
+            .unwrap()
+            .expect_drawn();
+        assert!(
+            !driver.backend().scrollback_lines().is_empty(),
+            "the fixture must bank rows before the overlay opens"
+        );
+        assert!(
+            !crate::driver::overlay_fills_viewport(&overlay),
+            "the overlay must not fill the viewport, or it takes the other path"
+        );
+        let covered_top = driver.viewport.area().y;
+
+        driver.render(&overlay, &before).unwrap().expect_drawn();
+        driver.render(&after, &overlay).unwrap().expect_drawn();
+
+        assert_eq!(
+            driver.viewport.area().y,
+            covered_top,
+            "the close recomputed the anchor instead of returning the block \
+             to the row the overlay covered"
+        );
+        let seen: Vec<String> = driver
+            .backend()
+            .scrollback_lines()
+            .into_iter()
+            .chain(driver.backend().visible_lines())
+            .map(|row| row.trim().to_string())
+            .collect();
+        for index in 1..=20 {
+            let row = format!("uniquecement{index:02}");
+            assert_eq!(
+                seen.iter().filter(|seen| **seen == row).count(),
+                1,
+                "{row} was lost or duplicated across the open/close: {seen:?}"
+            );
+        }
+    }
+
     // The caller's bounded replay keeps rows a plain suffix truncation would
     // drop — the runtime replays the root header outside its row cap. A deferral
     // must therefore leave no reflow the driver can finish on its own, or the
