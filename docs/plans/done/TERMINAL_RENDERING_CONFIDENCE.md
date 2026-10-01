@@ -526,8 +526,9 @@ four times and bank four rows. The new command counter includes cursor moves
 and erases, whose cost is invisible to the existing payload/newline counters.
 
 Only tmux 3.6b was measured. iTerm2, Ghostty and Apple Terminal remain
-unverified, and Phase 6 found that none of them can be measured
-automatically — see "Single-emulator limit" in `pluto-tui/AGENTS.md`.
+unverified, and Phase 6 ruled out every candidate it examined but left
+WezTerm's Lua mux API untried — see "Single-emulator limit" in
+`pluto-tui/AGENTS.md`.
 
 ### What remains
 
@@ -777,10 +778,11 @@ Next in this plan: nothing.
 
 ## Status
 
-**Complete (2026-09-30).** Phases 1 through 5 are implemented; Phase 6 was
-investigated and closed without an adapter, because no second emulator can be
-driven headlessly. `done/RENDER_COORDINATION_STATE_MACHINE.md` is complete
-too, so nothing in either plan is open.
+**Complete (2026-10-01).** Phases 1 through 5 are implemented. Phase 6 was
+investigated and closed without an adapter; it ruled out Ghostty, Alacritty
+and kitty, and leaves WezTerm's Lua mux API as deliberately deferred work —
+the one candidate whose automation boundary is still unknown.
+`done/RENDER_COORDINATION_STATE_MACHINE.md` is complete too.
 
 Proposed on 2026-09-19 after four rendering defects were fixed on
 `polish_round_1`:
@@ -1309,10 +1311,9 @@ are, with the argument. Estimate: half a day for the audit.
 
 ### Phase 6 — A second real emulator, if it can be automated
 
-**Status (2026-09-30): investigated; no second emulator is automatable.** The
-limit and what was checked are now recorded under "Single-emulator limit" in
-`pluto-tui/AGENTS.md`, and `VirtualTerminal`'s doc comment points at it. No
-adapter was written.
+**Status (2026-10-01): investigated, no adapter written, and one candidate
+left open.** The limit is recorded under "Single-emulator limit" in
+`pluto-tui/AGENTS.md`, and `VirtualTerminal`'s doc comment points at it.
 
 A candidate has to do three things: run with no display, read ordered
 scrollback separately from the visible grid, and report the cursor. The last
@@ -1326,14 +1327,26 @@ assertions tmux already covers.
 | Ghostty 1.3.1 | n/a | no action reads a pane's text | no | ruled out |
 | Alacritty 0.16.1 | n/a | IPC is window and config only | no | ruled out |
 | kitty | **no** — requires OpenGL 3.3 | `@ get-text --extent=all` | `--add-cursor` | ruled out |
-| WezTerm | `wezterm-mux-server` | `cli get-text --start-line -N` | **no** — absent from `cli list --format json` | partial only |
+| WezTerm | `wezterm-mux-server` | Lua `pane:get_lines_as_text` | Lua `pane:get_cursor_position` | **open, untried** |
 
-Ghostty and Alacritty were checked by running them; kitty and WezTerm from
-their published CLI references. WezTerm is the only partial candidate, and two
-questions were left unanswered because they only matter if the cursor gap is
-first closed: whether a headless pane can be given an exact rows × cols
-geometry, and whether it can be resized A -> B -> A. `adjust-pane-size` takes a
-delta, not a size.
+Ghostty and Alacritty were checked by running them; the rest from their
+published references.
+
+**Correction (2026-10-01).** The first version of this section ruled WezTerm
+out, on the grounds that nothing in `wezterm cli list --format json` reports
+the cursor. That checked the CLI and treated it as the whole API. WezTerm's
+Lua mux API supplies every field `TmuxAppState` carries:
+`pane:get_dimensions()` returns `cols`, `viewport_rows`, `scrollback_rows`,
+`physical_top` and `scrollback_top` — enough to split history from the
+visible grid as `#{history_size}` does — and `pane:get_cursor_position()`
+returns `x`, `y`, `shape` and `visibility`. The stated blocker was wrong.
+
+What remains genuinely unknown, and is the deferred work: whether
+`mux-startup` fires under `wezterm-mux-server`, whether a headless pane can
+be given an exact rows × cols geometry, and whether it can be resized
+A -> B -> A. `adjust-pane-size` takes a delta rather than a size, which is
+the reason to doubt the last two. None of that was investigated, so this
+plan closes with the question open rather than answered.
 
 Replacing the model with a terminal crate is separately ruled out above: both
 `vt100` and `alacritty_terminal` disagree with tmux on the scroll-region rule

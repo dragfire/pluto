@@ -52,8 +52,9 @@ pub enum TermOp {
 /// it, in `pluto-cli/tests/tmux_terminal_conformance.rs`, which crosses every
 /// `TerminalCommand` variant with the cursor contexts the layout produces.
 /// Only tmux (3.6b) has ever been measured; iTerm2, Ghostty and Apple Terminal
-/// are unverified. No second emulator can be driven headlessly — see
-/// "Single-emulator limit" in `pluto-tui/AGENTS.md` for what was checked.
+/// are unverified, and no second emulator is driven by any gate here. See
+/// "Single-emulator limit" in `pluto-tui/AGENTS.md` for what was ruled out and
+/// for the one candidate that is open and untried.
 #[derive(Debug, Clone)]
 pub struct VirtualTerminal {
     width: u16,

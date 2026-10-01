@@ -4042,14 +4042,15 @@ mod tests {
         }
     }
 
-    // A non-filling overlay still owns a placement record. The live block
-    // shrinks while it is up — the state band goes as the composer takes focus
-    // — so an anchor recomputed at the close puts the block one row lower than
-    // the overlay found it, and the transcript shifts under the user.
+    // An overlay shorter than the pane, over a transcript longer than it, with
+    // the live block shrinking across the cycle: the state band goes as the
+    // composer takes focus, so the block the close returns is not the one the
+    // overlay covered. The close must still land it on the row the overlay
+    // found it on, and lose or duplicate nothing.
     //
-    // `already_banked` is what stops that becoming a duplicated row, so the
-    // observable difference is placement alone; the content check below is a
-    // guard, not the subject.
+    // This does not show the saved anchor is what achieves that. Replacing it
+    // with `None` passes here and everywhere else; see the Phase 4 finding in
+    // `docs/plans/done/RENDER_COORDINATION_STATE_MACHINE.md`.
     #[test]
     fn a_shorter_overlay_returns_the_live_block_to_the_row_it_covered() {
         fn cement(index: u64) -> RenderLine {

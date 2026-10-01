@@ -382,7 +382,8 @@ Both named regressions are present and pass:
 `a_shorter_overlay_returns_the_live_block_to_the_row_it_covered`, the
 "transcript longer than the pane" case the brief asks for alongside the
 fitting one — a non-filling overlay over a banked transcript, asserting the
-restored block's row as well as content.
+restored block's row as well as content. It pins that contract; it does not
+discriminate the saved anchor, which the finding below covers.
 
 **Finding: `Coverage.top` is load-bearing in no test.** Replacing the restore
 anchor with `None` outright passes `cargo test --workspace`, the proptest
