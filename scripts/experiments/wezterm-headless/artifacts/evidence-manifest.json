@@ -1,0 +1,9 @@
+{
+  "archive": "wezterm-headless-evidence.tar.gz",
+  "sha256": "486d355df5db66b2ee1ce871473ed658d6880d161b91ac645b8db0d070c2a429",
+  "files": 24104,
+  "uncompressed_bytes": 36517200,
+  "compressed_bytes": 4199909,
+  "original_paths_relative_to": "scripts/experiments/wezterm-headless/artifacts",
+  "verified_every_member_sha256": true
+}

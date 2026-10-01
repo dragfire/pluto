@@ -711,15 +711,20 @@ mod resize_state_tests {
 mod coordination_tests {
     use super::{ActiveRenderer, FrameRequest};
     use crate::ui::command::test_registry;
-    use crate::ui::contract::{Key, Reducer, UiEvent};
+    use crate::ui::contract::{Key, PlutoEvent, Reducer, UiEffect, UiEvent};
     use crate::ui::screen::test_api::ScreenTestExt;
     use crate::ui::state::UiState;
     use crate::ui::transcript::{CementedItem, LiveContent};
-    use pluto_tui::backend::{Backend, TerminalCommand};
+    use pluto_engine::agent::AgentEvent;
+    use pluto_tui::backend::{Backend, ClearMode, CrosstermBackend, TerminalCommand};
+    use pluto_tui::frame::{FrameCompiler, complete_emission_state};
     use pluto_tui::geometry::{Position, Size};
-    use pluto_tui::render::{ReflowOutcome, RenderLine};
+    use pluto_tui::render::{ReflowOutcome, Region, RenderFrame, RenderLine};
     use pluto_tui::term::VirtualTerminal;
     use pluto_tui::theme::Theme;
+    use std::cell::RefCell;
+    use std::io::{self, Write};
+    use std::rc::Rc;
     use std::time::{Duration, Instant};
 
     const WIDTH: u16 = 60;
@@ -1260,6 +1265,571 @@ mod coordination_tests {
             seen.windows(2).all(|pair| pair[0] < pair[1]),
             "transcript rows are out of canonical order: {seen:?} in {rows:?}"
         );
+    }
+
+    #[derive(Clone, Debug, Default)]
+    struct SharedBytes(Rc<RefCell<Vec<u8>>>);
+
+    impl Write for SharedBytes {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.borrow_mut().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl SharedBytes {
+        fn take(&self) -> Vec<u8> {
+            std::mem::take(&mut *self.0.borrow_mut())
+        }
+    }
+
+    fn encode_hex(bytes: &[u8]) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut encoded = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+            encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+        encoded
+    }
+
+    const WRAP_SESSION: &str = "wez-width-fixture";
+    const WRAP_HEIGHT: u16 = 10;
+    const WRAP_CAP: usize = 24;
+    const WRAP_DRAFT: &str = "INPUT-LINE-ONE\nINPUT-LINE-TWO\nINPUT-LINE-THREE";
+
+    fn add_fixture_turn(state: &mut UiState, index: usize) {
+        let prompt = format!("fixture request {index:02}");
+        let response = format!(
+            "ANS{index:02} begin {} middle {} finish",
+            "long-transcript-word ".repeat(3),
+            "width-sensitive-content ".repeat(3),
+        );
+        state.reduce(UiEvent::Paste(prompt));
+        let effects = state.reduce(UiEvent::Key(Key::Enter));
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, UiEffect::SubmitPrompt(_)))
+        );
+        state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::TextChunk(
+            response.clone(),
+        ))));
+        state.reduce(UiEvent::App(PlutoEvent::Agent(
+            AgentEvent::PromptTurnComplete { response },
+        )));
+    }
+
+    fn fixture_state() -> UiState {
+        let mut state = UiState::new(test_registry());
+        state.set_agent("build".to_string());
+        state.start_session(WRAP_SESSION);
+        for index in 0..10 {
+            add_fixture_turn(&mut state, index);
+        }
+        state.reduce(UiEvent::Paste(WRAP_DRAFT.to_string()));
+        state
+    }
+
+    fn frame_json(frame: &RenderFrame) -> serde_json::Value {
+        let lines: Vec<serde_json::Value> = frame
+            .lines
+            .iter()
+            .map(|line| {
+                let region = match line.region {
+                    Region::Cement => "cement",
+                    Region::Live => "live",
+                    Region::Palette => "palette",
+                    Region::StateBand => "state-band",
+                    Region::InputChrome => "input-chrome",
+                    Region::InputContent => "input-content",
+                    Region::Status => "status",
+                };
+                serde_json::json!({
+                    "region": region,
+                    "cement_id": line.cement_id,
+                    "text": line.plain_text(),
+                    "cells": line.display_width(),
+                })
+            })
+            .collect();
+        let cursor = frame.cursor.map(|cursor| {
+            serde_json::json!({
+                "x": cursor.column,
+                "rows_up": cursor.rows_up,
+                "y": frame.viewport.height.saturating_sub(1).saturating_sub(cursor.rows_up),
+                "visible": true,
+            })
+        });
+        serde_json::json!({
+            "geometry": {"columns": frame.viewport.width, "rows": frame.viewport.height},
+            "lines": lines,
+            "cursor": cursor,
+            "complete_emission": {
+                "emitted_cement": complete_emission_state(frame).emitted_cement,
+                "emitted_rows": complete_emission_state(frame).emitted_rows,
+            }
+        })
+    }
+
+    fn frame_from_reflow(
+        state: &mut UiState,
+        theme: &Theme,
+        width: u16,
+        height: u16,
+        cap: Option<usize>,
+    ) -> (RenderFrame, String, serde_json::Value) {
+        let (layout, emission, formatted_items, scope) =
+            state.reflow_frame(theme, width, height, cap);
+        let frame =
+            FrameCompiler::new(theme.clone()).compile_layout(layout, Size::new(width, height));
+        let scope = match scope {
+            pluto_tui::render::ReplayScope::Complete => "complete",
+            pluto_tui::render::ReplayScope::Bounded => "bounded",
+        };
+        (
+            frame,
+            scope.to_string(),
+            serde_json::json!({
+                "scope": scope,
+                "emission": {
+                    "emitted_cement": emission.emitted_cement,
+                    "emitted_rows": emission.emitted_rows,
+                },
+                "formatted_items": formatted_items,
+            }),
+        )
+    }
+
+    fn glyph_probes(glyphs: &std::collections::BTreeSet<char>) -> Vec<serde_json::Value> {
+        glyphs
+            .iter()
+            .map(|glyph| {
+                let shared = SharedBytes::default();
+                let mut backend = CrosstermBackend::with_writer(shared.clone());
+                backend
+                    .command(TerminalCommand::MoveTo { column: 0, row: 0 })
+                    .expect("move to glyph probe origin");
+                backend
+                    .command(TerminalCommand::Clear(ClearMode::CurrentLine))
+                    .expect("clear glyph probe row");
+                backend
+                    .write(&RenderLine::new(Region::Live, format!("A{glyph}B")))
+                    .expect("write glyph probe");
+                backend.flush().expect("flush glyph probe");
+                let bytes = shared.take();
+                serde_json::json!({
+                    "glyph": glyph.to_string(),
+                    "cell_width": pluto_tui::geometry::char_width(*glyph),
+                    "expected_row": format!("A{glyph}B"),
+                    "expected_cursor_x": 2 + pluto_tui::geometry::char_width(*glyph),
+                    "bytes_hex": encode_hex(&bytes),
+                })
+            })
+            .collect()
+    }
+
+    fn exported_checkpoint(
+        index: usize,
+        label: &str,
+        kind: &str,
+        frame: &RenderFrame,
+        bytes: Vec<u8>,
+        details: serde_json::Value,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "index": index,
+            "label": label,
+            "kind": kind,
+            "width": frame.viewport.width,
+            "height": frame.viewport.height,
+            "bytes_hex": encode_hex(&bytes),
+            "expected_frame": frame_json(frame),
+            "details": details,
+        })
+    }
+
+    /// Export production renderer bytes for a reducer-driven UI lifecycle.
+    /// Run explicitly with PLUTO_TERMINAL_EXPORT_FILE set; this stays out of
+    /// ordinary test execution and never expands the production renderer API.
+    #[test]
+    #[ignore = "opt-in private terminal experiment exporter"]
+    fn export_headless_application_wrap_fixture() {
+        let export_path = std::env::var_os("PLUTO_TERMINAL_EXPORT_FILE")
+            .map(std::path::PathBuf::from)
+            .expect("PLUTO_TERMINAL_EXPORT_FILE must name the explicit export destination");
+        let theme = Theme::dark();
+        let mut actual_state = fixture_state();
+        let mut shadow_state = fixture_state();
+        let shared = SharedBytes::default();
+        let backend = CrosstermBackend::with_writer(shared.clone());
+        let mut renderer = ActiveRenderer::with_backend(
+            backend,
+            theme.clone(),
+            40,
+            WRAP_HEIGHT,
+            Position::new(0, 0),
+            None,
+        );
+        let mut checkpoints = Vec::new();
+        let mut index = 0;
+
+        // This initial update uses the normal unlimited renderer policy. It
+        // records the real Update/refusal/reconstruction route before the
+        // bounded replay below changes that policy.
+        renderer
+            .render(&mut actual_state, 40, WRAP_HEIGHT, FrameRequest::Update)
+            .expect("initial application update");
+        let expected = FrameCompiler::new(theme.clone()).compile_layout(
+            shadow_state.render_frame(&theme, 40, WRAP_HEIGHT),
+            Size::new(40, WRAP_HEIGHT),
+        );
+        checkpoints.push(exported_checkpoint(
+            index,
+            "initial-update-40",
+            "update",
+            &expected,
+            shared.take(),
+            serde_json::json!({
+                "reconstruction_entries": renderer.reconstruction_entries,
+                "actual_frame": frame_json(&renderer.previous),
+                "expected_marker_ids": (0..10).map(|n| format!("ANS{n:02}")).collect::<Vec<_>>(),
+                "physical_contract": "full-frame",
+            }),
+        ));
+        index += 1;
+
+        renderer.resize_reflow_max_rows = Some(WRAP_CAP);
+        let replay = renderer
+            .reconstruct_now(&mut actual_state, 40, WRAP_HEIGHT)
+            .expect("bounded application replay");
+        let (expected, _scope, replay_detail) =
+            frame_from_reflow(&mut shadow_state, &theme, 40, WRAP_HEIGHT, Some(WRAP_CAP));
+        let bounded_markers = expected_cement_markers(&expected);
+        checkpoints.push(exported_checkpoint(
+            index,
+            "bounded-replay-40",
+            "replay",
+            &expected,
+            shared.take(),
+            serde_json::json!({
+                "reflow_outcome": format!("{replay:?}"),
+                "reconstruction_entries": renderer.reconstruction_entries,
+                "replay": replay_detail,
+                "expected_marker_ids": expected_cement_markers(&expected),
+                "physical_contract": "full-frame",
+            }),
+        ));
+        index += 1;
+
+        for (state, label) in [(&mut actual_state, "actual"), (&mut shadow_state, "shadow")] {
+            let submitted = state.screen().composer().text().to_string();
+            assert_eq!(
+                submitted, WRAP_DRAFT,
+                "{label} multiline draft changed before submit"
+            );
+            let effects = state.reduce(UiEvent::Key(Key::Enter));
+            assert!(effects.iter().any(|effect| {
+                matches!(effect, UiEffect::SubmitPrompt(prompt) if prompt == WRAP_DRAFT)
+            }));
+            let response = format!(
+                "ANS10 begin {} middle {} finish",
+                "long-transcript-word ".repeat(3),
+                "width-sensitive-content ".repeat(3),
+            );
+            state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::TextChunk(
+                response.clone(),
+            ))));
+            state.reduce(UiEvent::App(PlutoEvent::Agent(
+                AgentEvent::PromptTurnComplete { response },
+            )));
+            state.reduce(UiEvent::Paste(WRAP_DRAFT.to_string()));
+        }
+        renderer
+            .render(&mut actual_state, 40, WRAP_HEIGHT, FrameRequest::Update)
+            .expect("ordinary append after bounded replay");
+        let expected = FrameCompiler::new(theme.clone()).compile_layout(
+            shadow_state.render_frame(&theme, 40, WRAP_HEIGHT),
+            Size::new(40, WRAP_HEIGHT),
+        );
+        checkpoints.push(exported_checkpoint(
+            index,
+            "append-after-bounded-40",
+            "update",
+            &expected,
+            shared.take(),
+            serde_json::json!({
+                "reconstruction_entries": renderer.reconstruction_entries,
+                "actual_frame": frame_json(&renderer.previous),
+                "expected_marker_ids": bounded_markers.iter().cloned().chain(["ANS10".to_string()]).collect::<Vec<_>>(),
+                "physical_contract": "full-frame",
+            }),
+        ));
+        index += 1;
+
+        actual_state.reduce(UiEvent::Resize {
+            width: 32,
+            height: WRAP_HEIGHT,
+        });
+        shadow_state.reduce(UiEvent::Resize {
+            width: 32,
+            height: WRAP_HEIGHT,
+        });
+        renderer.observe_resize(32, WRAP_HEIGHT, false, Instant::now());
+        checkpoints.push(serde_json::json!({
+            "index": index,
+            "label": "native-resize-32",
+            "kind": "native-resize",
+            "width": 32,
+            "height": WRAP_HEIGHT,
+            "bytes_hex": "",
+            "expected_frame": {"geometry": {"columns": 32, "rows": WRAP_HEIGHT}, "lines": [], "cursor": null},
+            "details": {
+                "resize_from": {"columns": 40, "rows": WRAP_HEIGHT},
+                "resize_to": {"columns": 32, "rows": WRAP_HEIGHT},
+                "physical_contract": "geometry-only",
+            },
+        }));
+        index += 1;
+
+        renderer
+            .render(
+                &mut actual_state,
+                32,
+                WRAP_HEIGHT,
+                FrameRequest::ResizePreview,
+            )
+            .expect("32-column resize preview");
+        renderer.mark_previewed();
+        let expected = FrameCompiler::new(theme.clone()).compile_layout(
+            shadow_state.preview_frame(&theme, 32, WRAP_HEIGHT),
+            Size::new(32, WRAP_HEIGHT),
+        );
+        checkpoints.push(exported_checkpoint(
+            index,
+            "resize-preview-32",
+            "update",
+            &expected,
+            shared.take(),
+            serde_json::json!({
+                "actual_frame": frame_json(&renderer.previous),
+                "physical_contract": "live-frame",
+                "expected_live_top": 2,
+            }),
+        ));
+        index += 1;
+
+        let replay = renderer
+            .reconstruct_now(&mut actual_state, 32, WRAP_HEIGHT)
+            .expect("32-column settled reconstruction");
+        let (expected, _scope, replay_detail) =
+            frame_from_reflow(&mut shadow_state, &theme, 32, WRAP_HEIGHT, Some(WRAP_CAP));
+        checkpoints.push(exported_checkpoint(
+            index,
+            "resize-replay-32",
+            "replay",
+            &expected,
+            shared.take(),
+            serde_json::json!({
+                "reflow_outcome": format!("{replay:?}"),
+                "reconstruction_entries": renderer.reconstruction_entries,
+                "replay": replay_detail,
+                "expected_marker_ids": expected_cement_markers(&expected),
+                "physical_contract": "full-frame",
+            }),
+        ));
+        index += 1;
+
+        actual_state.reduce(UiEvent::Resize {
+            width: 40,
+            height: WRAP_HEIGHT,
+        });
+        shadow_state.reduce(UiEvent::Resize {
+            width: 40,
+            height: WRAP_HEIGHT,
+        });
+        renderer.observe_resize(40, WRAP_HEIGHT, false, Instant::now());
+        checkpoints.push(serde_json::json!({
+            "index": index,
+            "label": "native-resize-40",
+            "kind": "native-resize",
+            "width": 40,
+            "height": WRAP_HEIGHT,
+            "bytes_hex": "",
+            "expected_frame": {"geometry": {"columns": 40, "rows": WRAP_HEIGHT}, "lines": [], "cursor": null},
+            "details": {
+                "resize_from": {"columns": 32, "rows": WRAP_HEIGHT},
+                "resize_to": {"columns": 40, "rows": WRAP_HEIGHT},
+                "physical_contract": "geometry-only",
+            },
+        }));
+        index += 1;
+
+        renderer
+            .render(
+                &mut actual_state,
+                40,
+                WRAP_HEIGHT,
+                FrameRequest::ResizePreview,
+            )
+            .expect("40-column resize preview");
+        renderer.mark_previewed();
+        let expected = FrameCompiler::new(theme.clone()).compile_layout(
+            shadow_state.preview_frame(&theme, 40, WRAP_HEIGHT),
+            Size::new(40, WRAP_HEIGHT),
+        );
+        checkpoints.push(exported_checkpoint(
+            index,
+            "resize-preview-40",
+            "update",
+            &expected,
+            shared.take(),
+            serde_json::json!({
+                "actual_frame": frame_json(&renderer.previous),
+                "physical_contract": "live-frame",
+                "expected_live_top": 2,
+            }),
+        ));
+        index += 1;
+
+        let replay = renderer
+            .reconstruct_now(&mut actual_state, 40, WRAP_HEIGHT)
+            .expect("40-column settled reconstruction");
+        let (expected, _scope, replay_detail) =
+            frame_from_reflow(&mut shadow_state, &theme, 40, WRAP_HEIGHT, Some(WRAP_CAP));
+        checkpoints.push(exported_checkpoint(
+            index,
+            "resize-replay-40",
+            "replay",
+            &expected,
+            shared.take(),
+            serde_json::json!({
+                "reflow_outcome": format!("{replay:?}"),
+                "reconstruction_entries": renderer.reconstruction_entries,
+                "replay": replay_detail,
+                "expected_marker_ids": expected_cement_markers(&expected),
+                "physical_contract": "full-frame",
+            }),
+        ));
+
+        let mut glyphs = std::collections::BTreeSet::new();
+        for checkpoint in &checkpoints {
+            if let Some(lines) = checkpoint["expected_frame"]["lines"].as_array() {
+                for line in lines {
+                    if let Some(text) = line["text"].as_str() {
+                        glyphs.extend(text.chars().filter(|character| !character.is_ascii()));
+                    }
+                }
+            }
+        }
+        let fixed_width_controls: Vec<serde_json::Value> = [40_u16, 32_u16]
+            .into_iter()
+            .map(|width| {
+                let mut control_state = fixture_state();
+                let (layout, _, _, _) =
+                    control_state.reflow_frame(&theme, width, WRAP_HEIGHT, None);
+                let frame = FrameCompiler::new(theme.clone())
+                    .compile_layout(layout, Size::new(width, WRAP_HEIGHT));
+                let response_rows: Vec<String> = frame
+                    .lines
+                    .iter()
+                    .map(RenderLine::plain_text)
+                    .filter(|line| line.contains("ANS00"))
+                    .collect();
+                let input_rows: Vec<String> = frame
+                    .lines
+                    .iter()
+                    .filter(|line| {
+                        matches!(line.region, Region::InputChrome | Region::InputContent)
+                    })
+                    .map(RenderLine::plain_text)
+                    .filter(|line| line.contains("INPUT-LINE"))
+                    .collect();
+                serde_json::json!({
+                    "width": width,
+                    "response_rows": response_rows,
+                    "input_rows": input_rows,
+                    "cursor": frame.cursor.map(|cursor| serde_json::json!({
+                        "x": cursor.column,
+                        "rows_up": cursor.rows_up,
+                        "y": (WRAP_HEIGHT - 1).saturating_sub(cursor.rows_up),
+                    })),
+                })
+            })
+            .collect();
+        assert_eq!(
+            fixed_width_controls[0]["response_rows"],
+            serde_json::json!(["ANS00 begin long-transcript-word"])
+        );
+        assert_eq!(
+            fixed_width_controls[1]["response_rows"],
+            serde_json::json!(["ANS00 begin"])
+        );
+        assert_eq!(
+            fixed_width_controls[0]["cursor"],
+            serde_json::json!({"x": 18, "rows_up": 2, "y": 7})
+        );
+        assert_eq!(
+            fixed_width_controls[0]["input_rows"],
+            serde_json::json!([
+                "│ ❯ INPUT-LINE-ONE                    │",
+                "│ INPUT-LINE-TWO                      │",
+                "│ INPUT-LINE-THREE                    │",
+            ])
+        );
+        assert_eq!(
+            fixed_width_controls[1]["cursor"],
+            serde_json::json!({"x": 18, "rows_up": 3, "y": 6})
+        );
+        assert_eq!(
+            fixed_width_controls[1]["input_rows"],
+            serde_json::json!([
+                "│ ❯ INPUT-LINE-ONE            │",
+                "│ INPUT-LINE-TWO              │",
+                "│ INPUT-LINE-THREE            │",
+            ])
+        );
+        let document = serde_json::json!({
+            "schema": "pluto.application-wrap.v1",
+            "session_id": WRAP_SESSION,
+            "history_cap_rows": WRAP_CAP,
+            "draft": WRAP_DRAFT,
+            "checkpoints": checkpoints,
+            "glyph_probes": glyph_probes(&glyphs),
+            "fixed_width_controls": fixed_width_controls,
+            "fixed_controls": {
+                "multiline_caret": {"draft": WRAP_DRAFT, "expected_lines": 3},
+            },
+        });
+        std::fs::write(
+            &export_path,
+            serde_json::to_vec_pretty(&document).expect("serialize application fixture"),
+        )
+        .expect("write application fixture export");
+    }
+
+    fn expected_cement_markers(frame: &RenderFrame) -> Vec<String> {
+        let mut markers = Vec::new();
+        for line in frame
+            .lines
+            .iter()
+            .filter(|line| line.region == Region::Cement)
+        {
+            let text = line.plain_text();
+            for token in text.split_whitespace() {
+                if token.starts_with("ANS") && token.len() == 5 {
+                    let marker = token.to_string();
+                    if markers.last() != Some(&marker) {
+                        markers.push(marker);
+                    }
+                }
+            }
+        }
+        markers
     }
 
     /// The replay is this renderer's, with its retention bound and its retained

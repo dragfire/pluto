@@ -1,0 +1,5 @@
+/artifacts/*
+!/artifacts/wezterm-headless-evidence.tar.gz
+!/artifacts/wezterm-headless-evidence.sha256
+!/artifacts/evidence-manifest.json
+__pycache__/

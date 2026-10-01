@@ -1,0 +1,10 @@
+[package]
+name = "wezterm-encoder-cases"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+pluto-tui = { path = "../../../../pluto-tui" }
