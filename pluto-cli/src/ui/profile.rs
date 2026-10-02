@@ -3,12 +3,14 @@
 //! This is intentionally an opt-in diagnostic, not a timing assertion: it
 //! counts terminal work and verifies the reflow replay stays within the cap.
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
 use pluto_engine::agent::{AgentEvent, ApprovalCall, ToolBatchCall, ToolStatus};
 use pluto_engine::tools::ApprovalReason;
 
+use crate::runtime::event_loop::{UiMessage, reduce_ui_message};
 use crate::runtime::renderer::{ActiveRenderer, FrameRequest};
 use crate::ui::command::availability::AvailabilityFacts;
 use crate::ui::command::{CommandRegistry, builtin_registry};
@@ -87,6 +89,123 @@ impl Backend for CountingBackend {
     fn flush(&mut self) -> std::result::Result<(), Self::Error> {
         Backend::flush(&mut self.terminal)
     }
+}
+
+#[derive(Debug, Default)]
+pub struct StreamCancellationMetrics {
+    pub frames: usize,
+    pub deferred_chunks: usize,
+    pub queued_duration: std::time::Duration,
+    pub acknowledgement_duration: std::time::Duration,
+    pub payload_bytes: usize,
+    pub line_breaks: usize,
+}
+
+/// Profile queued text through the runtime's production reduction and redraw
+/// policy, then render its cancellation acknowledgement with the real coordinator.
+pub fn profile_stream_cancellation_workload(
+    registry: Arc<CommandRegistry>,
+    queued_chunks: usize,
+) -> Result<StreamCancellationMetrics> {
+    let size = Size::new(80, 24);
+    let mut state = UiState::new(registry);
+    state.reduce(UiEvent::Resize {
+        width: size.width,
+        height: size.height,
+    });
+    let mut renderer = ActiveRenderer::with_backend(
+        CountingBackend::new(size.width, size.height),
+        Theme::dark(),
+        size.width,
+        size.height,
+        Position::new(0, 0),
+        None,
+    );
+    let mut metrics = StreamCancellationMetrics::default();
+    let mut render = |state: &mut UiState, metrics: &mut StreamCancellationMetrics| -> Result<()> {
+        renderer.render(state, size.width, size.height, FrameRequest::Update)?;
+        metrics.frames += 1;
+        Ok(())
+    };
+    let mut expected = "STREAM-CANCEL-START ".to_string();
+    let (_, _, draw) = reduce_ui_message(
+        UiMessage::Agent(AgentEvent::TextChunk(expected.clone())),
+        &mut state,
+    );
+    anyhow::ensure!(draw, "initial streaming text did not request a frame");
+    render(&mut state, &mut metrics)?;
+    let effects = state.reduce(UiEvent::Key(Key::Esc));
+    anyhow::ensure!(
+        effects == vec![crate::ui::contract::UiEffect::CancelAgent],
+        "Escape did not request cancellation"
+    );
+    render(&mut state, &mut metrics)?;
+
+    let started = Instant::now();
+    for index in 0..queued_chunks {
+        let chunk = if index + 1 == queued_chunks {
+            "STREAM-CANCEL-END".to_string()
+        } else {
+            format!("piece{index:06} ")
+        };
+        expected.push_str(&chunk);
+        let (effects, _, draw) =
+            reduce_ui_message(UiMessage::Agent(AgentEvent::TextChunk(chunk)), &mut state);
+        anyhow::ensure!(effects.is_empty(), "queued text emitted an effect");
+        if draw {
+            render(&mut state, &mut metrics)?;
+        } else {
+            metrics.deferred_chunks += 1;
+        }
+    }
+    metrics.queued_duration = started.elapsed();
+    anyhow::ensure!(
+        state.screen().turn().is_cancelling(),
+        "queued chunks acknowledged cancellation early"
+    );
+    let (_, _, draw) = reduce_ui_message(UiMessage::Tick, &mut state);
+    anyhow::ensure!(draw, "cancellation stopped the UI clock's redraw");
+    render(&mut state, &mut metrics)?;
+    let started = Instant::now();
+    let (_, _, draw) = reduce_ui_message(
+        UiMessage::Agent(AgentEvent::PromptTurnCancelled),
+        &mut state,
+    );
+    anyhow::ensure!(draw, "cancellation acknowledgement did not request a frame");
+    render(&mut state, &mut metrics)?;
+    metrics.acknowledgement_duration = started.elapsed();
+    anyhow::ensure!(
+        !state.screen().turn().is_busy(),
+        "cancellation acknowledgement did not restore idle"
+    );
+    let actual: String = state
+        .screen()
+        .transcript()
+        .cemented()
+        .iter()
+        .filter_map(|item| match &item.content {
+            crate::ui::transcript::LiveContent::Markdown(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    anyhow::ensure!(actual == expected, "queued text was lost or duplicated");
+    let backend = renderer.backend_mut();
+    let rows = [
+        backend.terminal.scrollback_lines(),
+        backend.terminal.visible_lines(),
+    ]
+    .concat();
+    let text = rows.join("\n");
+    anyhow::ensure!(
+        text.matches("STREAM-CANCEL-START").count() == 1
+            && text.matches("STREAM-CANCEL-END").count() == 1
+            && text.matches("Interrupted by user").count() == 1,
+        "cancellation frame lost or duplicated the streamed endpoints or notice"
+    );
+    let work = backend.take_work();
+    metrics.payload_bytes = work.payload_bytes;
+    metrics.line_breaks = work.line_breaks;
+    Ok(metrics)
 }
 
 #[derive(Debug, Default)]
@@ -1446,7 +1565,22 @@ pub fn run_resize_profiler() -> Result<()> {
         );
     }
     let catalog = ThemeCatalog::bundled();
-    let registry = builtin_registry(&catalog, &std::collections::BTreeMap::new(), &[])?;
+    let registry = Arc::new(builtin_registry(
+        &catalog,
+        &std::collections::BTreeMap::new(),
+        &[],
+    )?);
+    let cancellation = profile_stream_cancellation_workload(Arc::clone(&registry), 192)?;
+    println!(
+        "source-backed stream cancellation: frames={} deferred-chunks={} queued={:.1}ms \
+         acknowledgement={:.1}ms bytes={} line-breaks={}",
+        cancellation.frames,
+        cancellation.deferred_chunks,
+        cancellation.queued_duration.as_secs_f64() * 1e3,
+        cancellation.acknowledgement_duration.as_secs_f64() * 1e3,
+        cancellation.payload_bytes,
+        cancellation.line_breaks,
+    );
     let resize = profile_production_resize_workload(&registry, 10_100, 10_000)?;
     println!(
         "source-backed resize: previews={} preview={:.1}ms reflow-layout={:.1}ms \

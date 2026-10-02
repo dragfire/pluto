@@ -20,6 +20,10 @@ cargo xtask terminal-lifecycle --server /path/to/wezterm-mux-server \
     --wezterm /path/to/wezterm --pluto /path/to/pluto \
     [--artifacts /path/to/receipts]
 
+cargo xtask terminal-cancel --server /path/to/wezterm-mux-server \
+    --wezterm /path/to/wezterm --pluto /path/to/pluto \
+    [--artifacts /path/to/receipts]
+
 cargo xtask merge <branch>   # run the gate and merge <branch> into master
 ```
 
@@ -43,6 +47,12 @@ partial stream, composer reuse, active shutdown, and restoration in a second
 Pluto process using the same isolated home. Both require an explicit Pluto
 binary in addition to the pinned WezTerm binaries and retain captures, request,
 persistence, and cleanup receipts. They are independent of the normal gate tiers.
+
+`terminal-cancel` adds paced and bursty text streams that keep sending until
+Escape closes the connection, measured cancellation latency, approval rejection,
+approved tool process-tree cancellation, and a distinct process resuming without
+replaying work. It uses the same explicit binaries and isolated local model, and
+retains timing, tool, transcript, persistence, and cleanup evidence separately.
 
 ## Why it exists
 

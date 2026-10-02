@@ -38,6 +38,11 @@ DEFAULT_TIMEOUT = 45.0
 CELL_WIDTHS = {
     "·": 1, "↑": 1, "↓": 1, "─": 1, "│": 1, "╭": 1, "╮": 1,
     "╯": 1, "╰": 1, "✨": 2, "❯": 1, "◇": 1, "◈": 1, "◆": 1,
+    # Wider-panel and tool glyph widths have direct native cursor receipts under artifacts/cancellation-tool-glyphs.
+    "▸": 1, "├": 1, "┬": 1, "╷": 1, "╵": 1,
+    "•": 1, "✓": 1, "✗": 1, "⊘": 1, "→": 1, "…": 1, "↵": 1,
+    "⠋": 1, "⠙": 1, "⠹": 1, "⠸": 1, "⠼": 1, "⠴": 1,
+    "⠦": 1, "⠧": 1, "⠇": 1, "⠏": 1,
 }
 ACTIVITY_MARKERS = ("◇ writing", "◈ writing", "◆ writing")
 
@@ -242,12 +247,14 @@ class LocalModel:
 
 class ProcessRun:
     def __init__(self, artifacts: pathlib.Path, server_bin: pathlib.Path,
-                 wezterm_bin: pathlib.Path, pluto_bin: pathlib.Path, timeout: float):
+                 wezterm_bin: pathlib.Path, pluto_bin: pathlib.Path, timeout: float,
+                 geometry: tuple[int, int] = (40, 10)):
         self.artifacts = artifacts
         self.server_bin = server_bin
         self.wezterm_bin = wezterm_bin
         self.pluto_bin = pluto_bin
         self.timeout = timeout
+        self.geometry = geometry
         self.commands: list[dict[str, object]] = []
         self.cleanup: list[dict[str, object]] = []
         self.server_process: subprocess.Popen[bytes] | None = None
@@ -302,6 +309,8 @@ class ProcessRun:
         self.config_path = root / "config" / "process_config.lua"
         shutil.copy2(config_template, self.config_path)
         self.env = proc_env(root, self.config_path)
+        self.env["PLUTO_PROCESS_TARGET_COLS"] = str(self.geometry[0])
+        self.env["PLUTO_PROCESS_TARGET_ROWS"] = str(self.geometry[1])
         state_paths = {
             "HOME": self.state_root / "home",
             "XDG_CONFIG_HOME": self.state_root / "home" / ".config",
@@ -388,6 +397,7 @@ resize_reflow_max_rows = 4000
             "launch_command": launch,
             "cwd": str(root),
             "model_listener": {"host": "127.0.0.1", "port": port},
+            "target_geometry": {"columns": self.geometry[0], "rows": self.geometry[1]},
             "configured_scrollback_capacity": 4000,
             "unicode_cell_widths": CELL_WIDTHS,
             "dynamic_projection_exclusions": ["spinner glyph/animation", "elapsed-time/statusline fields", "window title"],
@@ -450,11 +460,11 @@ resize_reflow_max_rows = 4000
         if len(matching) != 1:
             raise ProbeError(f"startup list contains {len(matching)} target pane entries")
         size = matching[0].get("size", {})
-        if (size.get("cols"), size.get("rows")) != (40, 10):
-            raise ProbeError(f"startup target geometry is not 40x10: {size}")
+        if (size.get("cols"), size.get("rows")) != self.geometry:
+            raise ProbeError(f"startup target geometry is not {self.geometry}: {size}")
         write_json(self.artifacts / "startup-pane.json", matching[0])
         self.capture_until("startup-composer", lambda rows, _snapshot: any("❯" in row for row in rows),
-                           timeout=self.timeout, expected_size=(40, 10))
+                           timeout=self.timeout, expected_size=self.geometry)
 
     def wez_cli(self, *args: str, label: str, input_bytes: bytes | None = None) -> subprocess.CompletedProcess[bytes]:
         if self.config_path is None:

@@ -4,6 +4,10 @@ local mux = wezterm.mux
 local root = assert(os.getenv('PLUTO_PROCESS_ROOT'), 'missing private process root')
 local workspace = assert(os.getenv('PLUTO_PROCESS_WORKSPACE'), 'missing private workspace')
 local snapshot_path = root .. '/snapshots/process.json'
+local target_cols = tonumber(os.getenv('PLUTO_PROCESS_TARGET_COLS') or '40')
+local target_rows = tonumber(os.getenv('PLUTO_PROCESS_TARGET_ROWS') or '10')
+assert(target_cols and target_cols >= 2 and target_cols == math.floor(target_cols), 'invalid target columns')
+assert(target_rows and target_rows >= 2 and target_rows == math.floor(target_rows), 'invalid target rows')
 
 local function write_atomic(path, contents)
   local temporary = path .. '.tmp'
@@ -28,8 +32,8 @@ config.unix_domains = {
 
 wezterm.on('mux-startup', function()
   local tab, target = mux.spawn_window {
-    width = 81,
-    height = 21,
+    width = target_cols * 2 + 1,
+    height = target_rows * 2 + 1,
     workspace = workspace,
     cwd = workspace,
     args = {
@@ -58,12 +62,12 @@ wezterm.on('mux-startup', function()
   }
   local right = target:split {
     direction = 'Right',
-    size = 40,
+    size = target_cols,
     args = { '/bin/sleep', '600' },
   }
   local bottom = target:split {
     direction = 'Bottom',
-    size = 10,
+    size = target_rows,
     args = { '/bin/sleep', '600' },
   }
 

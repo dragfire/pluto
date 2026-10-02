@@ -187,6 +187,12 @@ fn main() -> ExitCode {
                 std::env::args_os().skip(2),
             );
         }
+        "terminal-cancel" => {
+            return terminal_compare::run(
+                terminal_compare::Gate::Cancellation,
+                std::env::args_os().skip(2),
+            );
+        }
         "merge" => {
             let Some(branch) = std::env::args().nth(2) else {
                 eprintln!("usage: cargo xtask merge <branch>");
@@ -258,6 +264,12 @@ cargo xtask terminal-lifecycle --server <path> --wezterm <path> --pluto <path>
 
   Opt-in partial-stream cancellation, active shutdown, and second-process resume
   checks in the pinned headless WezTerm. Failures retain receipts.
+
+cargo xtask terminal-cancel --server <path> --wezterm <path> --pluto <path>
+                           [--artifacts <directory>]
+
+  Opt-in continuously streaming text, approval rejection, tool process-tree
+  cancellation, and second-process resume checks. Failures retain receipts.
 
 cargo xtask merge <branch>
 

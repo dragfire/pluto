@@ -41,7 +41,8 @@ def read_json(path: pathlib.Path) -> dict[str, object]:
 
 
 def known_sgr(parameters: str) -> bool:
-    if parameters in {"0", "0;1", "39"}:
+    # The pinned approval modal uses reset + inverse for its selected action.
+    if parameters in {"0", "0;1", "0;7", "39"}:
         return True
     match = re.fullmatch(r"38:2::([0-9]{1,3}):([0-9]{1,3}):([0-9]{1,3})", parameters)
     return match is not None and all(int(channel) <= 255 for channel in match.groups())

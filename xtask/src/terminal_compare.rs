@@ -78,6 +78,7 @@ pub(super) enum Gate {
     Comparison,
     Process,
     Lifecycle,
+    Cancellation,
 }
 
 impl Gate {
@@ -86,6 +87,7 @@ impl Gate {
             Self::Comparison => "terminal-compare",
             Self::Process => "terminal-process",
             Self::Lifecycle => "terminal-lifecycle",
+            Self::Cancellation => "terminal-cancel",
         }
     }
 }
@@ -95,6 +97,7 @@ enum Runner {
     Comparison { tmux: Option<PathBuf> },
     Process { pluto: PathBuf },
     Lifecycle { pluto: PathBuf },
+    Cancellation { pluto: PathBuf },
 }
 
 impl Runner {
@@ -103,6 +106,7 @@ impl Runner {
             Self::Comparison { .. } => "run_driver_sequences.py",
             Self::Process { .. } => "run_process.py",
             Self::Lifecycle { .. } => "run_interruptions.py",
+            Self::Cancellation { .. } => "run_cancellation.py",
         }
     }
 }
@@ -129,12 +133,13 @@ impl Options {
         while let Some(argument) = arguments.next() {
             let flag = Flag::try_from(argument.as_os_str())?;
             match (gate, flag) {
-                (Gate::Comparison, Flag::Pluto) | (Gate::Process | Gate::Lifecycle, Flag::Tmux) => {
+                (Gate::Comparison, Flag::Pluto)
+                | (Gate::Process | Gate::Lifecycle | Gate::Cancellation, Flag::Tmux) => {
                     return Err(ArgumentError::Inapplicable(flag, gate));
                 }
                 (Gate::Comparison, Flag::Server | Flag::Wezterm | Flag::Tmux | Flag::Artifacts)
                 | (
-                    Gate::Process | Gate::Lifecycle,
+                    Gate::Process | Gate::Lifecycle | Gate::Cancellation,
                     Flag::Server | Flag::Wezterm | Flag::Pluto | Flag::Artifacts,
                 ) => {}
             }
@@ -165,6 +170,9 @@ impl Options {
                 Gate::Lifecycle => Runner::Lifecycle {
                     pluto: pluto.ok_or(ArgumentError::Required(Flag::Pluto))?,
                 },
+                Gate::Cancellation => Runner::Cancellation {
+                    pluto: pluto.ok_or(ArgumentError::Required(Flag::Pluto))?,
+                },
             },
             artifacts,
         })
@@ -190,7 +198,9 @@ impl Options {
                     command.arg("--tmux").arg(invocation.join(tmux));
                 }
             }
-            Runner::Process { pluto } | Runner::Lifecycle { pluto } => {
+            Runner::Process { pluto }
+            | Runner::Lifecycle { pluto }
+            | Runner::Cancellation { pluto } => {
                 command.arg("--pluto").arg(invocation.join(pluto));
             }
         }

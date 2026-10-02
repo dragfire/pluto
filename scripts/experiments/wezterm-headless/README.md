@@ -5,7 +5,8 @@ server can expose ordered physical history and screen rows, geometry, and
 cursor state, then compares selected observations against tmux after sending
 bytes from Pluto's production Crossterm backend. All vendor APIs, row indices,
 escape parsing, and process control stay inside this experiment. It adds no
-production extension point and changes no renderer policy.
+production extension point. Its cancellation gate also guards a runtime fix
+for slow UI acknowledgement during a burst of streamed text.
 
 The measured build is the official WezTerm
 [`20240203-110809-5046fc22`](https://github.com/wez/wezterm/releases/tag/20240203-110809-5046fc22),
@@ -326,6 +327,51 @@ failure cleanup was verified against a reintroduced deadlock. It exercises plain
 text without tools; approval modals, tool descendants, and arbitrary Unicode
 remain outside this fixture.
 
+## Continuous streaming, approval and process-tree cancellation
+
+The separate cancellation gate keeps paced and bursty SSE text flowing until
+the application closes the connection. It proves visible progress before Escape,
+measures connection closure and editable-composer recovery separately, and checks
+that SQLite and the next request retain the exact partial, including text already
+visible before Escape. Three distinct native generations guard each stable idle
+checkpoint; bounded observation windows check that cancellation starts no request.
+
+```sh
+cargo build --locked -p pluto-cli --bin pluto
+cargo xtask terminal-cancel \
+  --server /path/to/WezTerm.app/Contents/MacOS/wezterm-mux-server \
+  --wezterm /path/to/WezTerm.app/Contents/MacOS/wezterm \
+  --pluto target/debug/pluto
+```
+
+The gate also distinguishes Escape rejecting an approval modal from Escape
+cancelling an approved shell process tree. It checks real side effects, typed
+tool results, child process death, and restoration in a distinct `--resume`
+process followed by a new prompt. All commands stay inside the isolated workspace;
+the model is localhost with a synthetic credential. The command remains opt-in.
+Resume displays the latest 12 rendered blocks; the full persisted conversation
+and both tool-call/result pairs remain in the next provider request.
+
+The private parser adds the exact observed reset-plus-reverse SGR `0;7` for the
+selected approval row. Native cursor probes separately establish one-cell widths
+for the fixture's selection/tool glyphs, braille spinner frames, wider logo strokes
+and Return hint (`▸•✓✗⊘→…⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏╷╵├┬↵`). Other scalars and controls
+still fail closed; rendition attributes are outside the grid equality contract.
+
+The final fixture reproduced a 3.178-second UI delay while connection closure
+took 0.012 seconds. During cancellation, the runtime now reduces every queued
+text/reasoning chunk in order while deferring its ordinary draw. Ticks, keys,
+other events and the actual cancellation acknowledgement still draw. A fixed
+debug-build run restored the composer in 0.101 seconds, retaining every saved
+chunk. These are local fixture measurements; the two-second gate threshold is
+a regression budget for this workload.
+
+The [completed cancellation plan](../../../docs/plans/done/WEZTERM_CANCELLATION_GATE.md)
+records the final runs, independent raw/SQLite reviews, compiled approval and
+process-group mutations, source-backed profiler and failure cleanup checks.
+Both broken tool builds complete the full fixture and fail the intended semantic
+contract; a surviving child is reported and safely cleaned up by the harness.
+
 ## Pinned source references
 
 The adapter decisions were checked against source at the selected commit:
@@ -341,16 +387,16 @@ The adapter decisions were checked against source at the selected commit:
 
 ## Scope and validation
 
-The parser accepts only `0`, `0;1`, and `39` SGRs plus observed truecolor
+The parser accepts only `0`, `0;1`, `0;7`, and `39` SGRs plus observed truecolor
 `38:2::r:g:b` with channels in range; its rejected-control error retains the
 raw offset and nearby text. The pinned `termwiz-funcs` source configures its
 `TerminfoRenderer` for truecolor, and the selected release's raw captures show
 the colon-form encoding. Unicode support is limited to the directly probed
 fixture scalars documented above; other Unicode, cell attributes, whole-tab
 resize, other operating systems, other emulator releases, and additional
-production sequences remain unmeasured. The only renderer change is an ignored
-test exporter; production renderer policy and shared terminal support code are
-unchanged. The retained [final workspace test gate](artifacts/application-gate-validation/workspace-final.log)
-passed 1,770 tests with three ignored. The [strict-parser foundation recheck](artifacts/application-final-foundation/comparison-20261001T223003Z-25922-ef6186b4/independent-foundation-review.json)
+production sequences remain unmeasured. The cancellation fix changes runtime
+redraw scheduling; production renderer policy and framework terminal support
+code are unchanged. The retained [workspace test gate](artifacts/cancellation-gates/workspace.log)
+passed 1,772 tests with three existing ignored. The [strict-parser foundation recheck](artifacts/application-final-foundation/comparison-20261001T223003Z-25922-ef6186b4/independent-foundation-review.json)
 preserved all twelve earlier cases. Workspace formatting, standalone helper
 rustfmt, Python syntax, local README links, and `git diff --check` passed.

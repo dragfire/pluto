@@ -92,7 +92,8 @@ pub(super) struct RunAppArgs<'a> {
     pub(super) ascii_glyphs: bool,
 }
 
-enum UiMessage {
+#[derive(Debug)]
+pub(crate) enum UiMessage {
     Agent(AgentEvent),
     Command(UiCommand),
     Tick,
@@ -1081,11 +1082,29 @@ async fn handle_ui_message(
     deps: &EffectDeps,
     host: &mut HostState,
 ) -> Result<(bool, ExecutionOutcome)> {
+    let (effects, dispatch, needs_draw) = reduce_ui_message(message, state);
+
+    execute_effects(effects, dispatch, state, deps, host)
+        .await
+        .map(|outcome| (needs_draw, outcome))
+}
+
+pub(crate) fn reduce_ui_message(
+    message: UiMessage,
+    state: &mut UiState,
+) -> (Vec<UiEffect>, PromptDispatch, bool) {
+    // Retain queued chunks in order, but let the cancellation acknowledgement
+    // reach the composer without reformatting the growing answer for each chunk.
+    let defer_stream_draw = state.screen().turn().is_cancelling()
+        && matches!(
+            &message,
+            UiMessage::Agent(AgentEvent::TextChunk(_) | AgentEvent::ReasoningChunk(_))
+        );
     let (effects, dispatch, needs_draw) = match message {
         UiMessage::Agent(event) => (
             state.reduce(UiEvent::App(PlutoEvent::Agent(event))),
             PromptDispatch::SubmitToRunner,
-            true,
+            !defer_stream_draw,
         ),
         UiMessage::Command(command) => {
             // Exhaustive rather than a `_` arm: `PromptDispatch` exists so
@@ -1120,9 +1139,7 @@ async fn handle_ui_message(
         }
     };
 
-    execute_effects(effects, dispatch, state, deps, host)
-        .await
-        .map(|outcome| (needs_draw, outcome))
+    (effects, dispatch, needs_draw)
 }
 
 async fn execute_effects(
@@ -1168,6 +1185,157 @@ mod tests {
         sandbox_notice, translate_key, translate_terminal_event,
     };
     use crate::ui::contract::{Key, UiEvent};
+
+    #[tokio::test]
+    async fn cancellation_drains_queued_chunks_without_requesting_a_draw_per_chunk() {
+        use super::{UiMessage, handle_terminal_event, handle_ui_message};
+        use crate::paths::StateLayout;
+        use crate::runtime::effects::{EffectDeps, EffectParts, ExecutionOutcome, HostState};
+        use crate::runtime::renderer::ActiveRenderer;
+        use crate::runtime::session::TaskRegistrar;
+        use crate::state::CliState;
+        use crate::theme::ThemeSelection;
+        use crate::ui::command::test_registry;
+        use crate::ui::contract::{Reducer, UiEffect};
+        use crate::ui::state::UiState;
+        use crate::ui::transcript::LiveContent;
+        use pluto_engine::agent::{
+            Agent, AgentEvent, AgentInput, AgentRunner, AgentSpec, PromptTurnBudget, ToolFilter,
+        };
+        use pluto_engine::history::History;
+        use pluto_engine::registry::Registry;
+        use pluto_engine::tools::ExecutionContext;
+        use pluto_tui::geometry::Position;
+        use pluto_tui::theme::{Theme, ThemeCatalog};
+        use std::sync::Arc;
+        use tokio::sync::mpsc;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let store = Arc::new(History::in_memory().await.unwrap());
+        let (event_tx, _event_rx) = mpsc::channel(16);
+        let (input_tx, mut input_rx) = mpsc::channel(16);
+        let runner = Arc::new(AgentRunner::new(
+            store,
+            Registry::new(),
+            Registry::new(),
+            ExecutionContext::with_test_policy(workspace.path().to_path_buf()),
+            event_tx,
+            input_tx,
+            Arc::new(AgentSpec {
+                name: "build".to_string(),
+                provider: String::new(),
+                system_prompt: "test".to_string(),
+                tools: ToolFilter::All,
+                budget: PromptTurnBudget::default(),
+                max_history_bytes: None,
+            }) as Arc<dyn Agent>,
+        ));
+        let (task_tx, _task_rx) = mpsc::unbounded_channel();
+        let (control_tx, _control_rx) = mpsc::channel(16);
+        let deps = EffectDeps::new(EffectParts {
+            runner,
+            session_id: "stream-cancel-regression".to_string(),
+            catalog: ThemeCatalog::load(workspace.path()),
+            workspace: workspace.path().to_path_buf(),
+            control: control_tx,
+            tasks: TaskRegistrar::for_test(task_tx),
+            refresh: None,
+            layout: StateLayout::at(workspace.path()),
+        });
+        let mut host = HostState::new(
+            ActiveRenderer::new(Theme::dark(), 80, 24, Position::new(0, 0), None),
+            ThemeSelection::Bundled("kanagawa".to_string()),
+            CliState::default(),
+        );
+        let mut state = UiState::new(test_registry());
+        let (draw, outcome) = handle_ui_message(
+            UiMessage::Agent(AgentEvent::TextChunk("Visible answer: ".to_string())),
+            &mut state,
+            &deps,
+            &mut host,
+        )
+        .await
+        .unwrap();
+        assert!(draw);
+        assert_eq!(outcome, ExecutionOutcome::Continue);
+
+        let (draw, _) = handle_terminal_event(
+            crossterm::event::Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            &mut state,
+            &deps,
+            &mut host,
+        )
+        .await
+        .unwrap();
+        assert!(draw);
+        assert!(matches!(
+            input_rx.try_recv().unwrap(),
+            AgentInput::CancelRequested
+        ));
+
+        let mut expected_text = "Visible answer: ".to_string();
+        for index in 0..192 {
+            let chunk = format!("piece{index:06} ");
+            expected_text.push_str(&chunk);
+            let (draw, outcome) = handle_ui_message(
+                UiMessage::Agent(AgentEvent::TextChunk(chunk)),
+                &mut state,
+                &deps,
+                &mut host,
+            )
+            .await
+            .unwrap();
+            assert!(!draw, "queued chunk {index} requested a redraw");
+            assert_eq!(outcome, ExecutionOutcome::Continue);
+            assert!(state.screen().turn().is_cancelling());
+        }
+        let (draw, _) = handle_ui_message(
+            UiMessage::Agent(AgentEvent::ReasoningChunk("queued thought".to_string())),
+            &mut state,
+            &deps,
+            &mut host,
+        )
+        .await
+        .unwrap();
+        assert!(!draw);
+        let (draw, _) = handle_ui_message(UiMessage::Tick, &mut state, &deps, &mut host)
+            .await
+            .unwrap();
+        assert!(draw);
+        assert!(state.screen().turn().is_cancelling());
+
+        let (draw, _) = handle_ui_message(
+            UiMessage::Agent(AgentEvent::PromptTurnCancelled),
+            &mut state,
+            &deps,
+            &mut host,
+        )
+        .await
+        .unwrap();
+        assert!(draw);
+        assert!(!state.screen().turn().is_busy());
+        let actual_text: String = state
+            .screen()
+            .transcript()
+            .cemented()
+            .iter()
+            .filter_map(|item| match &item.content {
+                LiveContent::Markdown(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(actual_text, expected_text);
+        assert!(state.screen().transcript().cemented().iter().any(|item| {
+            matches!(&item.content, LiveContent::Reasoning(reasoning) if reasoning.text() == "queued thought")
+        }));
+        state.reduce(UiEvent::Paste("reuse after acknowledgement".to_string()));
+        assert_eq!(
+            state.reduce(UiEvent::Key(Key::Enter)),
+            vec![UiEffect::SubmitPrompt(
+                "reuse after acknowledgement".to_string()
+            )]
+        );
+    }
 
     /// The full matrix, not just the interesting corner. Three of these four
     /// must stay silent, and each is silent for a different reason: a
