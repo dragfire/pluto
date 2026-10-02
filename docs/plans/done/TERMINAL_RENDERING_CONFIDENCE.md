@@ -525,10 +525,11 @@ this boundary. Four appends issue 108 commands, write 112 payload bytes, scroll
 four times and bank four rows. The new command counter includes cursor moves
 and erases, whose cost is invisible to the existing payload/newline counters.
 
-Only tmux 3.6b was measured. iTerm2, Ghostty and Apple Terminal remain
-unverified, and Phase 6 ruled out every candidate it examined but left
-WezTerm's Lua mux API untried — see "Single-emulator limit" in
-`pluto-tui/AGENTS.md`.
+Only tmux 3.6b was measured for these driver contracts. iTerm2, Ghostty and
+Apple Terminal remain unverified. Phase 6 initially left WezTerm untried;
+the separate [headless investigation](WEZTERM_HEADLESS_FEASIBILITY_HANDOFF.md)
+subsequently measured its observation path and foundational operations.
+Those measurements do not yet cover the driver contracts above.
 
 ### What remains
 
@@ -780,8 +781,10 @@ Next in this plan: nothing.
 
 **Complete (2026-10-01).** Phases 1 through 5 are implemented. Phase 6 was
 investigated and closed without an adapter; it ruled out Ghostty, Alacritty
-and kitty, and leaves WezTerm's Lua mux API as deliberately deferred work —
-the one candidate whose automation boundary is still unknown.
+and kitty, and initially deferred WezTerm's Lua mux API. The separate
+[headless feasibility investigation](WEZTERM_HEADLESS_FEASIBILITY_HANDOFF.md)
+subsequently proved isolated startup, physical-row capture, and split-pane
+resize at release `20240203-110809-5046fc22`.
 `done/RENDER_COORDINATION_STATE_MACHINE.md` is complete too.
 
 Proposed on 2026-09-19 after four rendering defects were fixed on
@@ -1311,8 +1314,8 @@ are, with the argument. Estimate: half a day for the audit.
 
 ### Phase 6 — A second real emulator, if it can be automated
 
-**Status (2026-10-01): investigated, no adapter written, and one candidate
-left open.** The limit is recorded under "Single-emulator limit" in
+**Initial closure (2026-10-01): investigated, no adapter written, and one
+candidate left open.** The limit is recorded under "Single-emulator limit" in
 `pluto-tui/AGENTS.md`, and `VirtualTerminal`'s doc comment points at it.
 
 A candidate has to do three things: run with no display, read ordered
@@ -1327,10 +1330,10 @@ assertions tmux already covers.
 | Ghostty 1.3.1 | n/a | no action reads a pane's text | no | ruled out |
 | Alacritty 0.16.1 | n/a | IPC is window and config only | no | ruled out |
 | kitty | **no** — requires OpenGL 3.3 | `@ get-text --extent=all` | `--add-cursor` | ruled out |
-| WezTerm | `wezterm-mux-server` | Lua `pane:get_lines_as_text` | Lua `pane:get_cursor_position` | **open, untried** |
+| WezTerm `20240203-110809-5046fc22` | `wezterm-mux-server` | Lua `get_lines_as_escapes`, stable row split | Lua cursor; CLI JSON also reports it | **headless feasibility proved in separate follow-up** |
 
-Ghostty and Alacritty were checked by running them; the rest from their
-published references.
+Ghostty and Alacritty were checked by running them; kitty from published
+references. WezTerm was subsequently measured by the separate follow-up.
 
 **Correction (2026-10-01).** The first version of this section ruled WezTerm
 out, on the grounds that nothing in `wezterm cli list --format json` reports
@@ -1341,12 +1344,20 @@ Lua mux API supplies every field `TmuxAppState` carries:
 visible grid as `#{history_size}` does — and `pane:get_cursor_position()`
 returns `x`, `y`, `shape` and `visibility`. The stated blocker was wrong.
 
-What remains genuinely unknown, and is the deferred work: whether
+At that closure, the deferred questions were whether
 `mux-startup` fires under `wezterm-mux-server`, whether a headless pane can
 be given an exact rows × cols geometry, and whether it can be resized
 A -> B -> A. `adjust-pane-size` takes a delta rather than a size, which is
 the reason to doubt the last two. None of that was investigated, so this
-plan closes with the question open rather than answered.
+plan initially closed with the question open rather than answered.
+
+**Follow-up (2026-10-01).** The separate
+[feasibility investigation](WEZTERM_HEADLESS_FEASIBILITY_HANDOFF.md)
+proved those capabilities with retained raw observations. The selected binary
+also exposes cursor fields in CLI JSON, so the earlier CLI claim itself was
+incorrect. Lua `get_lines_as_text` loses positional blanks; the experiment
+uses physical escape captures instead. This follow-up does not reopen Phase 6
+or add a second emulator to the normal gates.
 
 Replacing the model with a terminal crate is separately ruled out above: both
 `vt100` and `alacritty_terminal` disagree with tmux on the scroll-region rule

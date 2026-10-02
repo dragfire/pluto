@@ -7,6 +7,10 @@ code — its substance landed with Phase 2 — and recorded one finding:
 `Coverage.top` is load-bearing in no test, for an arithmetic reason given
 under that phase. It is a candidate for removal by a separate decision.
 
+The later [WezTerm headless feasibility investigation](WEZTERM_HEADLESS_FEASIBILITY_HANDOFF.md)
+measures capture and resize independently. It changes no renderer policy or
+coordination lifecycle; the `Coverage.top` decision remains separate.
+
 Phase 2 landed on `wip/transcript-preservation-property`; what it took, the tests
 that hold it, the mutations they catch and the cost it added are recorded in
 `done/TERMINAL_RENDERING_CONFIDENCE.md` under "One reconstruction owner, and

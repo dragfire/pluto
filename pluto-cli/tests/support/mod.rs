@@ -310,6 +310,39 @@ impl TmuxAppState {
     }
 }
 
+pub fn tmux_launch_command(
+    home: &Path,
+    spec: &LaunchSpec<'_>,
+    ui_experiments: &str,
+    status_path: &Path,
+) -> String {
+    let args = spec
+        .args
+        .iter()
+        .map(|arg| shell_quote(arg))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let linger = if spec.linger_after_exit {
+        "sleep 3; "
+    } else {
+        ""
+    };
+    // Renaming a complete receipt keeps polling readers from observing the
+    // empty file created by shell redirection before printf runs.
+    let pending_status_path = status_path.with_extension("pending");
+    format!(
+        "cd {} && HOME={} PLUTO_UI_EXPERIMENTS={} PLUTO_TEST_API_KEY=test-key {} {}; pluto_status=$?; printf '%s\\n' \"$pluto_status\" > {} && mv {} {}; {linger}exit $pluto_status",
+        shell_quote_path(spec.workspace),
+        shell_quote_path(home),
+        shell_quote(ui_experiments),
+        shell_quote_path(spec.binary),
+        args,
+        shell_quote_path(&pending_status_path),
+        shell_quote_path(&pending_status_path),
+        shell_quote_path(status_path),
+    )
+}
+
 impl TmuxSession {
     /// The isolated `$HOME` this session runs against, for tests that assert
     /// on the files Pluto did — or did not — write.
@@ -333,26 +366,7 @@ impl TmuxSession {
     ) -> Result<Self, String> {
         let launch_id = NEXT_SOCKET.fetch_add(1, Ordering::Relaxed);
         let status_path = home.path().join(format!("pluto-exit-status-{launch_id}"));
-        let args = spec
-            .args
-            .iter()
-            .map(|arg| shell_quote(arg))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let linger = if spec.linger_after_exit {
-            "sleep 3; "
-        } else {
-            ""
-        };
-        let command = format!(
-            "cd {} && HOME={} PLUTO_UI_EXPERIMENTS={} PLUTO_TEST_API_KEY=test-key {} {}; pluto_status=$?; printf '%s\\n' \"$pluto_status\" > {}; {linger}exit $pluto_status",
-            shell_quote_path(spec.workspace),
-            shell_quote_path(home.path()),
-            shell_quote(ui_experiments),
-            shell_quote_path(spec.binary),
-            args,
-            shell_quote_path(&status_path),
-        );
+        let command = tmux_launch_command(home.path(), &spec, ui_experiments, &status_path);
         let socket = format!("pluto-test-{}-{}", std::process::id(), launch_id);
         let mut session = Self {
             permitted_failures: std::sync::Mutex::new(Vec::new()),

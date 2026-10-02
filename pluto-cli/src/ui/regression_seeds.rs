@@ -30,6 +30,15 @@ use pluto_tui::term::{TermOp, VirtualTerminal};
 use pluto_tui::theme::Theme;
 use unicode_width::UnicodeWidthStr;
 
+#[test]
+fn queued_stream_cancellation_renders_retained_text_once_at_acknowledgement() {
+    let metrics = crate::ui::profile::profile_stream_cancellation_workload(test_registry(), 192)
+        .expect("production message and rendering paths preserve the streamed partial");
+    assert_eq!(metrics.frames, 4);
+    assert_eq!(metrics.deferred_chunks, 192);
+    assert!(metrics.payload_bytes > 0);
+}
+
 fn assert_frame_fits_terminal(screen: &Screen, terminal_width: u16) {
     let content_width =
         inline_content_width(terminal_width).expect("test terminal has usable content width");

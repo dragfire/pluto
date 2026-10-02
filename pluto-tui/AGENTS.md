@@ -25,8 +25,8 @@ crates are gated together.
 ## Single-emulator limit
 
 `VirtualTerminal` is a cache of tmux's behaviour. tmux 3.6b is the only
-terminal any gate here has measured. That is a statement about what has been
-tested, not about what can be: one candidate is open and untried, below.
+terminal in the normal gates. A separate headless WezTerm experiment is
+recorded below; it does not make the model universal terminal policy.
 
 - Do not assert in a comment, a doc, or a test name that a behaviour is what
   "terminals" do. Say tmux, and name the measurement in
@@ -42,16 +42,33 @@ tested, not about what can be: one candidate is open and untried, below.
   Ruled out on those terms: Ghostty 1.3.1 exposes no action that reads a
   pane's text; Alacritty 0.16.1's IPC is window and config only; kitty's
   remote control reads scrollback and cursor but needs OpenGL 3.3.
-- **WezTerm is open and untried.** Its `wezterm cli` surface does not report
-  the cursor, and a 2026-09-30 investigation stopped there and wrongly
-  concluded no candidate existed. The Lua mux API supplies every field
-  `TmuxAppState` carries: `pane:get_dimensions()` gives `cols`,
-  `viewport_rows`, `scrollback_rows`, `physical_top` and `scrollback_top`
-  (the history/screen split), `pane:get_cursor_position()` gives `x`, `y`,
-  `shape` and `visibility`, and `get_lines_as_text` gives ordered rows.
-  Whether `mux-startup` fires under `wezterm-mux-server`, and whether a pane
-  can be given an exact geometry and resized there, are the open questions.
-  Check a vendor's scripting API before concluding its CLI is all it has.
+- **WezTerm headless observation is feasible at the measured release.** The
+  isolated experiment uses `20240203-110809-5046fc22`: `mux-startup` creates
+  exact-size panes, Lua escape captures preserve physical blank rows and the
+  history/screen split, and split-pane CLI adjustments support A → B → A
+  resize. `get_lines_as_text` trims positional blanks and is not a fidelity
+  capture. This binary's CLI JSON also reports cursor coordinates and
+  visibility; the earlier claim that it did not was incorrect. The adapter
+  remains experimental and its parser covers ASCII plus the finite UI glyphs
+  verified by direct native cursor probes. Native
+  history differs from tmux for nonzero-top bottom-ending scrolls and the
+  measured nonempty display erases. See
+  `docs/plans/done/WEZTERM_HEADLESS_FEASIBILITY_HANDOFF.md` for receipts and limits.
+  Check the selected binary and scripting API before ruling out a capability.
+- Selected production driver sequences also agree in that pinned WezTerm and
+  tmux: 13 ASCII scenarios and 47 captured checkpoints cover narrow bands,
+  shell overlays, cursor updates, complete/bounded replay followed by append,
+  and native resize with caller replay. This is bounded experimental evidence,
+  not an expansion of the normal terminal gates. See
+  `docs/plans/done/WEZTERM_DRIVER_CONTRACTS.md` for exact controls and limits.
+- `cargo xtask terminal-compare` is a separate opt-in gate with explicit pinned
+  binary paths. Its 67 checkpoints include the selected driver sequences and
+  a reducer/coordinator wrapping fixture, bounded replay/append, multiline
+  caret, and eleven glyph-width probes. A widening preview follows the two
+  remaining visible cement rows; its live block ends above a blank bottom row
+  until reconstruction. A compiler's relative caret alone does not prove a
+  bottom-anchored preview. See
+  `docs/plans/done/WEZTERM_APPLICATION_WRAP_GATE.md` for controls and receipts.
 - To check a GUI emulator by hand at release time, capture the byte stream with
   `script(1)` and replay it with `cat`. That is a manual check, not a gate, and
   it verifies the two behaviours in the plan's table: whether a row leaving a

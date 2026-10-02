@@ -2,7 +2,7 @@ mod acp;
 mod bootstrap;
 mod config;
 mod effects;
-mod event_loop;
+pub(crate) mod event_loop;
 mod headless;
 pub mod models;
 pub(crate) mod onboarding;

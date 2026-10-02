@@ -363,3 +363,49 @@ type = "openai"
     session.send_ctrl_c().unwrap();
     assert_eq!(session.wait_for_exit(TIMEOUT).unwrap(), 0);
 }
+
+#[test]
+fn terminal_launcher_publishes_only_a_complete_exit_receipt() {
+    let root = tempfile::tempdir().unwrap();
+    let status_path = root.path().join("exit status");
+    let ready_path = root.path().join("writer ready");
+    let release_path = root.path().join("release writer");
+    let spec = LaunchSpec {
+        binary: Path::new("/bin/sh"),
+        args: vec!["-c".into(), "exit 23".into()],
+        workspace: root.path(),
+        width: 80,
+        height: 24,
+        linger_after_exit: false,
+    };
+    let command = support::tmux_launch_command(root.path(), &spec, "", &status_path);
+    // A shell opens the redirected file before calling printf. Pause at that
+    // boundary so receipt visibility is checked without racing the writer.
+    let script = format!(
+        "printf() {{ touch \"$RECEIPT_READY\"; while ! test -e \"$RECEIPT_RELEASE\"; do sleep 0.01; done; command printf \"$@\"; }}; {command}"
+    );
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", &script])
+        .env("RECEIPT_READY", &ready_path)
+        .env("RECEIPT_RELEASE", &release_path)
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while !ready_path.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let writer_ready = ready_path.exists();
+    let receipt_visible_before_write = status_path.exists();
+    std::fs::write(&release_path, "").unwrap();
+    let exit = child.wait().unwrap();
+    assert!(
+        writer_ready,
+        "exit-receipt writer did not reach the barrier"
+    );
+    assert!(
+        !receipt_visible_before_write,
+        "the launcher exposed an incomplete exit receipt"
+    );
+    assert_eq!(exit.code(), Some(23));
+    assert_eq!(std::fs::read_to_string(status_path).unwrap(), "23\n");
+}

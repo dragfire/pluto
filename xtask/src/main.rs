@@ -12,6 +12,8 @@
 use std::process::{Command, ExitCode};
 use std::time::Instant;
 
+mod terminal_compare;
+
 /// `pluto-cli` integration targets that drive a real terminal through tmux.
 ///
 /// Held out of `FAST` on cost alone, not importance: these are about 31 of the
@@ -167,6 +169,30 @@ fn main() -> ExitCode {
         "fast" => FAST.iter().collect(),
         "full" => FAST.iter().chain(FULL).collect(),
         "deep" => FAST.iter().chain(FULL).chain(DEEP).collect(),
+        "terminal-compare" => {
+            return terminal_compare::run(
+                terminal_compare::Gate::Comparison,
+                std::env::args_os().skip(2),
+            );
+        }
+        "terminal-process" => {
+            return terminal_compare::run(
+                terminal_compare::Gate::Process,
+                std::env::args_os().skip(2),
+            );
+        }
+        "terminal-lifecycle" => {
+            return terminal_compare::run(
+                terminal_compare::Gate::Lifecycle,
+                std::env::args_os().skip(2),
+            );
+        }
+        "terminal-cancel" => {
+            return terminal_compare::run(
+                terminal_compare::Gate::Cancellation,
+                std::env::args_os().skip(2),
+            );
+        }
         "merge" => {
             let Some(branch) = std::env::args().nth(2) else {
                 eprintln!("usage: cargo xtask merge <branch>");
@@ -220,6 +246,30 @@ cargo xtask <stage>
   fast   fmt, clippy, and the test suites that run in seconds  (pre-commit)
   full   fast, plus the terminal suites and every target       (before landing)
   deep   full, plus the 1024-case repaint sweep                (forced)
+
+cargo xtask terminal-compare --server <path> --wezterm <path>
+                            [--tmux <path>] [--artifacts <directory>]
+
+  Opt-in comparison of selected rendering contracts in the pinned headless
+  WezTerm and tmux. Supplied binaries are required; failures retain receipts.
+
+cargo xtask terminal-process --server <path> --wezterm <path> --pluto <path>
+                            [--artifacts <directory>]
+
+  Opt-in real-process keyboard, HTTP streaming, and resize checks in the pinned
+  headless WezTerm. Supplied binaries are required; failures retain receipts.
+
+cargo xtask terminal-lifecycle --server <path> --wezterm <path> --pluto <path>
+                              [--artifacts <directory>]
+
+  Opt-in partial-stream cancellation, active shutdown, and second-process resume
+  checks in the pinned headless WezTerm. Failures retain receipts.
+
+cargo xtask terminal-cancel --server <path> --wezterm <path> --pluto <path>
+                           [--artifacts <directory>]
+
+  Opt-in continuously streaming text, approval rejection, tool process-tree
+  cancellation, and second-process resume checks. Failures retain receipts.
 
 cargo xtask merge <branch>
 
