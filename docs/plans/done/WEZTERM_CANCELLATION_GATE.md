@@ -91,9 +91,28 @@ and visual resume is bounded to 12 rendered blocks. Only the queued-redraw delay
 required a production change. The initial diagnostic's misclassified socket reset
 also remains in the archive.
 
+## Merge-gate fixture repair
+
+The first gated merge aborted with master unchanged: the existing model-refresh
+terminal test read an empty exit-status receipt. Shell redirection exposed the
+file before `printf` filled it. The shared tmux launcher now writes to a sibling
+pending file and renames the completed receipt; polling and malformed-status
+errors remain unchanged. No application, provider or cancellation behavior changed.
+
+The new shell/process guard pauses `printf` after redirection, verifies that the
+final receipt is absent, then releases the writer and checks both the receipt
+and the child's nonzero exit code. It rejects the original direct-redirection
+race and a source-derived mutation forcing the shell exit code to zero. The
+fixed model-refresh target passes all six tests; the repaired workspace passes
+1,773 tests with 3 existing ignored diagnostics. Formatting is clean. The initial sandbox-restricted
+rerun could not bind its mock HTTP or tmux sockets; the authorized rerun passes.
+[Repair evidence](../../../scripts/experiments/wezterm-headless/artifacts/merge-exit-status-gates/)
+preserves the aborted merge, mutations, sources and validation logs in the archive.
+No profiler changes are needed: only the test launcher and its guard changed.
+
 ## Gates and limits
 
-`cargo test --workspace` passes 1,772 tests with three existing ignored diagnostics.
+The original cancellation validation passed 1,772 workspace tests with three existing ignored diagnostics.
 The scoped CLI gate passes 834 tests, including mock-model and real tmux tests,
 with one existing ignored exporter. The 1,024-case repaint sweep passes five
 properties; the all-feature/all-target framework gate passes 229 tests/examples.
