@@ -12,6 +12,14 @@ cargo xtask terminal-compare --server /path/to/wezterm-mux-server \
     --wezterm /path/to/wezterm [--tmux /path/to/tmux] \
     [--artifacts /path/to/receipts]
 
+cargo xtask terminal-process --server /path/to/wezterm-mux-server \
+    --wezterm /path/to/wezterm --pluto /path/to/pluto \
+    [--artifacts /path/to/receipts]
+
+cargo xtask terminal-lifecycle --server /path/to/wezterm-mux-server \
+    --wezterm /path/to/wezterm --pluto /path/to/pluto \
+    [--artifacts /path/to/receipts]
+
 cargo xtask merge <branch>   # run the gate and merge <branch> into master
 ```
 
@@ -28,6 +36,13 @@ Relative binary and artifact paths resolve from the invoking directory. This
 command does not run the fast/full/deep tiers. The
 [experiment README](../scripts/experiments/wezterm-headless/README.md) describes
 the selected cases and capture limits.
+
+`terminal-process` exercises real keyboard input, HTTP streaming, and rapid
+resize reconstruction. `terminal-lifecycle` exercises Escape cancellation of a
+partial stream, composer reuse, active shutdown, and restoration in a second
+Pluto process using the same isolated home. Both require an explicit Pluto
+binary in addition to the pinned WezTerm binaries and retain captures, request,
+persistence, and cleanup receipts. They are independent of the normal gate tiers.
 
 ## Why it exists
 

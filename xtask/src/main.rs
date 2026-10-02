@@ -169,7 +169,24 @@ fn main() -> ExitCode {
         "fast" => FAST.iter().collect(),
         "full" => FAST.iter().chain(FULL).collect(),
         "deep" => FAST.iter().chain(FULL).chain(DEEP).collect(),
-        "terminal-compare" => return terminal_compare::run(std::env::args_os().skip(2)),
+        "terminal-compare" => {
+            return terminal_compare::run(
+                terminal_compare::Gate::Comparison,
+                std::env::args_os().skip(2),
+            );
+        }
+        "terminal-process" => {
+            return terminal_compare::run(
+                terminal_compare::Gate::Process,
+                std::env::args_os().skip(2),
+            );
+        }
+        "terminal-lifecycle" => {
+            return terminal_compare::run(
+                terminal_compare::Gate::Lifecycle,
+                std::env::args_os().skip(2),
+            );
+        }
         "merge" => {
             let Some(branch) = std::env::args().nth(2) else {
                 eprintln!("usage: cargo xtask merge <branch>");
@@ -229,6 +246,18 @@ cargo xtask terminal-compare --server <path> --wezterm <path>
 
   Opt-in comparison of selected rendering contracts in the pinned headless
   WezTerm and tmux. Supplied binaries are required; failures retain receipts.
+
+cargo xtask terminal-process --server <path> --wezterm <path> --pluto <path>
+                            [--artifacts <directory>]
+
+  Opt-in real-process keyboard, HTTP streaming, and resize checks in the pinned
+  headless WezTerm. Supplied binaries are required; failures retain receipts.
+
+cargo xtask terminal-lifecycle --server <path> --wezterm <path> --pluto <path>
+                              [--artifacts <directory>]
+
+  Opt-in partial-stream cancellation, active shutdown, and second-process resume
+  checks in the pinned headless WezTerm. Failures retain receipts.
 
 cargo xtask merge <branch>
 

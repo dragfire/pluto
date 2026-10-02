@@ -272,6 +272,60 @@ measurement. `--application-export PATH` is a development-only replay hook for
 source-derived exporter mutations; `--check` without that hook always creates a
 fresh reducer-driven export.
 
+## Full-process streaming and resize gate
+
+The separate process gate launches the real Pluto binary with a private local
+HTTP/SSE model fixture. Prompts enter through the terminal's keyboard path.
+It holds a response open while resizing, checks canonical transcript wrapping
+before releasing that response, then checks completion, composer reuse, durable
+messages, and clean exit. This crosses the event loop and transport boundaries
+that the reducer-driven exporter above does not exercise.
+
+```sh
+cargo build --locked -p pluto-cli --bin pluto
+cargo xtask terminal-process \
+  --server /path/to/WezTerm.app/Contents/MacOS/wezterm-mux-server \
+  --wezterm /path/to/WezTerm.app/Contents/MacOS/wezterm \
+  --pluto target/debug/pluto
+```
+
+All three binary paths are required; `--artifacts` optionally selects the
+receipt directory. The command is opt-in and does not run in normal gate tiers.
+The [completed process plan](../../../docs/plans/done/WEZTERM_PROCESS_GATE.md) records its
+boundary, synchronization, acceptance requirements, and coverage limits.
+The accepted run passed nine checkpoints and three real HTTP requests. Both
+isolated timer mutations failed the exact held-stream wrap guard. Complete
+receipts include raw captures, finite native glyph-width probes, request and
+persistence checks, and cleanup verification.
+
+## Interruption and second-process resume gate
+
+The lifecycle gate interrupts a held partial answer through the real Escape key,
+checks partial persistence and composer reuse, then exits during another held
+answer. It launches a distinct Pluto process with `--resume` against the same
+isolated home and workspace. Restoration must be idle, preserve both partial
+answers and interruption causes, and send no request automatically during the
+recorded observation interval. A new keyboard prompt must carry that exact
+durable context to the local model and complete successfully.
+
+```sh
+cargo build --locked -p pluto-cli --bin pluto
+cargo xtask terminal-lifecycle \
+  --server /path/to/WezTerm.app/Contents/MacOS/wezterm-mux-server \
+  --wezterm /path/to/WezTerm.app/Contents/MacOS/wezterm \
+  --pluto target/debug/pluto
+```
+
+The three binary paths are required; `--artifacts` selects an optional receipt
+root. This command is separate from the resize gate and normal gate tiers.
+The [lifecycle plan](../../../docs/plans/done/WEZTERM_INTERRUPTION_RESUME_GATE.md)
+records the stable contracts and capture limits. The final independent run
+passed 25 stable checkpoint sets, three exact requests, and two distinct clean
+process exits. Both compiled persistence mutations were rejected, and startup
+failure cleanup was verified against a reintroduced deadlock. It exercises plain assistant
+text without tools; approval modals, tool descendants, and arbitrary Unicode
+remain outside this fixture.
+
 ## Pinned source references
 
 The adapter decisions were checked against source at the selected commit:

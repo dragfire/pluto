@@ -1,9 +1,13 @@
 {
   "archive": "wezterm-headless-evidence.tar.gz",
-  "sha256": "486d355df5db66b2ee1ce871473ed658d6880d161b91ac645b8db0d070c2a429",
-  "files": 24104,
-  "uncompressed_bytes": 36517200,
-  "compressed_bytes": 4199909,
+  "sha256": "5c80b41d0d32683a3686cd9aa794e0c7bb67932800d6933b4763cead2f32cc3b",
+  "files": 29620,
+  "uncompressed_bytes": 52908799,
+  "compressed_bytes": 5355757,
   "original_paths_relative_to": "scripts/experiments/wezterm-headless/artifacts",
-  "verified_every_member_sha256": true
+  "verified_every_member_sha256": true,
+  "previous_archive_members_preserved": 27661,
+  "excluded_generated_cache_directories": [
+    "__pycache__"
+  ]
 }

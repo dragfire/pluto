@@ -7,6 +7,10 @@ Follow-up to the [selected driver measurements](WEZTERM_DRIVER_CONTRACTS.md).
 This records the original acceptance scope and completed implementation,
 not a future renderer implementation plan.
 
+The subsequent [full-process gate](WEZTERM_PROCESS_GATE.md) now covers real
+keyboard submission, local HTTP streaming, resize timers, persistence, and exit.
+This document's reducer/exporter measurements retain their original scope.
+
 ## Measured results
 
 `cargo xtask terminal-compare` passes with tmux 3.6b and WezTerm

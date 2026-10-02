@@ -9,6 +9,10 @@ three agree and nine differ only in native history. The normal gates and
 renderer policy are unchanged. Luna at max reasoning implemented the private
 experiment; the lead reviewed fidelity, drove mutations, and reproduced it.
 
+The completed [interruption and resume gate](WEZTERM_INTERRUPTION_RESUME_GATE.md)
+extends the opt-in measurements through partial-stream cancellation, active
+shutdown, and restoration in a second Pluto process.
+
 ## Measured result
 
 Environment: macOS 27.0 arm64, Python 3.14.6, locale `C.UTF-8`, tmux 3.6b,
@@ -60,12 +64,15 @@ reconstruction, bounded replay followed by canonical append, and resize.
 The subsequent [application wrapping gate](WEZTERM_APPLICATION_WRAP_GATE.md)
 measures width-dependent reducer/coordinator output and a finite UI glyph
 vocabulary, and exposes a separate opt-in xtask check.
+The [full-process gate](WEZTERM_PROCESS_GATE.md) subsequently completed selected
+keyboard, HTTP streaming, resize-timer, persistence, and process-cleanup checks.
 The foundation differences remain measured emulator policy, but do not alone
 establish a production defect. Broader driver/application coverage, `Coverage.top`,
-and application lifecycle cleanup remain separate decisions.
+and broader application lifecycle coverage remain separate decisions.
 
-The parser covers the verified ASCII, SGR, CRLF, and G0 ASCII designation
-vocabulary only; Unicode, cell attributes, wide characters, whole-tab resize,
+The foundational parser covered verified ASCII, SGR, CRLF, and G0 ASCII
+designation. Later gates measure finite UI glyph widths; arbitrary Unicode,
+cell attributes, whole-tab resize,
 and other OS/release combinations remain unverified. Returning to the same
 geometry does not promise identical physical history after width reflow.
 
