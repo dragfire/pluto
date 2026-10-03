@@ -117,6 +117,15 @@ pub enum ProviderError {
     Protocol { provider: String, message: String },
     #[error("provider configuration for {provider:?} is invalid: {message}")]
     Configuration { provider: String, message: String },
+    /// A `[providers.<name>.extra_body]` that names fields Pluto computes.
+    /// Reported per provider: the section beside it still builds. The field is
+    /// `reason`, not `source`, because the message already carries the cause and
+    /// a chain walker would print it twice.
+    #[error("provider configuration for {provider:?} is invalid: {reason}")]
+    ExtraBody {
+        provider: String,
+        reason: openai::ExtraBodyError,
+    },
     #[error("provider {provider:?} does not support this request: {message}")]
     Unsupported { provider: String, message: String },
 }
@@ -522,14 +531,11 @@ impl ProviderKind {
     pub(crate) fn build_with_key(
         self,
         client: &reqwest::Client,
-        base_url: Option<&str>,
-        model: String,
-        configured_key: Option<&SecretString>,
-        configured_env: Option<&str>,
+        endpoint: &EndpointConfig,
         credentials: &Credentials,
     ) -> Result<Arc<dyn LlmProvider>> {
         let descriptor = ModelDescriptor {
-            wire_model: model,
+            wire_model: endpoint.model.clone(),
             // A model in a bare provider section is an explicit configured
             // agent target. It has no catalog response to classify, so retain
             // the historical runtime behavior for this path; discovered
@@ -537,40 +543,39 @@ impl ProviderKind {
             tool_support: crate::config::CapabilityEvidence::Supported,
             ..ModelDescriptor::default()
         };
-        self.build_for_model(
-            client,
-            base_url,
-            configured_key,
-            configured_env,
-            &descriptor,
-            credentials,
-        )
+        self.build_for_model(client, Some(endpoint), &descriptor, credentials)
     }
 
+    /// `endpoint` is this kind's `[providers.<kind>]` section, if it has one:
+    /// its base URL, credential and `extra_body` all come from there.
     pub(crate) fn build_for_model(
         self,
         client: &reqwest::Client,
-        base_url: Option<&str>,
-        configured_key: Option<&SecretString>,
-        configured_env: Option<&str>,
+        endpoint: Option<&EndpointConfig>,
         descriptor: &ModelDescriptor,
         credentials: &Credentials,
     ) -> Result<Arc<dyn LlmProvider>> {
-        let key = configured_key.cloned().map(Ok).unwrap_or_else(|| {
-            resolve_credential(
-                self.as_str(),
-                configured_env.unwrap_or_else(|| self.credential_env()),
-                credentials,
-                self.anonymous_fallback(),
-            )
-        })?;
-        let base_url = base_url.unwrap_or_else(|| self.default_base_url());
-        Ok(Arc::new(openai_compatible_for_model(
-            client.clone(),
-            base_url,
-            key,
-            self.as_str(),
-            descriptor,
+        let key = endpoint
+            .and_then(|endpoint| endpoint.api_key.clone())
+            .map(Ok)
+            .unwrap_or_else(|| {
+                resolve_credential(
+                    self.as_str(),
+                    endpoint
+                        .and_then(|endpoint| endpoint.api_key_env.as_deref())
+                        .unwrap_or_else(|| self.credential_env()),
+                    credentials,
+                    self.anonymous_fallback(),
+                )
+            })?;
+        let base_url = endpoint
+            .and_then(|endpoint| endpoint.base_url.as_deref())
+            .unwrap_or_else(|| self.default_base_url());
+        let provider =
+            openai_compatible_for_model(client.clone(), base_url, key, self.as_str(), descriptor);
+        Ok(Arc::new(with_extra_body(
+            provider,
+            validated_extra_body(self.as_str(), endpoint)?.as_ref(),
         )))
     }
 }
@@ -684,6 +689,10 @@ pub struct ConfiguredEndpoint {
     pub model: String,
     pub base_url: String,
     pub api_key_env: String,
+    /// The endpoint's validated `extra_body`. Carried here so headless runs,
+    /// which build their provider from this DTO, send the same request body as
+    /// the interactive runtime.
+    pub extra_body: Option<openai::ExtraBody>,
 }
 
 /// Resolve one model id through the same catalog and endpoint rules used by
@@ -731,6 +740,7 @@ pub fn resolve_configured_endpoint(
                 api_key_env: endpoint
                     .and_then(|config| config.api_key_env.clone())
                     .unwrap_or_else(|| kind.credential_env().to_string()),
+                extra_body: validated_extra_body(kind.as_str(), endpoint)?,
             })
         }
         EndpointKind::Retired(provider) => Err(ProviderError::Unsupported {
@@ -770,6 +780,7 @@ pub fn resolve_configured_endpoint(
                 model: descriptor.wire_model.clone(),
                 base_url,
                 api_key_env: provider_key_env(provider, endpoint),
+                extra_body: validated_extra_body(provider, Some(endpoint))?,
             })
         }
     }
@@ -842,6 +853,34 @@ pub fn openai_compatible_for_model(
     .with_reasoning_key(descriptor.reasoning_key.clone())
     .with_reasoning_style(descriptor.reasoning_style)
     .with_tool_support(descriptor.is_agent_eligible())
+}
+
+/// An endpoint's `extra_body`, validated against the fields the adapter
+/// computes. The one place a configured table becomes an [`openai::ExtraBody`],
+/// so no construction path can skip the check.
+fn validated_extra_body(
+    provider: &str,
+    endpoint: Option<&EndpointConfig>,
+) -> Result<Option<openai::ExtraBody>> {
+    endpoint
+        .and_then(|endpoint| endpoint.extra_body.as_ref())
+        .map(|table| {
+            openai::ExtraBody::try_from(table).map_err(|reason| ProviderError::ExtraBody {
+                provider: provider.to_string(),
+                reason,
+            })
+        })
+        .transpose()
+}
+
+fn with_extra_body(
+    provider: openai::OpenAiCompatibleProvider,
+    extra_body: Option<&openai::ExtraBody>,
+) -> openai::OpenAiCompatibleProvider {
+    match extra_body {
+        Some(extra_body) => provider.with_extra_body(extra_body.clone()),
+        None => provider,
+    }
 }
 
 /// The `[providers.<kind>]` section matching a [`ProviderKind`], if the
@@ -1033,6 +1072,15 @@ fn register_additional_catalog(
             ));
             continue;
         };
+        // Validated once per endpoint, before any of its models are built: a
+        // bad table makes this endpoint unusable, and only this one.
+        let extra_body = match validated_extra_body(provider_name, Some(provider_config)) {
+            Ok(extra_body) => extra_body,
+            Err(error) => {
+                failures.push(ProviderFailure::new(provider_name, &error));
+                continue;
+            }
+        };
         let entries = models
             .iter()
             .filter(|(_, entry)| entry.provider == *provider_name)
@@ -1049,7 +1097,10 @@ fn register_additional_catalog(
                 "openai-compatible",
                 &descriptor,
             );
-            registry.register(provider_name.to_string(), Arc::new(provider));
+            registry.register(
+                provider_name.to_string(),
+                Arc::new(with_extra_body(provider, extra_body.as_ref())),
+            );
             continue;
         }
         for (id, descriptor) in entries {
@@ -1067,7 +1118,10 @@ fn register_additional_catalog(
                 "openai-compatible",
                 descriptor,
             );
-            registry.register(id.clone(), Arc::new(provider));
+            registry.register(
+                id.clone(),
+                Arc::new(with_extra_body(provider, extra_body.as_ref())),
+            );
         }
     }
 }
@@ -1137,18 +1191,7 @@ fn register_catalog(
                 continue;
             }
         };
-        let endpoint = endpoint_config(config, kind);
-        let base_url = endpoint.and_then(|cfg| cfg.base_url.as_deref());
-        let configured_key = endpoint.and_then(|cfg| cfg.api_key.as_ref());
-        let configured_env = endpoint.and_then(|cfg| cfg.api_key_env.as_deref());
-        match kind.build_for_model(
-            client,
-            base_url,
-            configured_key,
-            configured_env,
-            entry,
-            credentials,
-        ) {
+        match kind.build_for_model(client, endpoint_config(config, kind), entry, credentials) {
             Ok(provider) => registry.register(id.clone(), provider),
             Err(error) => failures.push(ProviderFailure::new(id, &error)),
         }
@@ -1198,14 +1241,7 @@ pub async fn build_registry(
         if endpoint.model.is_empty() {
             continue;
         }
-        match kind.build_with_key(
-            &client,
-            endpoint.base_url.as_deref(),
-            endpoint.model.clone(),
-            endpoint.api_key.as_ref(),
-            endpoint.api_key_env.as_deref(),
-            credentials,
-        ) {
+        match kind.build_with_key(&client, endpoint, credentials) {
             Ok(provider) => registry.add(provider),
             Err(error) => failures.push(ProviderFailure::new(name, &error)),
         }
@@ -2073,10 +2109,11 @@ mod usable_registry_tests {
         let bare = ProviderKind::Lmstudio
             .build_with_key(
                 &client,
-                Some(server.uri().as_str()),
-                "shared-model".to_string(),
-                None,
-                None,
+                &EndpointConfig {
+                    model: "shared-model".to_string(),
+                    base_url: Some(server.uri()),
+                    ..Default::default()
+                },
                 &Credentials::default(),
             )
             .unwrap();
@@ -2368,5 +2405,249 @@ mod tool_call_args_tests {
             serde_json::to_string(&calls[0].args).unwrap(),
             "\"{\\\"absolute_path\\\": \\\"a\\\"}\""
         );
+    }
+}
+
+#[cfg(test)]
+mod extra_body_registry_tests {
+    use futures::StreamExt;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::*;
+    use crate::config::EngineConfig;
+
+    fn parse(toml: &str) -> EngineConfig {
+        toml::from_str(toml).expect("test config parses")
+    }
+
+    async fn drain(provider: &Arc<dyn LlmProvider>) {
+        let mut stream = provider
+            .stream(&[], &[], LlmRequestOptions::default())
+            .await
+            .expect("the request is accepted");
+        while let Some(event) = stream.next().await {
+            event.expect("the stream carries no error");
+        }
+    }
+
+    async fn serving() -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string("data: [DONE]\n\n"),
+            )
+            .mount(&server)
+            .await;
+        server
+    }
+
+    async fn sent_body(server: &MockServer) -> serde_json::Value {
+        let requests = server.received_requests().await.expect("recording is on");
+        requests
+            .last()
+            .expect("a request reached the server")
+            .body_json()
+            .expect("the body is JSON")
+    }
+
+    /// The path a user takes: TOML text, through `build_registry`, to the bytes
+    /// on the wire. The table is the one from the design.
+    #[tokio::test]
+    async fn a_configured_extra_body_reaches_the_wire() {
+        let server = serving().await;
+        let config = parse(&format!(
+            r#"
+            [providers.openrouter]
+            model = "vendor/model"
+            base_url = "{}"
+            api_key = "test-key"
+
+            [providers.openrouter.extra_body]
+            provider = {{ ignore = ["OpenInference"], allow_fallbacks = true }}
+            "#,
+            server.uri()
+        ));
+
+        let build =
+            build_registry(&config.providers, &BTreeMap::new(), &Credentials::default()).await;
+        assert!(build.failures.is_empty(), "{:?}", build.failures);
+        drain(&build.registry.get("openrouter").unwrap()).await;
+
+        let body = sent_body(&server).await;
+        assert_eq!(
+            body["provider"],
+            serde_json::json!({ "ignore": ["OpenInference"], "allow_fallbacks": true })
+        );
+        assert_eq!(body["model"], "vendor/model");
+        assert_eq!(body["stream"], true);
+    }
+
+    /// Every endpoint gets the same escape hatch, not only the one that
+    /// motivated it: a custom OpenAI-compatible section and the catalog path
+    /// are separate constructors.
+    #[tokio::test]
+    async fn custom_and_catalog_endpoints_honor_extra_body_too() {
+        let server = serving().await;
+        let config = parse(&format!(
+            r#"
+            [providers.gateway]
+            model = "gw/model"
+            base_url = "{uri}"
+            api_key = "test-key"
+            [providers.gateway.extra_body]
+            route = "fast"
+
+            [providers.lmstudio]
+            base_url = "{uri}"
+            api_key = "test-key"
+            [providers.lmstudio.extra_body]
+            seed = 7
+            "#,
+            uri = server.uri()
+        ));
+        let mut models = BTreeMap::new();
+        models.insert(
+            "lmstudio/local".to_string(),
+            ModelDescriptor {
+                id: "lmstudio/local".to_string(),
+                provider: "lmstudio".to_string(),
+                wire_model: "local-model".to_string(),
+                tool_support: crate::config::CapabilityEvidence::Supported,
+                ..Default::default()
+            },
+        );
+
+        let build = build_registry(&config.providers, &models, &Credentials::default()).await;
+        assert!(build.failures.is_empty(), "{:?}", build.failures);
+
+        drain(&build.registry.get("gateway").unwrap()).await;
+        assert_eq!(sent_body(&server).await["route"], "fast");
+        drain(&build.registry.get("lmstudio/local").unwrap()).await;
+        assert_eq!(sent_body(&server).await["seed"], 7);
+    }
+
+    /// One unusable table must cost its own endpoint and nothing else, on every
+    /// path that builds a provider: bare section, catalog entry, and custom
+    /// endpoint. Each failure is named and says which key.
+    #[tokio::test]
+    async fn a_bad_extra_body_costs_only_its_own_endpoint() {
+        let config = parse(
+            r#"
+            [providers.lmstudio]
+            model = "bad-bare"
+            api_key = "k"
+            [providers.lmstudio.extra_body]
+            model = "override"
+
+            [providers.opencode]
+            model = "good-bare"
+            api_key = "k"
+
+            [providers.openrouter]
+            api_key = "k"
+            [providers.openrouter.extra_body]
+            tools = []
+
+            [providers.badgateway]
+            model = "bad-custom"
+            base_url = "http://localhost:9/v1"
+            api_key = "k"
+            [providers.badgateway.extra_body]
+            stream = false
+
+            [providers.goodgateway]
+            model = "good-custom"
+            base_url = "http://localhost:9/v1"
+            api_key = "k"
+            "#,
+        );
+        let mut models = BTreeMap::new();
+        models.insert(
+            "openrouter/bad-catalog".to_string(),
+            ModelDescriptor {
+                id: "openrouter/bad-catalog".to_string(),
+                provider: "openrouter".to_string(),
+                wire_model: "vendor/bad".to_string(),
+                tool_support: crate::config::CapabilityEvidence::Supported,
+                ..Default::default()
+            },
+        );
+
+        let build = build_registry(&config.providers, &models, &Credentials::default()).await;
+
+        assert!(build.registry.get("opencode").is_some(), "{build:?}");
+        assert!(build.registry.get("goodgateway").is_some(), "{build:?}");
+        for unusable in ["lmstudio", "openrouter/bad-catalog", "badgateway"] {
+            assert!(build.registry.get(unusable).is_none(), "{unusable}");
+        }
+        let mut reported: Vec<(&str, &str)> = build
+            .failures
+            .iter()
+            .map(|failure| (failure.name.as_str(), failure.reason.as_str()))
+            .collect();
+        reported.sort();
+        assert_eq!(reported.len(), 3, "{reported:?}");
+        let reason_for = |name: &str| {
+            reported
+                .iter()
+                .find(|(failed, _)| *failed == name)
+                .unwrap_or_else(|| panic!("no failure for {name}: {reported:?}"))
+                .1
+        };
+        assert!(reason_for("lmstudio").contains("model"));
+        assert!(reason_for("openrouter/bad-catalog").contains("tools"));
+        assert!(reason_for("badgateway").contains("stream"));
+        for (_, reason) in &reported {
+            assert!(reason.contains("extra_body"), "{reason}");
+        }
+    }
+
+    /// Headless builds its provider from the resolved endpoint, not the
+    /// registry, so the DTO has to carry the table and refuse a bad one.
+    #[test]
+    fn a_resolved_endpoint_carries_its_extra_body_or_refuses_it() {
+        let mut models = BTreeMap::new();
+        models.insert(
+            "gateway/model".to_string(),
+            ModelDescriptor {
+                id: "gateway/model".to_string(),
+                provider: "gateway".to_string(),
+                wire_model: "gw/model".to_string(),
+                tool_support: crate::config::CapabilityEvidence::Supported,
+                ..Default::default()
+            },
+        );
+        let good = parse(
+            r#"
+            [providers.gateway]
+            base_url = "http://localhost:9/v1"
+            [providers.gateway.extra_body]
+            route = "fast"
+            "#,
+        );
+        let bad = parse(
+            r#"
+            [providers.gateway]
+            base_url = "http://localhost:9/v1"
+            [providers.gateway.extra_body]
+            messages = []
+            "#,
+        );
+
+        let endpoint = resolve_configured_endpoint(&good, &models, "gateway/model").unwrap();
+        let carried = endpoint.extra_body.expect("the table is carried");
+        let payload_has_route = format!("{carried:?}").contains("route");
+        assert!(payload_has_route, "{carried:?}");
+
+        let error = resolve_configured_endpoint(&bad, &models, "gateway/model").unwrap_err();
+        assert!(
+            matches!(error, ProviderError::ExtraBody { .. }),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("messages"), "{error}");
     }
 }

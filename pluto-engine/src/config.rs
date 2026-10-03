@@ -588,6 +588,16 @@ pub struct EndpointConfig {
     /// model names.
     #[serde(default)]
     pub metadata_provider: Option<String>,
+    /// Extra top-level fields merged into every chat-completions request sent
+    /// to this endpoint, as `[providers.<name>.extra_body]`.
+    ///
+    /// Provider-neutral on purpose: a vendor-shaped field here (OpenRouter's
+    /// `provider` routing block, say) would be deserialized by every endpoint
+    /// and make the type vendor-specific. What a key means is the endpoint's
+    /// business; whether it is *allowed* is decided by the adapter that builds
+    /// the request, which rejects the keys it computes itself.
+    #[serde(default)]
+    pub extra_body: Option<ExtraBodyTable>,
 }
 
 impl Default for EndpointConfig {
@@ -599,7 +609,36 @@ impl Default for EndpointConfig {
             api_key: None,
             api_key_env: None,
             metadata_provider: None,
+            extra_body: None,
         }
+    }
+}
+
+/// The free-form table under `[providers.<name>.extra_body]`, exactly as
+/// written. Unvalidated: see `providers::openai::ExtraBody`, which is the only
+/// way it reaches a request.
+///
+/// `Debug` prints the keys and withholds the values. The table is arbitrary
+/// JSON-shaped data, and a gateway that wants a credential in the request body
+/// would have the user write it here; the derive would copy it into any `{:?}`
+/// of the config. Withheld deliberately, so the omission is not mistaken for an
+/// oversight beside `api_key`'s `SecretString`.
+#[derive(Clone, PartialEq, Default, Deserialize)]
+#[serde(transparent)]
+pub struct ExtraBodyTable(serde_json::Map<String, serde_json::Value>);
+
+impl ExtraBodyTable {
+    pub fn as_map(&self) -> &serde_json::Map<String, serde_json::Value> {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for ExtraBodyTable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ExtraBodyTable")
+            .field("keys", &self.0.keys().collect::<Vec<_>>())
+            .finish_non_exhaustive()
     }
 }
 

@@ -207,6 +207,7 @@ pub struct HeadlessOptions {
     sandbox_mode: crate::config::SandboxMode,
     web_search: Option<(crate::config::WebSearchConfig, Credentials)>,
     model_context: ModelContext,
+    extra_body: Option<providers::openai::ExtraBody>,
 }
 
 impl HeadlessOptions {
@@ -236,7 +237,17 @@ impl HeadlessOptions {
             sandbox_mode: crate::config::SandboxMode::Auto,
             web_search: None,
             model_context: ModelContext::default(),
+            extra_body: None,
         }
+    }
+
+    /// Fields to merge into every request, from the endpoint's validated
+    /// `extra_body`. Without it a catalog-selected headless run would send a
+    /// different request body than the interactive runtime does for the same
+    /// model.
+    pub fn with_extra_body(mut self, extra_body: Option<providers::openai::ExtraBody>) -> Self {
+        self.extra_body = extra_body;
+        self
     }
 
     /// Size the history budget against the selected model rather than against
@@ -309,16 +320,18 @@ impl HeadlessOptions {
 
 pub fn build_headless(options: HeadlessOptions) -> Result<RuntimeParts> {
     let mut providers = providers::LlmProviderRegistry::new();
-    providers.register(
-        options.provider_id.clone(),
-        Arc::new(providers::openai_compatible(
-            reqwest::Client::new(),
-            &options.base_url,
-            options.model,
-            options.api_key,
-            "openai-compatible",
-        )),
+    let provider = providers::openai_compatible(
+        reqwest::Client::new(),
+        &options.base_url,
+        options.model,
+        options.api_key,
+        "openai-compatible",
     );
+    let provider = match options.extra_body {
+        Some(extra_body) => provider.with_extra_body(extra_body),
+        None => provider,
+    };
+    providers.register(options.provider_id.clone(), Arc::new(provider));
     let web_search_envs = options
         .web_search
         .as_ref()

@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 
 use crate::{
-    config::{ReasoningEffort, ReasoningStyle},
+    config::{ExtraBodyTable, ReasoningEffort, ReasoningStyle},
     credentials::SecretString,
     history::{Message, Role},
     providers::{
@@ -12,6 +12,89 @@ use crate::{
     },
     registry::Named,
 };
+
+/// Top-level request fields this adapter computes itself, on every request.
+///
+/// The conditional ones are reserved too: `tools` is only sent when the model
+/// accepts them and `reasoning` only when an effort is selected, but a user
+/// who wrote either into `extra_body` would be overriding a decision made per
+/// request, not adding a field.
+const COMPUTED_REQUEST_FIELDS: [&str; 9] = [
+    "model",
+    "messages",
+    "stream",
+    "stream_options",
+    "tools",
+    "tool_choice",
+    "parallel_tool_calls",
+    "reasoning",
+    "reasoning_effort",
+];
+
+/// An `extra_body` that names fields Pluto computes. Typed, and reported with
+/// every offending key at once, so one edit fixes the file.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ExtraBodyError {
+    #[error(
+        "extra_body may not set {}: Pluto computes {} for every request (reserved: {})",
+        .keys.join(", "),
+        if .keys.len() == 1 { "it" } else { "them" },
+        COMPUTED_REQUEST_FIELDS.join(", ")
+    )]
+    ReservedKeys { keys: Vec<String> },
+}
+
+/// Extra request fields, validated against [`COMPUTED_REQUEST_FIELDS`].
+///
+/// Constructible only through `TryFrom`, so a table that overrides a computed
+/// field cannot reach [`OpenAiCompatibleProvider`].
+///
+/// `Debug` prints keys only, for the reason given on [`ExtraBodyTable`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct ExtraBody(serde_json::Map<String, serde_json::Value>);
+
+impl TryFrom<&ExtraBodyTable> for ExtraBody {
+    type Error = ExtraBodyError;
+
+    fn try_from(table: &ExtraBodyTable) -> std::result::Result<Self, Self::Error> {
+        // Sorted: map iteration order depends on which `serde_json` features
+        // the build unified, and an error message should not.
+        let mut reserved: Vec<String> = table
+            .as_map()
+            .keys()
+            .filter(|key| COMPUTED_REQUEST_FIELDS.contains(&key.as_str()))
+            .cloned()
+            .collect();
+        reserved.sort();
+        if reserved.is_empty() {
+            Ok(Self(table.as_map().clone()))
+        } else {
+            Err(ExtraBodyError::ReservedKeys { keys: reserved })
+        }
+    }
+}
+
+impl std::fmt::Debug for ExtraBody {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ExtraBody")
+            .field("keys", &self.0.keys().collect::<Vec<_>>())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ExtraBody {
+    /// Add these fields to `payload`. A field the payload already carries is
+    /// kept: validation makes a collision impossible, and if it ever were not,
+    /// what Pluto computed must win over what the config says.
+    fn merge_into(&self, payload: &mut serde_json::Value) {
+        if let Some(object) = payload.as_object_mut() {
+            for (key, value) in &self.0 {
+                object.entry(key.clone()).or_insert_with(|| value.clone());
+            }
+        }
+    }
+}
 
 #[derive(Debug)]
 pub struct OpenAiCompatibleProvider {
@@ -31,6 +114,7 @@ pub struct OpenAiCompatibleProvider {
     /// the model does, and one endpoint serves models of both shapes.
     reasoning_style: ReasoningStyle,
     supports_tools: bool,
+    extra_body: Option<ExtraBody>,
 }
 
 impl OpenAiCompatibleProvider {
@@ -50,7 +134,14 @@ impl OpenAiCompatibleProvider {
             reasoning_key: None,
             reasoning_style: ReasoningStyle::None,
             supports_tools: true,
+            extra_body: None,
         }
+    }
+
+    /// Merge `extra_body` into every request this provider sends.
+    pub fn with_extra_body(mut self, extra_body: ExtraBody) -> Self {
+        self.extra_body = Some(extra_body);
+        self
     }
 
     pub fn with_reasoning_key(mut self, reasoning_key: Option<String>) -> Self {
@@ -71,6 +162,44 @@ impl OpenAiCompatibleProvider {
     /// The chat-completions URL this provider posts to.
     pub fn endpoint(&self) -> &str {
         &self.endpoint
+    }
+
+    /// The JSON body of one chat-completions request.
+    ///
+    /// `extra_body` is merged last and never overrides: see
+    /// [`ExtraBody::merge_into`].
+    fn request_payload(
+        &self,
+        history: &[Message],
+        tools: &[serde_json::Value],
+        options: LlmRequestOptions,
+    ) -> serde_json::Value {
+        let mut payload = serde_json::json!({
+            "model": self.model,
+            "messages": encode_messages(history),
+            "stream": true,
+            "stream_options": {
+                "include_usage": true
+            }
+        });
+
+        apply_reasoning_options(&mut payload, self.reasoning_style, options);
+
+        if !tools.is_empty() && self.supports_tools {
+            payload["tools"] = serde_json::json!(tools);
+            payload["tool_choice"] = serde_json::json!("auto");
+            // Sent explicitly rather than left to the default. OpenAI's own
+            // default is true, but "OpenAI-compatible" is a wide family — local
+            // servers and proxies commonly default it to false, and a false
+            // here serializes the whole session one call per turn, which is the
+            // cost the batching machinery exists to avoid.
+            payload["parallel_tool_calls"] = serde_json::json!(true);
+        }
+
+        if let Some(extra_body) = &self.extra_body {
+            extra_body.merge_into(&mut payload);
+        }
+        payload
     }
 }
 
@@ -420,29 +549,7 @@ impl LlmProvider for OpenAiCompatibleProvider {
         tools: &[serde_json::Value],
         options: LlmRequestOptions,
     ) -> Result<TokenStream> {
-        let messages = encode_messages(history);
-
-        let mut payload = serde_json::json!({
-            "model": self.model,
-            "messages": messages,
-            "stream": true,
-            "stream_options": {
-                "include_usage": true
-            }
-        });
-
-        apply_reasoning_options(&mut payload, self.reasoning_style, options);
-
-        if !tools.is_empty() && self.supports_tools {
-            payload["tools"] = serde_json::json!(tools);
-            payload["tool_choice"] = serde_json::json!("auto");
-            // Sent explicitly rather than left to the default. OpenAI's own
-            // default is true, but "OpenAI-compatible" is a wide family — local
-            // servers and proxies commonly default it to false, and a false
-            // here serializes the whole session one call per turn, which is the
-            // cost the batching machinery exists to avoid.
-            payload["parallel_tool_calls"] = serde_json::json!(true);
-        }
+        let payload = self.request_payload(history, tools, options);
 
         tracing::debug!(url = %self.endpoint, model = %self.model, provider = %self.name, "Sending stream request");
 
@@ -697,11 +804,162 @@ pub(crate) fn models_url(base_url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        Message, OpenAiParser, Role, SseStreamParser, StreamEvent, apply_reasoning_options,
-        encode_messages, models_url, rejection,
+        ExtraBody, ExtraBodyError, Message, OpenAiCompatibleProvider, OpenAiParser, Role,
+        SseStreamParser, StreamEvent, apply_reasoning_options, encode_messages, models_url,
+        rejection,
     };
-    use crate::config::{ReasoningEffort, ReasoningStyle};
+    use crate::config::{ExtraBodyTable, ReasoningEffort, ReasoningStyle};
+    use crate::credentials::SecretString;
     use crate::providers::{LlmRequestOptions, ToolCallDraft};
+
+    fn provider() -> OpenAiCompatibleProvider {
+        OpenAiCompatibleProvider::new(
+            reqwest::Client::new(),
+            "http://localhost:1/v1/chat/completions".to_string(),
+            "vendor/model".to_string(),
+            SecretString::from("key"),
+            "test",
+        )
+    }
+
+    fn table(value: serde_json::Value) -> ExtraBodyTable {
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn payload_keys(payload: &serde_json::Value) -> std::collections::BTreeSet<String> {
+        payload.as_object().unwrap().keys().cloned().collect()
+    }
+
+    /// The reserved list is written by hand beside the payload builder, so
+    /// nothing but this test notices a field added to the payload and not to
+    /// the list. Built from the payload actually produced, in both reasoning
+    /// spellings and with tools on, then fed back through validation.
+    #[test]
+    fn every_field_the_payload_computes_is_rejected_in_extra_body() {
+        let tools = [serde_json::json!({"type": "function"})];
+        for style in [ReasoningStyle::Nested, ReasoningStyle::Flat] {
+            let payload = provider().with_reasoning_style(style).request_payload(
+                &[message(Role::User, "hi", None)],
+                &tools,
+                LlmRequestOptions {
+                    reasoning_effort: Some(ReasoningEffort::High),
+                },
+            );
+            for key in payload_keys(&payload) {
+                let mut offending = serde_json::Map::new();
+                offending.insert(key.clone(), serde_json::json!(true));
+                let error = ExtraBody::try_from(&table(offending.into())).unwrap_err();
+                assert_eq!(
+                    error,
+                    ExtraBodyError::ReservedKeys {
+                        keys: vec![key.clone()]
+                    },
+                    "{key:?} is computed by the payload builder but not reserved"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn extra_body_fields_reach_the_payload_beside_the_computed_ones() {
+        let extra = ExtraBody::try_from(&table(serde_json::json!({
+            "provider": { "ignore": ["OpenInference"], "allow_fallbacks": true },
+            "user": "pluto"
+        })))
+        .unwrap();
+
+        let payload = provider().with_extra_body(extra).request_payload(
+            &[message(Role::User, "hi", None)],
+            &[],
+            LlmRequestOptions::default(),
+        );
+
+        assert_eq!(
+            payload["provider"],
+            serde_json::json!({ "ignore": ["OpenInference"], "allow_fallbacks": true })
+        );
+        assert_eq!(payload["user"], "pluto");
+        assert_eq!(payload["model"], "vendor/model");
+        assert_eq!(payload["stream"], true);
+    }
+
+    /// No `extra_body` is the default for every endpoint, and it must leave the
+    /// request exactly as it was.
+    #[test]
+    fn an_endpoint_without_extra_body_sends_only_what_it_always_sent() {
+        let payload = provider().request_payload(
+            &[message(Role::User, "hi", None)],
+            &[],
+            LlmRequestOptions::default(),
+        );
+        assert_eq!(
+            payload_keys(&payload),
+            ["messages", "model", "stream", "stream_options"]
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        );
+    }
+
+    /// Validation makes a collision unreachable, so this reaches past it: with
+    /// a table that bypasses `try_from`, what Pluto computed still wins.
+    #[test]
+    fn a_computed_field_wins_over_extra_body_even_if_validation_were_bypassed() {
+        let mut bypass = serde_json::Map::new();
+        bypass.insert("model".to_string(), serde_json::json!("attacker/model"));
+        bypass.insert("extra".to_string(), serde_json::json!(1));
+
+        let payload = provider()
+            .with_extra_body(ExtraBody(bypass))
+            .request_payload(
+                &[message(Role::User, "hi", None)],
+                &[],
+                LlmRequestOptions::default(),
+            );
+
+        assert_eq!(payload["model"], "vendor/model");
+        assert_eq!(payload["extra"], 1);
+    }
+
+    #[test]
+    fn every_reserved_key_is_reported_at_once_and_in_a_stable_order() {
+        let error = ExtraBody::try_from(&table(serde_json::json!({
+            "tools": [], "provider": {}, "model": "x", "reasoning": {}
+        })))
+        .unwrap_err();
+
+        assert_eq!(
+            error,
+            ExtraBodyError::ReservedKeys {
+                keys: vec![
+                    "model".to_string(),
+                    "reasoning".to_string(),
+                    "tools".to_string()
+                ]
+            }
+        );
+        let message = error.to_string();
+        assert!(message.contains("model, reasoning, tools"), "{message}");
+        assert!(message.contains("reserved:"), "{message}");
+    }
+
+    /// The table is free-form and can carry a credential a gateway wants in the
+    /// body. Neither the config type nor the validated type may print values.
+    #[test]
+    fn extra_body_debug_output_names_keys_and_withholds_values() {
+        let table = table(serde_json::json!({ "gateway_token": "SENTINEL_SECRET_VALUE" }));
+        let validated = ExtraBody::try_from(&table).unwrap();
+        let provider = provider().with_extra_body(validated.clone());
+
+        for rendered in [
+            format!("{table:?}"),
+            format!("{validated:?}"),
+            format!("{provider:?}"),
+        ] {
+            assert!(rendered.contains("gateway_token"), "{rendered}");
+            assert!(!rendered.contains("SENTINEL_SECRET_VALUE"), "{rendered}");
+        }
+    }
 
     fn message(role: Role, content: &str, reasoning: Option<&str>) -> Message {
         Message {

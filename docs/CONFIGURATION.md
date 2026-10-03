@@ -75,6 +75,33 @@ unresolvable credential — costs one warning line, not the session. The provide
 that do work stay usable, and a model whose provider failed is left out of the
 picker rather than offered as a choice every switch would reject.
 
+### `[providers.<name>.extra_body]` — extra request fields
+
+A table merged into the top level of every chat-completions request sent to that
+endpoint. It is provider-neutral — every endpoint, built-in or custom, takes the
+same table — and what a key means is up to the service receiving it. The case it
+exists for is OpenRouter's provider routing, which lets you exclude an upstream
+that keeps failing:
+
+```toml
+[providers.openrouter.extra_body]
+provider = { ignore = ["OpenInference"], allow_fallbacks = true }
+```
+
+Keys Pluto computes for every request cannot be set here: `model`, `messages`,
+`stream`, `stream_options`, `tools`, `tool_choice`, `parallel_tool_calls`,
+`reasoning` and `reasoning_effort`. A table that names any of them makes that
+**one endpoint** unusable, with a warning that lists every offending key; the
+other endpoints still load. They are rejected rather than ignored so a setting
+never appears to apply and silently not.
+
+The table is free-form data and is not treated as a credential: it is sent as
+written, and Pluto's own logs and debug output show its key names but never its
+values. Do not put a secret in it unless the service requires one in the body.
+
+Applies to `pluto run` as well when the model resolves through a configured
+endpoint. A direct `--base-url` run has no section to read it from.
+
 ## Context and compaction
 
 Pluto reports the active model's resolved context window in the status line. A configured `[ui] context_limit` overrides catalog metadata and remains authoritative after model switches.
