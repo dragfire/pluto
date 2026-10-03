@@ -18,9 +18,10 @@ crates are gated together.
   `rg -n '\b(Screen|CommandRegistry|cement_live_separator)\b' pluto-tui/src`
   must produce no matches. This boundary check catches application coupling
   that can compile and pass rendering tests unnoticed.
-- `theme::tests::studio_role_lists_cover_every_shipped_role` passes under
-  `-p pluto-tui` and fails under `--workspace`. See "Feature unification" in
-  ../AGENTS.md — the workspace build is what ships.
+- Run the workspace build too: `-p pluto-tui` and `--workspace` compile
+  `serde_json` differently. See "Feature unification" in ../AGENTS.md — the
+  workspace build is what ships. (`theme::tests::studio_role_lists_cover_every_shipped_role`
+  used to fail under `--workspace` and now sorts explicitly; it passes under both.)
 
 ## Single-emulator limit
 

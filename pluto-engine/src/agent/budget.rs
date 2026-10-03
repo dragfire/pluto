@@ -523,7 +523,7 @@ impl PromptTurnBudgetTracker {
         self.tool_calls = self.tool_calls.saturating_add(calls.len());
         for call in calls {
             self.in_flight
-                .insert(call.id.clone(), fingerprint(&call.name, &call.args));
+                .insert(call.id.clone(), fingerprint(&call.name, call.args.raw()));
         }
     }
 
@@ -888,7 +888,7 @@ mod tests {
         ToolCall {
             id: ToolCallId::from(id),
             name: name.to_string(),
-            args: args.to_string(),
+            args: args.into(),
         }
     }
 

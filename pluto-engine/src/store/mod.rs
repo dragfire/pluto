@@ -436,6 +436,10 @@ pub struct SessionSummary {
     /// bound to a workspace. Absent is not "nowhere": an unknown workspace must
     /// stay listable and resumable, never filtered out as a mismatch.
     pub workspace: Option<WorkspaceKey>,
+    /// When the session last wrote a row, as Unix milliseconds, or `None` when
+    /// every row it has predates timestamping. Absent means "unknown": it must
+    /// not be rendered as the epoch or compared as if it were old.
+    pub last_active_ms: Option<i64>,
 }
 
 #[async_trait]

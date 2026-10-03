@@ -23,6 +23,7 @@
 //! the reply being asked for. That survives restarts and concurrent sessions
 //! without the server tracking anything.
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 
@@ -44,6 +45,33 @@ struct Turn {
     content: String,
     reasoning: Option<String>,
     tool_calls: Vec<RecordedCall>,
+    /// How the first `times` requests for this turn fail before it is served.
+    fault: Option<FaultSpec>,
+}
+
+/// A provider failure to inject, so a test can tell a retry from a duplicate.
+#[derive(Debug, Clone, Deserialize)]
+struct FaultSpec {
+    #[serde(flatten)]
+    fault: Fault,
+    #[serde(default = "one")]
+    times: usize,
+}
+
+fn one() -> usize {
+    1
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum Fault {
+    /// A 200 event stream whose only frame is an upstream error — the shape
+    /// OpenRouter uses when a routed provider fails after the response began.
+    UpstreamErrorFrame,
+    /// The turn's text, then an upstream error frame in place of the finish.
+    TextThenErrorFrame,
+    /// A plain HTTP failure with a JSON error body.
+    Status { code: u16 },
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -270,7 +298,7 @@ fn assistant_turns(entries: &[HistoryEntry], options: &Options) -> Vec<Turn> {
                     let recorded = RecordedCall {
                         id: call.id.as_str().to_string(),
                         name: call.name.clone(),
-                        args: call.args.clone(),
+                        args: call.args.raw().to_string(),
                     };
                     if options.tame {
                         tame_call(recorded)
@@ -279,6 +307,7 @@ fn assistant_turns(entries: &[HistoryEntry], options: &Options) -> Vec<Turn> {
                     }
                 })
                 .collect(),
+            fault: None,
         })
         .collect()
 }
@@ -331,12 +360,15 @@ fn main() -> Result<()> {
         }
     );
 
+    // How many times each turn has been asked for. Turn selection is otherwise
+    // stateless, but "fail the first request, then succeed" is not.
+    let mut requested: HashMap<usize, usize> = HashMap::new();
     for stream in listener.incoming() {
         match stream {
             // Handled one at a time on purpose: a single Pluto session issues
             // one request per turn, and serialising them keeps the log readable.
             Ok(stream) => {
-                if let Err(error) = serve(stream, &turns) {
+                if let Err(error) = serve(stream, &turns, &mut requested) {
                     eprintln!("mock-llm: {error:#}");
                 }
             }
@@ -346,7 +378,11 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn serve(mut stream: TcpStream, turns: &[Turn]) -> Result<()> {
+fn serve(
+    mut stream: TcpStream,
+    turns: &[Turn],
+    requested: &mut HashMap<usize, usize>,
+) -> Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut request_line = String::new();
     reader.read_line(&mut request_line)?;
@@ -383,6 +419,19 @@ fn serve(mut stream: TcpStream, turns: &[Turn]) -> Result<()> {
     // The request carries the whole conversation, so the number of assistant
     // messages already in it is the index of the reply being requested.
     let request: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    // A real endpoint validates the replayed history before it generates
+    // anything. Without the same refusal here, a request carrying a truncated
+    // argument string would be served happily and the defect that poisoned a
+    // live session could not fail a test.
+    if let Some(violation) = replayed_arguments_violation(&request) {
+        let body = serde_json::json!({ "error": { "message": violation, "code": 400 } });
+        return respond(
+            &mut stream,
+            "400 Bad Request",
+            "application/json",
+            body.to_string().as_bytes(),
+        );
+    }
     let served = request["messages"]
         .as_array()
         .map(|messages| {
@@ -411,7 +460,96 @@ fn serve(mut stream: TcpStream, turns: &[Turn]) -> Result<()> {
         }
     );
 
+    let attempt = requested.entry(served).or_insert(0);
+    *attempt += 1;
+    if let Some(turn) = turn
+        && let Some(spec) = &turn.fault
+        && *attempt <= spec.times
+    {
+        eprintln!(
+            "   injecting {:?} (request {attempt} of {})",
+            spec.fault, spec.times
+        );
+        return inject_fault(&mut stream, turn, &spec.fault);
+    }
+
     stream_turn(&mut stream, turn)
+}
+
+/// Fail a request the way a real endpoint does.
+fn inject_fault(stream: &mut TcpStream, turn: &Turn, fault: &Fault) -> Result<()> {
+    const UPSTREAM_ERROR: &str = r#"{"error":{"message":"Upstream error from OpenInference: Internal server error","code":500}}"#;
+    match fault {
+        Fault::Status { code } => {
+            let body = serde_json::json!({
+                "error": { "message": format!("injected HTTP {code}"), "code": code }
+            });
+            respond(
+                stream,
+                &format!("{code} Injected"),
+                "application/json",
+                body.to_string().as_bytes(),
+            )
+        }
+        Fault::UpstreamErrorFrame | Fault::TextThenErrorFrame => {
+            stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                  Cache-Control: no-cache\r\nConnection: close\r\n\r\n",
+            )?;
+            if matches!(fault, Fault::TextThenErrorFrame) {
+                for piece in chunks_of(&turn.content) {
+                    send(
+                        stream,
+                        &chunk(
+                            ChunkDelta {
+                                content: Some(piece),
+                                ..Default::default()
+                            },
+                            None,
+                        ),
+                    )?;
+                }
+            }
+            // No `[DONE]`: the stream is cut off by the failure.
+            stream.write_all(format!("data: {UPSTREAM_ERROR}\n\n").as_bytes())?;
+            stream.flush()?;
+            Ok(())
+        }
+    }
+}
+
+/// The first replayed tool call whose `arguments` is not a stringified JSON
+/// object, worded the way the provider that rejected the live session worded
+/// it.
+fn replayed_arguments_violation(request: &serde_json::Value) -> Option<String> {
+    request["messages"]
+        .as_array()?
+        .iter()
+        .enumerate()
+        .find_map(|(message_index, message)| {
+            message["tool_calls"]
+                .as_array()?
+                .iter()
+                .enumerate()
+                .find_map(|(call_index, call)| {
+                    let is_object = call["function"]["arguments"]
+                        .as_str()
+                        .and_then(|arguments| {
+                            serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(
+                                arguments,
+                            )
+                            .ok()
+                        })
+                        .is_some();
+                    (!is_object).then(|| {
+                        format!(
+                            "invalid tool call provided in messages[{message_index}]\
+                             .tool_calls[{call_index}]: tool arguments must be a \
+                             stringified JSON object"
+                        )
+                    })
+                })
+        })
 }
 
 fn stream_turn(stream: &mut TcpStream, turn: Option<&Turn>) -> Result<()> {

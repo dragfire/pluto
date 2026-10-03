@@ -1,0 +1,12 @@
+-- When a message row was written, as Unix milliseconds.
+--
+-- Nullable, with no default and no backfill. Rows written before this column
+-- existed have no known time, and `DEFAULT CURRENT_TIMESTAMP` would stamp them
+-- with the moment of the upgrade — a plausible-looking time that is false.
+-- NULL is the honest value, and a reader must treat it as "unknown", never as
+-- the epoch.
+--
+-- Milliseconds, unlike `permission_grants.expires_at` (seconds): a fault and
+-- the retry that follows it land within one second of each other, and this
+-- column exists to tell such events apart.
+ALTER TABLE messages ADD COLUMN created_at_ms INTEGER;
