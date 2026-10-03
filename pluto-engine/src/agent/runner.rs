@@ -1288,24 +1288,39 @@ impl AgentRunner {
                 .await?;
         }
         if let AgentInput::LlmFailed(message) = &input {
-            // The only durable trace of a fault: `emit` records `Error` at
-            // debug, below the default filter, and the fault state is
-            // overwritten by the next prompt. Metadata and the provider's own
-            // error text only, never history: see `payload_logging_enabled`.
-            // `detail`, not `message`, which tracing reserves for the event.
+            // The durable trace of a fault: `emit` records `Error` at debug,
+            // below the default filter, and the fault state is overwritten by
+            // the next prompt. Default lines carry `kind` and `safe_detail`
+            // only; the error's text can be provider-controlled, so it is
+            // added behind `payload_logging_enabled`. `detail`, not `message`,
+            // which tracing reserves for the event.
             let (provider, model) = self.request_identity();
             let attempts = turn
                 .llm_task
                 .as_ref()
                 .map_or(0, |task| task.attempts.load(Ordering::Relaxed));
-            tracing::error!(
-                session_id = %session_id,
-                provider = %provider,
-                model = %model,
-                attempts,
-                detail = %message,
-                "model request failed"
-            );
+            if crate::providers::payload_logging_enabled() {
+                tracing::error!(
+                    session_id = %session_id,
+                    provider = %provider,
+                    model = %model,
+                    attempts,
+                    kind = %message.kind(),
+                    safe_detail = %message.safe_detail(),
+                    detail = %message,
+                    "model request failed"
+                );
+            } else {
+                tracing::error!(
+                    session_id = %session_id,
+                    provider = %provider,
+                    model = %model,
+                    attempts,
+                    kind = %message.kind(),
+                    safe_detail = %message.safe_detail(),
+                    "model request failed"
+                );
+            }
             self.emit(AgentEvent::Error(message.to_string())).await?;
         }
 
@@ -2790,16 +2805,33 @@ impl AgentRunner {
                     };
 
                     let (provider_name, model) = this.request_identity();
-                    tracing::warn!(
-                        session_id = %session_id,
-                        provider = %provider_name,
-                        model = %model,
-                        attempt,
-                        max_attempts = retry.max_attempts(),
-                        delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
-                        detail = %failure,
-                        "model request failed; retrying"
-                    );
+                    let delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+                    if crate::providers::payload_logging_enabled() {
+                        tracing::warn!(
+                            session_id = %session_id,
+                            provider = %provider_name,
+                            model = %model,
+                            attempt,
+                            max_attempts = retry.max_attempts(),
+                            delay_ms,
+                            kind = %failure.kind(),
+                            safe_detail = %failure.safe_detail(),
+                            detail = %failure,
+                            "model request failed; retrying"
+                        );
+                    } else {
+                        tracing::warn!(
+                            session_id = %session_id,
+                            provider = %provider_name,
+                            model = %model,
+                            attempt,
+                            max_attempts = retry.max_attempts(),
+                            delay_ms,
+                            kind = %failure.kind(),
+                            safe_detail = %failure.safe_detail(),
+                            "model request failed; retrying"
+                        );
+                    }
                     output
                         .progress(format!(
                             "model request failed: {failure}. Retrying in {:.1}s (attempt {} of {})",
@@ -2834,9 +2866,7 @@ impl AgentRunner {
         if self.compaction_mode() == CompactionMode::Off
             && !matches!(&error, ProviderError::TimedOut { .. })
         {
-            AgentError::Failure(format!(
-                "{error}. Complete durable history was retained; use `/compact auto` if the request exceeds the model context window"
-            ))
+            AgentError::ProviderWithRetainedHistory { error }
         } else {
             AgentError::from(error)
         }
@@ -3322,6 +3352,8 @@ mod tests {
         const SESSION: &str = "log-session-7";
 
         let captured = crate::log_capture::capture(|| {
+            // Hermetic: the answer must not depend on the test environment.
+            let _off = crate::providers::forced_payload_logging::force(false);
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -3393,8 +3425,8 @@ mod tests {
             "provider=openrouter",
             "model=or/model",
             "attempts=3",
-            "detail=provider failed:",
-            "Upstream error from OpenInference",
+            "kind=protocol",
+            "safe_detail=provider=openrouter message_bytes=",
         ] {
             assert!(final_fault[0].contains(expected), "{expected}: {captured}");
         }
@@ -3413,7 +3445,7 @@ mod tests {
                 format!("attempt={}", index + 1),
                 "max_attempts=3".to_string(),
                 "delay_ms=".to_string(),
-                "Upstream error from OpenInference".to_string(),
+                "kind=protocol".to_string(),
             ] {
                 assert!(line.contains(&expected), "{expected}: {captured}");
             }
@@ -3426,11 +3458,272 @@ mod tests {
             "{captured}"
         );
 
-        // Metadata and the provider's own error text only.
+        // Metadata only: neither the conversation nor the provider's text.
         assert!(
             !captured.contains(PROMPT),
             "the conversation reached the log: {captured}"
         );
+        assert!(
+            !default_filter_lines(&captured).contains("Upstream error from OpenInference"),
+            "provider text reached the default log: {captured}"
+        );
+    }
+
+    /// What `pluto=info` would write: WARN and ERROR lines. The capture records
+    /// every level, and `emit` logs event text at debug, which the default
+    /// filter drops — so assertions about the default log read only these.
+    fn default_filter_lines(captured: &str) -> String {
+        captured
+            .lines()
+            .filter(|line| line.contains(" WARN ") || line.contains(" ERROR "))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    const BODY_SENTINEL: &str = "BODY_SENTINEL_5d2a91";
+    const URL_SENTINEL: &str = "URL_SENTINEL_77c0be";
+
+    #[derive(Debug, Clone, Copy)]
+    enum Fault {
+        /// A rejection whose message was read from the response body.
+        RejectedBody,
+        /// A transport failure whose `reqwest` text ends with the request URL.
+        TransportUrl,
+    }
+
+    #[derive(Debug)]
+    struct FaultingProvider(Fault);
+
+    impl crate::registry::Named for FaultingProvider {
+        fn name(&self) -> &'static str {
+            "openrouter"
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::providers::LlmProvider for FaultingProvider {
+        async fn stream(
+            &self,
+            _history: &[crate::history::Message],
+            _tools: &[serde_json::Value],
+            _options: crate::providers::LlmRequestOptions,
+        ) -> crate::providers::Result<crate::providers::TokenStream> {
+            Err(match self.0 {
+                Fault::RejectedBody => ProviderError::Rejected {
+                    provider: "openrouter".to_string(),
+                    status: 503,
+                    message: format!("upstream said: {BODY_SENTINEL}"),
+                    hint: String::new(),
+                },
+                Fault::TransportUrl => ProviderError::Transport {
+                    provider: "openrouter".to_string(),
+                    // A real connection failure, so the text is reqwest's own.
+                    source: reqwest::Client::new()
+                        .get(format!("http://127.0.0.1:1/v1?api_key={URL_SENTINEL}"))
+                        .send()
+                        .await
+                        .expect_err("nothing listens on port 1"),
+                },
+            })
+        }
+    }
+
+    struct Observed {
+        /// WARN and ERROR lines: what the default filter writes.
+        default_log: String,
+        error_event: String,
+        faulted_state: String,
+    }
+
+    /// Run a turn that fails on every attempt, so there are two retry `warn!`s
+    /// and one final `error!`, and report what each channel received.
+    fn observe(fault: Fault, payload_logging: bool, compaction_off: bool) -> Observed {
+        let mut observed = None;
+        let captured = crate::log_capture::capture(|| {
+            let _forced = crate::providers::forced_payload_logging::force(payload_logging);
+            observed = Some(
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(async {
+                        let mut providers: crate::providers::LlmProviderRegistry =
+                            crate::registry::Registry::new();
+                        providers
+                            .register("or/model", std::sync::Arc::new(FaultingProvider(fault)));
+                        let (event_tx, mut event_rx) = mpsc::channel(64);
+                        let (input_tx, input_rx) = mpsc::channel(64);
+                        let runner = std::sync::Arc::new(
+                            super::AgentRunner::new(
+                                std::sync::Arc::new(
+                                    crate::history::History::in_memory().await.unwrap(),
+                                ),
+                                providers,
+                                crate::registry::Registry::new(),
+                                crate::tools::ExecutionContext::with_test_policy(
+                                    std::env::current_dir().unwrap(),
+                                ),
+                                event_tx,
+                                input_tx.clone(),
+                                std::sync::Arc::new(crate::agent::AgentSpec {
+                                    name: "test".to_string(),
+                                    provider: "or/model".to_string(),
+                                    system_prompt: "test".to_string(),
+                                    tools: crate::agent::ToolFilter::All,
+                                    budget: crate::agent::PromptTurnBudget::default(),
+                                    max_history_bytes: None,
+                                }),
+                            )
+                            .with_retry_policy(crate::config::RetryConfig::new(3, 1, 2).unwrap()),
+                        );
+                        if compaction_off {
+                            runner.set_compaction_mode(crate::config::CompactionMode::Off);
+                        }
+                        let looping = std::sync::Arc::clone(&runner);
+                        let handle = tokio::spawn(async move {
+                            looping.run_loop("redaction-session", input_rx).await
+                        });
+                        input_tx
+                            .send(AgentInput::Prompt("go".to_string()))
+                            .await
+                            .unwrap();
+                        let error_event = loop {
+                            match event_rx.recv().await {
+                                Some(AgentEvent::Error(text)) => break text,
+                                Some(_) => {}
+                                None => panic!("the turn ended without an error event"),
+                            }
+                        };
+                        let faulted_state = match runner.state("redaction-session").await.unwrap() {
+                            crate::agent::AgentState::Faulted(text) => text,
+                            other => panic!("expected a faulted session, got {other:?}"),
+                        };
+                        handle.abort();
+                        (error_event, faulted_state)
+                    }),
+            );
+        });
+        let (error_event, faulted_state) = observed.expect("the turn ran");
+        Observed {
+            default_log: default_filter_lines(&captured),
+            error_event,
+            faulted_state,
+        }
+    }
+
+    fn model_failure_lines(default_log: &str) -> Vec<&str> {
+        default_log
+            .lines()
+            .filter(|line| line.contains("model request failed"))
+            .collect()
+    }
+
+    fn sentinel(fault: Fault) -> &'static str {
+        match fault {
+            Fault::RejectedBody => BODY_SENTINEL,
+            Fault::TransportUrl => URL_SENTINEL,
+        }
+    }
+
+    /// Provider-controlled text and the request URL stay out of the default
+    /// log at both sites — each retry `warn!` and the final `error!` — while
+    /// the user's own message and the persisted fault keep the full text.
+    #[test]
+    fn default_logs_carry_metadata_but_not_provider_text_or_the_request_url() {
+        for fault in [Fault::RejectedBody, Fault::TransportUrl] {
+            let observed = observe(fault, false, false);
+            let lines = model_failure_lines(&observed.default_log);
+
+            // Two retries and the final failure, so both sites are covered.
+            assert_eq!(lines.len(), 3, "{fault:?}: {}", observed.default_log);
+            for line in &lines {
+                assert!(
+                    !line.contains(sentinel(fault)),
+                    "{fault:?} leaked into the default log: {line}"
+                );
+                assert!(line.contains("kind="), "{fault:?}: {line}");
+                assert!(line.contains("safe_detail=provider=openrouter"), "{line}");
+            }
+            assert!(
+                !observed.default_log.contains("api_key"),
+                "{fault:?}: the URL's query reached the log: {}",
+                observed.default_log
+            );
+            match fault {
+                Fault::RejectedBody => assert!(
+                    lines.iter().all(|line| line.contains("kind=rejected")
+                        && line.contains("status=503")
+                        && line.contains("message_bytes=")),
+                    "{lines:?}"
+                ),
+                Fault::TransportUrl => {
+                    assert!(
+                        lines.iter().all(|line| line.contains("kind=transport")
+                            && line.contains("class=connect")),
+                        "{lines:?}"
+                    )
+                }
+            }
+
+            // The user is not degraded: the same text still reaches the
+            // transcript event and the persisted fault.
+            assert!(observed.error_event.contains(sentinel(fault)), "{fault:?}");
+            assert!(
+                observed.faulted_state.contains(sentinel(fault)),
+                "{fault:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn with_payload_logging_on_the_text_is_added_at_both_sites() {
+        for fault in [Fault::RejectedBody, Fault::TransportUrl] {
+            let observed = observe(fault, true, false);
+            let lines = model_failure_lines(&observed.default_log);
+
+            assert_eq!(lines.len(), 3, "{fault:?}: {}", observed.default_log);
+            for line in &lines {
+                assert!(
+                    line.contains(sentinel(fault)) && line.contains("detail="),
+                    "{fault:?}: payload logging is on but the text is missing: {line}"
+                );
+                // Still carries the metadata beside the text.
+                assert!(line.contains("kind="), "{line}");
+            }
+            assert!(observed.error_event.contains(sentinel(fault)), "{fault:?}");
+            assert!(
+                observed.faulted_state.contains(sentinel(fault)),
+                "{fault:?}"
+            );
+        }
+    }
+
+    /// With compaction off the provider error is wrapped for the user. The
+    /// wrapper stays typed, so the log still gets a safe kind, and the message
+    /// the user and the persisted state see is unchanged.
+    #[test]
+    fn a_compaction_off_fault_is_redacted_in_the_log_and_whole_for_the_user() {
+        let observed = observe(Fault::RejectedBody, false, true);
+        let lines = model_failure_lines(&observed.default_log);
+
+        assert_eq!(lines.len(), 3, "{}", observed.default_log);
+        assert!(
+            lines.iter().all(|line| !line.contains(BODY_SENTINEL)),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().all(|line| line.contains("kind=rejected")),
+            "{lines:?}"
+        );
+        for text in [&observed.error_event, &observed.faulted_state] {
+            assert!(text.contains(BODY_SENTINEL), "{text}");
+            assert!(
+                text.ends_with(
+                    "Complete durable history was retained; use `/compact auto` if the request exceeds the model context window"
+                ),
+                "{text}"
+            );
+        }
     }
 
     #[test]

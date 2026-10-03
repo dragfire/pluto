@@ -178,21 +178,155 @@ fn is_retryable_status(status: u16) -> bool {
     status == 408 || status == 429 || (500..600).contains(&status)
 }
 
+impl ProviderError {
+    /// A stable slug for the variant, safe to log and to aggregate on.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Authentication { .. } => "authentication",
+            Self::Transport { .. } => "transport",
+            Self::TransportMessage { .. } => "transport_message",
+            Self::TimedOut { .. } => "timed_out",
+            Self::Http { .. } => "http",
+            Self::Rejected { .. } => "rejected",
+            Self::RateLimited { .. } => "rate_limited",
+            Self::Protocol { .. } => "protocol",
+            Self::Configuration { .. } => "configuration",
+            Self::Unsupported { .. } => "unsupported",
+            Self::ExtraBody { .. } => "extra_body",
+        }
+    }
+
+    /// What may go in a default log line about this error: lifecycle
+    /// metadata only (provider, status, phase, durations, byte counts).
+    ///
+    /// Never a free-text field, and never `Display` of a wrapped error. A
+    /// rejection's message is read from the response body and a protocol
+    /// message is the provider's error frame, so both are provider-controlled
+    /// text; `reqwest`'s own `Display` ends with the request URL, which can
+    /// carry a credential. The full text belongs behind
+    /// [`payload_logging_enabled`], via `Display`.
+    pub fn safe_detail(&self) -> String {
+        match self {
+            Self::Authentication {
+                provider,
+                credential,
+            } => format!("provider={provider} credential={credential}"),
+            Self::Transport { provider, source } => {
+                format!("provider={provider} class={}", transport_class(source))
+            }
+            Self::TransportMessage { provider, .. }
+            | Self::RateLimited { provider, .. }
+            | Self::Configuration { provider, .. }
+            | Self::Unsupported { provider, .. }
+            | Self::ExtraBody { provider, .. } => format!("provider={provider}"),
+            Self::TimedOut {
+                provider,
+                phase,
+                timeout,
+            } => format!(
+                "provider={provider} phase={} timeout_secs={}",
+                match phase {
+                    ProviderTimeoutPhase::InitialResponse => "initial_response",
+                    ProviderTimeoutPhase::StreamInactivity => "stream_inactivity",
+                },
+                timeout.as_secs()
+            ),
+            Self::Http {
+                provider,
+                status,
+                body,
+            } => format!(
+                "provider={provider} status={status} body_bytes={}",
+                body.len()
+            ),
+            Self::Rejected {
+                provider,
+                status,
+                message,
+                ..
+            } => format!(
+                "provider={provider} status={status} message_bytes={}",
+                message.len()
+            ),
+            Self::Protocol { provider, message } => {
+                format!("provider={provider} message_bytes={}", message.len())
+            }
+        }
+    }
+}
+
+/// What kind of transport failure this was, from `reqwest`'s predicates rather
+/// than its `Display`, which carries the request URL.
+fn transport_class(error: &reqwest::Error) -> &'static str {
+    if error.is_builder() {
+        "builder"
+    } else if error.is_timeout() {
+        "timeout"
+    } else if error.is_connect() {
+        "connect"
+    } else if error.is_decode() {
+        "decode"
+    } else if error.is_request() {
+        "request"
+    } else {
+        "other"
+    }
+}
+
 pub type Result<T> = std::result::Result<T, ProviderError>;
 
 /// Whether conversation payloads may be written to the log.
 ///
 /// Off unless `PLUTO_LOG_PAYLOADS` is set. Tool arguments, reasoning, assembled
-/// calls and response chunks are the conversation and the user's source; a
-/// log holding them is a second copy of both, with different access rules from
-/// the workspace and a good chance of being attached to a bug report. What
-/// stays on by default is lifecycle metadata — which provider, which model,
-/// how many bytes, which finish reason.
+/// calls, response chunks and the free text of a provider's error are the
+/// conversation or provider-controlled content; a log holding them is a second
+/// copy with different access rules from the workspace and a good chance of
+/// being attached to a bug report. What stays on by default is lifecycle
+/// metadata — which provider, which model, how many bytes, which finish
+/// reason. For errors that is [`ProviderError::kind`] and
+/// [`ProviderError::safe_detail`].
 ///
 /// Read once: this is consulted per chunk.
 pub fn payload_logging_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = forced_payload_logging::get() {
+        return forced;
+    }
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("PLUTO_LOG_PAYLOADS").is_some())
+}
+
+/// Lets a test choose the answer, since the real one is cached for the process
+/// and a test that sets the variable after the first read proves nothing.
+///
+/// Process-wide, so a caller must hold it only inside
+/// `log_capture::capture`, which serializes captures against each other.
+#[cfg(test)]
+pub(crate) mod forced_payload_logging {
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    static FORCED: AtomicU8 = AtomicU8::new(0);
+
+    pub(super) fn get() -> Option<bool> {
+        match FORCED.load(Ordering::SeqCst) {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
+        }
+    }
+
+    pub(crate) struct Guard;
+
+    pub(crate) fn force(enabled: bool) -> Guard {
+        FORCED.store(if enabled { 2 } else { 1 }, Ordering::SeqCst);
+        Guard
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            FORCED.store(0, Ordering::SeqCst);
+        }
+    }
 }
 
 /// Byte limits at the provider boundary.
@@ -2608,6 +2742,205 @@ mod retryable_tests {
         ];
         for (what, error) in &final_errors {
             assert!(!error.is_retryable(), "{what} must not be retried");
+        }
+    }
+}
+
+#[cfg(test)]
+mod log_safety_tests {
+    use super::*;
+
+    const SENTINEL: &str = "FREE_TEXT_SENTINEL_a41f";
+
+    async fn transport_with_url_secret() -> ProviderError {
+        let source = reqwest::Client::new()
+            .get(format!("http://127.0.0.1:1/v1?api_key={SENTINEL}"))
+            .send()
+            .await
+            .unwrap_err();
+        // The precondition that makes this test meaningful: reqwest's own text
+        // carries the URL.
+        assert!(source.to_string().contains(SENTINEL), "{source}");
+        ProviderError::Transport {
+            provider: "p".to_string(),
+            source,
+        }
+    }
+
+    /// Every free-text field of every variant holds the sentinel; neither the
+    /// slug nor the safe detail may carry it, whichever log site asks.
+    #[tokio::test]
+    async fn kind_and_safe_detail_never_contain_provider_controlled_text() {
+        let builder_error = reqwest::Client::new()
+            .get("http://[not a host")
+            .build()
+            .unwrap_err();
+        let errors = [
+            transport_with_url_secret().await,
+            ProviderError::Transport {
+                provider: "p".to_string(),
+                source: builder_error,
+            },
+            ProviderError::TransportMessage {
+                provider: "p".to_string(),
+                message: SENTINEL.to_string(),
+            },
+            ProviderError::Http {
+                provider: "p".to_string(),
+                status: 502,
+                body: SENTINEL.to_string(),
+            },
+            ProviderError::Rejected {
+                provider: "p".to_string(),
+                status: 429,
+                message: SENTINEL.to_string(),
+                hint: format!(" — {SENTINEL}"),
+            },
+            ProviderError::RateLimited {
+                provider: "p".to_string(),
+                retry_after: SENTINEL.to_string(),
+            },
+            ProviderError::Protocol {
+                provider: "p".to_string(),
+                message: SENTINEL.to_string(),
+            },
+            ProviderError::Configuration {
+                provider: "p".to_string(),
+                message: SENTINEL.to_string(),
+            },
+            ProviderError::Unsupported {
+                provider: "p".to_string(),
+                message: SENTINEL.to_string(),
+            },
+            ProviderError::ExtraBody {
+                provider: "p".to_string(),
+                reason: openai::ExtraBodyError::ReservedKeys {
+                    keys: vec![SENTINEL.to_string()],
+                },
+            },
+        ];
+        for error in &errors {
+            for logged in [error.kind().to_string(), error.safe_detail()] {
+                assert!(
+                    !logged.contains(SENTINEL),
+                    "{} leaked provider-controlled text: {logged}",
+                    error.kind()
+                );
+            }
+            // The text is still there for the user and for payload logging.
+            assert!(
+                error.to_string().contains(SENTINEL)
+                    || matches!(error, ProviderError::Transport { source, .. } if source.is_builder()),
+                "{error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_slug_and_the_metadata_have_a_fixed_shape() {
+        let cases = [
+            (
+                ProviderError::Authentication {
+                    provider: "p".to_string(),
+                    credential: "P_API_KEY".to_string(),
+                },
+                "authentication",
+                "provider=p credential=P_API_KEY",
+            ),
+            (
+                transport_with_url_secret().await,
+                "transport",
+                "provider=p class=connect",
+            ),
+            (
+                ProviderError::TransportMessage {
+                    provider: "p".to_string(),
+                    message: "x".to_string(),
+                },
+                "transport_message",
+                "provider=p",
+            ),
+            (
+                ProviderError::TimedOut {
+                    provider: "p".to_string(),
+                    phase: ProviderTimeoutPhase::InitialResponse,
+                    timeout: Duration::from_secs(120),
+                },
+                "timed_out",
+                "provider=p phase=initial_response timeout_secs=120",
+            ),
+            (
+                ProviderError::TimedOut {
+                    provider: "p".to_string(),
+                    phase: ProviderTimeoutPhase::StreamInactivity,
+                    timeout: Duration::from_secs(7),
+                },
+                "timed_out",
+                "provider=p phase=stream_inactivity timeout_secs=7",
+            ),
+            (
+                ProviderError::Http {
+                    provider: "p".to_string(),
+                    status: 502,
+                    body: "12345".to_string(),
+                },
+                "http",
+                "provider=p status=502 body_bytes=5",
+            ),
+            (
+                ProviderError::Rejected {
+                    provider: "p".to_string(),
+                    status: 429,
+                    message: "abcdefg".to_string(),
+                    hint: String::new(),
+                },
+                "rejected",
+                "provider=p status=429 message_bytes=7",
+            ),
+            (
+                ProviderError::RateLimited {
+                    provider: "p".to_string(),
+                    retry_after: String::new(),
+                },
+                "rate_limited",
+                "provider=p",
+            ),
+            (
+                ProviderError::Protocol {
+                    provider: "p".to_string(),
+                    message: "abc".to_string(),
+                },
+                "protocol",
+                "provider=p message_bytes=3",
+            ),
+            (
+                ProviderError::Configuration {
+                    provider: "p".to_string(),
+                    message: String::new(),
+                },
+                "configuration",
+                "provider=p",
+            ),
+            (
+                ProviderError::Unsupported {
+                    provider: "p".to_string(),
+                    message: String::new(),
+                },
+                "unsupported",
+                "provider=p",
+            ),
+            (
+                ProviderError::ExtraBody {
+                    provider: "p".to_string(),
+                    reason: openai::ExtraBodyError::ReservedKeys { keys: vec![] },
+                },
+                "extra_body",
+                "provider=p",
+            ),
+        ];
+        for (error, kind, detail) in cases {
+            assert_eq!(error.kind(), kind);
+            assert_eq!(error.safe_detail(), detail, "{kind}");
         }
     }
 }

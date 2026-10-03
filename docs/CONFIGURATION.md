@@ -129,9 +129,10 @@ Logs go to the platform data directory, rotate daily, and the last seven days
 are kept. They record lifecycle metadata — provider, model, sizes, finish
 reasons — and not conversation content. A model request that fails is logged at
 `error` with the session, provider, model and number of attempts, and each retry
-at `warn`; both carry the provider's error message, the same text the
-transcript shows, and never your messages or its response body. Setting
-`PLUTO_LOG_PAYLOADS` adds tool
+at `warn`; both carry an error kind and metadata only — provider, HTTP status,
+timeout phase, byte counts — not the provider's message or the request URL,
+which can quote a response body or carry a credential. Setting
+`PLUTO_LOG_PAYLOADS` adds that message, along with tool
 arguments, reasoning, response chunks and provider error bodies to the log:
 useful when reporting a bug, and a second copy of your conversation and your
 source while it is set.
