@@ -144,6 +144,48 @@ fn a_malformed_tool_call_is_reported_to_the_model_rather_than_faulting_the_turn(
     );
 }
 
+/// An upstream that stops mid-argument and still reports `tool_calls` used to
+/// poison the session: the fragment was replayed on the next request, and the
+/// endpoint refused it every time after. The mock enforces the endpoint's rule,
+/// so this passes only if the fragment never reaches the wire.
+#[test]
+fn a_truncated_tool_call_is_reported_and_the_next_request_is_accepted() {
+    let truncated = r#"{"absolute_path": "partial.ts", "content": "export const a = 1; // In prac"#;
+    let mock = MockLlm::serving(&[
+        Turn::text("Writing.").calling_raw("write_file", "w1", truncated),
+        Turn::text("That was cut off; writing less."),
+    ]);
+    let run = Headless::new(&mock).run("write partial.ts");
+
+    let result = run.tool_result("write_file").unwrap_or_else(|| {
+        panic!(
+            "the truncated call never produced a result:\n{}",
+            run.summary()
+        )
+    });
+    assert_eq!(result.status, "error", "{}", run.summary());
+    assert!(
+        result.output.contains("truncated or malformed") && result.output.contains("Re-issue"),
+        "the model was not told to re-issue the call:\n{}",
+        run.summary()
+    );
+    assert!(
+        !run.workspace().join("partial.ts").exists(),
+        "a truncated write_file call touched the disk"
+    );
+    assert!(
+        run.assistant_text().contains("writing less"),
+        "the request after the truncated call was refused:\n{}",
+        run.summary()
+    );
+    assert_eq!(
+        run.terminal_status(),
+        Some("completed"),
+        "{}",
+        run.summary()
+    );
+}
+
 /// A model that never stops calling tools must be stopped by the budget, not by
 /// running forever.
 #[test]

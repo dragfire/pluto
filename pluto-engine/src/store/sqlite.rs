@@ -1226,6 +1226,47 @@ mod tests {
         assert_eq!(sqlx_table_count, 0);
     }
 
+    /// A row written before arguments were classified, with a truncated call
+    /// in it, is repaired by loading it: no migration, and the stored text is
+    /// left as the evidence of what the model sent.
+    #[tokio::test]
+    async fn a_stored_truncated_call_loads_as_malformed() {
+        use crate::store::HistoryEntry;
+
+        let store = SqliteStore::connect(":memory:").await.unwrap();
+        let truncated = crate::providers::test_fixtures::truncated_write_file_args();
+        let stored = serde_json::json!([
+            { "id": "call-ok", "name": "write_file", "args": r#"{"absolute_path": "a.ts"}"# },
+            { "id": "call-cut", "name": "write_file", "args": truncated },
+        ])
+        .to_string();
+        sqlx::query(
+            "INSERT INTO messages (session_id, role, content, tool_calls_json)
+             VALUES ('poisoned', 'assistant', '', ?)",
+        )
+        .bind(&stored)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+
+        let entries = store.load_entries("poisoned").await.unwrap();
+
+        let [HistoryEntry::Message(message)] = entries.as_slice() else {
+            panic!("expected one message, got {entries:?}");
+        };
+        assert!(!message.tool_calls[0].args.is_malformed());
+        assert!(message.tool_calls[1].args.is_malformed());
+        assert_eq!(message.tool_calls[1].args.wire(), "{}");
+        assert_eq!(message.tool_calls[1].args.raw(), truncated);
+        let untouched: String = sqlx::query_scalar(
+            "SELECT tool_calls_json FROM messages WHERE session_id = 'poisoned'",
+        )
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(untouched, stored);
+    }
+
     #[tokio::test]
     async fn interruption_finalization_is_atomic_typed_and_idempotent() {
         use crate::providers::ToolCallId;
@@ -1340,7 +1381,7 @@ mod tests {
             tool_calls: vec![ToolCall {
                 id: ToolCallId::new("call_1".to_string()),
                 name: "read".to_string(),
-                args: "{}".to_string(),
+                args: "{}".into(),
             }],
             reasoning: None,
             tool_status: None,

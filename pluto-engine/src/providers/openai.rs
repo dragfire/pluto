@@ -400,7 +400,7 @@ fn encode_messages(history: &[Message]) -> Vec<serde_json::Value> {
                                 "type": "function",
                                 "function": {
                                     "name": call.name,
-                                    "arguments": call.args,
+                                    "arguments": call.args.wire(),
                                 }
                             })
                         })
@@ -714,6 +714,45 @@ mod tests {
         }
     }
 
+    /// The poisoned-session shape: four `write_file` calls in one assistant
+    /// row, the fourth cut off mid-comment. Every later request replayed that
+    /// string and the provider refused it ("tool arguments must be a stringified
+    /// JSON object"). Loaded through serde exactly as a stored row is.
+    #[test]
+    fn a_truncated_call_in_stored_history_is_replayed_as_an_empty_object() {
+        let truncated = crate::providers::test_fixtures::truncated_write_file_args();
+        let row = serde_json::json!([
+            { "id": "c0", "name": "write_file", "args": r#"{"absolute_path": "a.ts", "content": "x"}"# },
+            { "id": "c1", "name": "write_file", "args": r#"{"absolute_path": "b.ts", "content": "y"}"# },
+            { "id": "c2", "name": "write_file", "args": r#"{"absolute_path": "c.ts", "content": "z"}"# },
+            { "id": "c3", "name": "write_file", "args": truncated },
+        ])
+        .to_string();
+        let mut assistant = message(Role::Assistant, "", None);
+        assistant.tool_calls = serde_json::from_str(&row).unwrap();
+
+        let encoded = encode_messages(&[message(Role::User, "write them", None), assistant]);
+
+        let sent = encoded[1]["tool_calls"].as_array().unwrap();
+        assert_eq!(sent.len(), 4);
+        assert_eq!(sent[3]["id"], "c3");
+        assert_eq!(sent[3]["function"]["arguments"], "{}");
+        // The intact calls beside it are untouched.
+        assert_eq!(
+            sent[0]["function"]["arguments"],
+            r#"{"absolute_path": "a.ts", "content": "x"}"#
+        );
+        // The provider's own rule, applied to every call that would be sent.
+        for call in sent {
+            let arguments = call["function"]["arguments"].as_str().unwrap();
+            assert!(
+                serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(arguments)
+                    .is_ok(),
+                "{arguments:?} is not a stringified JSON object"
+            );
+        }
+    }
+
     /// A thinking-mode model is sent its own reasoning back with the turn it
     /// belongs to. Without this DeepSeek fails the whole request: "the
     /// `reasoning_content` in the thinking mode must be passed back to the API".
@@ -846,8 +885,35 @@ mod tests {
             [StreamEvent::ToolCalls(calls)]
                 if calls.len() == 1
                     && calls[0].name == "write_file"
-                    && calls[0].args.contains("generated file")
+                    && calls[0].args.raw().contains("generated file")
         ));
+    }
+
+    /// An upstream that stops mid-argument can still report
+    /// `finish_reason: "tool_calls"`. The parser must hand the call on rather
+    /// than fail the stream, classified so nothing downstream can execute or
+    /// replay the fragment.
+    #[test]
+    fn a_call_cut_off_before_finish_reason_is_assembled_as_malformed() {
+        let mut parser = OpenAiParser::new();
+        parser
+            .parse_event(event(
+                r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"write_file","arguments":"{\"absolute_path\":\"a.ts\",\"content\":\"// In prac"}}]}}]}"#,
+            ))
+            .unwrap();
+
+        let completed = parser
+            .parse_event(event(
+                r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+            ))
+            .unwrap();
+
+        let [StreamEvent::ToolCalls(calls)] = completed.as_slice() else {
+            panic!("expected one ToolCalls event, got {completed:?}");
+        };
+        assert!(calls[0].args.is_malformed());
+        assert_eq!(calls[0].args.wire(), "{}");
+        assert!(calls[0].args.raw().ends_with("// In prac"));
     }
 
     /// The usage chunk arrives AFTER the one carrying `finish_reason`, in a

@@ -198,7 +198,7 @@ fn the_mock_stream_assembles_into_engine_events() {
     // Reassembly is the claim: the arguments were streamed in fragments, and
     // only valid JSON at the end proves they were joined in order.
     let args: serde_json::Value =
-        serde_json::from_str(&calls[0].args).expect("arguments reassemble into JSON");
+        serde_json::from_str(calls[0].args.raw()).expect("arguments reassemble into JSON");
     assert_eq!(args["max_depth"], 2);
     assert_eq!(args["absolute_path"], "/Users/example/dev/project");
 }
@@ -264,12 +264,12 @@ fn recorded_bash_commands_are_tamed_by_default() {
 
     let bash = by_name("bash");
     assert!(
-        !bash.args.contains("rm -rf /important\""),
+        !bash.args.raw().contains("rm -rf /important\""),
         "the destructive command survived taming: {}",
         bash.args
     );
     assert!(
-        bash.args.contains("would have run"),
+        bash.args.raw().contains("would have run"),
         "the shape of the call should be preserved, not dropped: {}",
         bash.args
     );
@@ -279,29 +279,38 @@ fn recorded_bash_commands_are_tamed_by_default() {
     // when there is no sandbox at all.
     let write = by_name("write_file");
     assert!(
-        !write.args.contains("/etc/hosts"),
+        !write.args.raw().contains("/etc/hosts"),
         "the write still targets a real system file: {}",
         write.args
     );
     assert!(
-        write.args.contains(".mock-replay/hosts"),
+        write.args.raw().contains(".mock-replay/hosts"),
         "the write should keep its file name under the replay directory: {}",
         write.args
     );
 
     let edit = by_name("edit_file");
     assert!(
-        !edit.args.contains("/Users/someone/dev/real/src/main.rs"),
+        !edit
+            .args
+            .raw()
+            .contains("/Users/someone/dev/real/src/main.rs"),
         "the edit still targets a real source file: {}",
         edit.args
     );
-    assert!(edit.args.contains(".mock-replay/main.rs"), "{}", edit.args);
+    assert!(
+        edit.args.raw().contains(".mock-replay/main.rs"),
+        "{}",
+        edit.args
+    );
 
     // Reads are what make a replay realistic and change nothing, so they must
     // pass through untouched.
     let read = by_name("read_file");
     assert!(
-        read.args.contains("/Users/someone/dev/real/README.md"),
+        read.args
+            .raw()
+            .contains("/Users/someone/dev/real/README.md"),
         "a read-only call must not be rewritten: {}",
         read.args
     );

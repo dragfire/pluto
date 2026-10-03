@@ -1926,7 +1926,7 @@ impl AgentRunner {
                             Some(GrantResolution::NeedsAsk(reason)) => Some(ApprovalCall {
                                 id: call.id.as_str().to_string(),
                                 name: call.name.clone(),
-                                args: call.args.clone(),
+                                args: call.args.raw().to_string(),
                                 reason: *reason,
                             }),
                             Some(GrantResolution::AutoApproved(_)) | None => None,
@@ -2770,7 +2770,7 @@ impl AgentRunner {
                 this.emit(AgentEvent::ToolStarted {
                     id: id.as_str().to_string(),
                     name: name.clone(),
-                    args: call.args.clone(),
+                    args: call.args.raw().to_string(),
                 })
                 .await?;
 

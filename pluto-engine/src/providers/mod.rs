@@ -253,7 +253,106 @@ impl From<&str> for ToolCallId {
 pub struct ToolCall {
     pub id: ToolCallId,
     pub name: String,
-    pub args: String,
+    pub args: ToolCallArgs,
+}
+
+/// A tool call's argument string, classified once at the provider boundary.
+///
+/// A model can stop mid-argument and still report `finish_reason:
+/// "tool_calls"`; one session was lost to a `write_file` call cut off at 1766
+/// bytes. The tool layer rejected it correctly, but the string went into
+/// durable history and was replayed on every later request, which the provider
+/// then refused ("tool arguments must be a stringified JSON object") for good.
+/// The type makes that replay unrepresentable: the only way to put arguments
+/// on the wire is [`Self::wire`], and it never returns a malformed string.
+///
+/// Serde keeps the on-disk shape a bare string, so rows written before this
+/// type existed load through the classifying `From<String>` and are repaired
+/// without a migration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolCallArgs {
+    /// Parsed as a JSON object at the provider boundary.
+    Object(String),
+    /// Truncated or not an object. Never executed; encodes as `{}`.
+    Malformed(String),
+}
+
+impl ToolCallArgs {
+    /// The text a request payload carries for these arguments.
+    pub fn wire(&self) -> &str {
+        match self {
+            Self::Object(text) => text,
+            Self::Malformed(_) => "{}",
+        }
+    }
+
+    /// What the model actually sent, for display and diagnostics.
+    ///
+    /// Not for a request payload: use [`Self::wire`]. An empty or
+    /// whitespace-only original is reported as `{}`, since it is classified as
+    /// the empty object.
+    pub fn raw(&self) -> &str {
+        match self {
+            Self::Object(text) | Self::Malformed(text) => text,
+        }
+    }
+
+    pub fn is_malformed(&self) -> bool {
+        match self {
+            Self::Object(_) => false,
+            Self::Malformed(_) => true,
+        }
+    }
+}
+
+impl Default for ToolCallArgs {
+    fn default() -> Self {
+        Self::Object("{}".to_string())
+    }
+}
+
+impl From<String> for ToolCallArgs {
+    fn from(text: String) -> Self {
+        // Providers send `""` for a tool that takes no arguments, and no
+        // registered tool can parse it, so it is the empty object rather than
+        // a malformed call.
+        if text.trim().is_empty() {
+            return Self::Object("{}".to_string());
+        }
+        match serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&text) {
+            Ok(_) => Self::Object(text),
+            Err(_) => Self::Malformed(text),
+        }
+    }
+}
+
+impl From<&str> for ToolCallArgs {
+    fn from(text: &str) -> Self {
+        Self::from(text.to_string())
+    }
+}
+
+impl fmt::Display for ToolCallArgs {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.raw())
+    }
+}
+
+impl Serialize for ToolCallArgs {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.raw())
+    }
+}
+
+impl<'de> Deserialize<'de> for ToolCallArgs {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        String::deserialize(deserializer).map(Self::from)
+    }
 }
 
 /// The provider-neutral, safe-to-display portion of an incrementally decoded
@@ -2147,6 +2246,127 @@ mod usable_registry_tests {
         assert_eq!(
             credential_environment(&config, &BTreeMap::new()),
             vec!["DRAGFIRE_API_KEY"]
+        );
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_fixtures {
+    /// A `write_file` argument string cut off mid-comment at exactly 1766
+    /// bytes: the length, the truncation point and the serde error of the one
+    /// that poisoned a live session. Built rather than copied so no workspace
+    /// content is committed.
+    pub(crate) fn truncated_write_file_args() -> String {
+        const TOTAL: usize = 1766;
+        const HEAD: &str = r#"{"absolute_path": "/workspace/src/engine/Collider.ts", "content": ""#;
+        const TAIL: &str = "// In practice";
+        let filler = "const origin = new THREE.Vector3();\\n"
+            .repeat(TOTAL)
+            .chars()
+            .take(TOTAL - HEAD.len() - TAIL.len())
+            .collect::<String>();
+        format!("{HEAD}{filler}{TAIL}")
+    }
+}
+
+#[cfg(test)]
+mod tool_call_args_tests {
+    use super::test_fixtures::truncated_write_file_args;
+    use super::*;
+
+    #[test]
+    fn the_truncated_fixture_has_the_shape_of_the_recorded_failure() {
+        let args = truncated_write_file_args();
+        assert_eq!(args.len(), 1766);
+        assert!(args.ends_with("// In practice"));
+        let error = serde_json::from_str::<serde_json::Value>(&args).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "EOF while parsing a string at line 1 column 1766"
+        );
+    }
+
+    #[test]
+    fn a_complete_object_is_executable_and_goes_on_the_wire_verbatim() {
+        let args = ToolCallArgs::from(r#"{"path": "a.txt"}"#);
+        assert_eq!(
+            args,
+            ToolCallArgs::Object(r#"{"path": "a.txt"}"#.to_string())
+        );
+        assert_eq!(args.wire(), r#"{"path": "a.txt"}"#);
+        assert_eq!(args.raw(), r#"{"path": "a.txt"}"#);
+        assert!(!args.is_malformed());
+    }
+
+    #[test]
+    fn a_truncated_string_is_malformed_and_encodes_as_an_empty_object() {
+        let raw = truncated_write_file_args();
+        let args = ToolCallArgs::from(raw.clone());
+        assert!(args.is_malformed());
+        assert_eq!(args.wire(), "{}");
+        // The UI and the diagnostics still see what the model sent.
+        assert_eq!(args.raw(), raw);
+        assert_eq!(args.to_string(), raw);
+    }
+
+    #[test]
+    fn valid_json_that_is_not_an_object_is_malformed() {
+        for raw in [
+            "[]", "[1,2]", "\"text\"", "null", "42", "true", "{", "{\"a\":",
+        ] {
+            let args = ToolCallArgs::from(raw);
+            assert!(args.is_malformed(), "{raw:?} must not be executable");
+            assert_eq!(args.wire(), "{}", "{raw:?}");
+            assert_eq!(args.raw(), raw);
+        }
+    }
+
+    /// Providers send `""` for a tool that takes no arguments. Every registered
+    /// tool failed on it with `EOF while parsing a value`, so it is the empty
+    /// object and not a malformed call.
+    #[test]
+    fn empty_and_blank_arguments_are_the_empty_object() {
+        for raw in ["", " ", "\n\t  "] {
+            let args = ToolCallArgs::from(raw);
+            assert_eq!(args, ToolCallArgs::Object("{}".to_string()), "{raw:?}");
+            assert_eq!(args.wire(), "{}");
+        }
+    }
+
+    /// Duplicate keys are a well-formed object: the tool's own deserializer is
+    /// what reports them, and a model told "duplicate field" can fix it.
+    #[test]
+    fn an_object_with_duplicate_keys_stays_executable() {
+        let args = ToolCallArgs::from(r#"{"command":"a","command":"b"}"#);
+        assert!(!args.is_malformed());
+    }
+
+    /// Existing `tool_calls_json` rows are bare strings. They must keep loading,
+    /// and loading is what repairs a poisoned one.
+    #[test]
+    fn a_stored_row_loads_through_the_classifier_and_round_trips_as_a_bare_string() {
+        let truncated = truncated_write_file_args();
+        let row = serde_json::json!([
+            { "id": "call-ok", "name": "write_file", "args": "{\"absolute_path\": \"a\"}" },
+            { "id": "call-cut", "name": "write_file", "args": truncated },
+        ])
+        .to_string();
+
+        let calls: Vec<ToolCall> = serde_json::from_str(&row).unwrap();
+        assert!(!calls[0].args.is_malformed());
+        assert!(calls[1].args.is_malformed());
+        assert_eq!(calls[1].args.wire(), "{}");
+
+        // Written back exactly as read: the stored text is evidence of what the
+        // model sent, and rewriting it to `{}` would destroy that.
+        let reserialized: serde_json::Value = serde_json::to_value(&calls).unwrap();
+        assert_eq!(
+            reserialized,
+            serde_json::from_str::<serde_json::Value>(&row).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_string(&calls[0].args).unwrap(),
+            "\"{\\\"absolute_path\\\": \\\"a\\\"}\""
         );
     }
 }

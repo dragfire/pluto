@@ -476,7 +476,7 @@ mod transition_awaiting_approval {
             calls: vec![ToolCall {
                 id: "host-1".into(),
                 name: "bash".to_string(),
-                args: r#"{"command":"open .","execution":"host"}"#.to_string(),
+                args: r#"{"command":"open .","execution":"host"}"#.into(),
             }],
             approval_reasons: HashMap::from([(
                 ToolCallId::from("host-1"),
@@ -753,7 +753,7 @@ mod run_loop_integration {
                 yield Ok(StreamEvent::ToolCalls(vec![ToolCall {
                     id: format!("call-{number}").into(),
                     name: "repeat".to_string(),
-                    args: "{}".to_string(),
+                    args: "{}".into(),
                 }]));
                 yield Ok(StreamEvent::Done {
                     stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -1119,7 +1119,7 @@ mod run_loop_integration {
                 StreamEvent::ToolCalls(vec![ToolCall {
                     id: "sandbox-1".into(),
                     name: "bash".to_string(),
-                    args: r#"{"command":"printf retained"}"#.to_string(),
+                    args: r#"{"command":"printf retained"}"#.into(),
                 }]),
                 StreamEvent::Done {
                     stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -1186,7 +1186,7 @@ mod run_loop_integration {
                 StreamEvent::ToolCalls(vec![ToolCall {
                     id: "sandbox-allow".into(),
                     name: "bash".to_string(),
-                    args: r#"{"command":"printf x >> retained.txt"}"#.to_string(),
+                    args: r#"{"command":"printf x >> retained.txt"}"#.into(),
                 }]),
                 StreamEvent::Done {
                     stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -1259,7 +1259,7 @@ mod run_loop_integration {
                 StreamEvent::ToolCalls(vec![ToolCall {
                     id: "auto-approve".into(),
                     name: "bash".to_string(),
-                    args: r#"{"command":"printf automatic"}"#.to_string(),
+                    args: r#"{"command":"printf automatic"}"#.into(),
                 }]),
                 StreamEvent::Done {
                     stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -1315,7 +1315,7 @@ mod run_loop_integration {
                 StreamEvent::ToolCalls(vec![ToolCall {
                     id: id.into(),
                     name: "bash".to_string(),
-                    args: format!(r#"{{"command":"{command}"}}"#),
+                    args: format!(r#"{{"command":"{command}"}}"#).into(),
                 }]),
                 StreamEvent::Done {
                     stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -1438,7 +1438,7 @@ mod run_loop_integration {
                 StreamEvent::ToolCalls(vec![ToolCall {
                     id: "sandbox-deny".into(),
                     name: "bash".to_string(),
-                    args: r#"{"command":"printf x > denied.txt"}"#.to_string(),
+                    args: r#"{"command":"printf x > denied.txt"}"#.into(),
                 }]),
                 StreamEvent::Done {
                     stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -1516,12 +1516,12 @@ mod run_loop_integration {
                     ToolCall {
                         id: "allow-call".into(),
                         name: "bash".to_string(),
-                        args: r#"{"command":"printf allowed > allowed.txt"}"#.to_string(),
+                        args: r#"{"command":"printf allowed > allowed.txt"}"#.into(),
                     },
                     ToolCall {
                         id: "deny-call".into(),
                         name: "bash".to_string(),
-                        args: r#"{"command":"printf denied > denied.txt"}"#.to_string(),
+                        args: r#"{"command":"printf denied > denied.txt"}"#.into(),
                     },
                 ]),
                 StreamEvent::Done {
@@ -1632,7 +1632,7 @@ mod run_loop_integration {
                 StreamEvent::ToolCalls(vec![ToolCall {
                     id: "sandbox-configured".into(),
                     name: "bash".to_string(),
-                    args: r#"{"command":"printf retained"}"#.to_string(),
+                    args: r#"{"command":"printf retained"}"#.into(),
                 }]),
                 StreamEvent::Done {
                     stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -2193,7 +2193,7 @@ tools = "maybe"
                     StreamEvent::ToolCalls(vec![ToolCall {
                         id: "call-1".into(),
                         name: "probe".to_string(),
-                        args: "{}".to_string(),
+                        args: "{}".into(),
                     }]),
                     StreamEvent::Done {
                         stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -2292,7 +2292,7 @@ tools = "maybe"
                     StreamEvent::ToolCalls(vec![ToolCall {
                         id: "call-1".into(),
                         name: "probe".to_string(),
-                        args: "{}".to_string(),
+                        args: "{}".into(),
                     }]),
                     StreamEvent::Done {
                         stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -2344,7 +2344,7 @@ tools = "maybe"
                     StreamEvent::ToolCalls(vec![ToolCall {
                         id: "call-1".into(),
                         name: "probe".to_string(),
-                        args: "{}".to_string(),
+                        args: "{}".into(),
                     }]),
                     StreamEvent::Done {
                         stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -2784,7 +2784,7 @@ tools = "maybe"
                     yield Ok(StreamEvent::ToolCalls(vec![ToolCall {
                         id: format!("call-{number}").into(),
                         name: "repeat".to_string(),
-                        args: "{}".to_string(),
+                        args: "{}".into(),
                     }]));
                     yield Ok(StreamEvent::Done {
                         stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -2836,7 +2836,7 @@ tools = "maybe"
                 StreamEvent::ToolCalls(vec![ToolCall {
                     id: "session-first".into(),
                     name: "bash".to_string(),
-                    args: format!(r#"{{"command":"{first_command}"}}"#),
+                    args: format!(r#"{{"command":"{first_command}"}}"#).into(),
                 }]),
                 StreamEvent::Done {
                     stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -2847,7 +2847,7 @@ tools = "maybe"
                 StreamEvent::ToolCalls(vec![ToolCall {
                     id: "session-second".into(),
                     name: "bash".to_string(),
-                    args: format!(r#"{{"command":"{second_command}"}}"#),
+                    args: format!(r#"{{"command":"{second_command}"}}"#).into(),
                 }]),
                 StreamEvent::Done {
                     stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -2967,7 +2967,7 @@ tools = "maybe"
             StreamEvent::ToolCalls(vec![ToolCall {
                 id: "only".into(),
                 name: "bash".to_string(),
-                args: format!(r#"{{"command":"{command}"}}"#),
+                args: format!(r#"{{"command":"{command}"}}"#).into(),
             }]),
             StreamEvent::Done {
                 stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -3053,7 +3053,7 @@ tools = "maybe"
             StreamEvent::ToolCalls(vec![ToolCall {
                 id: "after-restart".into(),
                 name: "bash".to_string(),
-                args: r#"{"command":"printf durable"}"#.to_string(),
+                args: r#"{"command":"printf durable"}"#.into(),
             }]),
             StreamEvent::Done {
                 stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -3380,12 +3380,12 @@ tools = "maybe"
                     ToolCall {
                         id: "a".into(),
                         name: "slow-a".to_string(),
-                        args: "{}".to_string(),
+                        args: "{}".into(),
                     },
                     ToolCall {
                         id: "b".into(),
                         name: "slow-b".to_string(),
-                        args: "{}".to_string(),
+                        args: "{}".into(),
                     },
                 ]),
                 StreamEvent::Done {
@@ -3464,7 +3464,7 @@ tools = "maybe"
                 StreamEvent::ToolCalls(vec![ToolCall {
                     id: "read".into(),
                     name: "slow-read".to_string(),
-                    args: "{}".to_string(),
+                    args: "{}".into(),
                 }]),
                 StreamEvent::Done {
                     stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -3618,7 +3618,7 @@ tools = "maybe"
                 StreamEvent::ToolCalls(vec![ToolCall {
                     id: "slow".into(),
                     name: "slow".to_string(),
-                    args: "{}".to_string(),
+                    args: "{}".into(),
                 }]),
                 StreamEvent::Done {
                     stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -3688,7 +3688,7 @@ tools = "maybe"
                 StreamEvent::ToolCalls(vec![ToolCall {
                     id: "bash-tree".into(),
                     name: "bash".to_string(),
-                    args: r#"{"command":"sleep 600 & echo $! > descendant.pid; wait","execution":"host"}"#.to_string(),
+                    args: r#"{"command":"sleep 600 & echo $! > descendant.pid; wait","execution":"host"}"#.into(),
                 }]),
                 StreamEvent::Done {
                     stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -3816,7 +3816,7 @@ tools = "maybe"
                 StreamEvent::ToolCalls(vec![ToolCall {
                     id: "forbidden".into(),
                     name: "bash".to_string(),
-                    args: "{}".to_string(),
+                    args: "{}".into(),
                 }]),
                 StreamEvent::Done {
                     stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -3866,6 +3866,100 @@ tools = "maybe"
             runner.state("disallowed").await.unwrap(),
             AgentState::Faulted(message) if message.contains("cannot use tool 'bash'")
         ));
+        loop_handle.abort();
+    }
+
+    /// A call whose arguments were cut off is a recoverable model mistake, not
+    /// a fault: the tool layer reports it, the model re-issues the call, and
+    /// what is replayed to the provider on that second request is `{}`, never
+    /// the fragment. Drives the real runner and reads what the provider was
+    /// actually handed.
+    #[tokio::test]
+    async fn a_truncated_call_is_reported_to_the_model_and_never_replayed_or_executed() {
+        const TRUNCATED: &str =
+            r#"{"absolute_path":"/workspace/a.ts","content":"export const a = 1; // In prac"#;
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::ToolCalls(vec![ToolCall {
+                    id: "w1".into(),
+                    name: "write_file".to_string(),
+                    args: TRUNCATED.into(),
+                }]),
+                StreamEvent::Done {
+                    stop_reason: pluto_engine::providers::StopReason::ToolCalls,
+                    usage: None,
+                },
+            ],
+            text_turn("retrying with less"),
+        ]));
+        let tool = Arc::new(MockTool::success("write_file", "written"));
+        let (runner, input_tx, input_rx, mut event_rx) = build_runner_with_context(
+            "scripted",
+            provider.clone(),
+            vec![tool.clone()],
+            ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
+        )
+        .await;
+        let loop_runner = Arc::clone(&runner);
+        let loop_handle =
+            tokio::spawn(async move { loop_runner.run_loop("truncated", input_rx).await });
+        input_tx
+            .send(AgentInput::Prompt("write it".into()))
+            .await
+            .unwrap();
+
+        let events = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut seen = Vec::new();
+            loop {
+                let event = event_rx.recv().await.expect("actor event");
+                let done = matches!(
+                    event,
+                    AgentEvent::PromptTurnComplete { .. } | AgentEvent::Error(_)
+                );
+                seen.push(event);
+                if done {
+                    break seen;
+                }
+            }
+        })
+        .await
+        .expect("the turn must finish");
+
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Error(_))),
+            "a truncated call faulted the turn: {events:?}"
+        );
+        // What the user is shown is what the model sent.
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AgentEvent::ToolStarted { args, .. } if args == TRUNCATED
+        )));
+        let result = events
+            .iter()
+            .find_map(|event| match event {
+                AgentEvent::ToolResult { output, status, .. } => Some((output, *status)),
+                _ => None,
+            })
+            .expect("a tool result");
+        assert_eq!(result.1, pluto_engine::agent::ToolStatus::Err);
+        assert!(result.0.contains("truncated or malformed"), "{}", result.0);
+        assert!(result.0.contains("Re-issue"), "{}", result.0);
+        assert!(
+            tool.result.lock().unwrap().is_some(),
+            "the tool must not have been executed"
+        );
+
+        let histories = provider.histories();
+        assert_eq!(histories.len(), 2);
+        let replayed = histories[1]
+            .iter()
+            .flat_map(|message| &message.tool_calls)
+            .find(|call| call.id.as_str() == "w1")
+            .expect("the call is replayed on the second request");
+        assert!(replayed.args.is_malformed());
+        assert_eq!(replayed.args.wire(), "{}");
         loop_handle.abort();
     }
 
@@ -4616,7 +4710,7 @@ tools = "maybe"
                         StreamEvent::ToolCalls(vec![ToolCall {
                             id: "needs-approval".into(),
                             name: "bash".to_string(),
-                            args: r#"{"command":"printf done"}"#.to_string(),
+                            args: r#"{"command":"printf done"}"#.into(),
                         }]),
                         StreamEvent::Done {
                             stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -4755,7 +4849,7 @@ tools = "maybe"
                 StreamEvent::ToolCalls(vec![ToolCall {
                     id: id.into(),
                     name: "repeat".to_string(),
-                    args: "{}".to_string(),
+                    args: "{}".into(),
                 }]),
                 StreamEvent::Done {
                     stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -4872,7 +4966,7 @@ tools = "maybe"
                         StreamEvent::ToolCalls(vec![ToolCall {
                             id: "first".into(),
                             name: "repeat".to_string(),
-                            args: "{}".to_string(),
+                            args: "{}".into(),
                         }]),
                         StreamEvent::Done {
                             stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -4883,7 +4977,7 @@ tools = "maybe"
                         StreamEvent::ToolCalls(vec![ToolCall {
                             id: "second".into(),
                             name: "repeat".to_string(),
-                            args: "{}".to_string(),
+                            args: "{}".into(),
                         }]),
                         StreamEvent::Done {
                             stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -4972,7 +5066,8 @@ tools = "maybe"
                         args: serde_json::json!({
                             "absolute_path": target, "content": bulk, "mode": "create"
                         })
-                        .to_string(),
+                        .to_string()
+                        .into(),
                     }]),
                     StreamEvent::Done {
                         stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -5086,7 +5181,8 @@ tools = "maybe"
                     "content": noise.clone(),
                     "mode": "create"
                 })
-                .to_string(),
+                .to_string()
+                .into(),
             })
             .collect::<Vec<_>>();
 
@@ -5101,7 +5197,8 @@ tools = "maybe"
                             "absolute_path": target,
                             "edits": [{ "old_text": "anchor", "new_text": "changed" }]
                         })
-                        .to_string(),
+                        .to_string()
+                        .into(),
                     }]),
                     StreamEvent::Done {
                         stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -5253,7 +5350,7 @@ tools = "maybe"
                 StreamEvent::ToolCalls(vec![ToolCall {
                     id: "unsaveable".into(),
                     name: "mock".to_string(),
-                    args: "{}".to_string(),
+                    args: "{}".into(),
                 }]),
                 StreamEvent::Done {
                     stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -5377,7 +5474,7 @@ tools = "maybe"
                 StreamEvent::ToolCalls(vec![ToolCall {
                     id: "stranded".into(),
                     name: "mock".to_string(),
-                    args: "{}".to_string(),
+                    args: "{}".into(),
                 }]),
                 StreamEvent::Done {
                     stop_reason: pluto_engine::providers::StopReason::ToolCalls,
