@@ -140,6 +140,16 @@ enabled = true
 #                                # Set only for providers that don't report one.
 # experiments = []               # opt-in UI experiments, by label
 
+# Retrying a failed model request, in the TUI and in `pluto run`. A request that
+# fails before any of its response was used — an upstream 5xx, a rate limit, a
+# dropped connection — is sent again after a doubling, jittered wait. Once text
+# or a tool call has appeared, a failure is final.
+# [runtime.retry]
+# max_attempts = 3               # total attempts, first included; 1 = no retry
+#                                # (at most 10)
+# initial_backoff_ms = 500       # the first wait; doubles on each retry
+# max_backoff_ms = 8000          # no single wait is longer than this
+
 # Advanced sections, documented in docs/CONFIGURATION.md:
 #   [runtime]   — per-turn budgets (max_model_requests, timeouts, token caps)
 #   [[agents]]  — define additional agents in TOML (prompt, tools, budget)
@@ -592,6 +602,10 @@ mod tests {
             "provider =",
             "timeout_secs",
             "default_max_results",
+            "[runtime.retry]",
+            "max_attempts",
+            "initial_backoff_ms",
+            "max_backoff_ms",
         ];
         let mut in_example_block = false;
         let uncommented: String = super::DEFAULT_CONFIG
@@ -647,6 +661,12 @@ mod tests {
             engine_defaults.tools.command_timeout_secs
         );
         assert_eq!(engine.context, engine_defaults.context);
+        // Present only because the template's retry keys were uncommented, so
+        // this fails if they stop agreeing with the code's defaults.
+        assert_eq!(
+            engine.runtime.as_ref().map(|runtime| runtime.retry),
+            Some(pluto_engine::config::RetryConfig::default())
+        );
 
         let cli =
             CliConfig::load(uncommented_path.to_str().unwrap()).expect("cli uncommented parses");

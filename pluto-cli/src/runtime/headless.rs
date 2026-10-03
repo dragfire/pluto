@@ -308,6 +308,13 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
     )
     .with_approval(approval)
     .with_extra_body(runtime.extra_body.clone())
+    .with_retry_policy(
+        config
+            .runtime
+            .as_ref()
+            .map(|runtime| runtime.retry)
+            .unwrap_or_default(),
+    )
     // `[ui] context_limit` is interactive-frontend configuration and headless
     // never loads it, so the catalog is the only source here.
     .with_model_context(pluto_engine::runtime::ModelContext::for_model(
@@ -1197,6 +1204,7 @@ mod tests {
                     max_total_tokens: NonZeroU64::new(5_000),
                     max_no_progress_model_requests: NonZeroUsize::new(12),
                 },
+                retry: pluto_engine::config::RetryConfig::default(),
                 command_timeout_secs: 60,
                 max_output_bytes: 8_192,
                 max_file_bytes: 1024 * 1024,

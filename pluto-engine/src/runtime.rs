@@ -208,6 +208,7 @@ pub struct HeadlessOptions {
     web_search: Option<(crate::config::WebSearchConfig, Credentials)>,
     model_context: ModelContext,
     extra_body: Option<providers::openai::ExtraBody>,
+    retry: crate::config::RetryConfig,
 }
 
 impl HeadlessOptions {
@@ -238,7 +239,14 @@ impl HeadlessOptions {
             web_search: None,
             model_context: ModelContext::default(),
             extra_body: None,
+            retry: crate::config::RetryConfig::default(),
         }
+    }
+
+    /// How a failed model request is retried; defaults to two retries.
+    pub fn with_retry_policy(mut self, retry: crate::config::RetryConfig) -> Self {
+        self.retry = retry;
+        self
     }
 
     /// Fields to merge into every request, from the endpoint's validated
@@ -384,15 +392,18 @@ pub fn build_headless(options: HeadlessOptions) -> Result<RuntimeParts> {
     let spec: Arc<dyn Agent> = Arc::new(sized_agent(spec, context_tokens, max_output_tokens));
     let (event_tx, event_rx) = mpsc::channel(1_024);
     let (input_tx, input_rx) = mpsc::channel(256);
-    let runner = Arc::new(AgentRunner::new(
-        options.history,
-        providers,
-        tools,
-        ExecutionContext::with_policy(options.workspace, policy),
-        event_tx,
-        input_tx,
-        spec,
-    ));
+    let runner = Arc::new(
+        AgentRunner::new(
+            options.history,
+            providers,
+            tools,
+            ExecutionContext::with_policy(options.workspace, policy),
+            event_tx,
+            input_tx,
+            spec,
+        )
+        .with_retry_policy(options.retry),
+    );
     Ok(RuntimeParts {
         runner,
         event_rx,
@@ -500,7 +511,17 @@ pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<Run
             input_tx,
             spec,
         )
-        .with_spec_resolver(resolver),
+        .with_spec_resolver(resolver)
+        // `[runtime.retry]` is read here as well as by headless runs: it is the
+        // interactive session that hits provider faults, and a knob only
+        // `pluto run` honored would be a trap.
+        .with_retry_policy(
+            config
+                .runtime
+                .as_ref()
+                .map(|runtime| runtime.retry)
+                .unwrap_or_default(),
+        ),
     );
     runner.set_compaction_mode(compaction_mode);
     let reasoning_effort = default_reasoning_effort(config, &models, &active_model);

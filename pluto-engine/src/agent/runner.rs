@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem::discriminant;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime};
 
@@ -19,7 +19,7 @@ use super::protocol::{
 };
 use super::spec::{Agent, ToolFilter};
 use super::{AgentError, Result};
-use crate::config::{CompactionMode, ReasoningEffort};
+use crate::config::{CompactionMode, ReasoningEffort, RetryConfig};
 use crate::context::{ContextAssembler, ResolvedHistoryBudget, system_message};
 use crate::history::{History, InterruptionCause, Message, Role};
 use crate::providers::{
@@ -147,6 +147,11 @@ type ToolTasks = HashMap<ToolCallId, AbortOnDropHandle<Result<()>>>;
 struct LlmTask {
     cancel: CancellationToken,
     handle: AbortOnDropHandle<Result<()>>,
+    /// Provider requests the task has made, written by the task and read by
+    /// the actor when it reports a failure. Shared rather than carried on
+    /// `AgentInput::LlmFailed` so the protocol, and the persisted fault text,
+    /// stay as they were.
+    attempts: Arc<AtomicU32>,
 }
 
 /// Actor-owned state. Only `ExecutingTools` owns tool tasks; persisted pending
@@ -336,6 +341,10 @@ pub struct AgentRunner {
     /// growing count means more of the conversation just went away.
     trim_reported: AtomicUsize,
     compaction_mode: RwLock<CompactionMode>,
+    /// How a model request that fails before any of its response was used is
+    /// retried. Fixed for the runner's life: it is set once from configuration
+    /// and nothing in a session changes it.
+    retry: RetryConfig,
 }
 
 /// Hand-written because `resolver` is a boxed closure, which has no `Debug`
@@ -399,7 +408,15 @@ impl AgentRunner {
             workspace,
             trim_reported: AtomicUsize::new(0),
             compaction_mode: RwLock::new(CompactionMode::Auto),
+            retry: RetryConfig::default(),
         }
+    }
+
+    /// Set the policy for retrying a failed model request. The default retries
+    /// twice; `RetryConfig::new(1, ..)` turns retrying off.
+    pub fn with_retry_policy(mut self, retry: RetryConfig) -> Self {
+        self.retry = retry;
+        self
     }
 
     /// Enable live agent and model switching: give the runner a resolver that
@@ -551,6 +568,18 @@ impl AgentRunner {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .spec
             .clone()
+    }
+
+    /// The provider and model a request is going to, for log fields: the
+    /// adapter's own name (`openrouter`, or `openai-compatible` for a custom
+    /// endpoint) and the selected model id.
+    fn request_identity(&self) -> (String, String) {
+        let spec = self.spec();
+        let provider = self.provider_for(spec.provider_id()).map_or_else(
+            || spec.provider_id().to_string(),
+            |provider| provider.name().to_string(),
+        );
+        (provider, self.selection().model)
     }
 
     /// The live agent/model pair.
@@ -1259,6 +1288,24 @@ impl AgentRunner {
                 .await?;
         }
         if let AgentInput::LlmFailed(message) = &input {
+            // The only durable trace of a fault: `emit` records `Error` at
+            // debug, below the default filter, and the fault state is
+            // overwritten by the next prompt. Metadata and the provider's own
+            // error text only, never history: see `payload_logging_enabled`.
+            // `detail`, not `message`, which tracing reserves for the event.
+            let (provider, model) = self.request_identity();
+            let attempts = turn
+                .llm_task
+                .as_ref()
+                .map_or(0, |task| task.attempts.load(Ordering::Relaxed));
+            tracing::error!(
+                session_id = %session_id,
+                provider = %provider,
+                model = %model,
+                attempts,
+                detail = %message,
+                "model request failed"
+            );
             self.emit(AgentEvent::Error(message.to_string())).await?;
         }
 
@@ -1851,15 +1898,18 @@ impl AgentRunner {
                             "model request started without a prompt-turn budget".to_string(),
                         )
                     })?;
+                let attempts = Arc::new(AtomicU32::new(0));
                 let handle = AbortOnDropHandle::new(self.spawn_llm_task(
                     session_id,
                     self.input_tx(),
                     token.clone(),
                     model_silence_timeout,
+                    Arc::clone(&attempts),
                 ));
                 turn.llm_task = Some(LlmTask {
                     cancel: token,
                     handle,
+                    attempts,
                 });
             }
             (
@@ -2435,6 +2485,7 @@ impl AgentRunner {
         input_tx: mpsc::Sender<AgentInput>,
         cancel_token: tokio_util::sync::CancellationToken,
         model_silence_timeout: Duration,
+        attempts: Arc<AtomicU32>,
     ) -> tokio::task::JoinHandle<Result<()>> {
         let this = Arc::clone(self);
         let session_id = session_id.to_string();
@@ -2509,51 +2560,49 @@ impl AgentRunner {
                         .await?;
                 }
                 let history = prepared.messages;
-                let mut assistant_text = String::new();
-                let mut reasoning_text = String::new();
-                let mut calls = Vec::new();
-                let mut tool_call_drafts: HashMap<u32, (String, Instant)> = HashMap::new();
-                let mut phase = LlmPhase::Connecting;
-                let mut stream = tokio::select! {
-                    biased;
-                    _ = cancel_token.cancelled() => {
-                        input_tx.send(AgentInput::LlmCancelled).await?;
-                        return Ok::<(), AgentError>(());
-                    }
-                    result = tokio::time::timeout(
-                        model_silence_timeout,
-                        provider.stream(&history, &schemas, this.request_options()),
-                    ) => {
-                        match result {
-                            Ok(stream) => stream.map_err(|error| this.provider_error(error))?,
-                            Err(_) => return Err(this.provider_error(ProviderError::TimedOut {
-                                provider: provider.name().to_string(),
-                                phase: ProviderTimeoutPhase::InitialResponse,
-                                timeout: model_silence_timeout,
-                            })),
-                        }
-                    },
-                };
-
+                let retry = this.retry;
+                let mut output = LlmOutput::new(&this, &input_tx);
+                let mut attempt: u32 = 0;
                 loop {
-                    tokio::select! {
-                        biased;
-                        _ = cancel_token.cancelled() => {
-                            save_assistant_turn(
-                                this.history_store.as_ref(),
-                                &session_id,
-                                assistant_text,
-                                reasoning_text,
-                                Vec::new(),
-                            )
-                            .await?;
-                            input_tx.send(AgentInput::LlmCancelled).await?;
-                            return Ok::<(), AgentError>(());
-                        }
-                        next = tokio::time::timeout(model_silence_timeout, stream.next()) => {
-                            let event = match next {
-                                Ok(event) => event,
-                                Err(_) => {
+                    attempt += 1;
+                    attempts.store(attempt, Ordering::Relaxed);
+                    let mut assistant_text = String::new();
+                    let mut reasoning_text = String::new();
+                    let mut calls = Vec::new();
+                    let mut tool_call_drafts: HashMap<u32, (String, Instant)> = HashMap::new();
+                    let mut phase = LlmPhase::Connecting;
+                    // Every way this attempt can fail with a provider error
+                    // leaves through here, so whether to retry is decided in
+                    // one place. Everything else (cancellation, a stalled
+                    // stream, a persistence error, success) still returns.
+                    let failure: ProviderError = 'run: {
+                        let established = tokio::select! {
+                            biased;
+                            _ = cancel_token.cancelled() => {
+                                output.input(AgentInput::LlmCancelled).await?;
+                                return Ok::<(), AgentError>(());
+                            }
+                            result = tokio::time::timeout(
+                                model_silence_timeout,
+                                provider.stream(&history, &schemas, this.request_options()),
+                            ) => match result {
+                                Ok(established) => established,
+                                Err(_) => Err(ProviderError::TimedOut {
+                                    provider: provider.name().to_string(),
+                                    phase: ProviderTimeoutPhase::InitialResponse,
+                                    timeout: model_silence_timeout,
+                                }),
+                            },
+                        };
+                        let mut stream = match established {
+                            Ok(stream) => stream,
+                            Err(error) => break 'run error,
+                        };
+
+                        loop {
+                            tokio::select! {
+                                biased;
+                                _ = cancel_token.cancelled() => {
                                     save_assistant_turn(
                                         this.history_store.as_ref(),
                                         &session_id,
@@ -2562,157 +2611,211 @@ impl AgentRunner {
                                         Vec::new(),
                                     )
                                     .await?;
-                                    return Err(this.provider_error(ProviderError::TimedOut {
-                                        provider: provider.name().to_string(),
-                                        phase: ProviderTimeoutPhase::StreamInactivity,
-                                        timeout: model_silence_timeout,
-                                    }));
+                                    output.input(AgentInput::LlmCancelled).await?;
+                                    return Ok::<(), AgentError>(());
                                 }
-                            };
-                            let Some(event) = event else {
-                                if let Err(error) = this.validate_model_tool_calls(&calls) {
-                                    save_assistant_turn(
-                                        this.history_store.as_ref(),
-                                        &session_id,
-                                        assistant_text,
-                                        reasoning_text,
-                                        Vec::new(),
-                                    )
-                                    .await?;
-                                    return Err(error);
-                                }
-                                // Computed before the move: `assistant_text`
-                                // is consumed by the save below.
-                                let produced_text = !assistant_text.is_empty();
-                                let response = assistant_text.clone();
-                                save_assistant_turn(
-                                    this.history_store.as_ref(),
-                                    &session_id,
-                                    assistant_text,
-                                    reasoning_text,
-                                    calls.clone(),
-                                )
-                                .await?;
-                                input_tx.send(AgentInput::LlmCompleted {
-                                    calls,
-                                    response,
-                                    // The stream closed without ever saying
-                                    // why (no `Done` event).
-                                    stop_reason: None,
-                                    produced_text,
-                                    // Usage rides on `Done`, which never
-                                    // arrived. This request contributes
-                                    // nothing to the token budget — the
-                                    // alternative, refusing to continue, would
-                                    // turn a provider quirk into a failure.
-                                    usage: None,
-                                })
-                                .await?;
-                                return Ok(());
-                            };
-                            let event = match event {
-                                Ok(event) => event,
-                                Err(error) => {
-                                    save_assistant_turn(
-                                        this.history_store.as_ref(),
-                                        &session_id,
-                                        assistant_text,
-                                        reasoning_text,
-                                        Vec::new(),
-                                    )
-                                    .await?;
-                                    return Err(this.provider_error(error));
-                                }
-                            };
-                            match event {
-                                StreamEvent::TextChunk(chunk) => {
-                                    if phase != LlmPhase::Streaming {
-                                        input_tx.send(AgentInput::StreamingStarted).await?;
-                                        phase = LlmPhase::Streaming;
-                                    }
-                                    assistant_text.push_str(&chunk);
-                                    this.emit(AgentEvent::TextChunk(chunk)).await?;
-                                }
-                                StreamEvent::ReasoningChunk(chunk) => {
-                                    if phase != LlmPhase::Reasoning {
-                                        input_tx.send(AgentInput::ReasoningStarted).await?;
-                                        phase = LlmPhase::Reasoning;
-                                    }
-                                    reasoning_text.push_str(&chunk);
-                                    this.emit(AgentEvent::ReasoningChunk(chunk)).await?;
-                                }
-                                StreamEvent::ToolCallDraft(draft) => {
-                                    let now = Instant::now();
-                                    let should_emit = tool_call_drafts
-                                        .get(&draft.index)
-                                        .is_none_or(|(previous_name, emitted_at)| {
-                                            previous_name != &draft.name
-                                                || now.saturating_duration_since(*emitted_at)
-                                                    >= TOOL_CALL_DRAFT_HEARTBEAT
-                                        });
-                                    if should_emit {
-                                        this.emit(AgentEvent::ToolCallPreparing {
-                                            name: draft.name.clone(),
-                                            args_bytes: draft.args_bytes,
-                                        })
-                                        .await?;
-                                        tool_call_drafts.insert(draft.index, (draft.name, now));
-                                    }
-                                }
-                                StreamEvent::ToolCalls(mut stream_calls) => calls.append(&mut stream_calls),
-                                StreamEvent::Done { stop_reason, usage } => {
-                                    if let Some(usage) = &usage {
-                                        this.emit(AgentEvent::StreamUsage {
-                                            input_tokens: usage.input_tokens,
-                                            output_tokens: usage.output_tokens,
-                                            cached_input_tokens: usage.cached_input_tokens,
-                                            cache_write_tokens: usage.cache_write_tokens,
-                                        }).await?;
-                                    }
-                                    if let Err(error) = this.validate_model_tool_calls(&calls) {
+                                next = tokio::time::timeout(model_silence_timeout, stream.next()) => {
+                                    let event = match next {
+                                        Ok(event) => event,
+                                        Err(_) => {
+                                            save_assistant_turn(
+                                                this.history_store.as_ref(),
+                                                &session_id,
+                                                assistant_text,
+                                                reasoning_text,
+                                                Vec::new(),
+                                            )
+                                            .await?;
+                                            return Err(this.provider_error(ProviderError::TimedOut {
+                                                provider: provider.name().to_string(),
+                                                phase: ProviderTimeoutPhase::StreamInactivity,
+                                                timeout: model_silence_timeout,
+                                            }));
+                                        }
+                                    };
+                                    let Some(event) = event else {
+                                        if let Err(error) = this.validate_model_tool_calls(&calls) {
+                                            save_assistant_turn(
+                                                this.history_store.as_ref(),
+                                                &session_id,
+                                                assistant_text,
+                                                reasoning_text,
+                                                Vec::new(),
+                                            )
+                                            .await?;
+                                            return Err(error);
+                                        }
+                                        // Computed before the move: `assistant_text`
+                                        // is consumed by the save below.
+                                        let produced_text = !assistant_text.is_empty();
+                                        let response = assistant_text.clone();
                                         save_assistant_turn(
                                             this.history_store.as_ref(),
                                             &session_id,
                                             assistant_text,
                                             reasoning_text,
-                                            Vec::new(),
+                                            calls.clone(),
                                         )
                                         .await?;
-                                        return Err(error);
+                                        output.input(AgentInput::LlmCompleted {
+                                            calls,
+                                            response,
+                                            // The stream closed without ever saying
+                                            // why (no `Done` event).
+                                            stop_reason: None,
+                                            produced_text,
+                                            // Usage rides on `Done`, which never
+                                            // arrived. This request contributes
+                                            // nothing to the token budget — the
+                                            // alternative, refusing to continue, would
+                                            // turn a provider quirk into a failure.
+                                            usage: None,
+                                        })
+                                        .await?;
+                                        return Ok(());
+                                    };
+                                    let event = match event {
+                                        Ok(event) => event,
+                                        Err(error) => break 'run error,
+                                    };
+                                    match event {
+                                        StreamEvent::TextChunk(chunk) => {
+                                            if phase != LlmPhase::Streaming {
+                                                output.input(AgentInput::StreamingStarted).await?;
+                                                phase = LlmPhase::Streaming;
+                                            }
+                                            assistant_text.push_str(&chunk);
+                                            output.emit(AgentEvent::TextChunk(chunk)).await?;
+                                        }
+                                        StreamEvent::ReasoningChunk(chunk) => {
+                                            if phase != LlmPhase::Reasoning {
+                                                output.input(AgentInput::ReasoningStarted).await?;
+                                                phase = LlmPhase::Reasoning;
+                                            }
+                                            reasoning_text.push_str(&chunk);
+                                            output.emit(AgentEvent::ReasoningChunk(chunk)).await?;
+                                        }
+                                        StreamEvent::ToolCallDraft(draft) => {
+                                            let now = Instant::now();
+                                            let should_emit = tool_call_drafts
+                                                .get(&draft.index)
+                                                .is_none_or(|(previous_name, emitted_at)| {
+                                                    previous_name != &draft.name
+                                                        || now.saturating_duration_since(*emitted_at)
+                                                            >= TOOL_CALL_DRAFT_HEARTBEAT
+                                                });
+                                            if should_emit {
+                                                output.emit(AgentEvent::ToolCallPreparing {
+                                                    name: draft.name.clone(),
+                                                    args_bytes: draft.args_bytes,
+                                                })
+                                                .await?;
+                                                tool_call_drafts.insert(draft.index, (draft.name, now));
+                                            }
+                                        }
+                                        StreamEvent::ToolCalls(mut stream_calls) => {
+                                            // Nothing is sent, but the calls now
+                                            // exist only here: a retry would drop
+                                            // them.
+                                            output.commit();
+                                            calls.append(&mut stream_calls)
+                                        }
+                                        StreamEvent::Done { stop_reason, usage } => {
+                                            if let Some(usage) = &usage {
+                                                output.emit(AgentEvent::StreamUsage {
+                                                    input_tokens: usage.input_tokens,
+                                                    output_tokens: usage.output_tokens,
+                                                    cached_input_tokens: usage.cached_input_tokens,
+                                                    cache_write_tokens: usage.cache_write_tokens,
+                                                }).await?;
+                                            }
+                                            if let Err(error) = this.validate_model_tool_calls(&calls) {
+                                                save_assistant_turn(
+                                                    this.history_store.as_ref(),
+                                                    &session_id,
+                                                    assistant_text,
+                                                    reasoning_text,
+                                                    Vec::new(),
+                                                )
+                                                .await?;
+                                                return Err(error);
+                                            }
+                                            let produced_text = !assistant_text.is_empty();
+                                            let response = assistant_text.clone();
+                                            save_assistant_turn(
+                                                this.history_store.as_ref(),
+                                                &session_id,
+                                                assistant_text,
+                                                reasoning_text,
+                                                calls.clone(),
+                                            )
+                                            .await?;
+                                            output.input(AgentInput::LlmCompleted {
+                                                calls,
+                                                response,
+                                                stop_reason: Some(stop_reason),
+                                                produced_text,
+                                                usage,
+                                            })
+                                            .await?;
+                                            return Ok(());
+                                        }
+                                        StreamEvent::Error(error) => break 'run error,
                                     }
-                                    let produced_text = !assistant_text.is_empty();
-                                    let response = assistant_text.clone();
-                                    save_assistant_turn(
-                                        this.history_store.as_ref(),
-                                        &session_id,
-                                        assistant_text,
-                                        reasoning_text,
-                                        calls.clone(),
-                                    )
-                                    .await?;
-                                    input_tx.send(AgentInput::LlmCompleted {
-                                        calls,
-                                        response,
-                                        stop_reason: Some(stop_reason),
-                                        produced_text,
-                                        usage,
-                                    })
-                                    .await?;
-                                    return Ok(());
-                                }
-                                StreamEvent::Error(error) => {
-                                    save_assistant_turn(
-                                        this.history_store.as_ref(),
-                                        &session_id,
-                                        assistant_text,
-                                        reasoning_text,
-                                        Vec::new(),
-                                    )
-                                    .await?;
-                                    return Err(this.provider_error(error));
                                 }
                             }
                         }
+                    };
+
+                    // A retry is invisible only while nothing of the response
+                    // has left this task: text, a phase change, a tool-call
+                    // draft or an accumulated call would all be duplicated by
+                    // a second request. `committed` is the type's fact, not an
+                    // inference from `assistant_text`, which is empty while a
+                    // tool call is being drafted.
+                    let delay = (!output.committed()
+                        && failure.is_retryable()
+                        && attempt < retry.max_attempts())
+                    .then(|| retry.backoff(attempt, rand::random_range(0.0..=1.0)));
+                    let Some(delay) = delay else {
+                        save_assistant_turn(
+                            this.history_store.as_ref(),
+                            &session_id,
+                            assistant_text,
+                            reasoning_text,
+                            Vec::new(),
+                        )
+                        .await?;
+                        return Err(this.provider_error(failure));
+                    };
+
+                    let (provider_name, model) = this.request_identity();
+                    tracing::warn!(
+                        session_id = %session_id,
+                        provider = %provider_name,
+                        model = %model,
+                        attempt,
+                        max_attempts = retry.max_attempts(),
+                        delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+                        detail = %failure,
+                        "model request failed; retrying"
+                    );
+                    output
+                        .progress(format!(
+                            "model request failed: {failure}. Retrying in {:.1}s (attempt {} of {})",
+                            delay.as_secs_f64(),
+                            attempt + 1,
+                            retry.max_attempts()
+                        ))
+                        .await?;
+                    // Cancellable: the user must not wait out a backoff to stop.
+                    tokio::select! {
+                        biased;
+                        _ = cancel_token.cancelled() => {
+                            output.input(AgentInput::LlmCancelled).await?;
+                            return Ok(());
+                        }
+                        _ = tokio::time::sleep(delay) => {}
                     }
                 }
             }
@@ -2989,6 +3092,60 @@ async fn halt_background_work(
     }
 }
 
+/// Everything the LLM task lets out of itself.
+///
+/// Whether a failed request may be retried depends on whether any of its
+/// response has already been used, and "anything has left the task" is a fact
+/// about the sends, not something to re-derive from the accumulators. Routing
+/// every event and input through here means a new send site cannot forget to
+/// record it. A model request that fails while this is still uncommitted has
+/// had no effect, and repeating it duplicates nothing.
+struct LlmOutput<'a> {
+    runner: &'a AgentRunner,
+    input_tx: &'a mpsc::Sender<AgentInput>,
+    committed: bool,
+}
+
+impl<'a> LlmOutput<'a> {
+    fn new(runner: &'a AgentRunner, input_tx: &'a mpsc::Sender<AgentInput>) -> Self {
+        Self {
+            runner,
+            input_tx,
+            committed: false,
+        }
+    }
+
+    fn committed(&self) -> bool {
+        self.committed
+    }
+
+    /// Record that the response now exists somewhere other than the request's
+    /// own retry loop, for a case with no send to hang the flag on.
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+
+    /// Send an event to the frontend. Marked committed before the send, so a
+    /// send that fails part-way still counts.
+    async fn emit(&mut self, event: AgentEvent) -> Result<()> {
+        self.committed = true;
+        self.runner.emit(event).await
+    }
+
+    async fn input(&mut self, input: AgentInput) -> Result<()> {
+        self.committed = true;
+        self.input_tx.send(input).await?;
+        Ok(())
+    }
+
+    /// A notice about the request itself, not about its response. Deliberately
+    /// not a commit: a retry that announced itself and thereby forbade its own
+    /// next attempt would be a retry that could never happen.
+    async fn progress(&self, detail: String) -> Result<()> {
+        self.runner.emit(AgentEvent::Progress(detail)).await
+    }
+}
+
 async fn save_assistant_turn(
     history_store: &History,
     session_id: &str,
@@ -3033,7 +3190,7 @@ mod tests {
         AgentEvent, AgentInput, SystemTime, VecDeque, drain_prompt_turn_inputs, preempts_budget,
         resolve_grant,
     };
-    use crate::providers::ToolCallId;
+    use crate::providers::{ProviderError, ToolCallId};
     use crate::tools::{
         ApprovalPolicy, ApprovalReason, ExecutionPolicy, GrantKey, GrantResolution, GrantScope,
         PermissionRule,
@@ -3126,6 +3283,154 @@ mod tests {
         // because a provider was retired while its request was still live.
         assert!(!before.contains("prior-secret"), "{before}");
         assert!(!after.contains("prior-secret"), "{after}");
+    }
+
+    /// A provider that fails the same transient way on every request.
+    #[derive(Debug)]
+    struct AlwaysUpstream500;
+
+    impl crate::registry::Named for AlwaysUpstream500 {
+        fn name(&self) -> &'static str {
+            "openrouter"
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::providers::LlmProvider for AlwaysUpstream500 {
+        async fn stream(
+            &self,
+            _history: &[crate::history::Message],
+            _tools: &[serde_json::Value],
+            _options: crate::providers::LlmRequestOptions,
+        ) -> crate::providers::Result<crate::providers::TokenStream> {
+            Err(ProviderError::Protocol {
+                provider: "openrouter".to_string(),
+                message: "the provider reported an error mid-stream: Upstream error from \
+                          OpenInference: Internal server error"
+                    .to_string(),
+            })
+        }
+    }
+
+    /// The fault that left no trace: `emit` logs `Error` at debug and the
+    /// default filter is `pluto=info`, so a session that faulted repeatedly
+    /// had nothing in its logs. Driven through the real runner and read from
+    /// what a subscriber actually received.
+    #[test]
+    fn a_model_request_fault_and_its_retries_reach_the_default_log_without_the_conversation() {
+        const PROMPT: &str = "PROMPT_SENTINEL_f81c0e";
+        const SESSION: &str = "log-session-7";
+
+        let captured = crate::log_capture::capture(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let mut providers: crate::providers::LlmProviderRegistry =
+                        crate::registry::Registry::new();
+                    providers.register("or/model", std::sync::Arc::new(AlwaysUpstream500));
+                    let (event_tx, mut event_rx) = mpsc::channel(64);
+                    let (input_tx, input_rx) = mpsc::channel(64);
+                    let runner = std::sync::Arc::new(
+                        super::AgentRunner::new(
+                            std::sync::Arc::new(
+                                crate::history::History::in_memory().await.unwrap(),
+                            ),
+                            providers,
+                            crate::registry::Registry::new(),
+                            crate::tools::ExecutionContext::with_test_policy(
+                                std::env::current_dir().unwrap(),
+                            ),
+                            event_tx,
+                            input_tx.clone(),
+                            std::sync::Arc::new(crate::agent::AgentSpec {
+                                name: "test".to_string(),
+                                provider: "or/model".to_string(),
+                                system_prompt: "test".to_string(),
+                                tools: crate::agent::ToolFilter::All,
+                                budget: crate::agent::PromptTurnBudget::default(),
+                                max_history_bytes: None,
+                            }),
+                        )
+                        .with_retry_policy(crate::config::RetryConfig::new(3, 1, 2).unwrap()),
+                    );
+                    let looping = std::sync::Arc::clone(&runner);
+                    let handle =
+                        tokio::spawn(async move { looping.run_loop(SESSION, input_rx).await });
+                    input_tx
+                        .send(AgentInput::Prompt(PROMPT.to_string()))
+                        .await
+                        .unwrap();
+                    loop {
+                        if matches!(event_rx.recv().await, Some(AgentEvent::Error(_)) | None) {
+                            break;
+                        }
+                    }
+                    handle.abort();
+                });
+        });
+
+        // After the message, so the span's own `session_id` cannot satisfy it.
+        let fields_after = |message: &str| -> Vec<&str> {
+            captured
+                .lines()
+                .filter_map(|line| line.split_once(message))
+                .map(|(before, after)| {
+                    assert!(
+                        before.contains("pluto_engine::agent::runner"),
+                        "unexpected target: {before}"
+                    );
+                    after
+                })
+                .collect()
+        };
+
+        let final_fault = fields_after("model request failed session_id");
+        assert_eq!(final_fault.len(), 1, "{captured}");
+        for expected in [
+            "=log-session-7",
+            "provider=openrouter",
+            "model=or/model",
+            "attempts=3",
+            "detail=provider failed:",
+            "Upstream error from OpenInference",
+        ] {
+            assert!(final_fault[0].contains(expected), "{expected}: {captured}");
+        }
+        let level = captured
+            .lines()
+            .find(|line| line.contains("model request failed session_id"))
+            .unwrap();
+        assert!(level.contains("ERROR"), "{level}");
+
+        let retries = fields_after("model request failed; retrying session_id");
+        assert_eq!(retries.len(), 2, "{captured}");
+        for (index, line) in retries.iter().enumerate() {
+            for expected in [
+                "provider=openrouter".to_string(),
+                "model=or/model".to_string(),
+                format!("attempt={}", index + 1),
+                "max_attempts=3".to_string(),
+                "delay_ms=".to_string(),
+                "Upstream error from OpenInference".to_string(),
+            ] {
+                assert!(line.contains(&expected), "{expected}: {captured}");
+            }
+        }
+        assert!(
+            captured
+                .lines()
+                .filter(|line| line.contains("model request failed; retrying"))
+                .all(|line| line.contains("WARN")),
+            "{captured}"
+        );
+
+        // Metadata and the provider's own error text only.
+        assert!(
+            !captured.contains(PROMPT),
+            "the conversation reached the log: {captured}"
+        );
     }
 
     #[test]

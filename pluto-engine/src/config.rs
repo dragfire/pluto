@@ -8,6 +8,7 @@ use crate::toml_diagnostic::RedactedTomlError;
 use crate::tools::ApprovalPolicy;
 use std::collections::BTreeMap;
 use std::fs;
+use std::time::Duration;
 
 /// Failures at the engine configuration-loading boundary.
 #[derive(Debug, Error)]
@@ -44,6 +45,14 @@ pub enum ConfigError {
         path: PathBuf,
         key: String,
         replacement: String,
+    },
+    /// A `[runtime.retry]` table that cannot be used. Its own variant because a
+    /// `Parse` failure reports only "a value has the wrong type" and a position,
+    /// and "max_attempts is out of range" is the whole remedy.
+    #[error("{path}: [runtime.retry] is invalid: {reason}")]
+    InvalidRetry {
+        path: PathBuf,
+        reason: RetryConfigError,
     },
 }
 
@@ -449,6 +458,11 @@ impl ReasoningEffort {
 pub struct OpenAiRuntimeConfig {
     #[serde(default = "default_runtime_provider")]
     pub provider_id: String,
+    /// Defaulted so `[runtime]` can exist to carry `[runtime.retry]` alone.
+    /// An empty model was already a reachable state — an absent `[runtime]`
+    /// resolves to one — and headless refuses it with a message naming the
+    /// ways to supply one.
+    #[serde(default)]
     pub model: String,
     #[serde(default = "default_runtime_base_url")]
     pub base_url: String,
@@ -457,6 +471,10 @@ pub struct OpenAiRuntimeConfig {
     /// Per-prompt-turn resource limits, as a `[runtime.budget]` table.
     #[serde(default)]
     pub budget: PromptTurnBudget,
+    /// How a failed model request is retried, as a `[runtime.retry]` table.
+    /// Read by the interactive runtime and by headless runs alike.
+    #[serde(default)]
+    pub retry: RetryConfig,
     #[serde(default = "default_runtime_command_timeout")]
     pub command_timeout_secs: u64,
     #[serde(default = "default_runtime_output_bytes")]
@@ -477,11 +495,179 @@ impl Default for OpenAiRuntimeConfig {
             base_url: default_runtime_base_url(),
             api_key_env: default_runtime_api_key_env(),
             budget: PromptTurnBudget::default(),
+            retry: RetryConfig::default(),
             command_timeout_secs: default_runtime_command_timeout(),
             max_output_bytes: default_runtime_output_bytes(),
             max_file_bytes: default_runtime_file_bytes(),
         }
     }
+}
+
+/// Most attempts a request may be given. A bound rather than a recommendation:
+/// the product of attempts and backoff is how long a provider outage keeps a
+/// prompt turn waiting, and no value above this has been argued for.
+pub const MAX_RETRY_ATTEMPTS: u32 = 10;
+
+/// The keys `[runtime.retry]` accepts.
+const RETRY_KEYS: [&str; 3] = ["max_attempts", "initial_backoff_ms", "max_backoff_ms"];
+
+/// Why a `[runtime.retry]` table was refused.
+///
+/// Every message is built from this enum's own text and key *names*, never from
+/// a value the file supplied: the loader withholds serde's messages because
+/// they can quote the document, and this error is shown in their place.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum RetryConfigError {
+    /// A misspelled `max_attempt` would otherwise leave the default in force
+    /// while looking like a setting. Unlike the rest of the file, where unknown
+    /// keys are tolerated for forward compatibility.
+    #[error("unknown key {0:?}; expected one of: max_attempts, initial_backoff_ms, max_backoff_ms")]
+    UnknownKey(String),
+    #[error("{key} must be a non-negative whole number")]
+    NotANumber { key: &'static str },
+    #[error(
+        "max_attempts = {0} is out of range; use 1 to disable retries, up to {MAX_RETRY_ATTEMPTS}"
+    )]
+    Attempts(u32),
+    #[error("initial_backoff_ms must be at least 1")]
+    ZeroInitialBackoff,
+    #[error("max_backoff_ms = {max} is below initial_backoff_ms = {initial}")]
+    BackoffOrder { initial: u64, max: u64 },
+}
+
+/// Retry policy for a model request that fails before any of its response has
+/// been used.
+///
+/// `max_attempts` counts the first request, so the default of 3 is the request
+/// plus two retries and 1 turns retrying off. Fields are private because the
+/// three values constrain each other; the only ways in are [`RetryConfig::new`]
+/// and [`RetryConfig::from_table`], and serde uses the latter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryConfig {
+    max_attempts: u32,
+    initial_backoff_ms: u64,
+    max_backoff_ms: u64,
+}
+
+impl<'de> Deserialize<'de> for RetryConfig {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let table = toml::Table::deserialize(deserializer)?;
+        Self::from_table(&table).map_err(serde::de::Error::custom)
+    }
+}
+
+impl RetryConfig {
+    /// Parse a `[runtime.retry]` table. The single parser: serde goes through
+    /// it, and so does `EngineConfig::load`, which needs the typed error rather
+    /// than serde's.
+    pub fn from_table(table: &toml::Table) -> std::result::Result<Self, RetryConfigError> {
+        if let Some(unknown) = table.keys().find(|key| !RETRY_KEYS.contains(&key.as_str())) {
+            return Err(RetryConfigError::UnknownKey(unknown.clone()));
+        }
+        let number = |key: &'static str| -> std::result::Result<Option<u64>, RetryConfigError> {
+            table
+                .get(key)
+                .map(|value| {
+                    value
+                        .as_integer()
+                        .and_then(|number| u64::try_from(number).ok())
+                        .ok_or(RetryConfigError::NotANumber { key })
+                })
+                .transpose()
+        };
+        let max_attempts = number("max_attempts")?
+            .map_or(default_retry_max_attempts(), |attempts| {
+                u32::try_from(attempts).unwrap_or(u32::MAX)
+            });
+        Self::new(
+            max_attempts,
+            number("initial_backoff_ms")?.unwrap_or_else(default_retry_initial_backoff_ms),
+            number("max_backoff_ms")?.unwrap_or_else(default_retry_max_backoff_ms),
+        )
+    }
+
+    pub fn new(
+        max_attempts: u32,
+        initial_backoff_ms: u64,
+        max_backoff_ms: u64,
+    ) -> std::result::Result<Self, RetryConfigError> {
+        if !(1..=MAX_RETRY_ATTEMPTS).contains(&max_attempts) {
+            return Err(RetryConfigError::Attempts(max_attempts));
+        }
+        if initial_backoff_ms == 0 {
+            return Err(RetryConfigError::ZeroInitialBackoff);
+        }
+        if max_backoff_ms < initial_backoff_ms {
+            return Err(RetryConfigError::BackoffOrder {
+                initial: initial_backoff_ms,
+                max: max_backoff_ms,
+            });
+        }
+        Ok(Self {
+            max_attempts,
+            initial_backoff_ms,
+            max_backoff_ms,
+        })
+    }
+
+    /// Total requests allowed, the first one included.
+    pub fn max_attempts(&self) -> u32 {
+        self.max_attempts
+    }
+
+    /// How long to wait before retry number `retry` (1 is the first retry).
+    ///
+    /// Exponential from `initial_backoff_ms`, capped at `max_backoff_ms`, then
+    /// spread over the upper half of that ceiling: `jitter` in `0.0..=1.0`
+    /// picks a point between half the ceiling and all of it, so concurrent
+    /// clients that failed together do not retry together, and no wait is
+    /// near zero. `jitter` is a parameter so the schedule is testable; callers
+    /// pass a random value.
+    pub fn backoff(&self, retry: u32, jitter: f64) -> Duration {
+        let doubling = 1u64
+            .checked_shl(retry.saturating_sub(1))
+            .unwrap_or(u64::MAX);
+        let ceiling_ms = self
+            .initial_backoff_ms
+            .saturating_mul(doubling)
+            .min(self.max_backoff_ms);
+        // NaN would fall through `clamp` and cast to a zero-length wait; take
+        // the longer side instead.
+        let jitter = if jitter.is_nan() {
+            1.0
+        } else {
+            jitter.clamp(0.0, 1.0)
+        };
+        // `as` saturates on overflow and maps NaN to zero; the operands are
+        // bounded by `max_backoff_ms`, so neither occurs.
+        let millis = (ceiling_ms as f64 * (0.5 + 0.5 * jitter)) as u64;
+        Duration::from_millis(millis)
+    }
+}
+
+impl Default for RetryConfig {
+    fn default() -> Self {
+        Self {
+            max_attempts: default_retry_max_attempts(),
+            initial_backoff_ms: default_retry_initial_backoff_ms(),
+            max_backoff_ms: default_retry_max_backoff_ms(),
+        }
+    }
+}
+
+fn default_retry_max_attempts() -> u32 {
+    3
+}
+
+fn default_retry_initial_backoff_ms() -> u64 {
+    500
+}
+
+fn default_retry_max_backoff_ms() -> u64 {
+    8_000
 }
 
 fn default_runtime_provider() -> String {
@@ -883,12 +1069,34 @@ impl EngineConfig {
                 source: RedactedTomlError::syntax(&content, &source),
             })?;
         reject_removed_keys(&path, &document)?;
+        reject_invalid_retry(&path, &document)?;
         let config: EngineConfig = document.try_into().map_err(|source| ConfigError::Parse {
             path,
             source: RedactedTomlError::shape(&content, &source),
         })?;
         Ok(config)
     }
+}
+
+/// Refuse a `[runtime.retry]` table that [`RetryConfig::from_table`] rejects,
+/// before the generic conversion can turn the reason into "wrong type".
+///
+/// A table of the wrong shape (`retry = 3`) is left to that conversion: it has
+/// no key to name, and the position it reports is the useful part.
+fn reject_invalid_retry(path: &Path, document: &toml::Table) -> Result<()> {
+    let Some(table) = document
+        .get("runtime")
+        .and_then(|runtime| runtime.get("retry"))
+        .and_then(toml::Value::as_table)
+    else {
+        return Ok(());
+    };
+    RetryConfig::from_table(table)
+        .map(|_| ())
+        .map_err(|reason| ConfigError::InvalidRetry {
+            path: path.to_path_buf(),
+            reason,
+        })
 }
 
 /// Reject keys that were removed rather than renamed.
@@ -1333,6 +1541,159 @@ mod tests {
         assert_eq!(runtime.budget.max_model_requests.get(), 12);
         // The dimensions the file did not name keep their defaults.
         assert_eq!(runtime.budget.max_active_secs, DEFAULT_MAX_ACTIVE_SECS);
+    }
+
+    fn load_retry(body: &str) -> Result<RetryConfig> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write_config(dir.path(), body);
+        EngineConfig::load(&path).map(|config| config.runtime.expect("runtime section").retry)
+    }
+
+    fn millis(retry: &RetryConfig, number: u32, jitter: f64) -> u128 {
+        retry.backoff(number, jitter).as_millis()
+    }
+
+    #[test]
+    fn retry_defaults_are_three_attempts_and_a_half_second_first_backoff() {
+        let defaults = RetryConfig::default();
+        assert_eq!(defaults.max_attempts(), 3);
+        // Full jitter on the first retry is the whole initial backoff.
+        assert_eq!(millis(&defaults, 1, 1.0), 500);
+        // A table that names nothing and an absent one agree with `default()`.
+        assert_eq!(load_retry("[runtime]\nmodel = \"m\"\n").unwrap(), defaults);
+        assert_eq!(
+            load_retry("[runtime]\nmodel = \"m\"\n[runtime.retry]\n").unwrap(),
+            defaults
+        );
+        assert_eq!(OpenAiRuntimeConfig::default().retry, defaults);
+    }
+
+    /// `model` was required, so a `[runtime]` that existed only to tune retries
+    /// failed the whole config with "missing field `model`".
+    #[test]
+    fn a_runtime_section_may_exist_only_to_carry_retry() {
+        let retry = load_retry("[runtime.retry]\nmax_attempts = 5\n").unwrap();
+        assert_eq!(retry.max_attempts(), 5);
+        // The keys it did not name keep their defaults.
+        assert_eq!(millis(&retry, 1, 1.0), 500);
+        assert_eq!(millis(&retry, 99, 1.0), 8_000);
+    }
+
+    #[test]
+    fn retry_values_are_validated_with_a_typed_error_the_loader_reports() {
+        let cases: [(&str, RetryConfigError); 7] = [
+            ("max_attempts = 0", RetryConfigError::Attempts(0)),
+            ("max_attempts = 11", RetryConfigError::Attempts(11)),
+            (
+                "initial_backoff_ms = 0",
+                RetryConfigError::ZeroInitialBackoff,
+            ),
+            (
+                "initial_backoff_ms = 900\nmax_backoff_ms = 800",
+                RetryConfigError::BackoffOrder {
+                    initial: 900,
+                    max: 800,
+                },
+            ),
+            (
+                "max_attempt = 3",
+                RetryConfigError::UnknownKey("max_attempt".to_string()),
+            ),
+            (
+                "max_attempts = \"three\"",
+                RetryConfigError::NotANumber {
+                    key: "max_attempts",
+                },
+            ),
+            (
+                "initial_backoff_ms = -5",
+                RetryConfigError::NotANumber {
+                    key: "initial_backoff_ms",
+                },
+            ),
+        ];
+        for (body, expected) in cases {
+            let error = load_retry(&format!("[runtime.retry]\n{body}\n")).unwrap_err();
+            match error {
+                ConfigError::InvalidRetry { reason, .. } => {
+                    assert_eq!(reason, expected, "{body}");
+                }
+                other => panic!("{body:?} produced {other:?}"),
+            }
+        }
+    }
+
+    /// The loader withholds serde's text because it can quote the file, and
+    /// this error replaces it. It names keys and ranges, never the value.
+    #[test]
+    fn a_retry_error_names_the_problem_without_echoing_the_value() {
+        let error = load_retry("[runtime.retry]\nmax_attempts = \"SENTINEL_VALUE\"\n").unwrap_err();
+        let shown = full_rendering(&error);
+        assert!(shown.contains("max_attempts"), "{shown}");
+        assert!(!shown.contains("SENTINEL_VALUE"), "{shown}");
+
+        let range = load_retry("[runtime.retry]\nmax_attempts = 0\n").unwrap_err();
+        let shown = full_rendering(&range);
+        assert!(shown.contains("use 1 to disable retries"), "{shown}");
+    }
+
+    /// Deserializing without `load` (another loader, a test) must not skip
+    /// validation: the pre-pass exists for the message, not for the check.
+    #[test]
+    fn retry_is_validated_when_deserialized_outside_the_loader_too() {
+        for body in [
+            "max_attempts = 0",
+            "initial_backoff_ms = 2\nmax_backoff_ms = 1",
+            "unknown = 1",
+        ] {
+            let parsed = toml::from_str::<EngineConfig>(&format!("[runtime.retry]\n{body}\n"));
+            assert!(parsed.is_err(), "{body:?} was accepted");
+        }
+    }
+
+    /// The schedule, written out. Jitter 0 and 1 are the two ends of the wait;
+    /// the ceiling doubles and stops at `max_backoff_ms`.
+    #[test]
+    fn the_backoff_schedule_doubles_to_a_ceiling_and_jitters_in_its_upper_half() {
+        let retry = RetryConfig::default();
+        for (number, low, high) in [
+            (1, 250, 500),
+            (2, 500, 1_000),
+            (3, 1_000, 2_000),
+            (4, 2_000, 4_000),
+            (5, 4_000, 8_000),
+            // Capped from here on.
+            (6, 4_000, 8_000),
+            (40, 4_000, 8_000),
+        ] {
+            assert_eq!(millis(&retry, number, 0.0), low, "retry {number} at 0");
+            assert_eq!(millis(&retry, number, 1.0), high, "retry {number} at 1");
+            assert_eq!(
+                millis(&retry, number, 0.5),
+                (low + high) / 2,
+                "retry {number}"
+            );
+        }
+    }
+
+    /// Out-of-range jitter is clamped and NaN waits the full ceiling, so no
+    /// input produces a wait outside the schedule or a zero-length one.
+    #[test]
+    fn a_bad_jitter_cannot_leave_the_schedule() {
+        let retry = RetryConfig::default();
+        assert_eq!(millis(&retry, 1, -3.0), 250);
+        assert_eq!(millis(&retry, 1, 3.0), 500);
+        assert_eq!(millis(&retry, 1, f64::NAN), 500);
+    }
+
+    #[test]
+    fn the_backoff_cannot_overflow() {
+        let retry = RetryConfig::new(10, u64::MAX / 2, u64::MAX).unwrap();
+        for number in [1, 2, 10, 64, 65, u32::MAX] {
+            // Reaching the assertion is the test; the wait stays finite.
+            assert!(retry.backoff(number, 1.0) > Duration::ZERO);
+        }
+        assert!(RetryConfig::new(1, 1, 1).is_ok());
     }
 
     /// The interactive TUI reached tools through `ExecutionPolicy::default()`,

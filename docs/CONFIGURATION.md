@@ -127,7 +127,11 @@ With `compaction = "off"`, Pluto sends complete durable history and does not sil
 
 Logs go to the platform data directory, rotate daily, and the last seven days
 are kept. They record lifecycle metadata — provider, model, sizes, finish
-reasons — and not conversation content. Setting `PLUTO_LOG_PAYLOADS` adds tool
+reasons — and not conversation content. A model request that fails is logged at
+`error` with the session, provider, model and number of attempts, and each retry
+at `warn`; both carry the provider's error message, the same text the
+transcript shows, and never your messages or its response body. Setting
+`PLUTO_LOG_PAYLOADS` adds tool
 arguments, reasoning, response chunks and provider error bodies to the log:
 useful when reporting a bug, and a second copy of your conversation and your
 source while it is set.
@@ -233,10 +237,44 @@ Limits and guardrails for the agent's tool calls:
 
 ## `[runtime]` (headless `pluto run`)
 
-The endpoint and limits for headless runs. `model` is required when the section
-is present; the rest default as: `provider_id = "openai-compatible"`,
+The endpoint and limits for headless runs. Every key is optional, including
+`model`: `pluto run` still refuses to start without one, from `--model`,
+`default_model`, a `[providers.*]` section or this key. The rest default as:
+`provider_id = "openai-compatible"`,
 `base_url = "https://api.openai.com/v1/chat/completions"`,
 `api_key_env = "OPENAI_API_KEY"`, plus the same tool limits as `[tools]`.
+
+`[runtime.retry]` below is the exception to "headless only": the interactive
+session reads it too, so a `[runtime]` table may exist for that alone.
+
+### `[runtime.retry]` — retrying a failed model request
+
+A request that fails **before any of its response was used** is sent again: an
+upstream 5xx reported inside the stream, a rate limit, HTTP 408/429/5xx, a
+dropped connection, a first byte that never arrives. Each retry waits an
+exponentially growing, jittered interval and says so in the transcript.
+
+| Key | Meaning | Default |
+|---|---|---|
+| `max_attempts` | total attempts, the first included; `1` turns retrying off; at most `10` | `3` |
+| `initial_backoff_ms` | the first wait; doubles each retry; at least `1` | `500` |
+| `max_backoff_ms` | no single wait is longer than this; not below `initial_backoff_ms` | `8000` |
+
+The wait is between half and all of the doubled interval, so the defaults wait
+250–500 ms, then 500–1000 ms. Pressing Esc during a wait cancels the turn at
+once. A retry does not count against `max_model_requests`: it repeats one model
+request, it is not another round trip.
+
+Never retried, because repeating cannot help: a missing credential, a bad
+configuration, an HTTP 4xx other than 408 and 429, a stream that went silent
+after it began. And never once any part of the response has been used — text,
+reasoning, a tool-call draft, an assembled tool call — since a second request
+would duplicate it; the error is final and the partial turn is kept.
+
+A provider's `Retry-After` is not read, so a rate limit waits the schedule above
+rather than the interval the provider asked for. Unlike the rest of the file,
+unknown keys in this table are an error, so a misspelled `max_attempt` cannot
+leave the default in force while looking like a setting.
 
 ### `[runtime.budget]` — per-turn resource limits
 

@@ -130,6 +130,54 @@ pub enum ProviderError {
     Unsupported { provider: String, message: String },
 }
 
+impl ProviderError {
+    /// Whether sending the same request again can plausibly succeed.
+    ///
+    /// Matched exhaustively, with no catch-all: a new variant must say which
+    /// side of this line it is on. The line is "fixable mistake" against
+    /// "transient fault". Retrying a missing credential or a bad request shape
+    /// only delays the message the user needs to act on.
+    ///
+    /// Only meaningful before any of the response has been used; the runner
+    /// owns that condition.
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            // A missing key stays missing.
+            Self::Authentication { .. } => false,
+            // Connection resets, DNS and TLS failures come and go. A request
+            // that could not even be built (bad URL, invalid header) is local
+            // and permanent.
+            Self::Transport { source, .. } => !source.is_builder(),
+            // Includes a stream that closed before the model finished.
+            Self::TransportMessage { .. } => true,
+            // Waiting for a first byte is a retry worth making: the upstream
+            // may have been stuck. A stream that opened and then went silent is
+            // indistinguishable from a model still reasoning, and a retry would
+            // just repeat the whole wait.
+            Self::TimedOut { phase, .. } => match phase {
+                ProviderTimeoutPhase::InitialResponse => true,
+                ProviderTimeoutPhase::StreamInactivity => false,
+            },
+            Self::Http { status, .. } | Self::Rejected { status, .. } => {
+                is_retryable_status(*status)
+            }
+            Self::RateLimited { .. } => true,
+            // An upstream error frame mid-stream (a routed provider's own 500,
+            // arriving inside a 200). Coarse: this variant also carries a
+            // wrong-content-type response, which a retry will not fix and
+            // which costs one backoff before it is reported.
+            Self::Protocol { .. } => true,
+            Self::Configuration { .. } | Self::Unsupported { .. } | Self::ExtraBody { .. } => false,
+        }
+    }
+}
+
+/// Server faults, a request timeout and a rate limit are transient; every
+/// other status says the request itself is wrong.
+fn is_retryable_status(status: u16) -> bool {
+    status == 408 || status == 429 || (500..600).contains(&status)
+}
+
 pub type Result<T> = std::result::Result<T, ProviderError>;
 
 /// Whether conversation payloads may be written to the log.
@@ -2405,6 +2453,162 @@ mod tool_call_args_tests {
             serde_json::to_string(&calls[0].args).unwrap(),
             "\"{\\\"absolute_path\\\": \\\"a\\\"}\""
         );
+    }
+}
+
+#[cfg(test)]
+mod retryable_tests {
+    use super::*;
+
+    fn provider() -> String {
+        "p".to_string()
+    }
+
+    fn rejected(status: u16) -> ProviderError {
+        ProviderError::Rejected {
+            provider: provider(),
+            status,
+            message: String::new(),
+            hint: String::new(),
+        }
+    }
+
+    /// The runner tests prove retrying happens; this pins the classification
+    /// of every variant in one place, so a new variant is a decision here.
+    #[tokio::test]
+    async fn each_error_is_classified_as_transient_or_fixable() {
+        // A request that cannot even be built is a local mistake.
+        let builder = reqwest::Client::new()
+            .get("http://[not a host")
+            .build()
+            .unwrap_err();
+        assert!(builder.is_builder());
+        // A refused connection is the transient case.
+        let refused = reqwest::Client::new()
+            .get("http://127.0.0.1:1/")
+            .send()
+            .await
+            .unwrap_err();
+        assert!(!refused.is_builder());
+
+        let retryable = [
+            (
+                "a refused connection",
+                ProviderError::Transport {
+                    provider: provider(),
+                    source: refused,
+                },
+            ),
+            (
+                "a stream that closed early",
+                ProviderError::TransportMessage {
+                    provider: provider(),
+                    message: String::new(),
+                },
+            ),
+            (
+                "no first byte",
+                ProviderError::TimedOut {
+                    provider: provider(),
+                    phase: ProviderTimeoutPhase::InitialResponse,
+                    timeout: Duration::from_secs(1),
+                },
+            ),
+            (
+                "a rate limit",
+                ProviderError::RateLimited {
+                    provider: provider(),
+                    retry_after: String::new(),
+                },
+            ),
+            (
+                "an upstream error frame",
+                ProviderError::Protocol {
+                    provider: provider(),
+                    message: String::new(),
+                },
+            ),
+            ("HTTP 408", rejected(408)),
+            ("HTTP 429", rejected(429)),
+            ("HTTP 500", rejected(500)),
+            ("HTTP 599", rejected(599)),
+            (
+                "Http 503",
+                ProviderError::Http {
+                    provider: provider(),
+                    status: 503,
+                    body: String::new(),
+                },
+            ),
+        ];
+        for (what, error) in &retryable {
+            assert!(error.is_retryable(), "{what} should be retried");
+        }
+
+        let final_errors = [
+            (
+                "a missing credential",
+                ProviderError::Authentication {
+                    provider: provider(),
+                    credential: "KEY".to_string(),
+                },
+            ),
+            (
+                "a request that could not be built",
+                ProviderError::Transport {
+                    provider: provider(),
+                    source: builder,
+                },
+            ),
+            (
+                "a silent stream",
+                ProviderError::TimedOut {
+                    provider: provider(),
+                    phase: ProviderTimeoutPhase::StreamInactivity,
+                    timeout: Duration::from_secs(1),
+                },
+            ),
+            ("HTTP 400", rejected(400)),
+            ("HTTP 401", rejected(401)),
+            ("HTTP 403", rejected(403)),
+            ("HTTP 404", rejected(404)),
+            ("HTTP 499", rejected(499)),
+            ("HTTP 600", rejected(600)),
+            (
+                "Http 400",
+                ProviderError::Http {
+                    provider: provider(),
+                    status: 400,
+                    body: String::new(),
+                },
+            ),
+            (
+                "a bad configuration",
+                ProviderError::Configuration {
+                    provider: provider(),
+                    message: String::new(),
+                },
+            ),
+            (
+                "an unsupported request",
+                ProviderError::Unsupported {
+                    provider: provider(),
+                    message: String::new(),
+                },
+            ),
+            (
+                "a reserved extra_body key",
+                ProviderError::ExtraBody {
+                    provider: provider(),
+                    reason: openai::ExtraBodyError::ReservedKeys {
+                        keys: vec!["model".to_string()],
+                    },
+                },
+            ),
+        ];
+        for (what, error) in &final_errors {
+            assert!(!error.is_retryable(), "{what} must not be retried");
+        }
     }
 }
 
