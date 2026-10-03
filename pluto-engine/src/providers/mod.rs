@@ -257,7 +257,7 @@ impl ProviderError {
 
 /// What kind of transport failure this was, from `reqwest`'s predicates rather
 /// than its `Display`, which carries the request URL.
-fn transport_class(error: &reqwest::Error) -> &'static str {
+pub(crate) fn transport_class(error: &reqwest::Error) -> &'static str {
     if error.is_builder() {
         "builder"
     } else if error.is_timeout() {

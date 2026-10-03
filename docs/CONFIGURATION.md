@@ -134,7 +134,9 @@ timeout phase, byte counts — not the provider's message or the request URL,
 which can quote a response body or carry a credential. The same holds at
 `debug` and `trace`: error and retry event text is logged by length only, and a
 request is logged by its origin (`scheme://host:port`), never the full
-`base_url`. Setting `PLUTO_LOG_PAYLOADS` adds that message, along with tool
+`base_url`. A failing web-search provider is logged the same way, by error kind
+and class, never the request URL: a keyless provider's URL holds the model's
+search query. A missing search credential still names the variable. Setting `PLUTO_LOG_PAYLOADS` adds that message, along with tool
 arguments, reasoning, response chunks and provider error bodies to the log:
 useful when reporting a bug, and a second copy of your conversation and your
 source while it is set.

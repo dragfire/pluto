@@ -25,6 +25,31 @@ use crate::credentials::{Credentials, SecretString};
 use crate::registry::Named;
 use crate::tools::{ApprovalReason, ExecutionContext, ExecutionRequirement, Tool, ToolOutput};
 
+/// Log a provider failure at `warn`: `kind` and `safe_detail` always, the
+/// error's own text only behind `payload_logging_enabled`. One place, so a
+/// fourth call site cannot log `%error` bare — its `Display` can hold the
+/// request URL, which for a keyless provider is the model's search query.
+macro_rules! warn_search_failure {
+    ($provider:expr, $error:expr, $message:literal) => {
+        if crate::providers::payload_logging_enabled() {
+            tracing::warn!(
+                provider = %$provider,
+                kind = %$error.kind(),
+                safe_detail = %$error.safe_detail(),
+                error = %$error,
+                $message
+            );
+        } else {
+            tracing::warn!(
+                provider = %$provider,
+                kind = %$error.kind(),
+                safe_detail = %$error.safe_detail(),
+                $message
+            );
+        }
+    };
+}
+
 const MAX_RESULTS: usize = 20;
 const MAX_QUERY_CHARS: usize = 4_096;
 const MAX_ARGUMENT_BYTES: usize = 64 * 1024;
@@ -107,6 +132,74 @@ pub enum WebSearchError {
 }
 
 impl WebSearchError {
+    /// A stable slug for the variant, safe to log and to aggregate on.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::UnsupportedProvider { .. } => "unsupported_provider",
+            Self::EmptyCredentialEnvironment => "empty_credential_environment",
+            Self::MissingCredential { .. } => "missing_credential",
+            Self::Configuration { .. } => "configuration",
+            Self::Timeout { .. } => "timeout",
+            Self::Http { .. } => "http",
+            Self::Transport { .. } => "transport",
+            Self::Protocol { .. } => "protocol",
+            Self::InvalidResponse { .. } => "invalid_response",
+            Self::ResponseTooLarge { .. } => "response_too_large",
+            Self::Provider { .. } => "provider",
+            Self::AllProvidersFailed { .. } => "all_providers_failed",
+            Self::ProviderGroupFailed { .. } => "provider_group_failed",
+        }
+    }
+
+    /// What may go in a default log line about this error.
+    ///
+    /// Not a blanket reduction to metadata. Variants whose `Display` interpolates
+    /// only numbers and configured identifiers (a provider or environment
+    /// variable name) are returned as written, so "web search credential
+    /// TAVILY_API_KEY is not configured" stays readable. A variant that can
+    /// carry a request URL, a response fragment or another error's text is
+    /// reduced to a class or a length:
+    ///
+    /// - `Transport` and `Protocol` wrap a `reqwest::Error`, whose `Display`
+    ///   ends with the request URL — for a keyless provider, the model's search
+    ///   query.
+    /// - `InvalidResponse` includes serde's text, which quotes the response.
+    /// - `Configuration` is a free `String`, so it is measured, not quoted.
+    /// - `Provider` and the two `failures` aggregates compose other errors'
+    ///   `Display`, so they carry a URL transitively. `Provider` recurses into
+    ///   its cause; the aggregates are already flattened strings, so only their
+    ///   length survives.
+    ///
+    /// The full text still goes to the tool result and, with
+    /// `payload_logging_enabled`, to the log.
+    pub fn safe_detail(&self) -> String {
+        match self {
+            Self::UnsupportedProvider { .. }
+            | Self::EmptyCredentialEnvironment
+            | Self::MissingCredential { .. }
+            | Self::Timeout { .. }
+            | Self::Http { .. }
+            | Self::ResponseTooLarge { .. } => self.to_string(),
+            Self::Transport { source } | Self::Protocol { source } => {
+                format!("class={}", crate::providers::transport_class(source))
+            }
+            Self::Configuration { message } | Self::InvalidResponse { message } => {
+                format!("message_bytes={}", message.len())
+            }
+            Self::Provider { provider, source } => format!(
+                "provider={provider} cause={} {}",
+                source.kind(),
+                source.safe_detail()
+            ),
+            Self::AllProvidersFailed { failures } => {
+                format!("failures_bytes={}", failures.len())
+            }
+            Self::ProviderGroupFailed { group, failures } => {
+                format!("group={group} failures_bytes={}", failures.len())
+            }
+        }
+    }
+
     fn is_retryable(&self) -> bool {
         match self {
             Self::Timeout { .. }
@@ -973,16 +1066,20 @@ impl WebSearchBackend for MetaSearchBackend {
         )
         .await;
         let mut provider_results = Vec::new();
+        // `failures` is the text the model reads and holds URLs; `failed` is
+        // the loggable summary of the same failures.
         let mut failures = Vec::new();
+        let mut failed = Vec::new();
         for (provider, response) in KEYLESS_PROVIDERS.into_iter().zip(responses) {
             match response {
                 Ok(response) => provider_results.push(response.results),
                 Err(error) => {
-                    tracing::warn!(
-                        provider = provider.name(),
-                        error = %error,
+                    warn_search_failure!(
+                        provider.name(),
+                        error,
                         "keyless web search provider failed"
                     );
+                    failed.push(format!("{}:{}", provider.name(), error.kind()));
                     failures.push(format!("{}: {error}", provider.name()));
                 }
             }
@@ -998,8 +1095,19 @@ impl WebSearchBackend for MetaSearchBackend {
                 failures: failures.join("; "),
             });
         }
-        if !failures.is_empty() {
-            tracing::debug!(failures = %failures.join("; "), "keyless web search returned partial results");
+        if !failed.is_empty() {
+            if crate::providers::payload_logging_enabled() {
+                tracing::debug!(
+                    failed = %failed.join(","),
+                    failures = %failures.join("; "),
+                    "keyless web search returned partial results"
+                );
+            } else {
+                tracing::debug!(
+                    failed = %failed.join(","),
+                    "keyless web search returned partial results"
+                );
+            }
         }
         Ok(WebSearchResponse { results })
     }
@@ -1435,9 +1543,9 @@ impl WebSearchBackend for FallbackWebSearchBackend {
                 Err(error) if error.is_retryable() => {
                     failures.push(format!("{}: {error}", provider.name));
                     if index + 1 < self.providers.len() {
-                        tracing::warn!(
-                            provider = %provider.name,
-                            error = %error,
+                        warn_search_failure!(
+                            provider.name,
+                            error,
                             "web search provider failed; trying next configured provider"
                         );
                     }
@@ -1852,9 +1960,9 @@ pub fn configured_backend(
         match configure_provider(config, credentials, client.clone(), &provider, index == 0) {
             Ok(provider_backend) => providers.push(provider_backend),
             Err(error @ WebSearchError::MissingCredential { .. }) => {
-                tracing::warn!(
-                    provider = %provider,
-                    error = %error,
+                warn_search_failure!(
+                    provider,
+                    error,
                     "web search provider skipped because its credential is unavailable"
                 );
                 if first_missing_credential.is_none() {
@@ -3175,5 +3283,329 @@ mod tests {
             .await
             .unwrap_err();
         assert!(!error.to_string().contains("secret"));
+    }
+
+    // ---- What reaches the log -------------------------------------------
+
+    /// The model's search query, and so the query string of every keyless
+    /// provider's request URL.
+    const QUERY_SENTINEL: &str = "SEARCH_QUERY_SENTINEL_3e9c1f";
+
+    /// Named so the test can pick its own log line out of a shared capture.
+    const FIRST_PROVIDER: &str = "logtest-ddg-first";
+
+    /// A real connection failure to a URL carrying the sentinel, so the text
+    /// is reqwest's own and ends with the URL.
+    async fn transport_failure() -> reqwest::Error {
+        let error = reqwest::Client::new()
+            .get(format!("http://127.0.0.1:1/html/?q={QUERY_SENTINEL}"))
+            .send()
+            .await
+            .expect_err("nothing listens on port 1");
+        // The precondition that makes the assertions below meaningful.
+        assert!(error.to_string().contains(QUERY_SENTINEL), "{error}");
+        error
+    }
+
+    /// A variant whose own text, or whose composed text, can carry the query
+    /// must keep it out of `kind()` and `safe_detail()`. The composed variants
+    /// (`Provider`, both `failures` aggregates) hold it in a nested error or a
+    /// flattened string, which is where a field-by-field fix leaks.
+    #[tokio::test]
+    async fn kind_and_safe_detail_keep_untrusted_text_out_of_every_variant() {
+        let flattened = format!(
+            "duckduckgo: web search transport failed: error sending request for url \
+             (http://127.0.0.1:1/html/?q={QUERY_SENTINEL})"
+        );
+        let untrusted = [
+            WebSearchError::Transport {
+                source: transport_failure().await,
+            },
+            WebSearchError::Protocol {
+                source: transport_failure().await,
+            },
+            WebSearchError::InvalidResponse {
+                message: format!(
+                    "provider returned invalid JSON: invalid type: string \"{QUERY_SENTINEL}\""
+                ),
+            },
+            WebSearchError::Configuration {
+                message: QUERY_SENTINEL.to_string(),
+            },
+            // Transitive: the sentinel is in the cause, not in the variant.
+            WebSearchError::Provider {
+                provider: "duckduckgo".to_string(),
+                source: Box::new(WebSearchError::Transport {
+                    source: transport_failure().await,
+                }),
+            },
+            WebSearchError::Provider {
+                provider: "duckduckgo".to_string(),
+                source: Box::new(WebSearchError::InvalidResponse {
+                    message: QUERY_SENTINEL.to_string(),
+                }),
+            },
+            // Two levels down.
+            WebSearchError::Provider {
+                provider: "outer".to_string(),
+                source: Box::new(WebSearchError::Provider {
+                    provider: "inner".to_string(),
+                    source: Box::new(WebSearchError::AllProvidersFailed {
+                        failures: flattened.clone(),
+                    }),
+                }),
+            },
+            WebSearchError::AllProvidersFailed {
+                failures: flattened.clone(),
+            },
+            WebSearchError::ProviderGroupFailed {
+                group: KEYLESS_SEARCH_GROUP.to_string(),
+                failures: flattened,
+            },
+        ];
+        for error in &untrusted {
+            for logged in [error.kind().to_string(), error.safe_detail()] {
+                assert!(
+                    !logged.contains(QUERY_SENTINEL),
+                    "{} leaked the search query: {logged}",
+                    error.kind()
+                );
+            }
+            // The full text is intact for the tool result and the payload log.
+            assert!(error.to_string().contains(QUERY_SENTINEL), "{error}");
+        }
+    }
+
+    /// The other half of the brief: do not flatten what is safe. These carry
+    /// only numbers and configured identifiers, so they stay readable.
+    #[test]
+    fn variants_that_carry_only_identifiers_stay_readable() {
+        let readable = [
+            (
+                WebSearchError::MissingCredential {
+                    environment: "TAVILY_API_KEY".to_string(),
+                },
+                "missing_credential",
+                "web search credential TAVILY_API_KEY is not configured",
+            ),
+            (
+                WebSearchError::UnsupportedProvider {
+                    provider: "nope".to_string(),
+                },
+                "unsupported_provider",
+                "web search provider \"nope\" is not supported",
+            ),
+            (
+                WebSearchError::EmptyCredentialEnvironment,
+                "empty_credential_environment",
+                "web search credential environment variable is empty",
+            ),
+            (
+                WebSearchError::Timeout { seconds: 30 },
+                "timeout",
+                "web search request timed out after 30 seconds",
+            ),
+            (
+                WebSearchError::Http { status: 503 },
+                "http",
+                "web search provider returned HTTP 503",
+            ),
+            (
+                WebSearchError::ResponseTooLarge { max_bytes: 1024 },
+                "response_too_large",
+                "web search provider response exceeded the 1024 byte limit",
+            ),
+        ];
+        for (error, kind, detail) in readable {
+            assert_eq!(error.kind(), kind);
+            assert_eq!(error.safe_detail(), detail, "{kind}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_redacted_variants_have_a_fixed_shape() {
+        let transport = WebSearchError::Transport {
+            source: transport_failure().await,
+        };
+        assert_eq!(transport.kind(), "transport");
+        assert_eq!(transport.safe_detail(), "class=connect");
+        assert_eq!(
+            WebSearchError::InvalidResponse {
+                message: "abcde".to_string()
+            }
+            .safe_detail(),
+            "message_bytes=5"
+        );
+        assert_eq!(
+            WebSearchError::Configuration {
+                message: "abc".to_string()
+            }
+            .safe_detail(),
+            "message_bytes=3"
+        );
+        let nested = WebSearchError::Provider {
+            provider: "duckduckgo".to_string(),
+            source: Box::new(WebSearchError::Http { status: 502 }),
+        };
+        assert_eq!(nested.kind(), "provider");
+        assert_eq!(
+            nested.safe_detail(),
+            "provider=duckduckgo cause=http web search provider returned HTTP 502"
+        );
+        assert_eq!(
+            WebSearchError::AllProvidersFailed {
+                failures: "x".repeat(7)
+            }
+            .safe_detail(),
+            "failures_bytes=7"
+        );
+        assert_eq!(
+            WebSearchError::ProviderGroupFailed {
+                group: "g".to_string(),
+                failures: "x".repeat(4)
+            }
+            .safe_detail(),
+            "group=g failures_bytes=4"
+        );
+    }
+
+    /// What `search` over two unreachable DuckDuckGo adapters writes to the log
+    /// and returns to the model, with the payload flag forced.
+    fn fallthrough_with_query_in_the_url(payload_logging: bool) -> (String, String) {
+        let mut returned = None;
+        let captured = crate::log_capture::capture(|| {
+            let _forced = crate::providers::forced_payload_logging::force(payload_logging);
+            returned = Some(
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(async {
+                        let adapter = || {
+                            Arc::new(
+                                DuckDuckGoBackend::new(
+                                    reqwest::Client::new(),
+                                    "http://127.0.0.1:1/html",
+                                    Duration::from_secs(5),
+                                )
+                                .unwrap(),
+                            ) as Arc<dyn WebSearchBackend>
+                        };
+                        let backend = FallbackWebSearchBackend {
+                            providers: vec![
+                                // Distinctive names: the capture buffer is shared
+                                // with tests running at the same time.
+                                ConfiguredProviderBackend {
+                                    name: FIRST_PROVIDER.to_string(),
+                                    backend: adapter(),
+                                },
+                                ConfiguredProviderBackend {
+                                    name: "logtest-ddg-second".to_string(),
+                                    backend: adapter(),
+                                },
+                            ],
+                        };
+                        backend
+                            .search(&WebSearchRequest {
+                                query: QUERY_SENTINEL.to_string(),
+                                max_results: 3,
+                                topic: None,
+                                time_range: None,
+                                include_domains: Vec::new(),
+                                exclude_domains: Vec::new(),
+                            })
+                            .await
+                            .expect_err("both providers are unreachable")
+                            .to_string()
+                    }),
+            );
+        });
+        (captured, returned.expect("the search ran"))
+    }
+
+    /// The real search path, at every log level: the model's query, carried in
+    /// the request URL, stays out of the log unless payload logging is on — and
+    /// the text the model reads is whole either way.
+    #[test]
+    fn a_provider_failure_logs_without_the_search_query_unless_payloads_are_on() {
+        let (off, returned_off) = fallthrough_with_query_in_the_url(false);
+        let (on, returned_on) = fallthrough_with_query_in_the_url(true);
+
+        assert!(
+            !off.contains(QUERY_SENTINEL),
+            "the query reached the log: {:?}",
+            off.lines()
+                .filter(|line| line.contains(QUERY_SENTINEL))
+                .collect::<Vec<_>>()
+        );
+        let warning = off
+            .lines()
+            .find(|line| line.contains(&format!("provider={FIRST_PROVIDER}")))
+            .unwrap_or_else(|| panic!("no fall-through warning: {off}"));
+        assert!(warning.contains(" WARN "), "{warning}");
+        assert!(
+            warning.contains("trying next configured provider")
+                && warning.contains("kind=transport")
+                && warning.contains("safe_detail=class=connect"),
+            "{warning}"
+        );
+
+        let warning_on = on
+            .lines()
+            .find(|line| line.contains(&format!("provider={FIRST_PROVIDER}")))
+            .unwrap_or_else(|| panic!("no fall-through warning: {on}"));
+        assert!(
+            warning_on.contains(QUERY_SENTINEL) && warning_on.contains("error="),
+            "payload logging is on but the text is missing: {warning_on}"
+        );
+
+        // Not degraded for the model.
+        for returned in [&returned_off, &returned_on] {
+            assert!(returned.contains(QUERY_SENTINEL), "{returned}");
+            assert!(
+                returned.starts_with("all configured web search providers failed"),
+                "{returned}"
+            );
+        }
+    }
+
+    /// A missing credential is routine and useful, and carries no URL: it must
+    /// stay readable at the default level. Driven through the real
+    /// `configured_backend`, which logs the skip.
+    #[test]
+    fn a_skipped_provider_still_says_which_credential_is_missing() {
+        const MISSING: &str = "PLUTO_TEST_MISSING_SEARCH_KEY_LOGTEST";
+        let config = crate::config::WebSearchConfig {
+            enabled: true,
+            provider: "tavily".to_string(),
+            fallback_providers: vec!["duckduckgo".to_string()],
+            api_key_env: Some(MISSING.to_string()),
+            base_url: Some("https://example.test".to_string()),
+            timeout_secs: 30,
+            default_max_results: 5,
+        };
+        for payload_logging in [false, true] {
+            let captured = crate::log_capture::capture(|| {
+                let _forced = crate::providers::forced_payload_logging::force(payload_logging);
+                configured_backend(
+                    &config,
+                    &crate::credentials::Credentials::default(),
+                    reqwest::Client::new(),
+                )
+                .expect("the keyless fallback is usable");
+            });
+            let line = captured
+                .lines()
+                .find(|line| line.contains("skipped because its credential is unavailable"))
+                .unwrap_or_else(|| panic!("no skip warning: {captured}"));
+            assert!(line.contains(" WARN "), "{line}");
+            assert!(line.contains("kind=missing_credential"), "{line}");
+            assert!(
+                line.contains(&format!(
+                    "web search credential {MISSING} is not configured"
+                )),
+                "payload_logging={payload_logging}: the message is gone: {line}"
+            );
+        }
     }
 }
