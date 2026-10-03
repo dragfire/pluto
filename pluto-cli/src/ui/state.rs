@@ -356,7 +356,7 @@ impl UiState {
         effects
     }
 
-    /// Dispatch a key event. Controller-level shortcuts (ctrl+c/l/o) run
+    /// Dispatch a key event. Controller-level shortcuts (ctrl+c/l/o/r) run
     /// directly; everything else falls through to the region behaviors, which
     /// perform their own pure transitions over the model. Each behavior returns
     /// the effects its transition implies; they are concatenated in dispatch
@@ -480,6 +480,10 @@ impl UiState {
                 let layout = self.model.statusline_state().layout().cycle();
                 self.model.set_layout(layout);
                 vec![UiEffect::PersistPreferences]
+            }
+            Key::Ctrl('r' | 'R') => {
+                self.model.toggle_reasoning_fold();
+                Vec::new()
             }
             Key::Ctrl('o') => {
                 self.model.expand_latest();
@@ -707,9 +711,9 @@ mod tests {
         Key, PlutoEvent, PromptDispatch, Reducer, SessionLaunch, UiCommand, UiEffect, UiEvent,
     };
     use crate::ui::modal::approval::ApprovalAction;
-    use crate::ui::screen::statusline::StatusLine;
+    use crate::ui::screen::statusline::{StatusLine, UiLayout};
     use crate::ui::screen::test_api::ScreenTestExt;
-    use crate::ui::transcript::{CementedItem, LiveContent};
+    use crate::ui::transcript::{ActivityDetail, CementedItem, LiveContent};
     use crate::ui::view;
     use pluto_engine::agent::{
         AgentEvent, ApprovalCall, ApprovalDecision, SteerRejection, ToolStatus,
@@ -731,6 +735,28 @@ mod tests {
             },
         )));
         state
+    }
+
+    fn start_turn_with_reasoning(state: &mut UiState, text: &str) {
+        state
+            .screen_mut()
+            .set_model("anthropic/claude-opus-5".to_string());
+        state.screen_mut().set_input("show reasoning");
+        assert_eq!(
+            state.reduce(UiEvent::Key(Key::Enter)),
+            vec![UiEffect::SubmitPrompt("show reasoning".into())]
+        );
+        state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::ReasoningChunk(
+            text.to_string(),
+        ))));
+    }
+
+    fn visible_text(state: &UiState, width: u16) -> Vec<String> {
+        view::layout(state.screen(), width, 24, &Theme::dark())
+            .lines
+            .iter()
+            .map(|line| line.plain_text())
+            .collect()
     }
 
     #[test]
@@ -1322,12 +1348,13 @@ mod tests {
             state.screen().transcript().live(),
             LiveContent::Reasoning(_)
         ));
-        state.screen_mut().turn_mut().set_tick(2_262);
+        state.screen_mut().turn_mut().set_tick(2_263);
         let frame = view::layout(state.screen(), 80, 24, &Theme::dark());
         assert!(
-            frame.lines.iter().any(|line| line
-                .plain_text()
-                .contains("thinking · 0.9s · ctrl+r to fold")),
+            frame
+                .lines
+                .iter()
+                .any(|line| line.plain_text().contains("Thinking · 1s")),
             "the live block did not report its reasoning window: {:?}",
             frame
                 .lines
@@ -1367,6 +1394,119 @@ mod tests {
                 .iter()
                 .any(|item| matches!(&item.content, LiveContent::ThoughtReceipt { .. }))
         );
+    }
+
+    #[test]
+    fn ctrl_r_folds_and_restores_the_live_reasoning_segment() {
+        let mut state = UiState::new(test_registry());
+        let first = "Now **the big one** asks for a `TDZ` check.";
+        start_turn_with_reasoning(&mut state, first);
+
+        assert!(state.reduce(UiEvent::Key(Key::Ctrl('r'))).is_empty());
+        let folded = visible_text(&state, 80).join("\n");
+        assert!(folded.contains("Ctrl+R show details"), "{folded}");
+        assert!(!folded.contains("the big one"), "{folded}");
+
+        let continuation = " The constant is declared below.";
+        state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::ReasoningChunk(
+            continuation.into(),
+        ))));
+        let LiveContent::Reasoning(reasoning) = state.screen().transcript().live() else {
+            panic!("reasoning stopped being live after a stream chunk");
+        };
+        assert_eq!(reasoning.text(), format!("{first}{continuation}"));
+        assert!(reasoning.is_folded());
+
+        let quiet_tick = crate::ui::screen::MODEL_UPDATE_QUIET_AFTER
+            .as_millis()
+            .div_ceil(crate::ui::contract::TICK_INTERVAL.as_millis())
+            as usize;
+        for _ in 0..quiet_tick {
+            state.reduce(UiEvent::Tick);
+        }
+        let quiet = visible_text(&state, 80).join("\n");
+        assert!(quiet.contains("Waiting for model"), "{quiet}");
+
+        state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::ReasoningChunk(
+            " A fresh chunk.".into(),
+        ))));
+        let fresh = visible_text(&state, 80).join("\n");
+        assert!(fresh.contains("Thinking"), "{fresh}");
+        assert!(fresh.contains("Ctrl+R show details"), "{fresh}");
+
+        state.reduce(UiEvent::Key(Key::Ctrl('R')));
+        let expanded = visible_text(&state, 80).join("\n");
+        assert!(expanded.contains("the big one"), "{expanded}");
+        assert!(expanded.contains("Ctrl+R hide details"), "{expanded}");
+
+        state.reduce(UiEvent::Key(Key::Ctrl('r')));
+        state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::TextChunk(
+            "Answer starts here.".into(),
+        ))));
+        let full_thought = format!("{first}{continuation} A fresh chunk.");
+        assert!(
+            state
+                .screen()
+                .transcript()
+                .cemented()
+                .iter()
+                .any(|item| matches!(&item.content,
+                    LiveContent::Reasoning(reasoning) if reasoning.text() == full_thought
+                ))
+        );
+
+        state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::ReasoningChunk(
+            "A new reasoning segment.".into(),
+        ))));
+        let next_segment = visible_text(&state, 80).join("\n");
+        assert!(
+            next_segment.contains("A new reasoning segment."),
+            "{next_segment}"
+        );
+        assert!(
+            !next_segment.contains("Ctrl+R show details"),
+            "{next_segment}"
+        );
+    }
+
+    #[test]
+    fn ctrl_r_is_a_noop_when_reasoning_is_compact_or_zen() {
+        for (detail, layout) in [
+            (ActivityDetail::Compact, UiLayout::Transcript),
+            (ActivityDetail::Verbose, UiLayout::Zen),
+        ] {
+            let mut state = UiState::new(test_registry());
+            state.apply_config(ConfigDefaults {
+                activity_detail: Some(detail),
+                layout: Some(layout),
+                ..ConfigDefaults::default()
+            });
+            start_turn_with_reasoning(&mut state, "A compact or Zen thought.");
+
+            let before = visible_text(&state, 80);
+            assert!(state.reduce(UiEvent::Key(Key::Ctrl('r'))).is_empty());
+            assert_eq!(visible_text(&state, 80), before);
+        }
+    }
+
+    #[test]
+    fn ctrl_r_keeps_the_model_picker_refresh_action() {
+        let mut state = UiState::new(test_registry());
+        start_turn_with_reasoning(&mut state, "A picker is open above this thought.");
+        state.set_model_refresh_enabled(true);
+        state.screen_mut().open_model_picker();
+
+        assert!(matches!(
+            state.reduce(UiEvent::Key(Key::Ctrl('R'))).as_slice(),
+            [UiEffect::RefreshModels {
+                reason: pluto_engine::models::RefreshReason::PickerAction,
+                ..
+            }]
+        ));
+        let LiveContent::Reasoning(reasoning) = state.screen().transcript().live() else {
+            panic!("model picker replaced the live reasoning segment");
+        };
+        assert!(!reasoning.is_folded());
     }
 
     /// The first-run contract: a prompt typed before any provider exists is

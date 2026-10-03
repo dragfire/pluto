@@ -4,10 +4,10 @@ expression: "text.join(\"\\n\")"
 ---
 ❯ summarize the change
 
-╭─ thinking · 0.9s · ctrl+r to fold
-∵ Inspecting the workspace.
-  Comparing the relevant modules.
-⠴ reasoning · 7 words · esc cancels
+╭─ ⠴ Thinking · 0s
+│ Inspecting the workspace.
+│ Comparing the relevant modules.
+╰─ Ctrl+R hide details · Esc stop
 ╭──────────────────────────────────────────────────────────────────────────────╮
 │ ❯                                                                            │
 ╰──────────────────────────────────────────────────────────────────────────────╯

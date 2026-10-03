@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use crate::ui::components::task_list::TaskListView;
 use crate::ui::components::{RegionView, ViewContext};
+use crate::ui::contract::format_elapsed;
 use crate::ui::screen::MODEL_UPDATE_QUIET_AFTER;
 use crate::ui::transcript::LiveContent;
 use pluto_tui::geometry::str_width;
@@ -250,19 +251,6 @@ fn fit_headline(ctx: &ViewContext, headlines: &[String]) -> String {
             let fallback = headlines.last().map_or("◇", String::as_str);
             truncate_plain(fallback, width as usize)
         })
-}
-
-fn format_elapsed(elapsed: Duration) -> String {
-    let seconds = elapsed.as_secs();
-    if seconds >= 60 {
-        return format!("{}:{:02}", seconds / 60, seconds % 60);
-    }
-    let tenths = elapsed.subsec_millis() / 100;
-    if tenths == 0 {
-        format!("{seconds}s")
-    } else {
-        format!("{seconds}.{tenths}s")
-    }
 }
 
 #[cfg(test)]

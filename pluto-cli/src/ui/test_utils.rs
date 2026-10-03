@@ -22,6 +22,7 @@ pub enum Step {
     Submit,
     Text(String),
     Reason(String),
+    FoldReasoning,
     ToolOk,
     ToolErr,
     /// Dispatch a call and leave it in flight. Separating dispatch from
@@ -108,6 +109,13 @@ pub fn step_strategy() -> impl Strategy<Value = Step> {
             .expect("literal regex")
             .prop_map(Step::Reason)
             .boxed(),
+        prop_oneof![
+            Just("Checking **bold** and `code` in a live thought.\n".to_string()),
+            Just("界 and decomposed e\u{301} remain width-safe.\n".to_string()),
+        ]
+        .prop_map(Step::Reason)
+        .boxed(),
+        Just(Step::FoldReasoning).boxed(),
         Just(Step::ToolOk).boxed(),
         Just(Step::ToolErr).boxed(),
         // A small id space on purpose: distinct ids would almost never collide
@@ -192,6 +200,9 @@ pub fn apply(screen: &mut Screen, step: &Step, seq: usize, fixture: &mut Fixture
         }
         Step::Text(text) => screen.on_event(AgentEvent::TextChunk(text.clone())),
         Step::Reason(text) => screen.on_event(AgentEvent::ReasoningChunk(text.clone())),
+        Step::FoldReasoning => {
+            screen.toggle_reasoning_fold();
+        }
         Step::ToolOk => {
             screen.on_event(AgentEvent::ToolStarted {
                 id: format!("t{seq}"),

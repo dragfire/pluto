@@ -14,10 +14,11 @@ use crate::runtime::event_loop::{UiMessage, reduce_ui_message};
 use crate::runtime::renderer::{ActiveRenderer, FrameRequest};
 use crate::ui::command::availability::AvailabilityFacts;
 use crate::ui::command::{CommandRegistry, builtin_registry};
-use crate::ui::contract::{Key, PlutoEvent, Reducer, UiEvent};
+use crate::ui::contract::{Key, PlutoEvent, Reducer, UiEffect, UiEvent};
 use crate::ui::modal::approval::ApprovalAction;
 use crate::ui::screen::Screen;
-use crate::ui::state::UiState;
+use crate::ui::screen::statusline::UiLayout;
+use crate::ui::state::{ConfigDefaults, UiState};
 use crate::ui::transcript::ActivityDetail;
 use crate::ui::view;
 use pluto_tui::backend::{Backend, TerminalCommand};
@@ -396,6 +397,87 @@ pub fn profile_busy_phases_workload(
     render(&screen, &mut previous, &mut metrics)?;
     screen.on_text_chunk("The answer is ready.".into());
     render(&screen, &mut previous, &mut metrics)?;
+
+    let work = driver.backend_mut().take_work();
+    metrics.payload_bytes = work.payload_bytes;
+    metrics.line_breaks = work.line_breaks;
+    Ok(metrics)
+}
+
+#[derive(Debug, Default)]
+pub struct ReasoningFoldWorkloadMetrics {
+    pub frames: usize,
+    pub max_frame_rows: usize,
+    pub payload_bytes: usize,
+    pub line_breaks: usize,
+}
+
+/// Profile the live reasoning fold through the production reducer and render
+/// pipeline, including quiet and fresh provider-update states.
+pub fn profile_reasoning_fold_workload(
+    registry: &CommandRegistry,
+) -> Result<ReasoningFoldWorkloadMetrics> {
+    let size = Size::new(100, 30);
+    let compiler = FrameCompiler::new(Theme::dark());
+    let mut state = UiState::new(Arc::new(registry.clone()));
+    state.apply_config(ConfigDefaults {
+        layout: Some(UiLayout::Transcript),
+        activity_detail: Some(ActivityDetail::Verbose),
+        ..ConfigDefaults::default()
+    });
+    state.set_model("anthropic/claude-opus-5".into());
+    for character in "profile reasoning fold".chars() {
+        state.reduce(UiEvent::Key(Key::Char(character)));
+    }
+    let submitted = state.reduce(UiEvent::Key(Key::Enter));
+    anyhow::ensure!(
+        submitted
+            .iter()
+            .any(|effect| matches!(effect, UiEffect::SubmitPrompt(_))),
+        "reasoning-fold profile prompt was not accepted"
+    );
+    state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::ReasoningChunk(
+        "Inspecting **the live fold** and `its markdown` before reporting.".into(),
+    ))));
+
+    let mut driver = FrameDriver::new(CountingBackend::new(size.width, size.height));
+    let mut previous = RenderFrame::default();
+    let mut metrics = ReasoningFoldWorkloadMetrics::default();
+    let render = |state: &mut UiState,
+                  previous: &mut RenderFrame,
+                  metrics: &mut ReasoningFoldWorkloadMetrics,
+                  driver: &mut FrameDriver<CountingBackend>|
+     -> Result<()> {
+        let frame = compiler.compile_layout(
+            state.render_frame(compiler.theme(), size.width, size.height),
+            size,
+        );
+        metrics.max_frame_rows = metrics.max_frame_rows.max(frame.lines.len());
+        driver
+            .render(&frame, previous)
+            .context("production reasoning-fold render failed")?
+            .expect_drawn();
+        *previous = frame;
+        metrics.frames += 1;
+        Ok(())
+    };
+
+    render(&mut state, &mut previous, &mut metrics, &mut driver)?;
+    state.reduce(UiEvent::Key(Key::Ctrl('r')));
+    render(&mut state, &mut previous, &mut metrics, &mut driver)?;
+    let quiet_ticks = crate::ui::screen::MODEL_UPDATE_QUIET_AFTER
+        .as_millis()
+        .div_ceil(crate::ui::contract::TICK_INTERVAL.as_millis()) as usize;
+    for _ in 0..quiet_ticks {
+        state.reduce(UiEvent::Tick);
+    }
+    render(&mut state, &mut previous, &mut metrics, &mut driver)?;
+    state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::ReasoningChunk(
+        " A fresh chunk restores the live spinner.".into(),
+    ))));
+    render(&mut state, &mut previous, &mut metrics, &mut driver)?;
+    state.reduce(UiEvent::Key(Key::Ctrl('R')));
+    render(&mut state, &mut previous, &mut metrics, &mut driver)?;
 
     let work = driver.backend_mut().take_work();
     metrics.payload_bytes = work.payload_bytes;
@@ -1610,6 +1692,14 @@ pub fn run_resize_profiler() -> Result<()> {
         "source-backed busy phases: frames={} max-rows={} bytes={} line-breaks={}",
         phased.frames, phased.max_frame_rows, phased.payload_bytes, phased.line_breaks,
     );
+    let reasoning_fold = profile_reasoning_fold_workload(&registry)?;
+    println!(
+        "source-backed reasoning fold: frames={} max-rows={} bytes={} line-breaks={}",
+        reasoning_fold.frames,
+        reasoning_fold.max_frame_rows,
+        reasoning_fold.payload_bytes,
+        reasoning_fold.line_breaks,
+    );
     let state_band = profile_state_band_workload(&registry)?;
     println!(
         "source-backed state band: frames={} max-rows={} bytes={} line-breaks={}",
@@ -1679,8 +1769,8 @@ mod tests {
         profile_covered_append_under_bounded_history_workload,
         profile_large_cement_append_workload, profile_palette_coverage_append_workload,
         profile_palette_reflow_workload, profile_production_resize_workload,
-        profile_startup_floor_append_workload, profile_state_band_workload,
-        profile_theme_switch_workload,
+        profile_reasoning_fold_workload, profile_startup_floor_append_workload,
+        profile_state_band_workload, profile_theme_switch_workload,
     };
     use crate::ui::command::test_registry;
 
@@ -1741,6 +1831,15 @@ mod tests {
     #[test]
     fn busy_phases_profile_covers_each_busy_transition() {
         let metrics = profile_busy_phases_workload(&test_registry()).unwrap();
+        assert_eq!(metrics.frames, 5);
+        assert!(metrics.max_frame_rows > 0);
+        assert!(metrics.payload_bytes > 0);
+        assert!(metrics.line_breaks > 0);
+    }
+
+    #[test]
+    fn reasoning_fold_profile_runs_reducer_and_live_render_transitions() {
+        let metrics = profile_reasoning_fold_workload(&test_registry()).unwrap();
         assert_eq!(metrics.frames, 5);
         assert!(metrics.max_frame_rows > 0);
         assert!(metrics.payload_bytes > 0);

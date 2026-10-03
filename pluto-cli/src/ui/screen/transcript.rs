@@ -135,6 +135,18 @@ impl Screen {
         self.transcript.set_activity_detail(detail)
     }
 
+    /// Toggle the current verbose reasoning preview when that block is visible.
+    /// Compact activity and Zen keep their existing presentation unchanged.
+    pub(crate) fn toggle_reasoning_fold(&mut self) -> bool {
+        if !self.turn.is_busy()
+            || !self.statusline.layout().shows_reasoning()
+            || self.transcript.activity_detail() != ActivityDetail::Verbose
+        {
+            return false;
+        }
+        self.transcript.toggle_live_reasoning_visibility()
+    }
+
     /// Record the workspace every subsequent tool call resolves against.
     /// Stamped onto each call rather than read at render time: a restored
     /// session's rows belong to the workspace they were made in, which need

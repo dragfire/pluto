@@ -550,6 +550,26 @@ impl TmuxSession {
         })
     }
 
+    pub fn capture_state_until(
+        &self,
+        timeout: Duration,
+        ready: impl Fn(&TmuxAppState) -> bool,
+    ) -> Result<TmuxAppState, String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let state = self.capture_state()?;
+            if ready(&state) {
+                return Ok(state);
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "tmux application state did not reach the requested state within {timeout:?}:\n{state:?}"
+                ));
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        }
+    }
+
     /// Wait until a structured state has reached `ready` and then remained
     /// identical for four polls at the shared tmux polling interval.
     pub fn capture_state_when_stable(

@@ -264,3 +264,32 @@ pub(crate) fn format_whole_seconds(seconds: u64) -> String {
         (hours, mins, _) => format!("{hours}h {mins}m"),
     }
 }
+
+/// Format elapsed UI clocks without subsecond precision.
+///
+/// A clock is easy to scan when it changes once a second; the existing
+/// `M:SS` shape also stays compact on the transcript and state band.
+pub(crate) fn format_elapsed(elapsed: Duration) -> String {
+    let seconds = elapsed.as_secs();
+    if seconds >= 60 {
+        format!("{}:{:02}", seconds / 60, seconds % 60)
+    } else {
+        format!("{seconds}s")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::format_elapsed;
+
+    #[test]
+    fn elapsed_clocks_use_whole_seconds_and_keep_minute_shape() {
+        assert_eq!(format_elapsed(Duration::from_millis(999)), "0s");
+        assert_eq!(format_elapsed(Duration::from_millis(1_999)), "1s");
+        assert_eq!(format_elapsed(Duration::from_millis(59_999)), "59s");
+        assert_eq!(format_elapsed(Duration::from_secs(60)), "1:00");
+        assert_eq!(format_elapsed(Duration::from_secs(61)), "1:01");
+    }
+}

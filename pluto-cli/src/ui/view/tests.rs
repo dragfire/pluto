@@ -940,9 +940,8 @@ fn notice_renders_muted_in_both_layouts() {
     }
 }
 
-/// Long reasoning occupies a fixed 3-row window holding the newest text,
-/// with the `∴` marker still in the gutter of the first shown row, framed by
-/// the live window's own heading and footer.
+/// Long reasoning occupies a fixed 3-row body window holding the newest text,
+/// with a clipping cue, rail, and fold controls around it.
 #[test]
 fn long_reasoning_scrolls_in_a_three_row_window() {
     let theme = Theme::dark();
@@ -958,8 +957,12 @@ fn long_reasoning_scrolls_in_a_three_row_window() {
         UiLayout::Transcript,
     );
     let text: Vec<String> = rows.iter().map(|row| row_text(row)).collect();
-    assert_eq!(&text[1..4], ["∴ line6", "  line7", "  line8"]);
-    assert!(text[0].starts_with("╭─ thinking"), "{text:?}");
+    assert_eq!(
+        &text[1..5],
+        ["│ … earlier reasoning", "│ line6", "│ line7", "│ line8"]
+    );
+    assert!(text[0].starts_with("╭─ "), "{text:?}");
+    assert_eq!(text[5], "╰─ Ctrl+R hide details · Esc stop");
 }
 
 /// Once thinking is done the block is cemented: the marker settles on `∴`
@@ -1006,21 +1009,21 @@ fn cemented_reasoning_hints_at_expansion_and_expands_from_the_start() {
     }
 }
 
-/// The window marker animates while the thought streams, and settles on the
-/// resting glyph once cemented — cemented rows are written to scrollback
-/// once, so they may not depend on `tick`.
+/// The live header animates while the thought streams; the settled window
+/// marker stays fixed because cemented rows are written to scrollback once.
 #[test]
 fn reasoning_marker_animates_only_while_live() {
     use crate::ui::components::transcript::render_cemented_item;
 
     let theme = Theme::dark();
     let live = LiveContent::Reasoning("thinking".into());
-    // The animated glyph is in the gutter of the first text row, under the
-    // live window's static heading.
-    let markers: Vec<String> = (0..8)
+    let markers: Vec<char> = (0..8)
         .map(|tick| {
             let rows = render_item(&live, 40, tick, &theme, UiLayout::Transcript);
-            row_text(&rows[1]).chars().next().unwrap().to_string()
+            row_text(&rows[0])
+                .strip_prefix("╭─ ")
+                .and_then(|header| header.chars().next())
+                .expect("live reasoning header marker")
         })
         .collect();
     assert!(
@@ -2620,7 +2623,7 @@ fn state_band_narrow_connecting_keeps_the_clock_and_region_order() {
     );
     let band = lines_in(&frame, Region::StateBand).join("\n");
     assert!(
-        band.contains("Working · 1.4s"),
+        band.contains("Working · 1s"),
         "narrow state line dropped its elapsed clock: {band:?}"
     );
     assert!(
