@@ -896,26 +896,40 @@ impl AgentRunner {
 
     /// Emit an event to the frontend, recording it for diagnostics.
     ///
-    /// Three variants log their payload; everything else logs only its kind.
-    /// That asymmetry is the point. `TextChunk` and `ReasoningChunk` are ~96%
-    /// of all events, and their payload is the model's output — spraying it
-    /// into a file on disk is exactly what a debug log should not do. But a
-    /// `Notice`/`Error` recorded as a bare `event_kind="notice"` cannot be told
-    /// apart from any other notice afterwards, which left "the model request
-    /// ended without a reply" uncountable across a 199 MB log; and `usage` is
-    /// what distinguishes a provider that returned nothing from a model that
-    /// spent its whole output budget in the reasoning channel and had the
-    /// truncation reported as `stop`.
+    /// Three variants log more than their kind; everything else logs only its
+    /// kind. That asymmetry is the point. `TextChunk` and `ReasoningChunk` are
+    /// ~96% of all events, and their payload is the model's output — spraying
+    /// it into a file on disk is exactly what a debug log should not do. But a
+    /// `Notice` recorded as a bare `event_kind="notice"` cannot be told apart
+    /// from any other notice afterwards, which left "the model request ended
+    /// without a reply" uncountable across a 199 MB log; and `usage` is what
+    /// distinguishes a provider that returned nothing from a model that spent
+    /// its whole output budget in the reasoning channel and had the truncation
+    /// reported as `stop`.
+    ///
+    /// `Error` and `Progress` text can be provider-controlled (an error body, a
+    /// retry notice quoting one, a URL), so it follows `payload_logging_enabled`
+    /// like every other payload; without it only the length is logged. `Notice`
+    /// texts are fixed strings and stay.
     pub async fn emit(&self, event: AgentEvent) -> Result<()> {
         let event_kind: &'static str = (&event).into();
         match &event {
             // `detail`, not `message`: tracing reserves `message` for the
             // event's own text, so recording it under that name replaces
             // "emitting agent event" instead of adding a greppable field.
-            AgentEvent::Notice(detail)
-            | AgentEvent::Progress(detail)
-            | AgentEvent::Error(detail) => {
+            AgentEvent::Notice(detail) => {
                 tracing::debug!(event_kind, detail = %detail, "emitting agent event");
+            }
+            AgentEvent::Progress(detail) | AgentEvent::Error(detail) => {
+                if crate::providers::payload_logging_enabled() {
+                    tracing::debug!(event_kind, detail = %detail, "emitting agent event");
+                } else {
+                    tracing::debug!(
+                        event_kind,
+                        detail_bytes = detail.len(),
+                        "emitting agent event"
+                    );
+                }
             }
             AgentEvent::StreamUsage {
                 input_tokens,
@@ -3531,6 +3545,10 @@ mod tests {
     struct Observed {
         /// WARN and ERROR lines: what the default filter writes.
         default_log: String,
+        /// Every level, TRACE included: what `log_level = "pluto=trace"`
+        /// would write. The sentinel checks use this one, because a leak that
+        /// only appears at debug is still a leak into a retained file.
+        full_log: String,
         error_event: String,
         faulted_state: String,
     }
@@ -3606,6 +3624,7 @@ mod tests {
         let (error_event, faulted_state) = observed.expect("the turn ran");
         Observed {
             default_log: default_filter_lines(&captured),
+            full_log: captured,
             error_event,
             faulted_state,
         }
@@ -3649,6 +3668,26 @@ mod tests {
                 "{fault:?}: the URL's query reached the log: {}",
                 observed.default_log
             );
+            // Every level, not only the default filter: `emit` records event
+            // text at debug, and the request start is logged there too.
+            assert!(
+                !observed.full_log.contains(sentinel(fault)),
+                "{fault:?} leaked at debug or trace: {:?}",
+                debug_lines_mentioning(&observed.full_log, sentinel(fault))
+            );
+            assert!(!observed.full_log.contains("api_key"), "{fault:?}");
+            // Still countable: the event kinds are logged, with a length.
+            for kind in ["error", "progress"] {
+                assert!(
+                    observed.full_log.lines().any(|line| {
+                        line.contains("emitting agent event")
+                            && line.contains(&format!("event_kind=\"{kind}\""))
+                            && line.contains("detail_bytes=")
+                            && !line.contains("detail=")
+                    }),
+                    "{fault:?}: no length-only {kind} event line"
+                );
+            }
             match fault {
                 Fault::RejectedBody => assert!(
                     lines.iter().all(|line| line.contains("kind=rejected")
@@ -3690,12 +3729,27 @@ mod tests {
                 // Still carries the metadata beside the text.
                 assert!(line.contains("kind="), "{line}");
             }
+            // Debug event lines carry the text too, once the flag is on.
+            for kind in ["error", "progress"] {
+                assert!(
+                    observed.full_log.lines().any(|line| {
+                        line.contains("emitting agent event")
+                            && line.contains(&format!("event_kind=\"{kind}\""))
+                            && line.contains(sentinel(fault))
+                    }),
+                    "{fault:?}: the {kind} event text is missing from the debug log"
+                );
+            }
             assert!(observed.error_event.contains(sentinel(fault)), "{fault:?}");
             assert!(
                 observed.faulted_state.contains(sentinel(fault)),
                 "{fault:?}"
             );
         }
+    }
+
+    fn debug_lines_mentioning<'a>(log: &'a str, needle: &str) -> Vec<&'a str> {
+        log.lines().filter(|line| line.contains(needle)).collect()
     }
 
     /// With compaction off the provider error is wrapped for the user. The
@@ -3714,6 +3768,11 @@ mod tests {
         assert!(
             lines.iter().all(|line| line.contains("kind=rejected")),
             "{lines:?}"
+        );
+        assert!(
+            !observed.full_log.contains(BODY_SENTINEL),
+            "leaked at debug or trace: {:?}",
+            debug_lines_mentioning(&observed.full_log, BODY_SENTINEL)
         );
         for text in [&observed.error_event, &observed.faulted_state] {
             assert!(text.contains(BODY_SENTINEL), "{text}");

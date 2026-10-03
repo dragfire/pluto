@@ -551,7 +551,12 @@ impl LlmProvider for OpenAiCompatibleProvider {
     ) -> Result<TokenStream> {
         let payload = self.request_payload(history, tools, options);
 
-        tracing::debug!(url = %self.endpoint, model = %self.model, provider = %self.name, "Sending stream request");
+        tracing::debug!(
+            endpoint = %loggable_origin(&self.endpoint),
+            model = %self.model,
+            provider = %self.name,
+            "Sending stream request"
+        );
 
         let response = self
             .client
@@ -633,6 +638,22 @@ impl LlmProvider for OpenAiCompatibleProvider {
             OpenAiParser::new().with_reasoning_key(self.reasoning_key.clone()),
         ))
     }
+}
+
+/// An endpoint reduced to `scheme://host[:port]`, safe to log.
+///
+/// A configured `base_url` is user-supplied and can carry a credential in its
+/// userinfo, its path or its query; any of those would land in a retained log.
+/// The origin says which server was dialed, which is all a report needs. An
+/// unparseable endpoint is named as such rather than echoed.
+fn loggable_origin(endpoint: &str) -> String {
+    reqwest::Url::parse(endpoint)
+        .ok()
+        .filter(|url| url.has_host())
+        .map_or_else(
+            || "<unparseable endpoint>".to_string(),
+            |url| url.origin().ascii_serialization(),
+        )
 }
 
 /// Read at most `limit` bytes of a response body as text.
@@ -820,6 +841,85 @@ mod tests {
             SecretString::from("key"),
             "test",
         )
+    }
+
+    #[test]
+    fn a_loggable_endpoint_is_only_scheme_host_and_port() {
+        for (endpoint, expected) in [
+            (
+                "https://openrouter.ai/api/v1/chat/completions",
+                "https://openrouter.ai",
+            ),
+            ("http://localhost:1234/v1", "http://localhost:1234"),
+            // The scheme's default port is not part of the origin.
+            ("https://example.test:443/v1", "https://example.test"),
+            ("http://[::1]:8080/x", "http://[::1]:8080"),
+            (
+                "https://user:PASS@gw.example.test:8443/v1/KEYINPATH/chat?api_key=KEYINQUERY#FRAG",
+                "https://gw.example.test:8443",
+            ),
+            // Nothing that is not a dialable origin is echoed back.
+            ("not a url", "<unparseable endpoint>"),
+            ("data:text/plain,SECRET", "<unparseable endpoint>"),
+            ("file:///etc/SECRET", "<unparseable endpoint>"),
+            ("", "<unparseable endpoint>"),
+        ] {
+            assert_eq!(super::loggable_origin(endpoint), expected, "{endpoint}");
+        }
+    }
+
+    /// The request start is logged at debug, and `base_url` is user-supplied
+    /// and may carry a credential anywhere in it. Driven through the real
+    /// `stream()` and read from what a subscriber received at every level.
+    #[test]
+    fn the_request_start_log_does_not_carry_credentials_from_the_endpoint() {
+        use crate::providers::LlmProvider;
+        const SECRETS: [&str; 4] = [
+            "USERINFO_SECRET_a1",
+            "PATH_SECRET_b2",
+            "QUERY_SECRET_c3",
+            "FRAGMENT_SECRET_d4",
+        ];
+        let provider = OpenAiCompatibleProvider::new(
+            reqwest::Client::new(),
+            format!(
+                "http://user:{}@127.0.0.1:1/v1/{}/chat/completions?api_key={}#{}",
+                SECRETS[0], SECRETS[1], SECRETS[2], SECRETS[3]
+            ),
+            "vendor/model".to_string(),
+            SecretString::from("key"),
+            "test",
+        );
+
+        let captured = crate::log_capture::capture(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    // Nothing listens on port 1: the call ends in a transport
+                    // error, which `stream` returns rather than logs.
+                    let _ = provider
+                        .stream(&[], &[], LlmRequestOptions::default())
+                        .await;
+                });
+        });
+
+        assert!(
+            captured.contains("Sending stream request")
+                && captured.contains("endpoint=http://127.0.0.1:1"),
+            "the request start was not logged with its origin: {captured}"
+        );
+        for secret in SECRETS {
+            assert!(
+                !captured.contains(secret),
+                "{secret} reached the log: {:?}",
+                captured
+                    .lines()
+                    .filter(|line| line.contains(secret))
+                    .collect::<Vec<_>>()
+            );
+        }
     }
 
     fn table(value: serde_json::Value) -> ExtraBodyTable {
