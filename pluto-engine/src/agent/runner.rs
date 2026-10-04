@@ -1780,13 +1780,30 @@ impl AgentRunner {
                 {
                     Ok(requirement) => requirement,
                     Err(error) => {
-                        tracing::warn!(
-                            call_id = %call.id.as_str(),
-                            tool = %call.name,
-                            %error,
-                            "tool call could not be classified for approval; \
-                             dispatching sandboxed so the failure reaches the model"
-                        );
+                        // The error quotes the model's rejected argument, so
+                        // its text follows `payload_logging_enabled`. The
+                        // model still receives the full message from
+                        // `execute_call`.
+                        if crate::providers::payload_logging_enabled() {
+                            tracing::warn!(
+                                call_id = %call.id.as_str(),
+                                tool = %call.name,
+                                kind = %error.kind(),
+                                safe_detail = %error.safe_detail(),
+                                %error,
+                                "tool call could not be classified for approval; \
+                                 dispatching sandboxed so the failure reaches the model"
+                            );
+                        } else {
+                            tracing::warn!(
+                                call_id = %call.id.as_str(),
+                                tool = %call.name,
+                                kind = %error.kind(),
+                                safe_detail = %error.safe_detail(),
+                                "tool call could not be classified for approval; \
+                                 dispatching sandboxed so the failure reaches the model"
+                            );
+                        }
                         continue;
                     }
                 };
@@ -3750,6 +3767,235 @@ mod tests {
 
     fn debug_lines_mentioning<'a>(log: &'a str, needle: &str) -> Vec<&'a str> {
         log.lines().filter(|line| line.contains(needle)).collect()
+    }
+
+    const ARGUMENT_SENTINEL: &str = "ARGUMENT_SENTINEL_9b04d7";
+
+    /// First request: a `bash` call whose `execution` is the sentinel, which
+    /// serde rejects by quoting it. Second request: a plain answer.
+    #[derive(Debug, Default)]
+    struct BadBashCallThenAnswer(std::sync::atomic::AtomicUsize);
+
+    impl crate::registry::Named for BadBashCallThenAnswer {
+        fn name(&self) -> &'static str {
+            "scripted"
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::providers::LlmProvider for BadBashCallThenAnswer {
+        async fn stream(
+            &self,
+            _history: &[crate::history::Message],
+            _tools: &[serde_json::Value],
+            _options: crate::providers::LlmRequestOptions,
+        ) -> crate::providers::Result<crate::providers::TokenStream> {
+            use crate::providers::{StopReason, StreamEvent, ToolCall};
+            let first = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+            let events = if first {
+                vec![
+                    Ok(StreamEvent::ToolCalls(vec![ToolCall {
+                        id: "bad-bash".into(),
+                        name: "bash".to_string(),
+                        args: serde_json::json!({
+                            "command": "echo hi",
+                            "execution": ARGUMENT_SENTINEL
+                        })
+                        .to_string()
+                        .into(),
+                    }])),
+                    Ok(StreamEvent::Done {
+                        stop_reason: StopReason::ToolCalls,
+                        usage: None,
+                    }),
+                ]
+            } else {
+                vec![
+                    Ok(StreamEvent::TextChunk("understood".to_string())),
+                    Ok(StreamEvent::Done {
+                        stop_reason: StopReason::EndTurn,
+                        usage: None,
+                    }),
+                ]
+            };
+            Ok(Box::pin(futures::stream::iter(events)))
+        }
+    }
+
+    struct BadCall {
+        full_log: String,
+        tool_result: String,
+        persisted_tool_message: String,
+    }
+
+    fn observe_bad_tool_call(payload_logging: bool) -> BadCall {
+        let mut observed = None;
+        let captured = crate::log_capture::capture(|| {
+            let _forced = crate::providers::forced_payload_logging::force(payload_logging);
+            observed = Some(
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(async {
+                        let mut providers: crate::providers::LlmProviderRegistry =
+                            crate::registry::Registry::new();
+                        providers.register(
+                            "scripted",
+                            std::sync::Arc::new(BadBashCallThenAnswer::default()),
+                        );
+                        let (event_tx, mut event_rx) = mpsc::channel(64);
+                        let (input_tx, input_rx) = mpsc::channel(64);
+                        let runner = std::sync::Arc::new(super::AgentRunner::new(
+                            std::sync::Arc::new(
+                                crate::history::History::in_memory().await.unwrap(),
+                            ),
+                            providers,
+                            crate::tools::build_registry(),
+                            crate::tools::ExecutionContext::with_test_policy(
+                                std::env::current_dir().unwrap(),
+                            ),
+                            event_tx,
+                            input_tx.clone(),
+                            std::sync::Arc::new(crate::agent::AgentSpec {
+                                name: "test".to_string(),
+                                provider: "scripted".to_string(),
+                                system_prompt: "test".to_string(),
+                                tools: crate::agent::ToolFilter::All,
+                                budget: crate::agent::PromptTurnBudget::default(),
+                                max_history_bytes: None,
+                            }),
+                        ));
+                        let looping = std::sync::Arc::clone(&runner);
+                        let handle = tokio::spawn(async move {
+                            looping.run_loop("bad-call-session", input_rx).await
+                        });
+                        input_tx
+                            .send(AgentInput::Prompt("go".to_string()))
+                            .await
+                            .unwrap();
+                        let mut tool_result = String::new();
+                        loop {
+                            match event_rx.recv().await {
+                                Some(AgentEvent::ToolResult { output, .. }) => tool_result = output,
+                                Some(AgentEvent::PromptTurnComplete { .. }) => break,
+                                Some(AgentEvent::Error(text)) => {
+                                    panic!("the turn faulted instead of recovering: {text}")
+                                }
+                                Some(_) => {}
+                                None => panic!("the turn ended without completing"),
+                            }
+                        }
+                        let history = runner.history("bad-call-session").await.unwrap();
+                        let persisted_tool_message = history
+                            .iter()
+                            .filter(|message| message.role == crate::history::Role::Tool)
+                            .map(|message| message.content.clone())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        handle.abort();
+                        (tool_result, persisted_tool_message)
+                    }),
+            );
+        });
+        let (tool_result, persisted_tool_message) = observed.expect("the turn ran");
+        BadCall {
+            full_log: captured,
+            tool_result,
+            persisted_tool_message,
+        }
+    }
+
+    /// A tool call whose arguments cannot be classified is a warning, and the
+    /// error quotes the model's rejected value. At every log level it stays out
+    /// of the log unless payload logging is on; the model still reads the full
+    /// message, live and from history.
+    #[test]
+    fn an_unclassifiable_tool_call_logs_without_its_rejected_argument() {
+        let off = observe_bad_tool_call(false);
+        let on = observe_bad_tool_call(true);
+
+        assert!(
+            !off.full_log.contains(ARGUMENT_SENTINEL),
+            "the rejected argument reached the log: {:?}",
+            debug_lines_mentioning(&off.full_log, ARGUMENT_SENTINEL)
+        );
+        let warning = off
+            .full_log
+            .lines()
+            .find(|line| line.contains("could not be classified for approval"))
+            .unwrap_or_else(|| panic!("no classification warning: {}", off.full_log));
+        assert!(warning.contains(" WARN "), "{warning}");
+        assert!(
+            warning.contains("tool=bash")
+                && warning.contains("kind=invalid_arguments")
+                && warning.contains("safe_detail=message_bytes="),
+            "{warning}"
+        );
+
+        let warning_on = on
+            .full_log
+            .lines()
+            .find(|line| line.contains("could not be classified for approval"))
+            .unwrap_or_else(|| panic!("no classification warning: {}", on.full_log));
+        assert!(
+            warning_on.contains(ARGUMENT_SENTINEL),
+            "payload logging is on but the text is missing: {warning_on}"
+        );
+
+        // Log-only: what the model reads is unchanged in both configurations.
+        for observed in [&off, &on] {
+            assert!(
+                observed.tool_result.contains(ARGUMENT_SENTINEL),
+                "{}",
+                observed.tool_result
+            );
+            assert!(
+                observed.persisted_tool_message.contains(ARGUMENT_SENTINEL),
+                "{}",
+                observed.persisted_tool_message
+            );
+        }
+    }
+
+    #[test]
+    fn tool_error_slugs_and_metadata_never_quote_their_text() {
+        use crate::tools::ToolError;
+        let quoted = [
+            ToolError::UnknownTool(ARGUMENT_SENTINEL.to_string()),
+            ToolError::InvalidArguments(ARGUMENT_SENTINEL.to_string()),
+            ToolError::Execution {
+                message: ARGUMENT_SENTINEL.to_string(),
+            },
+            ToolError::ExecutionWithArtifact {
+                message: ARGUMENT_SENTINEL.to_string(),
+                artifact_path: "/workspace/a.txt".to_string(),
+            },
+        ];
+        for error in &quoted {
+            for logged in [error.kind().to_string(), error.safe_detail()] {
+                assert!(
+                    !logged.contains(ARGUMENT_SENTINEL),
+                    "{}: {logged}",
+                    error.kind()
+                );
+            }
+            // The text itself is intact for the model and the payload log.
+            assert!(error.to_string().contains(ARGUMENT_SENTINEL));
+        }
+        assert_eq!(
+            ToolError::InvalidArguments("abcd".into()).safe_detail(),
+            "message_bytes=4"
+        );
+        assert_eq!(
+            ToolError::UnknownTool("xyz".into()).safe_detail(),
+            "name_bytes=3"
+        );
+        assert_eq!(
+            ToolError::HostApprovalRequired.safe_detail(),
+            "host execution was not approved"
+        );
+        assert_eq!(ToolError::HostApprovalDenied.kind(), "host_approval_denied");
     }
 
     /// With compaction off the provider error is wrapped for the user. The

@@ -136,7 +136,9 @@ which can quote a response body or carry a credential. The same holds at
 request is logged by its origin (`scheme://host:port`), never the full
 `base_url`. A failing web-search provider is logged the same way, by error kind
 and class, never the request URL: a keyless provider's URL holds the model's
-search query. A missing search credential still names the variable. Setting `PLUTO_LOG_PAYLOADS` adds that message, along with tool
+search query. A missing search credential still names the variable. The
+warning for a tool call whose arguments cannot be parsed likewise logs the error
+kind and length, not the rejected value. Setting `PLUTO_LOG_PAYLOADS` adds that message, along with tool
 arguments, reasoning, response chunks and provider error bodies to the log:
 useful when reporting a bug, and a second copy of your conversation and your
 source while it is set.
