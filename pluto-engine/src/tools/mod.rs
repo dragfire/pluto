@@ -198,6 +198,44 @@ pub enum ToolError {
     HostApprovalDenied,
 }
 
+impl ToolError {
+    /// A stable slug for the variant, safe to log and to aggregate on.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::UnknownTool(_) => "unknown_tool",
+            Self::InvalidArguments(_) => "invalid_arguments",
+            Self::Execution { .. } => "execution",
+            Self::ExecutionWithArtifact { .. } => "execution_with_artifact",
+            Self::HostApprovalRequired => "host_approval_required",
+            Self::HostApprovalDenied => "host_approval_denied",
+        }
+    }
+
+    /// What may go in a default log line about this error.
+    ///
+    /// `InvalidArguments` is serde's text, which quotes the rejected value
+    /// (`unknown variant "…"`), and the model chose that value, so it is
+    /// measured rather than quoted. `Execution*` wrap whatever a tool wrote
+    /// about its failure, which can include file content or command output.
+    /// `UnknownTool` carries its name: a tool name is the same class of
+    /// lifecycle metadata as the provider and model this log line already
+    /// names, and which tool the model asked for is the whole diagnostic
+    /// value of an unknown-tool line. The two approval variants are fixed
+    /// text. The full message still goes to the tool result the model reads
+    /// and, with `payload_logging_enabled`, to the log.
+    pub fn safe_detail(&self) -> String {
+        match self {
+            Self::UnknownTool(name) => format!("name={name}"),
+            Self::InvalidArguments(message)
+            | Self::Execution { message }
+            | Self::ExecutionWithArtifact { message, .. } => {
+                format!("message_bytes={}", message.len())
+            }
+            Self::HostApprovalRequired | Self::HostApprovalDenied => self.to_string(),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct ToolFailureArtifact {
     pub(crate) message: String,
