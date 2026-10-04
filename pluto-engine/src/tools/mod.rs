@@ -216,13 +216,16 @@ impl ToolError {
     /// `InvalidArguments` is serde's text, which quotes the rejected value
     /// (`unknown variant "…"`), and the model chose that value, so it is
     /// measured rather than quoted. `Execution*` wrap whatever a tool wrote
-    /// about its failure, which can include file content or command output, and
-    /// `UnknownTool` is a model-chosen string. The two approval variants are
-    /// fixed text. The full message still goes to the tool result the model
-    /// reads and, with `payload_logging_enabled`, to the log.
+    /// about its failure, which can include file content or command output.
+    /// `UnknownTool` carries its name: a tool name is the same class of
+    /// lifecycle metadata as the provider and model this log line already
+    /// names, and which tool the model asked for is the whole diagnostic
+    /// value of an unknown-tool line. The two approval variants are fixed
+    /// text. The full message still goes to the tool result the model reads
+    /// and, with `payload_logging_enabled`, to the log.
     pub fn safe_detail(&self) -> String {
         match self {
-            Self::UnknownTool(name) => format!("name_bytes={}", name.len()),
+            Self::UnknownTool(name) => format!("name={name}"),
             Self::InvalidArguments(message)
             | Self::Execution { message }
             | Self::ExecutionWithArtifact { message, .. } => {

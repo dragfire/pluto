@@ -3962,7 +3962,6 @@ mod tests {
     fn tool_error_slugs_and_metadata_never_quote_their_text() {
         use crate::tools::ToolError;
         let quoted = [
-            ToolError::UnknownTool(ARGUMENT_SENTINEL.to_string()),
             ToolError::InvalidArguments(ARGUMENT_SENTINEL.to_string()),
             ToolError::Execution {
                 message: ARGUMENT_SENTINEL.to_string(),
@@ -3987,9 +3986,13 @@ mod tests {
             ToolError::InvalidArguments("abcd".into()).safe_detail(),
             "message_bytes=4"
         );
+        // Deliberately readable, unlike the measured variants above: the
+        // warning that logs this also logs `tool` unconditionally, so
+        // measuring the name here would hide nothing while costing the only
+        // detail that makes an unknown-tool line actionable.
         assert_eq!(
             ToolError::UnknownTool("xyz".into()).safe_detail(),
-            "name_bytes=3"
+            "name=xyz"
         );
         assert_eq!(
             ToolError::HostApprovalRequired.safe_detail(),
