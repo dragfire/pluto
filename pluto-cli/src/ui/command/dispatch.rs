@@ -3,8 +3,8 @@
 use std::fmt;
 
 use super::{
-    ACTIVITY_COMMAND, AGENT_SELECT_COMMAND, CLEAR_COMMAND, COMPACT_COMMAND, CommandId,
-    CommandInvocation, CommandOrigin, CommandRegistry, CompletionItem, DIFF_COMMAND,
+    ACTIVITY_COMMAND, AGENT_SELECT_COMMAND, CLEAR_COMMAND, COMPACT_COMMAND, CONTEXT_COMMAND,
+    CommandId, CommandInvocation, CommandOrigin, CommandRegistry, CompletionItem, DIFF_COMMAND,
     EXPAND_COMMAND, LAYOUT_COMMAND, MODEL_REFRESH_COMMAND, MODEL_SAVE_COMMAND,
     MODEL_SELECT_COMMAND, PERMISSIONS_COMMAND, PROVIDER_ADD_COMMAND, ParsedArgument, QUIT_COMMAND,
     RESUME_COMMAND, THEME_SELECT_COMMAND, YOLO_COMMAND,
@@ -146,6 +146,7 @@ enum DispatchPlan {
     Clear,
     Yolo,
     Activity(ActivityDetail),
+    Context,
     Compact(CompactionMode),
 }
 
@@ -322,13 +323,16 @@ pub(crate) fn dispatch(
             };
             DispatchPlan::Activity(detail)
         }
+        CONTEXT_COMMAND => {
+            no_arguments(&invocation, "context accepts no arguments")?;
+            DispatchPlan::Context
+        }
         COMPACT_COMMAND => {
-            let value = one_value(&invocation, "compact requires auto or off")?;
-            DispatchPlan::Compact(match value {
-                "auto" => CompactionMode::Auto,
-                "off" => CompactionMode::Off,
-                _ => return Err(DispatchError::InvalidInvocation(value.to_string())),
-            })
+            let value = one_value(&invocation, "compact requires summarize, trim, or off")?;
+            let Some(mode) = CompactionMode::parse(value) else {
+                return Err(DispatchError::InvalidInvocation(value.to_string()));
+            };
+            DispatchPlan::Compact(mode)
         }
         _ => return Err(DispatchError::UnknownCommand(invocation.command().clone())),
     };
@@ -453,15 +457,21 @@ pub(crate) fn dispatch(
                 .into_iter()
                 .collect()
         }
+        DispatchPlan::Context => {
+            screen.composer_mut().clear_input_and_dismiss();
+            // This is informational while a turn may still be running, so it
+            // follows the progress path and does not release the composer.
+            let report = screen.context_report();
+            screen.on_progress(report);
+            Vec::new()
+        }
         DispatchPlan::Compact(mode) => {
             screen.composer_mut().clear_input_and_dismiss();
-            let label = match mode {
-                CompactionMode::Auto => "auto",
-                CompactionMode::Off => "off",
-            };
-            screen.on_event(pluto_engine::agent::AgentEvent::Notice(format!(
+            screen.set_compaction_mode(mode);
+            let label = mode.label();
+            screen.on_progress(format!(
                 "Context compaction set to {label}; applies to the next provider request. Explicit agent max_history_bytes caps still apply."
-            )));
+            ));
             vec![UiEffect::SetCompaction(mode)]
         }
     };

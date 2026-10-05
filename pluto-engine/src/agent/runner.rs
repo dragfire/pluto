@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem::discriminant;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 
 use futures::StreamExt;
@@ -11,22 +11,31 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
 use super::budget::{BudgetKind, PromptTurnBudgetTracker};
+use super::compaction::{
+    CompactionRequest, CompactionRetry, KEEP_RECENT_ENTRIES, MIN_BUDGET_FOR_SUMMARY_BYTES,
+    ModelCompactor, SUMMARY_MAX_OUTPUT_TOKENS, SUMMARY_SYSTEM_PROMPT, compaction_threshold_bytes,
+    min_reclaim_bytes,
+};
 use super::fsm::transition;
 use super::protocol::{
     AgentCapabilitySnapshot, AgentEvent, AgentInput, AgentPhase, AgentState, AgentTransition,
-    ApprovalCall, ApprovalDecision, LlmPhase, MAX_PENDING_STEER_BYTES, MAX_PENDING_STEERS,
+    ApprovalCall, ApprovalDecision, CompactionBudgetDecision, CompactionFailure,
+    ContextBudgetSource, ContextSnapshot, LlmPhase, MAX_PENDING_STEER_BYTES, MAX_PENDING_STEERS,
     SteerRejection, SteerRequest, ToolBatchCall, ToolStatus, WORKSPACE_GRANT_TTL,
 };
 use super::spec::{Agent, ToolFilter};
 use super::{AgentError, Result};
 use crate::config::{CompactionMode, ReasoningEffort};
-use crate::context::{ContextAssembler, ResolvedHistoryBudget, system_message};
-use crate::history::{History, InterruptionCause, Message, Role};
+use crate::context::{
+    BYTES_PER_TOKEN, ContextAssembler, ResolvedHistoryBudget, explicit_context_limit_tokens,
+    message_bytes, plain_message_bytes, system_message,
+};
+use crate::history::{History, HistoryEntry, InterruptionCause, Message, MessageId, Role};
 use crate::providers::{
     LlmProviderRegistry, LlmRequestOptions, ProviderError, ProviderTimeoutPhase, StopReason,
-    StreamEvent, ToolCall, ToolCallId,
+    StreamEvent, TokenUsage, ToolCall, ToolCallId,
 };
-use crate::store::{HistoryStore as _, WorkspaceKey};
+use crate::store::{CompactedHistory, HistoryStore as _, WorkspaceKey};
 use crate::tools::{
     ApprovalPolicy, ExecutionContext, ExecutionPolicy, GrantKey, GrantResolution, GrantScope,
     PermissionRule, ToolRegistry,
@@ -140,6 +149,112 @@ struct TransitionPlan {
     starting_llm: bool,
     steer_boundary: bool,
     budget_stop: Option<(BudgetKind, Vec<ToolCallId>)>,
+}
+
+/// What the pre-assembly compaction attempt settled on.
+enum CompactionAttempt {
+    /// Assemble the request from these messages. `failure` is set when
+    /// summarization was attempted and produced no checkpoint, so the trim that
+    /// follows can be reported as the fallback it is.
+    Prepared {
+        messages: Vec<Message>,
+        failure: Option<CompactionFailure>,
+        history_snapshot: CompactionHistorySnapshot,
+    },
+    /// The user cancelled during the summarization. The turn ends and no
+    /// further provider request is made.
+    Cancelled,
+    /// Reported usage exhausted the turn token cap; the actor already closed
+    /// the turn and the primary provider request must not be issued.
+    BudgetExhausted,
+}
+
+enum CompactionContinuation {
+    Continue,
+    StopTurn,
+    Cancelled,
+}
+
+async fn await_compaction_continuation(
+    continue_rx: tokio::sync::oneshot::Receiver<bool>,
+    cancel_token: &tokio_util::sync::CancellationToken,
+) -> Result<CompactionContinuation> {
+    tokio::select! {
+        biased;
+        result = continue_rx => match result.map_err(|_| AgentError::InputChannelClosed)? {
+            false => Ok(CompactionContinuation::StopTurn),
+            true if cancel_token.is_cancelled() => Ok(CompactionContinuation::Cancelled),
+            true => Ok(CompactionContinuation::Continue),
+        },
+        _ = cancel_token.cancelled() => Ok(CompactionContinuation::Cancelled),
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CompactionHistorySnapshot {
+    durable_history_bytes: usize,
+    protected_prefix_len: usize,
+    active_checkpoint_id: Option<MessageId>,
+    checkpoint_covers_through_id: Option<MessageId>,
+    active_summary_covered_entries: Option<u64>,
+}
+
+impl From<&CompactedHistory> for CompactionHistorySnapshot {
+    fn from(history: &CompactedHistory) -> Self {
+        Self {
+            durable_history_bytes: history.durable_history_bytes,
+            protected_prefix_len: history.pinned.len() + usize::from(history.checkpoint.is_some()),
+            active_checkpoint_id: history.checkpoint.as_ref().map(|cp| cp.id),
+            checkpoint_covers_through_id: history
+                .checkpoint
+                .as_ref()
+                .map(|cp| cp.covers_through_id),
+            active_summary_covered_entries: history.active_summary_covered_entries,
+        }
+    }
+}
+
+fn track_compaction_group(entry: &HistoryEntry, pending: &mut HashSet<String>) {
+    match entry {
+        HistoryEntry::Message(message) => {
+            for call in &message.tool_calls {
+                pending.insert(call.id.as_str().to_string());
+            }
+            if let Some(call_id) = &message.tool_call_id {
+                pending.remove(call_id);
+            }
+        }
+        HistoryEntry::ToolCancelled { tool_call_id, .. } => {
+            pending.remove(tool_call_id.as_str());
+        }
+        HistoryEntry::TurnInterrupted { .. }
+        | HistoryEntry::AgentTransition { .. }
+        | HistoryEntry::Summary { .. } => {}
+    }
+}
+
+fn entry_is_user(entry: &HistoryEntry) -> bool {
+    matches!(entry, HistoryEntry::Message(message) if message.role == Role::User)
+}
+
+fn selected_user_prompts_are_pinned(
+    compacted: &CompactedHistory,
+    selected: &[crate::history::IdentifiedHistoryEntry],
+    newer_user_in_tail: bool,
+) -> bool {
+    if selected.is_empty() || !selected.iter().all(|item| entry_is_user(&item.entry)) {
+        return false;
+    }
+    // Checkpoint reconstruction pins the opening prompt and the newest
+    // covered prompt, except that a newer user prompt in the tail suppresses
+    // the latter. The selected slice is clipped by row id, so duplicate text
+    // cannot make a newly covered row look already pinned.
+    match (compacted.checkpoint.is_some(), newer_user_in_tail) {
+        (false, false) => selected.len() <= 2,
+        (false, true) => selected.len() == 1,
+        (true, false) => selected.len() == 1,
+        (true, true) => false,
+    }
 }
 
 type ToolTasks = HashMap<ToolCallId, AbortOnDropHandle<Result<()>>>;
@@ -336,6 +451,17 @@ pub struct AgentRunner {
     /// growing count means more of the conversation just went away.
     trim_reported: AtomicUsize,
     compaction_mode: RwLock<CompactionMode>,
+    /// Suppression state, so a failed or barely-effective summarization is not
+    /// retried on every request. Without it, a failure leaves history above the
+    /// threshold, trimming does nothing below 100% of the budget, and the next
+    /// assembly attempts summarization again immediately.
+    compaction_retry: Mutex<CompactionRetry>,
+    /// A failure waiting to be reported together with what trimming then did.
+    ///
+    /// Two-step because the counts belong to the trim, which runs after the
+    /// attempt: reporting the failure when it happens would say what went wrong
+    /// without saying what it cost.
+    pending_compaction_failure: Mutex<Option<CompactionFailure>>,
 }
 
 /// Hand-written because `resolver` is a boxed closure, which has no `Debug`
@@ -361,6 +487,7 @@ impl std::fmt::Debug for AgentRunner {
             .field("session_grants", &self.session_grants)
             .field("trim_reported", &self.trim_reported)
             .field("compaction_mode", &self.compaction_mode)
+            .field("compaction_retry", &self.compaction_retry)
             .finish_non_exhaustive()
     }
 }
@@ -398,7 +525,9 @@ impl AgentRunner {
             workspace_grants: RwLock::new(Vec::new()),
             workspace,
             trim_reported: AtomicUsize::new(0),
-            compaction_mode: RwLock::new(CompactionMode::Auto),
+            compaction_mode: RwLock::new(CompactionMode::default()),
+            compaction_retry: Mutex::new(CompactionRetry::default()),
+            pending_compaction_failure: Mutex::new(None),
         }
     }
 
@@ -704,6 +833,9 @@ impl AgentRunner {
                 .reasoning_effort
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
+            // A turn's completion is deliberately unbounded; see
+            // `LlmRequestOptions::max_output_tokens`.
+            max_output_tokens: None,
         }
     }
 
@@ -1205,13 +1337,54 @@ impl AgentRunner {
             input = AgentInput::LlmFailed(AgentError::Failure(message));
         }
 
+        // A summary request is reserved at the actor boundary, not by sending
+        // a notice into this same queue. The worker cannot start the provider
+        // call until it receives this explicit budget decision.
+        let mut compaction_budget_stop = None;
+        if let AgentInput::CompactionStarted {
+            reserved_tokens,
+            decision,
+        } = &mut input
+        {
+            let decision_result = if let Some(budget) = turn.tracker.as_mut() {
+                if budget.active_time_exhausted(Instant::now()) {
+                    compaction_budget_stop = Some(BudgetKind::ActiveTime);
+                    CompactionBudgetDecision::StopTurn(BudgetKind::ActiveTime)
+                } else {
+                    budget.reserve_auxiliary_request(*reserved_tokens).map_or(
+                        CompactionBudgetDecision::Proceed,
+                        CompactionBudgetDecision::Declined,
+                    )
+                }
+            } else {
+                compaction_budget_stop = Some(BudgetKind::ModelRequests);
+                CompactionBudgetDecision::StopTurn(BudgetKind::ModelRequests)
+            };
+            if let Some(reply) = decision.take()
+                && reply.send(decision_result).is_err()
+            {
+                tracing::debug!("summarization worker ended before its budget decision");
+            }
+        }
+
         let TransitionPlan {
             mut next,
             approval_reasons,
             starting_llm,
             steer_boundary,
-            budget_stop,
+            mut budget_stop,
         } = self.plan_transition(turn, &previous, &input).await?;
+
+        if let Some(kind) = compaction_budget_stop {
+            budget_stop = Some((kind, Vec::new()));
+        }
+
+        if let AgentInput::CompactionFinished { continue_turn, .. } = &mut input
+            && let Some(reply) = continue_turn.take()
+            && reply.send(budget_stop.is_none()).is_err()
+        {
+            tracing::debug!("summarization worker ended before its continuation decision");
+        }
 
         if let Some((kind, unresolved)) = budget_stop {
             self.reject_pending_steers(
@@ -1223,10 +1396,19 @@ impl AgentRunner {
             // One exit for every dimension: whatever ran out, the prompt turn
             // closes its unresolved calls, records why it stopped, and
             // lands in `Idle` ready for a follow-up prompt.
+            if (compaction_budget_stop.is_some()
+                || matches!(input, AgentInput::CompactionFinished { .. }))
+                && let Some(budget) = turn.tracker.as_mut()
+            {
+                budget.cancel_pending_model_request();
+            }
             if let Some(spent) = turn.tracker.take() {
                 self.terminate_for_budget(session_id, kind, &spent, &unresolved)
                     .await?;
             }
+            // When compaction spends the final permitted tokens, its worker
+            // has already received `false` and will issue no primary request.
+            turn.llm_task = None;
             turn.set_phase(AgentState::Idle);
             turn.approval_decisions.clear();
             self.apply_pending_agent(session_id, &mut turn.pending_agent)
@@ -1283,7 +1465,11 @@ impl AgentRunner {
             | AgentInput::AgentSwitchRequested { .. }
             | AgentInput::StreamingStarted
             | AgentInput::ReasoningStarted
-            | AgentInput::ToolTaskFailed { .. } => {}
+            | AgentInput::ToolTaskFailed { .. }
+            // The stream task is still running — a summarization is a step
+            // inside it — so clearing `llm_task` here would orphan the handle.
+            | AgentInput::CompactionStarted { .. }
+            | AgentInput::CompactionFinished { .. } => {}
         }
 
         turn.set_phase(next.clone());
@@ -2073,6 +2259,23 @@ impl AgentRunner {
             _ => {}
         }
 
+        if let AgentInput::CompactionFinished {
+            reserved_tokens,
+            usage,
+            ..
+        } = input
+            && let Some(budget) = turn.tracker.as_mut()
+        {
+            if let Some(warning) = budget.record_auxiliary_usage(*reserved_tokens, usage.as_ref()) {
+                self.emit(AgentEvent::BudgetWarning(warning)).await?;
+            }
+            if budget.active_time_exhausted(Instant::now()) {
+                budget_stop = Some((BudgetKind::ActiveTime, Vec::new()));
+            } else if budget.tokens_exhausted() {
+                budget_stop = Some((BudgetKind::TotalTokens, Vec::new()));
+            }
+        }
+
         if let AgentInput::LlmCompleted { usage, calls, .. } = input
             && let Some(budget) = turn.tracker.as_mut()
         {
@@ -2143,7 +2346,9 @@ impl AgentRunner {
             let budget = turn.tracker.get_or_insert_with(|| {
                 PromptTurnBudgetTracker::new(self.spec().prompt_turn_budget())
             });
-            if budget.has_model_request_available() {
+            if budget.active_time_exhausted(Instant::now()) {
+                budget_stop = Some((BudgetKind::ActiveTime, Vec::new()));
+            } else if budget.has_model_request_available() {
                 budget.record_model_request();
             } else {
                 // Checked before the request is spawned, so the limit is a
@@ -2429,6 +2634,392 @@ impl AgentRunner {
     /// rendering, while `input_tx` gets a `StreamingStarted`/`ReasoningStarted`
     /// only when the phase actually switches. A chunk is not a control-flow
     /// event, and sending one per token would persist a state write per token.
+    async fn attempt_compaction(
+        &self,
+        session_id: &str,
+        budget: Option<usize>,
+        model_silence_timeout: Duration,
+        cancel_token: &tokio_util::sync::CancellationToken,
+    ) -> Result<CompactionAttempt> {
+        let mode = self.compaction_mode();
+        let compacted = self.history_store.load_compacted(session_id).await?;
+        let mut history_snapshot = CompactionHistorySnapshot::from(&compacted);
+        let active = compacted.clone().into_messages();
+        let active_bytes: usize = active.iter().map(message_bytes).sum();
+        let Some(budget) = budget.filter(|_| mode.summarizes()) else {
+            return Ok(CompactionAttempt::Prepared {
+                messages: active,
+                failure: None,
+                history_snapshot,
+            });
+        };
+        // A small request budget cannot carry a useful checkpoint and its live
+        // tail, so the bounded fallback trim handles it directly.
+        if budget < MIN_BUDGET_FOR_SUMMARY_BYTES {
+            return Ok(CompactionAttempt::Prepared {
+                messages: active,
+                failure: None,
+                history_snapshot,
+            });
+        }
+
+        if active_bytes <= compaction_threshold_bytes(budget) {
+            return Ok(CompactionAttempt::Prepared {
+                messages: active,
+                failure: None,
+                history_snapshot,
+            });
+        }
+
+        // Scoped so the guard is released before the first `await` below: a
+        // `std::sync::MutexGuard` is not `Send`, and holding one across an
+        // await would make this whole task unspawnable.
+        let suppression = {
+            let mut retry = self
+                .compaction_retry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if retry.may_attempt(history_snapshot.durable_history_bytes) {
+                None
+            } else {
+                Some(
+                    retry
+                        .take_abandoned_notice()
+                        .then_some(CompactionFailure::Abandoned),
+                )
+            }
+        };
+        if let Some(failure) = suppression {
+            return Ok(CompactionAttempt::Prepared {
+                messages: active,
+                failure,
+                history_snapshot,
+            });
+        }
+
+        let Some(candidate_boundary) = self
+            .history_store
+            .checkpoint_boundary(session_id, KEEP_RECENT_ENTRIES)
+            .await?
+        else {
+            return Ok(self.compaction_deferred(active, history_snapshot, budget));
+        };
+        // A boundary that does not advance past the active checkpoint would
+        // summarize a summary and reclaim nothing.
+        if compacted
+            .checkpoint
+            .as_ref()
+            .is_some_and(|checkpoint| candidate_boundary <= checkpoint.covers_through_id)
+        {
+            return Ok(self.compaction_deferred(active, history_snapshot, budget));
+        }
+
+        let previous_cover = compacted
+            .checkpoint
+            .as_ref()
+            .map(|checkpoint| checkpoint.covers_through_id);
+        let span = self
+            .history_store
+            .load_entries_span(session_id, previous_cover, candidate_boundary)
+            .await?;
+        let summary_system = Message {
+            role: Role::System,
+            content: SUMMARY_SYSTEM_PROMPT.to_string(),
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+            reasoning: None,
+            tool_status: None,
+        };
+        let prior_checkpoint = compacted.checkpoint.as_ref().map(|checkpoint| Message {
+            role: Role::Assistant,
+            content: format!("Previous context checkpoint:\n{}", checkpoint.content),
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+            reasoning: None,
+            tool_status: None,
+        });
+        let system_and_output_bytes = message_bytes(&summary_system)
+            .saturating_add(SUMMARY_MAX_OUTPUT_TOKENS as usize * BYTES_PER_TOKEN);
+        let summary_input_limit = budget.saturating_sub(system_and_output_bytes);
+        let mut used_bytes = compacted.pinned.iter().map(message_bytes).sum::<usize>();
+        used_bytes = used_bytes.saturating_add(prior_checkpoint.as_ref().map_or(0, message_bytes));
+        let mut pending_calls = HashSet::new();
+        let mut safe_len = 0;
+        for (index, identified) in span.iter().enumerate() {
+            let message = identified.entry.clone().into_message();
+            let message_size = message_bytes(&message);
+            if used_bytes.saturating_add(message_size) > summary_input_limit {
+                break;
+            }
+            used_bytes = used_bytes.saturating_add(message_size);
+            track_compaction_group(&identified.entry, &mut pending_calls);
+            if pending_calls.is_empty() {
+                safe_len = index + 1;
+            }
+        }
+        if safe_len == 0 {
+            return Ok(self.compaction_deferred(active, history_snapshot, budget));
+        }
+        let selected = &span[..safe_len];
+        let newer_user_in_tail = span[safe_len..]
+            .iter()
+            .any(|entry| entry_is_user(&entry.entry))
+            || compacted.tail.iter().skip(span.len()).any(entry_is_user);
+        if selected_user_prompts_are_pinned(&compacted, selected, newer_user_in_tail) {
+            return Ok(self.compaction_deferred(active, history_snapshot, budget));
+        }
+        let boundary = selected.last().map(|entry| entry.id).ok_or_else(|| {
+            AgentError::Failure("bounded compaction span lost its boundary".to_string())
+        })?;
+        let covered_entries = selected.len();
+        let mut covered = Vec::with_capacity(
+            covered_entries + compacted.pinned.len() + usize::from(prior_checkpoint.is_some()),
+        );
+        covered.extend(compacted.pinned.iter().cloned());
+        if let Some(checkpoint) = prior_checkpoint {
+            covered.push(checkpoint);
+        }
+        covered.extend(
+            selected
+                .iter()
+                .map(|identified| identified.entry.clone().into_message()),
+        );
+        let summary_request_bytes = message_bytes(&summary_system)
+            .saturating_add(covered.iter().map(message_bytes).sum::<usize>());
+        let reserved_tokens = u64::try_from(summary_request_bytes.div_ceil(BYTES_PER_TOKEN))
+            .unwrap_or(u64::MAX)
+            .saturating_add(u64::from(SUMMARY_MAX_OUTPUT_TOKENS));
+        let input = CompactionRequest { covered };
+
+        let (decision_tx, decision_rx) = tokio::sync::oneshot::channel();
+        self.input_tx
+            .send(AgentInput::CompactionStarted {
+                reserved_tokens,
+                decision: Some(decision_tx),
+            })
+            .await?;
+        let decision = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => return Ok(CompactionAttempt::Cancelled),
+            decision = decision_rx => decision.map_err(|_| AgentError::InputChannelClosed)?,
+        };
+        match decision {
+            CompactionBudgetDecision::Proceed => {}
+            CompactionBudgetDecision::Declined(kind) => {
+                tracing::debug!(?kind, "summarization deferred by the prompt-turn budget");
+                return Ok(self.compaction_deferred(active, history_snapshot, budget));
+            }
+            CompactionBudgetDecision::StopTurn(_) => {
+                return Ok(CompactionAttempt::BudgetExhausted);
+            }
+        }
+
+        let provider = self
+            .provider_for(self.spec().provider_id())
+            .ok_or_else(|| {
+                AgentError::Configuration(format!(
+                    "unknown provider: {}",
+                    self.spec().provider_id()
+                ))
+            })?;
+        let compactor = ModelCompactor::new(provider, model_silence_timeout);
+        self.emit(AgentEvent::ContextCompacting).await?;
+
+        let outcome = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => return Ok(CompactionAttempt::Cancelled),
+            outcome = compactor.compact(input) => outcome,
+        };
+
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                match self
+                    .finish_compaction(reserved_tokens, None, cancel_token)
+                    .await?
+                {
+                    CompactionContinuation::Continue => {}
+                    CompactionContinuation::StopTurn => {
+                        return Ok(CompactionAttempt::BudgetExhausted);
+                    }
+                    CompactionContinuation::Cancelled => {
+                        return Ok(CompactionAttempt::Cancelled);
+                    }
+                }
+                return Ok(self.compaction_failed(
+                    session_id,
+                    active,
+                    history_snapshot,
+                    budget,
+                    CompactionFailure::Provider(error.to_string()),
+                ));
+            }
+        };
+        if let Some(usage) = &outcome.usage {
+            self.emit(AgentEvent::AuxiliaryUsage {
+                usage: Some(usage.clone()),
+            })
+            .await?;
+        }
+        match self
+            .finish_compaction(reserved_tokens, outcome.usage.as_ref(), cancel_token)
+            .await?
+        {
+            CompactionContinuation::Continue => {}
+            CompactionContinuation::StopTurn => {
+                return Ok(CompactionAttempt::BudgetExhausted);
+            }
+            CompactionContinuation::Cancelled => {
+                return Ok(CompactionAttempt::Cancelled);
+            }
+        }
+
+        // Before anything is written and before any byte count is taken: a
+        // truncated summary reclaims the most of all, by saying the least.
+        let summary = match outcome.validate() {
+            Ok(summary) => summary.to_string(),
+            Err(rejection) => {
+                return Ok(self.compaction_failed(
+                    session_id,
+                    active,
+                    history_snapshot,
+                    budget,
+                    CompactionFailure::Unusable(rejection.detail()),
+                ));
+            }
+        };
+
+        let invalidated_calls = self
+            .history_store
+            .covered_tool_call_ids(session_id, boundary)
+            .await?;
+        self.history_store
+            .save_checkpoint(session_id, boundary, &summary)
+            .await?;
+        for call in invalidated_calls {
+            self.execution_context.forget_call(&call);
+        }
+
+        let after = self.history_store.load_compacted(session_id).await?;
+        history_snapshot = CompactionHistorySnapshot::from(&after);
+        let messages = after.clone().into_messages();
+        let after_bytes: usize = messages.iter().map(message_bytes).sum();
+        let reclaimed = active_bytes.saturating_sub(after_bytes);
+        let required = min_reclaim_bytes(budget);
+        if reclaimed < required {
+            // The checkpoint stays, but the growth gap prevents repeatedly
+            // spending a summary request on marginal relief.
+            return Ok(self.compaction_failed(
+                session_id,
+                messages,
+                history_snapshot,
+                budget,
+                CompactionFailure::Ineffective {
+                    reclaimed_bytes: reclaimed,
+                    required_bytes: required,
+                },
+            ));
+        }
+
+        self.compaction_retry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record_success();
+        // The trim notice is keyed on a growing touched-count; a successful
+        // compaction resets the boundary, so the next genuine trim must be able
+        // to report itself again.
+        self.trim_reported.store(0, Ordering::Relaxed);
+
+        self.emit(AgentEvent::ContextCompacted {
+            reclaimed_bytes: reclaimed,
+            covered_entries,
+        })
+        .await?;
+
+        Ok(CompactionAttempt::Prepared {
+            messages,
+            failure: None,
+            history_snapshot,
+        })
+    }
+
+    async fn finish_compaction(
+        &self,
+        reserved_tokens: u64,
+        usage: Option<&TokenUsage>,
+        cancel_token: &tokio_util::sync::CancellationToken,
+    ) -> Result<CompactionContinuation> {
+        let (continue_tx, continue_rx) = tokio::sync::oneshot::channel();
+        self.input_tx
+            .send(AgentInput::CompactionFinished {
+                reserved_tokens,
+                usage: usage.cloned(),
+                continue_turn: Some(continue_tx),
+            })
+            .await?;
+        await_compaction_continuation(continue_rx, cancel_token).await
+    }
+
+    /// Record a failed attempt and hand back the messages to assemble anyway.
+    ///
+    /// One place, so the retry bookkeeping cannot be forgotten on one of the
+    /// several failure paths — which is how an attempt comes to repeat on every
+    /// request.
+    fn compaction_failed(
+        &self,
+        session_id: &str,
+        messages: Vec<Message>,
+        history_snapshot: CompactionHistorySnapshot,
+        budget: usize,
+        failure: CompactionFailure,
+    ) -> CompactionAttempt {
+        let mut failure = failure;
+        tracing::warn!(
+            session_id,
+            reason = %failure.message(),
+            "context summarization did not produce an effective request; trimming instead"
+        );
+        let mut retry = self
+            .compaction_retry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &failure {
+            CompactionFailure::Provider(_) | CompactionFailure::Unusable(_) => {
+                retry.record_failure(history_snapshot.durable_history_bytes, budget);
+            }
+            CompactionFailure::Ineffective { .. } => {
+                retry.record_ineffective(history_snapshot.durable_history_bytes, budget);
+            }
+            CompactionFailure::Abandoned => retry.record_abandoned(),
+        }
+        if retry.take_abandoned_notice() {
+            failure = CompactionFailure::Abandoned;
+        }
+        drop(retry);
+        CompactionAttempt::Prepared {
+            messages,
+            failure: Some(failure),
+            history_snapshot,
+        }
+    }
+
+    fn compaction_deferred(
+        &self,
+        messages: Vec<Message>,
+        history_snapshot: CompactionHistorySnapshot,
+        budget: usize,
+    ) -> CompactionAttempt {
+        self.compaction_retry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record_deferred(history_snapshot.durable_history_bytes, budget);
+        CompactionAttempt::Prepared {
+            messages,
+            failure: None,
+            history_snapshot,
+        }
+    }
+
     fn spawn_llm_task(
         self: &Arc<Self>,
         session_id: &str,
@@ -2448,45 +3039,188 @@ impl AgentRunner {
                             this.spec().provider_id()
                         ))
                     })?;
-                let history = this.history_store.load_history(&session_id).await?;
                 let spec = this.spec();
                 let allowed_tools = spec.allowed_tools();
                 let schemas = this
                     .tools
                     .schemas_matching(|name| allowed_tools.is_allowed(name));
                 let capabilities = this.capability_snapshot(spec.as_ref());
+                let plan = this.execution_context.plan_handle().for_prompt();
+                let system_bytes = plain_message_bytes(&system_message(
+                    spec.system_prompt(),
+                    this.execution_context.workspace_root(),
+                    &capabilities,
+                ));
+                let schema_bytes = serde_json::to_vec(&schemas)
+                    .map_err(|error| {
+                        AgentError::Configuration(format!(
+                            "unable to size tool schemas: {error}"
+                        ))
+                    })?
+                    .len();
+                let plan_bytes = plan
+                    .as_ref()
+                    .map_or(0, |plan| plain_message_bytes(plan));
+                let overhead_bytes = system_bytes
+                    .saturating_add(schema_bytes)
+                    .saturating_add(plan_bytes);
+                let mode = this.compaction_mode();
                 let resolved = spec.resolved_history_budget();
+                let mut automatic_sizing = None;
+                let mut context_window_tokens = spec.context_window_tokens();
+                let mut advertised_output_tokens = None;
+                let budget_source;
                 let budget = match resolved {
-                    ResolvedHistoryBudget::Explicit(bytes) => Some(bytes),
-                    ResolvedHistoryBudget::Automatic { context_tokens, max_output_tokens }
-                        if this.compaction_mode() == CompactionMode::Auto => {
-                            let system_bytes = system_message(
-                                spec.system_prompt(),
-                                this.execution_context.workspace_root(),
-                                &capabilities,
-                            ).len();
-                            let schema_bytes = serde_json::to_vec(&schemas).map_err(|error| {
-                                AgentError::Configuration(format!("unable to size tool schemas: {error}"))
-                            })?.len();
-                            Some(ResolvedHistoryBudget::automatic_bytes(
+                    ResolvedHistoryBudget::Explicit(bytes) => {
+                        budget_source = ContextBudgetSource::Explicit;
+                        Some(bytes)
+                    }
+                    ResolvedHistoryBudget::Automatic {
+                        context_tokens,
+                        max_output_tokens,
+                    } => {
+                        context_window_tokens = Some(context_tokens);
+                        advertised_output_tokens = max_output_tokens;
+                        if mode.bounds_history() {
+                            let sizing = ResolvedHistoryBudget::automatic_sizing(
                                 context_tokens,
                                 max_output_tokens,
                                 system_bytes,
                                 schema_bytes,
-                            ).ok_or_else(|| AgentError::Configuration(format!(
-                                "model context window ({context_tokens} tokens) is too small after output and request overhead"
-                            )))?)
+                                plan_bytes,
+                            )
+                            .ok_or_else(|| {
+                                AgentError::Configuration(format!(
+                                    "model context window ({context_tokens} tokens) is too small after output and request overhead"
+                                ))
+                            })?;
+                            automatic_sizing = Some(sizing);
+                            budget_source = ContextBudgetSource::Automatic;
+                            Some(sizing.history_budget_bytes)
+                        } else {
+                            budget_source = ContextBudgetSource::Unbounded;
+                            None
                         }
-                    ResolvedHistoryBudget::Automatic { .. } => None,
+                    }
                 };
+
+                // Summarize before assembling, so the trim below has nothing
+                // left to do in the ordinary case. Cancellation during the
+                // summarization ends the turn here and issues no further
+                // request: the user asked to stop, and falling through to the
+                // trim path would answer Esc with more model work.
+                let compaction = this
+                    .attempt_compaction(
+                        &session_id,
+                        budget,
+                        model_silence_timeout,
+                        &cancel_token,
+                    )
+                    .await?;
+                let (history, history_snapshot) = match compaction {
+                    CompactionAttempt::Cancelled => {
+                        input_tx.send(AgentInput::LlmCancelled).await?;
+                        return Ok::<(), AgentError>(());
+                    }
+                    CompactionAttempt::BudgetExhausted => return Ok::<(), AgentError>(()),
+                    CompactionAttempt::Prepared {
+                        messages,
+                        failure,
+                        history_snapshot,
+                    } => {
+                        if let Some(failure) = failure {
+                            this.pending_compaction_failure
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .replace(failure);
+                        }
+                        (messages, history_snapshot)
+                    }
+                };
+                let active_pressure_bytes = history
+                    .iter()
+                    .map(message_bytes)
+                    .sum::<usize>()
+                    .saturating_add(overhead_bytes);
+                let context_limit_tokens = automatic_sizing
+                    .map(|sizing| sizing.context_limit_tokens)
+                    .or_else(|| {
+                        budget.and_then(|history_budget| {
+                            explicit_context_limit_tokens(history_budget, overhead_bytes)
+                        })
+                    })
+                    .or(context_window_tokens);
+                let output_reserve_tokens =
+                    automatic_sizing.map(|sizing| sizing.output_reserve_tokens);
+                let safety_tokens = automatic_sizing.map(|sizing| sizing.safety_tokens);
+                let overhead_tokens = automatic_sizing
+                    .map(|sizing| sizing.overhead_tokens as u64)
+                    .or_else(|| Some(overhead_bytes.div_ceil(BYTES_PER_TOKEN) as u64));
+                let active_pressure_budget_bytes = budget.map(|history_budget| {
+                    history_budget.saturating_add(overhead_bytes) as u64
+                });
+                let abandoned = this
+                    .compaction_retry
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .abandoned();
+                let effective_mode = if abandoned && mode.summarizes() {
+                    CompactionMode::Trim
+                } else {
+                    mode
+                };
+                let compaction_threshold = budget
+                    .filter(|_| effective_mode.summarizes())
+                    .map(compaction_threshold_bytes)
+                    .map(|threshold| threshold as u64);
+                this.emit(AgentEvent::ContextSnapshot(ContextSnapshot {
+                    context_window_tokens,
+                    advertised_output_tokens,
+                    output_reserve_tokens,
+                    safety_tokens,
+                    context_limit_tokens,
+                    system_prompt_bytes: Some(system_bytes as u64),
+                    tool_schema_bytes: Some(schema_bytes as u64),
+                    plan_bytes: Some(plan_bytes as u64),
+                    overhead_bytes: Some(overhead_bytes as u64),
+                    overhead_tokens,
+                    history_budget_bytes: budget.map(|bytes| bytes as u64),
+                    active_pressure_budget_bytes,
+                    compaction_threshold_bytes: compaction_threshold,
+                    budget_source,
+                    active_pressure_bytes: active_pressure_bytes as u64,
+                    archived_history_bytes: history_snapshot.durable_history_bytes as u64,
+                    compaction_mode: mode,
+                    summarization_abandoned: abandoned,
+                    active_checkpoint_id: history_snapshot.active_checkpoint_id,
+                    checkpoint_covers_through_id: history_snapshot.checkpoint_covers_through_id,
+                    active_summary_covered_entries: history_snapshot
+                        .active_summary_covered_entries,
+                    bytes_per_token: BYTES_PER_TOKEN as u32,
+                }))
+                .await?;
+
                 let assembler = ContextAssembler {
                     system_prompt: spec.system_prompt(),
                     workspace_root: this.execution_context.workspace_root(),
                     capabilities: &capabilities,
                     budget,
-                    plan: this.execution_context.plan_handle().for_prompt(),
+                    plan,
                 };
-                let prepared = assembler.assemble(history);
+                let prepared = if history_snapshot.protected_prefix_len == 0 {
+                    assembler.assemble(history)
+                } else {
+                    assembler.assemble_with_protected_prefix(
+                        history,
+                        history_snapshot.protected_prefix_len,
+                    )
+                };
+                let assembled_request_bytes = prepared
+                    .messages
+                    .iter()
+                    .map(message_bytes)
+                    .sum::<usize>()
+                    .saturating_add(schema_bytes);
                 // The elided calls are no longer in the conversation, so
                 // whatever they established has to stop being answered for —
                 // otherwise a stub says "re-run the call" and the re-run
@@ -2496,7 +3230,24 @@ impl AgentRunner {
                 for call_id in &prepared.invalidated_calls {
                     this.execution_context.forget_call(call_id);
                 }
-                if let Some(budget) = budget
+                // A failed summarization and the trimming that replaced it are
+                // one event for the user: "compaction failed" without "and
+                // this is what you lost" is half the report. Taken here, after
+                // the trim has run, because the counts are the trim's.
+                let pending_failure = this
+                    .pending_compaction_failure
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                if let Some(reason) = pending_failure {
+                    this.event_tx
+                        .send(AgentEvent::ContextCompactionFailed {
+                            reason,
+                            elided: prepared.elided,
+                            dropped: prepared.dropped,
+                        })
+                        .await?;
+                } else if let Some(budget) = budget
                     && prepared.touched()
                         > this.trim_reported.swap(prepared.touched(), Ordering::Relaxed)
                 {
@@ -2570,6 +3321,13 @@ impl AgentRunner {
                                 }
                             };
                             let Some(event) = event else {
+                                tracing::info!(
+                                    session_id,
+                                    assembled_request_bytes,
+                                    prompt_tokens = Option::<u64>::None,
+                                    output_tokens = Option::<u64>::None,
+                                    "context request usage observation"
+                                );
                                 if let Err(error) = this.validate_model_tool_calls(&calls) {
                                     save_assistant_turn(
                                         this.history_store.as_ref(),
@@ -2661,6 +3419,13 @@ impl AgentRunner {
                                 }
                                 StreamEvent::ToolCalls(mut stream_calls) => calls.append(&mut stream_calls),
                                 StreamEvent::Done { stop_reason, usage } => {
+                                    tracing::info!(
+                                        session_id,
+                                        assembled_request_bytes,
+                                        prompt_tokens = usage.as_ref().map(|usage| usage.input_tokens),
+                                        output_tokens = usage.as_ref().map(|usage| usage.output_tokens),
+                                        "context request usage observation"
+                                    );
                                     if let Some(usage) = &usage {
                                         this.emit(AgentEvent::StreamUsage {
                                             input_tokens: usage.input_tokens,
@@ -2732,7 +3497,7 @@ impl AgentRunner {
             && !matches!(&error, ProviderError::TimedOut { .. })
         {
             AgentError::Failure(format!(
-                "{error}. Complete durable history was retained; use `/compact auto` if the request exceeds the model context window"
+                "{error}. Automatic context bounds are disabled; use `/compact summarize` to enable summarization and a history budget"
             ))
         } else {
             AgentError::from(error)
@@ -3030,16 +3795,657 @@ fn unresolved_calls(state: &AgentState) -> Vec<ToolCallId> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AgentEvent, AgentInput, SystemTime, VecDeque, drain_prompt_turn_inputs, preempts_budget,
-        resolve_grant,
+        AgentEvent, AgentInput, CompactionContinuation, CompactionFailure,
+        CompactionHistorySnapshot, SystemTime, VecDeque, await_compaction_continuation,
+        drain_prompt_turn_inputs, preempts_budget, resolve_grant, selected_user_prompts_are_pinned,
     };
     use crate::providers::ToolCallId;
+    use crate::store::HistoryStore;
     use crate::tools::{
         ApprovalPolicy, ApprovalReason, ExecutionPolicy, GrantKey, GrantResolution, GrantScope,
         PermissionRule,
     };
+    use async_stream::stream;
+    use async_trait::async_trait;
+    use std::sync::Arc;
     use std::time::Duration;
     use tokio::sync::mpsc;
+
+    #[derive(Debug, Clone)]
+    struct ProbeRequest {
+        history: Vec<crate::history::Message>,
+        options: crate::providers::LlmRequestOptions,
+    }
+
+    #[derive(Debug, Default)]
+    struct CompactionProbe {
+        requests: std::sync::Mutex<Vec<ProbeRequest>>,
+    }
+
+    impl crate::registry::Named for CompactionProbe {
+        fn name(&self) -> &'static str {
+            "compaction-probe"
+        }
+    }
+
+    #[async_trait]
+    impl crate::providers::LlmProvider for CompactionProbe {
+        async fn stream(
+            &self,
+            history: &[crate::history::Message],
+            _tools: &[serde_json::Value],
+            options: crate::providers::LlmRequestOptions,
+        ) -> std::result::Result<crate::providers::TokenStream, crate::providers::ProviderError>
+        {
+            let is_summary = history
+                .first()
+                .is_some_and(|message| message.content == super::SUMMARY_SYSTEM_PROMPT);
+            self.requests.lock().unwrap().push(ProbeRequest {
+                history: history.to_vec(),
+                options,
+            });
+            let response = if is_summary {
+                format!(
+                    "## Task and constraints\n{}",
+                    "The repeated prompt is active work; preserve decisions and next steps. "
+                        .repeat(8)
+                )
+            } else {
+                "Continued from the current context.".to_string()
+            };
+            Ok(Box::pin(stream! {
+                yield Ok(crate::providers::StreamEvent::TextChunk(response));
+                yield Ok(crate::providers::StreamEvent::Done {
+                    stop_reason: crate::providers::StopReason::EndTurn,
+                    usage: None,
+                });
+            }))
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct BlockingSummaryProbe {
+        calls: std::sync::atomic::AtomicUsize,
+        summary_started: tokio::sync::Notify,
+    }
+
+    impl crate::registry::Named for BlockingSummaryProbe {
+        fn name(&self) -> &'static str {
+            "blocking-summary-probe"
+        }
+    }
+
+    #[async_trait]
+    impl crate::providers::LlmProvider for BlockingSummaryProbe {
+        async fn stream(
+            &self,
+            history: &[crate::history::Message],
+            _tools: &[serde_json::Value],
+            _options: crate::providers::LlmRequestOptions,
+        ) -> std::result::Result<crate::providers::TokenStream, crate::providers::ProviderError>
+        {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let is_summary = history
+                .first()
+                .is_some_and(|message| message.content == super::SUMMARY_SYSTEM_PROMPT);
+            if is_summary {
+                self.summary_started.notify_one();
+            }
+            Ok(Box::pin(stream! {
+                if is_summary {
+                    std::future::pending::<()>().await;
+                } else {
+                    yield Ok(crate::providers::StreamEvent::TextChunk(
+                        "unexpected ordinary request".to_string(),
+                    ));
+                    yield Ok(crate::providers::StreamEvent::Done {
+                        stop_reason: crate::providers::StopReason::EndTurn,
+                        usage: None,
+                    });
+                }
+            }))
+        }
+    }
+
+    fn probe_message(
+        role: crate::history::Role,
+        content: impl Into<String>,
+    ) -> crate::history::Message {
+        crate::history::Message {
+            role,
+            content: content.into(),
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+            reasoning: None,
+            tool_status: None,
+        }
+    }
+
+    async fn run_probe_turn(
+        session_id: &'static str,
+        store: Arc<crate::history::History>,
+        provider: Arc<CompactionProbe>,
+    ) -> (Vec<ProbeRequest>, Vec<super::ContextSnapshot>) {
+        let mut providers: crate::providers::LlmProviderRegistry = crate::registry::Registry::new();
+        providers.register("compaction-probe", provider.clone());
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        let (input_tx, input_rx) = mpsc::channel(256);
+        let runner = Arc::new(super::AgentRunner::new(
+            store,
+            providers,
+            crate::registry::Registry::new(),
+            crate::tools::ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
+            event_tx,
+            input_tx.clone(),
+            Arc::new(crate::agent::AgentSpec {
+                name: "test".to_string(),
+                provider: "compaction-probe".to_string(),
+                system_prompt: "You are a test agent.".to_string(),
+                tools: crate::agent::ToolFilter::All,
+                budget: crate::agent::PromptTurnBudget::default(),
+                max_history_bytes: None,
+            }),
+        ));
+        let running = runner.clone();
+        let loop_task = tokio::spawn(async move { running.run_loop(session_id, input_rx).await });
+        input_tx
+            .send(AgentInput::Prompt("new turn".to_string()))
+            .await
+            .unwrap();
+        let mut snapshots = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match event_rx.recv().await {
+                    Some(AgentEvent::ContextSnapshot(snapshot)) => snapshots.push(snapshot),
+                    Some(AgentEvent::PromptTurnComplete { .. }) => break,
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+        })
+        .await
+        .expect("the probe turn should complete");
+        runner.shutdown().await.unwrap();
+        loop_task.await.unwrap().unwrap();
+        (provider.requests.lock().unwrap().clone(), snapshots)
+    }
+
+    fn selected_user(id: i64, text: &str) -> crate::store::IdentifiedHistoryEntry {
+        crate::store::IdentifiedHistoryEntry {
+            id: crate::history::MessageId::from(id),
+            entry: crate::history::HistoryEntry::Message(crate::history::Message {
+                role: crate::history::Role::User,
+                content: text.to_string(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+                reasoning: None,
+                tool_status: None,
+            }),
+        }
+    }
+
+    fn checkpointed_history() -> crate::store::CompactedHistory {
+        crate::store::CompactedHistory {
+            checkpoint: Some(crate::store::Checkpoint {
+                id: crate::history::MessageId::from(10),
+                covers_through_id: crate::history::MessageId::from(8),
+                content: "checkpoint".to_string(),
+            }),
+            pinned: vec![selected_user(1, "same text").entry.into_message()],
+            ..crate::store::CompactedHistory::default()
+        }
+    }
+
+    #[test]
+    fn pinned_prompt_deferral_tracks_which_rows_reconstruction_will_keep() {
+        let no_checkpoint = crate::store::CompactedHistory::default();
+        let one = [selected_user(1, "opening")];
+        let two = [selected_user(1, "opening"), selected_user(2, "followup")];
+        let three = [
+            selected_user(1, "opening"),
+            selected_user(2, "followup"),
+            selected_user(3, "latest"),
+        ];
+
+        assert!(selected_user_prompts_are_pinned(
+            &no_checkpoint,
+            &one,
+            false
+        ));
+        assert!(selected_user_prompts_are_pinned(
+            &no_checkpoint,
+            &two,
+            false
+        ));
+        assert!(!selected_user_prompts_are_pinned(
+            &no_checkpoint,
+            &three,
+            false
+        ));
+        assert!(selected_user_prompts_are_pinned(&no_checkpoint, &one, true));
+
+        let checkpointed = checkpointed_history();
+        assert!(selected_user_prompts_are_pinned(&checkpointed, &one, false));
+        let duplicate_prompt_after_coverage = [selected_user(9, "same text")];
+        assert!(
+            !selected_user_prompts_are_pinned(
+                &checkpointed,
+                &duplicate_prompt_after_coverage,
+                true
+            ),
+            "a selected row after the old coverage boundary is not the pinned opening row"
+        );
+        assert!(!selected_user_prompts_are_pinned(
+            &checkpointed,
+            &two,
+            false
+        ));
+    }
+
+    #[tokio::test]
+    async fn prompt_only_deferral_uses_store_boundaries_and_allows_new_covered_rows() {
+        let pinned_only = Arc::new(crate::history::History::in_memory().await.unwrap());
+        pinned_only
+            .save_message(
+                "pinned-only",
+                probe_message(crate::history::Role::User, "opening task"),
+            )
+            .await
+            .unwrap();
+        pinned_only
+            .save_message(
+                "pinned-only",
+                probe_message(crate::history::Role::User, "newer tail task"),
+            )
+            .await
+            .unwrap();
+        for _ in 0..10 {
+            pinned_only
+                .save_message(
+                    "pinned-only",
+                    probe_message(
+                        crate::history::Role::Assistant,
+                        "recent work ".repeat(4_500),
+                    ),
+                )
+                .await
+                .unwrap();
+        }
+        let pinned_only_provider = Arc::new(CompactionProbe::default());
+        let (requests, snapshots) =
+            run_probe_turn("pinned-only", pinned_only, pinned_only_provider).await;
+        assert_eq!(requests.len(), 1);
+        assert_ne!(requests[0].history[0].content, super::SUMMARY_SYSTEM_PROMPT);
+        assert!(
+            snapshots[0].active_pressure_bytes > snapshots[0].compaction_threshold_bytes.unwrap()
+        );
+
+        let store = Arc::new(crate::history::History::in_memory().await.unwrap());
+        store
+            .save_message(
+                "duplicate-after-checkpoint",
+                probe_message(crate::history::Role::User, "same opening task"),
+            )
+            .await
+            .unwrap();
+        store
+            .save_message(
+                "duplicate-after-checkpoint",
+                probe_message(
+                    crate::history::Role::Assistant,
+                    "covered work ".repeat(4_500),
+                ),
+            )
+            .await
+            .unwrap();
+        let previous_boundary = store
+            .checkpoint_boundary("duplicate-after-checkpoint", 0)
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .save_checkpoint(
+                "duplicate-after-checkpoint",
+                previous_boundary,
+                "Earlier decisions remain active.",
+            )
+            .await
+            .unwrap();
+        store
+            .save_message(
+                "duplicate-after-checkpoint",
+                probe_message(crate::history::Role::User, "same opening task"),
+            )
+            .await
+            .unwrap();
+        store
+            .save_message(
+                "duplicate-after-checkpoint",
+                probe_message(crate::history::Role::User, "newer tail task"),
+            )
+            .await
+            .unwrap();
+        for _ in 0..10 {
+            store
+                .save_message(
+                    "duplicate-after-checkpoint",
+                    probe_message(
+                        crate::history::Role::Assistant,
+                        "recent work ".repeat(4_500),
+                    ),
+                )
+                .await
+                .unwrap();
+        }
+
+        let provider = Arc::new(CompactionProbe::default());
+        let (requests, snapshots) =
+            run_probe_turn("duplicate-after-checkpoint", store.clone(), provider).await;
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].history[0].content, super::SUMMARY_SYSTEM_PROMPT);
+        assert!(
+            snapshots[0].active_pressure_bytes > snapshots[0].compaction_threshold_bytes.unwrap()
+        );
+        assert_eq!(
+            requests[0].options.max_output_tokens,
+            Some(super::SUMMARY_MAX_OUTPUT_TOKENS)
+        );
+        assert_eq!(
+            requests[0]
+                .history
+                .iter()
+                .filter(|message| {
+                    message.role == crate::history::Role::User
+                        && message.content == "same opening task"
+                })
+                .count(),
+            2
+        );
+        assert!(
+            store
+                .load_compacted("duplicate-after-checkpoint")
+                .await
+                .unwrap()
+                .checkpoint
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn ineffective_checkpoints_do_not_spend_the_runner_failure_budget() {
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let (input_tx, _input_rx) = mpsc::channel(8);
+        let runner = super::AgentRunner::new(
+            Arc::new(crate::history::History::in_memory().await.unwrap()),
+            crate::registry::Registry::new(),
+            crate::registry::Registry::new(),
+            crate::tools::ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
+            event_tx,
+            input_tx,
+            Arc::new(crate::agent::AgentSpec {
+                name: "test".to_string(),
+                provider: "unused".to_string(),
+                system_prompt: "test".to_string(),
+                tools: crate::agent::ToolFilter::All,
+                budget: crate::agent::PromptTurnBudget::default(),
+                max_history_bytes: None,
+            }),
+        );
+        let budget = 800_000;
+
+        for history_bytes in [100_000, 200_000, 400_000] {
+            assert!(
+                runner
+                    .compaction_retry
+                    .lock()
+                    .unwrap()
+                    .may_attempt(history_bytes)
+            );
+            let history_snapshot = CompactionHistorySnapshot {
+                durable_history_bytes: history_bytes,
+                protected_prefix_len: 0,
+                active_checkpoint_id: None,
+                checkpoint_covers_through_id: None,
+                active_summary_covered_entries: None,
+            };
+            let _attempt = runner.compaction_failed(
+                "retry-policy",
+                Vec::new(),
+                history_snapshot,
+                budget,
+                CompactionFailure::Ineffective {
+                    reclaimed_bytes: budget / 5,
+                    required_bytes: budget / 4,
+                },
+            );
+            let mut retry = runner
+                .compaction_retry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(!retry.abandoned());
+            assert!(!retry.take_abandoned_notice());
+        }
+        assert!(runner.compaction_retry.lock().unwrap().may_attempt(500_000));
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_summary_request_sends_no_followup_provider_request() {
+        let store = Arc::new(crate::history::History::in_memory().await.unwrap());
+        store
+            .save_message(
+                "cancel-summary",
+                probe_message(crate::history::Role::User, "opening"),
+            )
+            .await
+            .unwrap();
+        store
+            .save_message(
+                "cancel-summary",
+                probe_message(crate::history::Role::Assistant, "selected work"),
+            )
+            .await
+            .unwrap();
+        store
+            .save_message(
+                "cancel-summary",
+                probe_message(crate::history::Role::User, "newer tail task"),
+            )
+            .await
+            .unwrap();
+        for _ in 0..10 {
+            store
+                .save_message(
+                    "cancel-summary",
+                    probe_message(
+                        crate::history::Role::Assistant,
+                        "recent work ".repeat(4_500),
+                    ),
+                )
+                .await
+                .unwrap();
+        }
+
+        let provider = Arc::new(BlockingSummaryProbe::default());
+        let mut providers: crate::providers::LlmProviderRegistry = crate::registry::Registry::new();
+        providers.register("blocking-summary-probe", provider.clone());
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        let (input_tx, input_rx) = mpsc::channel(256);
+        let runner = Arc::new(super::AgentRunner::new(
+            store.clone(),
+            providers,
+            crate::registry::Registry::new(),
+            crate::tools::ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
+            event_tx,
+            input_tx.clone(),
+            Arc::new(crate::agent::AgentSpec {
+                name: "test".to_string(),
+                provider: "blocking-summary-probe".to_string(),
+                system_prompt: "You are a test agent.".to_string(),
+                tools: crate::agent::ToolFilter::All,
+                budget: crate::agent::PromptTurnBudget::default(),
+                max_history_bytes: None,
+            }),
+        ));
+        let running = runner.clone();
+        let loop_task =
+            tokio::spawn(async move { running.run_loop("cancel-summary", input_rx).await });
+        let summary_started = provider.summary_started.notified();
+        input_tx
+            .send(AgentInput::Prompt("new turn".to_string()))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), summary_started)
+            .await
+            .expect("the summary provider call should start");
+        runner.cancel().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if matches!(event_rx.recv().await, Some(AgentEvent::PromptTurnCancelled)) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("cancellation should close the prompt turn");
+        assert_eq!(provider.calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(
+            store
+                .load_compacted("cancel-summary")
+                .await
+                .unwrap()
+                .checkpoint
+                .is_none()
+        );
+        runner.shutdown().await.unwrap();
+        loop_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancellation_while_waiting_for_compaction_ack_stops_before_primary_request() {
+        let store = Arc::new(crate::history::History::in_memory().await.unwrap());
+        for (role, content) in [
+            (crate::history::Role::User, "opening".to_string()),
+            (crate::history::Role::Assistant, "selected work".to_string()),
+            (crate::history::Role::User, "newer tail task".to_string()),
+        ] {
+            store
+                .save_message("finish-ack-cancel", probe_message(role, content))
+                .await
+                .unwrap();
+        }
+        for _ in 0..10 {
+            store
+                .save_message(
+                    "finish-ack-cancel",
+                    probe_message(
+                        crate::history::Role::Assistant,
+                        "recent work ".repeat(4_500),
+                    ),
+                )
+                .await
+                .unwrap();
+        }
+        store
+            .save_message(
+                "finish-ack-cancel",
+                probe_message(crate::history::Role::User, "current turn"),
+            )
+            .await
+            .unwrap();
+
+        let provider = Arc::new(CompactionProbe::default());
+        let mut providers: crate::providers::LlmProviderRegistry = crate::registry::Registry::new();
+        providers.register("compaction-probe", provider.clone());
+        let (event_tx, _event_rx) = mpsc::channel(16);
+        let (input_tx, mut input_rx) = mpsc::channel(16);
+        let runner = Arc::new(super::AgentRunner::new(
+            store,
+            providers,
+            crate::registry::Registry::new(),
+            crate::tools::ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
+            event_tx,
+            input_tx.clone(),
+            Arc::new(crate::agent::AgentSpec {
+                name: "test".to_string(),
+                provider: "compaction-probe".to_string(),
+                system_prompt: "You are a test agent.".to_string(),
+                tools: crate::agent::ToolFilter::All,
+                budget: crate::agent::PromptTurnBudget::default(),
+                max_history_bytes: None,
+            }),
+        ));
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let worker = runner.spawn_llm_task(
+            "finish-ack-cancel",
+            input_tx,
+            cancel.clone(),
+            Duration::from_secs(5),
+        );
+
+        match tokio::time::timeout(Duration::from_secs(5), input_rx.recv())
+            .await
+            .expect("the worker requests its auxiliary budget reservation")
+            .expect("the worker stays connected")
+        {
+            AgentInput::CompactionStarted { decision, .. } => decision
+                .expect("the worker awaits an actor decision")
+                .send(super::CompactionBudgetDecision::Proceed)
+                .expect("the worker is waiting for the decision"),
+            unexpected => panic!("expected CompactionStarted, got {unexpected:?}"),
+        }
+
+        let continuation_ack = match tokio::time::timeout(Duration::from_secs(5), input_rx.recv())
+            .await
+            .expect("the summary must finish streaming")
+            .expect("the worker stays connected")
+        {
+            AgentInput::CompactionFinished { continue_turn, .. } => {
+                cancel.cancel();
+                continue_turn
+            }
+            unexpected => panic!("unexpected worker input before finish ack: {unexpected:?}"),
+        };
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), input_rx.recv())
+                .await
+                .expect("cancellation is reported to the actor")
+                .expect("the worker stays connected"),
+            AgentInput::LlmCancelled
+        ));
+        drop(continuation_ack);
+        worker.await.unwrap().unwrap();
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].history[0].content, super::SUMMARY_SYSTEM_PROMPT);
+    }
+
+    #[tokio::test]
+    async fn compaction_acknowledgement_distinguishes_stop_from_user_cancellation() {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let (continue_tx, continue_rx) = tokio::sync::oneshot::channel();
+        continue_tx.send(false).unwrap();
+        assert!(matches!(
+            await_compaction_continuation(continue_rx, &cancel).await,
+            Ok(CompactionContinuation::StopTurn)
+        ));
+
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let (continue_tx, continue_rx) = tokio::sync::oneshot::channel();
+        continue_tx.send(true).unwrap();
+        assert!(matches!(
+            await_compaction_continuation(continue_rx, &cancel).await,
+            Ok(CompactionContinuation::Continue)
+        ));
+
+        let cancel = tokio_util::sync::CancellationToken::new();
+        cancel.cancel();
+        let (_continue_tx, continue_rx) = tokio::sync::oneshot::channel();
+        assert!(matches!(
+            await_compaction_continuation(continue_rx, &cancel).await,
+            Ok(CompactionContinuation::Cancelled)
+        ));
+    }
 
     /// R02. Adding a provider mid-session republishes the registry; the
     /// credential policy was computed once at launch and never moved, so the

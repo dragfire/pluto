@@ -36,11 +36,15 @@ impl RegionView for StatusView {
             .effective()
             .order()
             .filter(|status| {
+                let compaction_pending =
+                    *status == StatusLine::Context && screen.context_state().is_compacting();
                 (screen.statusline_state().layout().shows_status()
-                    || *status == StatusLine::Approval)
-                    && screen
-                        .statusline_state()
-                        .is_visible(*status, screen.auto_approve())
+                    || *status == StatusLine::Approval
+                    || compaction_pending)
+                    && (compaction_pending
+                        || screen
+                            .statusline_state()
+                            .is_visible(*status, screen.auto_approve()))
             })
             .map(|status| (status, status.parts(screen, theme)))
             .filter(|(_, spans)| !spans.is_empty())
@@ -194,14 +198,50 @@ impl StatusLine {
                     theme.muted,
                 )]
             }
-            Self::Context => vec![
-                styled(GAP, theme.muted),
-                styled(&compact(screen.tokens().context_tokens()), theme.foreground),
-                styled(
-                    &format!("/{}", compact(u64::from(screen.tokens().context_limit()))),
-                    theme.muted,
-                ),
-            ],
+            Self::Context if screen.context_state().is_compacting() => {
+                vec![styled(&format!("{GAP}Summarizing context…"), theme.status)]
+            }
+            Self::Context => {
+                let context_limit = screen
+                    .context_state()
+                    .snapshot()
+                    .map(|snapshot| snapshot.context_limit_tokens)
+                    .unwrap_or(Some(screen.tokens().context_limit()))
+                    .map_or_else(|| "?".to_string(), |limit| compact(u64::from(limit)));
+                let mut spans = vec![
+                    styled(GAP, theme.muted),
+                    styled(&compact(screen.tokens().context_tokens()), theme.foreground),
+                    styled(&format!("/{context_limit}"), theme.muted),
+                ];
+                if let Some(snapshot) = screen.context_state().snapshot() {
+                    let over_cap = snapshot
+                        .active_pressure_budget_bytes
+                        .is_some_and(|cap| snapshot.active_pressure_bytes > cap);
+                    let demand = snapshot.active_pressure_budget_bytes.map_or_else(
+                        || compact_bytes(snapshot.active_pressure_bytes),
+                        |cap| {
+                            format!(
+                                "{}/{}",
+                                compact_bytes(snapshot.active_pressure_bytes),
+                                compact_bytes(cap)
+                            )
+                        },
+                    );
+                    spans.push(styled(
+                        &format!("{GAP}demand {demand}"),
+                        if over_cap { theme.error } else { theme.muted },
+                    ));
+                    if screen.context_state().summarization_abandoned()
+                        && screen
+                            .context_state()
+                            .mode()
+                            .is_some_and(|mode| mode.summarizes())
+                    {
+                        spans.push(styled(&format!("{GAP}summary stopped"), theme.status));
+                    }
+                }
+                spans
+            }
             // ↑/↓ carry the direction word labels used to: `in`/`out` spent
             // three columns each on text the arrow says in one.
             Self::Input => vec![
@@ -268,6 +308,10 @@ fn compact(count: u64) -> String {
     } else {
         count.to_string()
     }
+}
+
+fn compact_bytes(bytes: u64) -> String {
+    format!("{}B", compact(bytes))
 }
 
 #[cfg(test)]

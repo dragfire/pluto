@@ -245,6 +245,36 @@ impl InterruptionCause {
     }
 }
 
+/// A `messages` row id.
+///
+/// Newtyped because it is the one thing that makes a compaction checkpoint
+/// reconstructible, and a bare `i64` next to the many counts and byte sizes in
+/// this subsystem is an argument waiting to be swapped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct MessageId(i64);
+
+impl MessageId {
+    pub fn as_i64(self) -> i64 {
+        self.0
+    }
+}
+
+impl From<i64> for MessageId {
+    fn from(id: i64) -> Self {
+        Self(id)
+    }
+}
+
+/// A history entry paired with its durable row id.
+///
+/// Compaction uses the id as its coverage boundary. Keeping it next to the
+/// decoded entry avoids reconstructing storage order after flattening.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IdentifiedHistoryEntry {
+    pub id: MessageId,
+    pub entry: HistoryEntry,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum HistoryEntry {
     Message(Message),
@@ -257,6 +287,17 @@ pub enum HistoryEntry {
     },
     AgentTransition {
         transition: AgentTransition,
+    },
+    /// A compaction checkpoint: prose standing in for every entry up to and
+    /// including `covers_through_id`.
+    ///
+    /// Durable history keeps the covered rows, so this entry is additive. It
+    /// takes effect only through [`HistoryStore::load_compacted`]; the
+    /// flattening loaders skip it, because a request carrying both a summary
+    /// and the rows it summarizes states everything twice.
+    Summary {
+        covers_through_id: MessageId,
+        content: String,
     },
 }
 
@@ -293,11 +334,85 @@ impl HistoryEntry {
                 reasoning: None,
                 tool_status: None,
             },
+            Self::Summary { content, .. } => Message {
+                role: Role::System,
+                content,
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+                reasoning: None,
+                tool_status: None,
+            },
         }
+    }
+
+    /// Whether this entry is a compaction checkpoint rather than conversation.
+    ///
+    /// Named rather than matched inline at each call site: the flattening
+    /// loaders, the tail query, and the boundary scan all need the same
+    /// question answered, and three `matches!` are three chances to disagree.
+    pub fn is_summary(&self) -> bool {
+        matches!(self, Self::Summary { .. })
     }
 }
 
-fn transition_annotation(transition: &AgentTransition) -> String {
+/// A session's history as a request should carry it once compaction has run.
+///
+/// The three parts are separate because they come from different places and
+/// have different rules: the checkpoint is chosen, the pinned prompts are
+/// recovered from the span the checkpoint covers, and the tail is everything
+/// the checkpoint does not account for.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CompactedHistory {
+    /// The active checkpoint, or `None` when the session has never compacted.
+    pub checkpoint: Option<Checkpoint>,
+    /// User prompts from the covered span that must survive it, oldest first.
+    ///
+    /// Empty when there is no checkpoint, because nothing has been covered and
+    /// the tail already holds every prompt.
+    pub pinned: Vec<Message>,
+    /// Entries the checkpoint does not cover, oldest first, checkpoints
+    /// excluded.
+    pub tail: Vec<HistoryEntry>,
+    /// Estimated bytes of every retained original non-summary entry.
+    pub durable_history_bytes: usize,
+    /// Number of original entries covered by the selected checkpoint.
+    pub active_summary_covered_entries: Option<u64>,
+}
+
+/// One persisted compaction checkpoint.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Checkpoint {
+    /// This row's own id, so a later compaction can supersede it.
+    pub id: MessageId,
+    /// The newest entry this summary consumed.
+    pub covers_through_id: MessageId,
+    pub content: String,
+}
+
+impl CompactedHistory {
+    /// The messages a request should carry, in order: pinned prompts, then the
+    /// checkpoint, then the uncovered tail.
+    ///
+    /// Pinned prompts precede the checkpoint because the opening task is older
+    /// than everything the summary describes, and a request that states the
+    /// task after summarizing the work done on it reads as a new instruction.
+    pub fn into_messages(self) -> Vec<Message> {
+        let mut messages = self.pinned;
+        if let Some(checkpoint) = self.checkpoint {
+            messages.push(
+                HistoryEntry::Summary {
+                    covers_through_id: checkpoint.covers_through_id,
+                    content: checkpoint.content,
+                }
+                .into_message(),
+            );
+        }
+        messages.extend(self.tail.into_iter().map(HistoryEntry::into_message));
+        messages
+    }
+}
+
+pub(crate) fn transition_annotation(transition: &AgentTransition) -> String {
     fn tools(snapshot: &crate::agent::AgentCapabilitySnapshot) -> String {
         if snapshot.tools.is_empty() {
             "(none)".to_string()
@@ -441,14 +556,81 @@ pub struct SessionSummary {
 #[async_trait]
 pub(crate) trait HistoryStore: Send + Sync {
     async fn load_entries(&self, session_id: &str) -> Result<Vec<HistoryEntry>>;
+
+    /// Non-summary rows strictly after `after` and through `through`, oldest
+    /// first. Used to build a checkpoint from only the newly covered span.
+    async fn load_entries_span(
+        &self,
+        session_id: &str,
+        after: Option<MessageId>,
+        through: MessageId,
+    ) -> Result<Vec<IdentifiedHistoryEntry>>;
+
+    /// Every entry as a provider message, checkpoints excluded.
+    ///
+    /// Checkpoints are skipped rather than flattened: this is the *durable*
+    /// view, and a request carrying both a summary and the rows it summarizes
+    /// states everything twice. Callers that want the compacted shape ask for
+    /// it by name through [`Self::load_compacted`].
     async fn load_history(&self, session_id: &str) -> Result<Vec<Message>> {
         Ok(self
             .load_entries(session_id)
             .await?
             .into_iter()
+            .filter(|entry| !entry.is_summary())
             .map(HistoryEntry::into_message)
             .collect())
     }
+
+    /// The active checkpoint, the prompts pinned out of the span it covers, and
+    /// the entries it does not cover.
+    ///
+    /// Returns an empty checkpoint and the whole history as `tail` for a
+    /// session that has never compacted, so a caller needs no special case for
+    /// the first turn.
+    async fn load_compacted(&self, session_id: &str) -> Result<CompactedHistory>;
+
+    /// Publish a checkpoint covering every entry through `covers_through_id`.
+    ///
+    /// A single insert that deletes nothing, which is what makes this atomic
+    /// without a transaction: a crash leaves either the previous checkpoint or
+    /// this one, and no interleaving produces a third state.
+    async fn save_checkpoint(
+        &self,
+        session_id: &str,
+        covers_through_id: MessageId,
+        content: &str,
+    ) -> Result<()>;
+
+    /// Every `tool_call_id` appearing at or below `boundary`.
+    ///
+    /// Lives here because ids do: the flattening loaders discard them, so a
+    /// caller cannot tell a call inside a checkpoint's span from one in the
+    /// live tail. Forgetting a tail call's artifacts would invalidate evidence
+    /// the model can still see.
+    ///
+    /// Both halves of a tool-call group contribute — the assistant message
+    /// that issued the call and the row that answered it — because a call
+    /// whose result was cancelled appears only in the second.
+    async fn covered_tool_call_ids(
+        &self,
+        session_id: &str,
+        boundary: MessageId,
+    ) -> Result<Vec<String>>;
+
+    /// The newest entry id at or below which a checkpoint boundary may be
+    /// placed, scanning back from the newest entry and stopping `keep_recent`
+    /// entries short of it.
+    ///
+    /// Returns `None` when no legal boundary exists. A boundary is legal only
+    /// between complete tool-call groups: every `tool_calls` issued at or below
+    /// it must have its results at or below it too, or the request opens with
+    /// an orphaned tool result that providers reject.
+    async fn checkpoint_boundary(
+        &self,
+        session_id: &str,
+        keep_recent: usize,
+    ) -> Result<Option<MessageId>>;
     async fn save_message(&self, session_id: &str, msg: Message) -> Result<()>;
     async fn save_messages(&self, session_id: &str, messages: &[Message]) -> Result<()>;
     async fn save_agent_transition(

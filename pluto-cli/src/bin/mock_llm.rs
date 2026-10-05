@@ -42,8 +42,49 @@ use serde::Deserialize;
 #[serde(default)]
 struct Turn {
     content: String,
+    #[serde(default = "default_text_chunk_chars")]
+    text_chunk_chars: usize,
     reasoning: Option<String>,
     tool_calls: Vec<RecordedCall>,
+    /// Serve this turn to context-summarization requests rather than to the
+    /// conversation. Summary turns have their own queue, so a test need not
+    /// predict how many requests precede a compaction.
+    summary: bool,
+    /// Override the `finish_reason`. `Some("length")` is the only way to
+    /// produce the truncated response a summary validity gate must reject;
+    /// `StopReason::MaxTokens` is a terminal result, not an error, so it cannot
+    /// be provoked any other way.
+    finish: Option<String>,
+    /// Optional per-turn usage. `None` keeps the harness default unless
+    /// `omit_usage` is set, which lets budget tests exercise providers that do
+    /// not report usage.
+    usage: Option<ScriptedUsage>,
+    omit_usage: bool,
+    /// Hold a response before its first event to exercise the silence
+    /// watchdog and interactive cancellation.
+    delay_ms: u64,
+    /// Wait for Pluto to close the request socket before responding. Useful
+    /// for proving cancellation reaches the provider stream.
+    wait_for_disconnect_ms: u64,
+    /// Return an HTTP error instead of an SSE stream.
+    http_status: Option<u16>,
+    /// Close after text chunks without a finish reason or `[DONE]`.
+    eof: bool,
+    /// Conditional fixture response keyed by a user-message substring.
+    match_user_text: Option<String>,
+}
+
+const DEFAULT_TEXT_CHUNK_CHARS: usize = 24;
+
+fn default_text_chunk_chars() -> usize {
+    DEFAULT_TEXT_CHUNK_CHARS
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+struct ScriptedUsage {
+    prompt_tokens: u64,
+    completion_tokens: u64,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -65,6 +106,18 @@ struct Options {
     /// original model asked for, and "replay my last session" should not mean
     /// "re-run its side effects against my working tree".
     tame: bool,
+    /// Serve turns in arrival order instead of indexing by the number of
+    /// assistant messages in the request.
+    ///
+    /// Required to exercise context compaction at all: a checkpoint *replaces*
+    /// assistant messages with one summary, so the stateless index goes
+    /// backwards after a compaction and the server replays turns the session
+    /// already had. The stateless default stays for database replay, where it
+    /// survives restarts and concurrent sessions; a fixture server belongs to
+    /// one test process and has neither.
+    sequential: bool,
+    /// Optional JSONL capture of request bodies as Pluto sent them.
+    request_log: Option<std::path::PathBuf>,
 }
 
 fn usage() -> ! {
@@ -76,6 +129,8 @@ fn usage() -> ! {
          \x20 --session <id>    session to replay (default: the one with the most tool calls)\n\
          \x20 --fixture <path>  read turns from a JSON array instead of the database\n\
          \x20 --untamed         replay bash commands verbatim instead of neutering them\n\
+         \x20 --sequential      serve turns in arrival order (required for compaction tests)\n\
+         \x20 --request-log <path> append every chat request body as JSONL\n\
          \x20 --list            list candidate sessions and exit\n"
     );
     std::process::exit(2);
@@ -88,6 +143,8 @@ fn parse_options() -> Result<(Options, bool)> {
         session: None,
         fixture: None,
         tame: true,
+        sequential: false,
+        request_log: None,
     };
     let mut list = false;
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -96,6 +153,10 @@ fn parse_options() -> Result<(Options, bool)> {
         match args[index].as_str() {
             "--untamed" => {
                 options.tame = false;
+                index += 1;
+            }
+            "--sequential" => {
+                options.sequential = true;
                 index += 1;
             }
             "--list" => {
@@ -110,6 +171,7 @@ fn parse_options() -> Result<(Options, bool)> {
                     "--db" => options.database = value.into(),
                     "--session" => options.session = Some(value.clone()),
                     "--fixture" => options.fixture = Some(value.into()),
+                    "--request-log" => options.request_log = Some(value.into()),
                     _ => usage(),
                 }
                 index += 2;
@@ -279,6 +341,12 @@ fn assistant_turns(entries: &[HistoryEntry], options: &Options) -> Vec<Turn> {
                     }
                 })
                 .collect(),
+            // A recorded session has no summarization turns: compaction
+            // requests are scripted, not replayed.
+            summary: false,
+            finish: None,
+            text_chunk_chars: DEFAULT_TEXT_CHUNK_CHARS,
+            ..Turn::default()
         })
         .collect()
 }
@@ -331,12 +399,24 @@ fn main() -> Result<()> {
         }
     );
 
+    // Two cursors, not one: a summarization request is interleaved with the
+    // conversation at a point a test cannot predict, so each queue advances on
+    // its own. Plain locals, because connections are served one at a time.
+    let mut next_turn = 0usize;
+    let mut next_summary = 0usize;
     for stream in listener.incoming() {
         match stream {
             // Handled one at a time on purpose: a single Pluto session issues
             // one request per turn, and serialising them keeps the log readable.
             Ok(stream) => {
-                if let Err(error) = serve(stream, &turns) {
+                if let Err(error) = serve(
+                    stream,
+                    &turns,
+                    options.sequential,
+                    &mut next_turn,
+                    &mut next_summary,
+                    options.request_log.as_deref(),
+                ) {
                     eprintln!("mock-llm: {error:#}");
                 }
             }
@@ -346,7 +426,31 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn serve(mut stream: TcpStream, turns: &[Turn]) -> Result<()> {
+/// Whether this request is Pluto asking for a context summary.
+///
+/// Matched against the engine's own constant rather than a copied string, so
+/// the prompt and this check cannot drift apart.
+fn is_summary_request(request: &serde_json::Value) -> bool {
+    let marker = pluto_engine::agent::SUMMARY_SYSTEM_PROMPT
+        .lines()
+        .next()
+        .unwrap_or_default();
+    !marker.is_empty()
+        && request["messages"]
+            .as_array()
+            .and_then(|messages| messages.first())
+            .and_then(|message| message["content"].as_str())
+            .is_some_and(|content| content.starts_with(marker))
+}
+
+fn serve(
+    mut stream: TcpStream,
+    turns: &[Turn],
+    sequential: bool,
+    next_turn: &mut usize,
+    next_summary: &mut usize,
+    request_log: Option<&std::path::Path>,
+) -> Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut request_line = String::new();
     reader.read_line(&mut request_line)?;
@@ -380,22 +484,78 @@ fn serve(mut stream: TcpStream, turns: &[Turn]) -> Result<()> {
         return respond(&mut stream, "404 Not Found", "text/plain", b"unknown route");
     }
 
-    // The request carries the whole conversation, so the number of assistant
-    // messages already in it is the index of the reply being requested.
     let request: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
-    let served = request["messages"]
+    if let Some(path) = request_log {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .with_context(|| format!("opening request log {}", path.display()))?;
+        serde_json::to_writer(&mut file, &request)?;
+        file.write_all(b"\n")?;
+        file.flush()?;
+    }
+    let summary_request = is_summary_request(&request);
+    let matching_user_text = request["messages"]
         .as_array()
-        .map(|messages| {
+        .and_then(|messages| {
             messages
                 .iter()
-                .filter(|message| message["role"] == "assistant")
-                .count()
+                .rev()
+                .find(|message| message["role"] == "user")
         })
-        .unwrap_or(0);
+        .and_then(|message| message["content"].as_str());
+    let conditional_turn = (!summary_request)
+        .then(|| {
+            turns.iter().enumerate().find(|(_, turn)| {
+                turn.match_user_text
+                    .as_deref()
+                    .zip(matching_user_text)
+                    .is_some_and(|(needle, user)| user.contains(needle))
+            })
+        })
+        .flatten();
 
-    let turn = turns.get(served);
+    // Stateless indexing, the default: the request carries the whole
+    // conversation, so the number of assistant messages already in it is the
+    // index of the reply being requested. It survives restarts and concurrent
+    // sessions, and it is wrong the moment a checkpoint replaces assistant
+    // messages with one summary — the count drops and the server replays turns
+    // the session already had. `--sequential` is for those tests.
+    let (served, turn) = if let Some((index, turn)) = conditional_turn {
+        (index, Some(turn))
+    } else if sequential {
+        let cursor = if summary_request {
+            &mut *next_summary
+        } else {
+            &mut *next_turn
+        };
+        let turn = turns
+            .iter()
+            .enumerate()
+            .filter(|(_, turn)| turn.summary == summary_request && turn.match_user_text.is_none())
+            .nth(*cursor);
+        *cursor += 1;
+        match turn {
+            Some((index, turn)) => (index, Some(turn)),
+            None => (*cursor - 1, None),
+        }
+    } else {
+        let served = request["messages"]
+            .as_array()
+            .map(|messages| {
+                messages
+                    .iter()
+                    .filter(|message| message["role"] == "assistant")
+                    .count()
+            })
+            .unwrap_or(0);
+        (served, turns.get(served))
+    };
     eprintln!(
-        "-> turn {served}{}",
+        "-> turn {served}{}{}",
+        if summary_request { " [summary]" } else { "" },
         match turn {
             Some(turn) if !turn.tool_calls.is_empty() => format!(
                 " ({} tool call(s): {})",
@@ -411,7 +571,55 @@ fn serve(mut stream: TcpStream, turns: &[Turn]) -> Result<()> {
         }
     );
 
+    if let Some(turn) = turn {
+        if let Some(status) = turn.http_status {
+            return respond(
+                &mut stream,
+                &format!("{status} Mock Error"),
+                "application/json",
+                br#"{"error":{"message":"scripted mock failure"}}"#,
+            );
+        }
+        if turn.delay_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(turn.delay_ms));
+        }
+        if turn.wait_for_disconnect_ms > 0 {
+            eprintln!(
+                "mock-llm: disconnect_hold_started timeout_ms={}",
+                turn.wait_for_disconnect_ms
+            );
+            if wait_for_client_disconnect(&stream, turn.wait_for_disconnect_ms)? {
+                return Ok(());
+            }
+            stream.set_nonblocking(false)?;
+        }
+    }
     stream_turn(&mut stream, turn)
+}
+
+fn wait_for_client_disconnect(stream: &TcpStream, timeout_ms: u64) -> Result<bool> {
+    stream.set_nonblocking(true)?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    let mut probe = [0u8; 1];
+    loop {
+        match stream.peek(&mut probe) {
+            Ok(0) => {
+                eprintln!("mock-llm: disconnect_hold_ended peer_eof");
+                return Ok(true);
+            }
+            Ok(_) => {
+                eprintln!("mock-llm: disconnect_hold_ended readable_data");
+                return Ok(false);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(error) => return Err(error.into()),
+        }
+        if std::time::Instant::now() >= deadline {
+            eprintln!("mock-llm: disconnect_hold_ended timeout");
+            return Ok(false);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 
 fn stream_turn(stream: &mut TcpStream, turn: Option<&Turn>) -> Result<()> {
@@ -425,13 +633,29 @@ fn stream_turn(stream: &mut TcpStream, turn: Option<&Turn>) -> Result<()> {
     // so a session that outlives the transcript still reaches Idle.
     let Some(turn) = turn else {
         send(stream, &finish("stop"))?;
-        send(stream, &usage_chunk())?;
+        send(stream, &usage_chunk(None))?;
         stream.write_all(b"data: [DONE]\n\n")?;
         return stream.flush().map_err(Into::into);
     };
 
+    if turn.eof {
+        for piece in chunks_of(&turn.content, turn.text_chunk_chars) {
+            send(
+                stream,
+                &chunk(
+                    ChunkDelta {
+                        content: Some(piece),
+                        ..Default::default()
+                    },
+                    None,
+                ),
+            )?;
+        }
+        return stream.flush().map_err(Into::into);
+    }
+
     if let Some(reasoning) = &turn.reasoning {
-        for piece in chunks_of(reasoning) {
+        for piece in chunks_of(reasoning, turn.text_chunk_chars) {
             send(
                 stream,
                 &chunk(
@@ -447,7 +671,7 @@ fn stream_turn(stream: &mut TcpStream, turn: Option<&Turn>) -> Result<()> {
 
     // Split rather than sent whole: a single-chunk response would never
     // exercise the incremental rendering or the streaming assembler.
-    for piece in chunks_of(&turn.content) {
+    for piece in chunks_of(&turn.content, turn.text_chunk_chars) {
         send(
             stream,
             &chunk(
@@ -460,7 +684,12 @@ fn stream_turn(stream: &mut TcpStream, turn: Option<&Turn>) -> Result<()> {
         )?;
     }
 
-    if turn.tool_calls.is_empty() {
+    if let Some(reason) = &turn.finish {
+        // An explicit override wins over both branches below: `length` is the
+        // only way to script the truncated response a summary validity gate
+        // must reject, and a truncated turn has no completed tool calls.
+        send(stream, &finish(reason))?;
+    } else if turn.tool_calls.is_empty() {
         send(stream, &finish("stop"))?;
     } else {
         for (index, call) in turn.tool_calls.iter().enumerate() {
@@ -481,7 +710,7 @@ fn stream_turn(stream: &mut TcpStream, turn: Option<&Turn>) -> Result<()> {
             };
             send(stream, &chunk(opening, None))?;
 
-            for piece in chunks_of(&call.args) {
+            for piece in chunks_of(&call.args, DEFAULT_TEXT_CHUNK_CHARS) {
                 let argument = ChunkDelta {
                     tool_calls: Some(vec![ChunkToolCall {
                         index,
@@ -500,7 +729,9 @@ fn stream_turn(stream: &mut TcpStream, turn: Option<&Turn>) -> Result<()> {
         send(stream, &finish("tool_calls"))?;
     }
 
-    send(stream, &usage_chunk())?;
+    if !turn.omit_usage {
+        send(stream, &usage_chunk(turn.usage.as_ref()))?;
+    }
     stream.write_all(b"data: [DONE]\n\n")?;
     stream.flush()?;
     Ok(())
@@ -510,14 +741,13 @@ fn stream_turn(stream: &mut TcpStream, turn: Option<&Turn>) -> Result<()> {
 ///
 /// Chars rather than bytes: slicing a multi-byte character in half would send
 /// invalid UTF-8, and a recorded transcript is full of `—` and box drawing.
-fn chunks_of(text: &str) -> Vec<String> {
-    const PIECE: usize = 24;
+fn chunks_of(text: &str, piece_chars: usize) -> Vec<String> {
     if text.is_empty() {
         return Vec::new();
     }
     let characters: Vec<char> = text.chars().collect();
     characters
-        .chunks(PIECE)
+        .chunks(piece_chars.max(1))
         .map(|piece| piece.iter().collect())
         .collect()
 }
@@ -543,21 +773,29 @@ fn finish(reason: &str) -> StreamChunk {
 }
 
 /// The trailing usage-only chunk, which carries an empty `choices` array.
-fn usage_chunk() -> StreamChunk {
+fn usage_chunk(scripted: Option<&ScriptedUsage>) -> StreamChunk {
+    let (prompt_tokens, completion_tokens) = scripted
+        .map(|usage| (usage.prompt_tokens, usage.completion_tokens))
+        .unwrap_or((1_000, 250));
+    let (cached_tokens, cache_write_tokens) = if scripted.is_some() {
+        (0, 0)
+    } else {
+        (800, 200)
+    };
     let mut chunk = chunk(ChunkDelta::default(), None);
     chunk.choices.clear();
     chunk.usage = Some(ChunkUsage {
-        prompt_tokens: 1_000,
-        completion_tokens: 250,
-        total_tokens: 1_250,
+        prompt_tokens,
+        completion_tokens,
+        total_tokens: prompt_tokens.saturating_add(completion_tokens),
         // Reported the way OpenRouter and OpenAI both report it: nested under
         // `prompt_tokens_details`, and a *share of* `prompt_tokens` rather than
         // an addition to it. Scripted here rather than in a unit test so the
         // nesting is proven through real SSE framing and real parsing — a
         // hand-built `ChunkUsage` would prove only that the struct round-trips.
         prompt_tokens_details: Some(pluto_engine::providers::openai_types::PromptTokensDetails {
-            cached_tokens: 800,
-            cache_write_tokens: 200,
+            cached_tokens,
+            cache_write_tokens,
         }),
     });
     chunk
@@ -597,4 +835,30 @@ fn respond(stream: &mut TcpStream, status: &str, kind: &str, body: &[u8]) -> Res
     stream.write_all(body)?;
     stream.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DEFAULT_TEXT_CHUNK_CHARS, chunks_of};
+
+    #[test]
+    fn text_chunks_keep_unicode_scalars_and_respect_the_configured_size() {
+        let text = "aé界🙂bc";
+        let pieces = chunks_of(text, 3);
+        assert_eq!(pieces, ["aé界", "🙂bc"]);
+        assert!(pieces.iter().all(|piece| piece.chars().count() <= 3));
+        assert_eq!(pieces.concat(), text);
+
+        let default = chunks_of(
+            &"x".repeat(DEFAULT_TEXT_CHUNK_CHARS + 1),
+            DEFAULT_TEXT_CHUNK_CHARS,
+        );
+        assert_eq!(
+            default
+                .iter()
+                .map(|piece| piece.chars().count())
+                .collect::<Vec<_>>(),
+            [24, 1]
+        );
+    }
 }

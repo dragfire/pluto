@@ -606,12 +606,12 @@ fn reduce_agent(model: &mut Screen, event: AgentEvent) -> Effects {
             reasoning_effort,
             context_tokens,
         } => {
-            model.tokens_mut().set_context_limit(context_tokens);
             match model
                 .selection_mut()
                 .accept_model_switch(id.clone(), reasoning_effort)
             {
                 Ok(commit) => {
+                    model.invalidate_context_for_model_switch(context_tokens);
                     model.model_refresh_mut().clear_no_longer_listed();
                     // A session held open for want of a selection is now
                     // complete: the engine accepted a model resolved through
@@ -680,6 +680,8 @@ fn reduce_agent(model: &mut Screen, event: AgentEvent) -> Effects {
         | AgentEvent::ToolStarted { .. }
         | AgentEvent::ToolResult { .. }
         | AgentEvent::StreamUsage { .. }
+        | AgentEvent::AuxiliaryUsage { .. }
+        | AgentEvent::ContextSnapshot(_)
         | AgentEvent::BudgetExhausted { .. }
         | AgentEvent::BudgetWarning(_)
         | AgentEvent::PromptTurnComplete { .. }
@@ -689,7 +691,10 @@ fn reduce_agent(model: &mut Screen, event: AgentEvent) -> Effects {
         | AgentEvent::SteerRejected { .. }
         | AgentEvent::Error(_)
         | AgentEvent::Notice(_)
-        | AgentEvent::Progress(_)) => {
+        | AgentEvent::Progress(_)
+        | AgentEvent::ContextCompacting
+        | AgentEvent::ContextCompacted { .. }
+        | AgentEvent::ContextCompactionFailed { .. }) => {
             model.on_event(event);
             Vec::new()
         }
@@ -700,8 +705,7 @@ fn reduce_agent(model: &mut Screen, event: AgentEvent) -> Effects {
 mod tests {
     use super::{ConfigDefaults, UiState};
     use crate::ui::command::{
-        AGENT_SELECT_COMMAND, CompletionItem, DIFF_COMMAND, LAYOUT_COMMAND, THEME_SELECT_COMMAND,
-        test_registry,
+        AGENT_SELECT_COMMAND, CompletionItem, LAYOUT_COMMAND, THEME_SELECT_COMMAND, test_registry,
     };
     use crate::ui::contract::{
         Key, PlutoEvent, PromptDispatch, Reducer, SessionLaunch, UiCommand, UiEffect, UiEvent,
@@ -712,11 +716,13 @@ mod tests {
     use crate::ui::transcript::{CementedItem, LiveContent};
     use crate::ui::view;
     use pluto_engine::agent::{
-        AgentEvent, ApprovalCall, ApprovalDecision, SteerRejection, ToolStatus,
+        AgentEvent, ApprovalCall, ApprovalDecision, CompactionFailure, ContextBudgetSource,
+        ContextSnapshot, SteerRejection, ToolStatus,
     };
     use pluto_engine::config::{
-        CapabilityEvidence, ModelCapability, ModelDescriptor, ReasoningEffort,
+        CapabilityEvidence, CompactionMode, ModelCapability, ModelDescriptor, ReasoningEffort,
     };
+    use pluto_engine::history::MessageId;
     use pluto_engine::tools::ApprovalReason;
     use pluto_tui::theme::Theme;
     const FINAL_PLAN: &str =
@@ -731,6 +737,33 @@ mod tests {
             },
         )));
         state
+    }
+
+    fn sizing_snapshot() -> ContextSnapshot {
+        ContextSnapshot {
+            context_window_tokens: Some(1_048_576),
+            advertised_output_tokens: Some(943_718),
+            output_reserve_tokens: Some(65_536),
+            safety_tokens: Some(8_192),
+            context_limit_tokens: Some(974_848),
+            system_prompt_bytes: Some(12_000),
+            tool_schema_bytes: Some(6_000),
+            plan_bytes: Some(0),
+            overhead_bytes: Some(18_000),
+            overhead_tokens: Some(6_000),
+            history_budget_bytes: Some(2_906_544),
+            compaction_threshold_bytes: Some(2_034_580),
+            active_pressure_budget_bytes: Some(2_924_544),
+            budget_source: ContextBudgetSource::Automatic,
+            active_pressure_bytes: 1_200_000,
+            archived_history_bytes: 700_000,
+            compaction_mode: CompactionMode::Summarize,
+            summarization_abandoned: false,
+            active_checkpoint_id: Some(MessageId::from(44)),
+            checkpoint_covers_through_id: Some(MessageId::from(39)),
+            active_summary_covered_entries: Some(18),
+            bytes_per_token: 3,
+        }
     }
 
     #[test]
@@ -1626,6 +1659,414 @@ mod tests {
             answer < progress,
             "the trim notice must follow the text that preceded it: {cemented:#?}"
         );
+    }
+
+    #[test]
+    fn context_command_renders_the_engine_snapshot_through_the_reducer() {
+        let mut state = UiState::new(test_registry());
+        state.reduce(UiEvent::App(PlutoEvent::Agent(
+            AgentEvent::ContextSnapshot(sizing_snapshot()),
+        )));
+        state.screen_mut().set_input("/context");
+
+        assert!(state.reduce(UiEvent::Key(Key::Enter)).is_empty());
+        let output = state
+            .render_frame(&Theme::dark(), 140, 40)
+            .lines
+            .iter()
+            .map(|line| line.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        for expected in [
+            "Context window: 1,048,576 tokens",
+            "Prompt occupancy limit: 974,848 tokens",
+            "Output reserve: 65,536 tokens (advertised 943,718 tokens; clamped)",
+            "Safety reserve: 8,192 tokens",
+            "Overhead: system 12,000 B, tool schemas 6,000 B, plan 0 B; total 18,000 B (6,000 tokens)",
+            "History budget: 2,906,544 B (automatic model-window budget)",
+            "Active request demand before trimming: 1,200,000 B",
+            "Active request byte budget: 2,924,544 B",
+            "Active history demand used for compaction threshold: 1,182,000 B",
+            "Compaction threshold (history only): 2,034,580 B",
+            "Durable history retained (including active tail): 700,000 B",
+            "Active summary: checkpoint #44 covers through #39 (18 entries)",
+            "Sizing ratio prior: 3 bytes/token; calibration deferred, no calibration observations",
+            "Compaction mode: summarize",
+        ] {
+            assert!(
+                output.contains(expected),
+                "missing {expected:?} in:\n{output}"
+            );
+        }
+        assert!(
+            state.screen().transcript().cemented().iter().any(|item| {
+                matches!(&item.content, LiveContent::Notice(text) if text.contains("Context window:"))
+            }),
+            "the command result is an immutable transcript record"
+        );
+    }
+
+    #[test]
+    fn context_command_compares_history_demand_to_the_history_threshold() {
+        let mut snapshot = sizing_snapshot();
+        snapshot.system_prompt_bytes = Some(120_000);
+        snapshot.tool_schema_bytes = Some(60_000);
+        snapshot.overhead_bytes = Some(180_000);
+        snapshot.overhead_tokens = Some(60_000);
+        snapshot.active_pressure_bytes = 2_100_000;
+        snapshot.active_pressure_budget_bytes = Some(3_086_544);
+
+        let mut state = UiState::new(test_registry());
+        state.reduce(UiEvent::App(PlutoEvent::Agent(
+            AgentEvent::ContextSnapshot(snapshot),
+        )));
+        state.screen_mut().set_input("/context");
+        state.reduce(UiEvent::Key(Key::Enter));
+
+        let report = state
+            .render_frame(&Theme::dark(), 140, 40)
+            .lines
+            .iter()
+            .map(|line| line.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            report.contains("Active request demand before trimming: 2,100,000 B"),
+            "{report}"
+        );
+        assert!(
+            report.contains("Active history demand used for compaction threshold: 1,920,000 B"),
+            "{report}"
+        );
+        assert!(
+            report.contains("Compaction threshold (history only): 2,034,580 B"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn context_command_before_sizing_reports_absence_without_an_estimate() {
+        let mut state = UiState::new(test_registry());
+        state.screen_mut().set_input("/context");
+
+        assert!(state.reduce(UiEvent::Key(Key::Enter)).is_empty());
+
+        let report = state
+            .screen()
+            .transcript()
+            .cemented()
+            .iter()
+            .find_map(|item| match &item.content {
+                LiveContent::Notice(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .expect("/context records its report in the transcript");
+        assert_eq!(
+            report,
+            "Context sizing has not been measured for the current model yet.\nCompaction mode: reported with the next sizing snapshot"
+        );
+    }
+
+    #[test]
+    fn context_status_uses_the_sizing_limit_and_spends_auxiliary_tokens_separately() {
+        let mut state = UiState::new(test_registry());
+        state.reduce(UiEvent::App(PlutoEvent::Agent(
+            AgentEvent::ContextSnapshot(sizing_snapshot()),
+        )));
+        state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::StreamUsage {
+            input_tokens: 53_123,
+            output_tokens: 456,
+            cached_input_tokens: 0,
+            cache_write_tokens: 0,
+        })));
+        state.reduce(UiEvent::App(PlutoEvent::Agent(
+            AgentEvent::AuxiliaryUsage {
+                usage: Some(pluto_engine::providers::TokenUsage {
+                    input_tokens: 1_234,
+                    output_tokens: 56,
+                    ..Default::default()
+                }),
+            },
+        )));
+
+        let meter = state.screen().tokens();
+        assert_eq!(meter.context_limit(), 974_848);
+        assert_eq!(meter.context_tokens(), 53_123);
+        assert_eq!(meter.input_tokens(), 54_357);
+        assert_eq!(meter.output_tokens(), 512);
+        let status = state
+            .render_frame(&Theme::dark(), 140, 40)
+            .lines
+            .iter()
+            .filter(|line| line.region == pluto_tui::render::Region::Status)
+            .map(|line| line.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(status.contains("53.1k/974.8k"), "{status}");
+        assert!(status.contains("demand 1.2MB/2.92MB"), "{status}");
+
+        let mut abandoned = sizing_snapshot();
+        abandoned.summarization_abandoned = true;
+        state.reduce(UiEvent::App(PlutoEvent::Agent(
+            AgentEvent::ContextSnapshot(abandoned),
+        )));
+        let status = state
+            .render_frame(&Theme::dark(), 140, 40)
+            .lines
+            .iter()
+            .filter(|line| line.region == pluto_tui::render::Region::Status)
+            .map(|line| line.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(status.contains("summary stopped"), "{status}");
+
+        state.screen_mut().set_input("/context");
+        state.reduce(UiEvent::Key(Key::Enter));
+        let report = state
+            .render_frame(&Theme::dark(), 140, 40)
+            .lines
+            .iter()
+            .map(|line| line.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            report.contains("Summarization: disabled for this session after repeated failures"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn context_status_does_not_invent_a_limit_when_the_snapshot_has_none() {
+        let mut state = UiState::new(test_registry());
+        let mut snapshot = sizing_snapshot();
+        snapshot.context_limit_tokens = None;
+        state.reduce(UiEvent::App(PlutoEvent::Agent(
+            AgentEvent::ContextSnapshot(snapshot),
+        )));
+        state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::StreamUsage {
+            input_tokens: 53_123,
+            output_tokens: 456,
+            cached_input_tokens: 0,
+            cache_write_tokens: 0,
+        })));
+
+        let status = state
+            .render_frame(&Theme::dark(), 140, 40)
+            .lines
+            .iter()
+            .filter(|line| line.region == pluto_tui::render::Region::Status)
+            .map(|line| line.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(status.contains("53.1k/?"), "{status}");
+        assert!(!status.contains("53.1k/200k"), "{status}");
+    }
+
+    #[test]
+    fn context_command_keeps_the_live_summary_indicator_visible_while_busy() {
+        let mut state = UiState::new(test_registry());
+        state.screen_mut().set_input("continue working");
+        assert_eq!(
+            state.reduce(UiEvent::Key(Key::Enter)),
+            vec![UiEffect::SubmitPrompt("continue working".into())]
+        );
+        assert!(state.screen().turn().is_busy());
+
+        state.reduce(UiEvent::App(PlutoEvent::Agent(
+            AgentEvent::ContextSnapshot(sizing_snapshot()),
+        )));
+        state.reduce(UiEvent::App(PlutoEvent::Agent(
+            AgentEvent::ContextCompacting,
+        )));
+        assert!(state.screen().context_state().is_compacting());
+
+        state.screen_mut().set_input("/context");
+        assert!(state.reduce(UiEvent::Key(Key::Enter)).is_empty());
+        assert!(state.screen().turn().is_busy());
+        assert!(state.screen().context_state().is_compacting());
+
+        let frame = state.render_frame(&Theme::dark(), 120, 30);
+        let rendered = frame
+            .lines
+            .iter()
+            .map(|line| line.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let status = frame
+            .lines
+            .iter()
+            .filter(|line| line.region == pluto_tui::render::Region::Status)
+            .map(|line| line.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rendered.contains("Context window: 1,048,576 tokens"),
+            "{rendered}"
+        );
+        assert!(status.contains("Summarizing context…"), "{status}");
+        assert!(state.screen().turn().is_busy());
+        assert!(state.screen().context_state().is_compacting());
+    }
+
+    #[test]
+    fn compaction_status_is_live_even_when_statusline_is_hidden_then_cements_outcome() {
+        let mut state = UiState::new(test_registry());
+        state.apply_config(ConfigDefaults {
+            layout: Some(crate::ui::screen::statusline::UiLayout::Zen),
+            statusline: Some(&[]),
+            ..ConfigDefaults::default()
+        });
+        state.screen_mut().set_input("work through the task");
+        assert_eq!(
+            state.reduce(UiEvent::Key(Key::Enter)),
+            vec![UiEffect::SubmitPrompt("work through the task".into())]
+        );
+        state.reduce(UiEvent::App(PlutoEvent::Agent(
+            AgentEvent::ContextCompacting,
+        )));
+
+        let busy = state
+            .render_frame(&Theme::dark(), 100, 24)
+            .lines
+            .iter()
+            .map(|line| line.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(busy.contains("Summarizing context…"), "{busy}");
+        assert!(state.screen().turn().is_busy());
+        assert!(!state.screen().transcript().cemented().iter().any(|item| {
+            matches!(&item.content, LiveContent::Notice(text) if text == "Summarizing context…")
+        }));
+
+        state.reduce(UiEvent::App(PlutoEvent::Agent(
+            AgentEvent::ContextCompacted {
+                reclaimed_bytes: 120_000,
+                covered_entries: 8,
+            },
+        )));
+        let settled = state
+            .render_frame(&Theme::dark(), 100, 24)
+            .lines
+            .iter()
+            .map(|line| line.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!settled.contains("Summarizing context…"), "{settled}");
+        assert!(settled.contains("Context summarized: 8 earlier entries replaced"));
+        assert!(state.screen().turn().is_busy());
+
+        let mut fallback = UiState::new(test_registry());
+        fallback.screen_mut().set_input("work through the task");
+        fallback.reduce(UiEvent::Key(Key::Enter));
+        fallback.reduce(UiEvent::App(PlutoEvent::Agent(
+            AgentEvent::ContextCompacting,
+        )));
+        fallback.reduce(UiEvent::App(PlutoEvent::Agent(
+            AgentEvent::ContextCompactionFailed {
+                reason: CompactionFailure::Provider("timed out".into()),
+                elided: 2,
+                dropped: 1,
+            },
+        )));
+        let fallback_view = fallback
+            .render_frame(&Theme::dark(), 120, 24)
+            .lines
+            .iter()
+            .map(|line| line.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!fallback_view.contains("Summarizing context…"));
+        assert!(fallback_view.contains("Context summarization failed"));
+        assert!(fallback_view.contains("Trimmed instead: elided 2 tool results,"));
+        assert!(fallback_view.contains("dropped 1 messages"));
+        assert!(fallback.screen().turn().is_busy());
+    }
+
+    #[test]
+    fn legacy_compact_auto_alias_preserves_the_active_turn_and_keeps_blocking_steers() {
+        let mut state = UiState::new(test_registry());
+        state.screen_mut().set_input("continue working");
+        state.reduce(UiEvent::Key(Key::Enter));
+        assert!(state.screen().turn().is_busy());
+
+        state.screen_mut().set_input("/compact auto");
+        assert_eq!(
+            state.reduce(UiEvent::Key(Key::Enter)),
+            vec![UiEffect::SetCompaction(CompactionMode::Trim)]
+        );
+        assert!(state.screen().turn().is_busy());
+        assert_eq!(
+            state.screen().context_state().mode(),
+            Some(CompactionMode::Trim)
+        );
+
+        state.screen_mut().set_input("keep going");
+        assert!(matches!(
+            state.reduce(UiEvent::Key(Key::Enter)).as_slice(),
+            [UiEffect::SubmitSteer(_)]
+        ));
+        assert!(state.screen().turn().is_busy());
+    }
+
+    #[test]
+    fn an_in_flight_snapshot_does_not_revert_a_new_compaction_mode() {
+        let mut state = UiState::new(test_registry());
+        state.screen_mut().set_input("continue working");
+        state.reduce(UiEvent::Key(Key::Enter));
+        assert!(state.screen().turn().is_busy());
+
+        state.screen_mut().set_input("/compact off");
+        assert_eq!(
+            state.reduce(UiEvent::Key(Key::Enter)),
+            vec![UiEffect::SetCompaction(CompactionMode::Off)]
+        );
+        assert!(state.screen().turn().is_busy());
+
+        state.reduce(UiEvent::App(PlutoEvent::Agent(
+            AgentEvent::ContextSnapshot(sizing_snapshot()),
+        )));
+        assert_eq!(
+            state.screen().context_state().mode(),
+            Some(CompactionMode::Off)
+        );
+
+        state.screen_mut().set_input("/context");
+        state.reduce(UiEvent::Key(Key::Enter));
+        assert!(state.screen().turn().is_busy());
+        assert!(state.screen().transcript().cemented().iter().any(|item| {
+            matches!(&item.content, LiveContent::Notice(text) if text.contains("Compaction mode: off"))
+        }));
+    }
+
+    #[test]
+    fn accepted_model_switch_clears_old_context_occupancy_and_snapshot() {
+        let mut state = UiState::new(test_registry());
+        state.reduce(UiEvent::App(PlutoEvent::Agent(
+            AgentEvent::ContextSnapshot(sizing_snapshot()),
+        )));
+        state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::StreamUsage {
+            input_tokens: 53_123,
+            output_tokens: 456,
+            cached_input_tokens: 0,
+            cache_write_tokens: 0,
+        })));
+        state
+            .screen_mut()
+            .request_model_switch("provider/new-model".to_string(), None, false);
+
+        state.reduce(UiEvent::App(PlutoEvent::Agent(
+            AgentEvent::ModelSwitchAccepted {
+                id: "provider/new-model".to_string(),
+                reasoning_effort: None,
+                context_tokens: 128_000,
+            },
+        )));
+
+        assert_eq!(state.screen().tokens().context_tokens(), 0);
+        assert_eq!(state.screen().tokens().context_limit(), 128_000);
+        assert_eq!(state.screen().tokens().input_tokens(), 53_123);
+        assert!(state.screen().context_state().snapshot().is_none());
     }
 
     #[test]
@@ -2613,15 +3054,15 @@ mod tests {
         }
     }
 
-    /// Headers are presentation-only. Four selectable session entries and
-    /// eight configure entries precede `/yolo`, so this fixed key sequence
+    /// Headers are presentation-only. Five selectable session entries and
+    /// nine configure entries precede `/yolo`, so this fixed key sequence
     /// crosses the inserted headers and must dispatch the selected command,
     /// not the row above it.
     #[test]
     fn palette_root_selection_crosses_a_header_and_dispatches_the_selected_command() {
         let mut state = UiState::new(test_registry());
         state.screen_mut().set_input("/");
-        for _ in 0..13 {
+        for _ in 0..14 {
             state.reduce(UiEvent::Key(Key::Down));
         }
 
@@ -2647,21 +3088,21 @@ mod tests {
                 .expect("palette open")
                 .selected
         };
-        assert_eq!(selected(&state), 1);
+        assert_eq!(selected(&state), 2);
         assert!(matches!(
             state.screen().palette_candidates().get(selected(&state)),
             Some(CompletionItem::Command(id)) if id.as_str() == THEME_SELECT_COMMAND
         ));
 
         state.reduce(UiEvent::Key(Key::Down));
-        assert_eq!(selected(&state), 2);
+        assert_eq!(selected(&state), 3);
         assert!(matches!(
             state.screen().palette_candidates().get(selected(&state)),
             Some(CompletionItem::Command(id)) if id.as_str() == AGENT_SELECT_COMMAND
         ));
 
         state.reduce(UiEvent::Key(Key::Down));
-        assert_eq!(selected(&state), 3);
+        assert_eq!(selected(&state), 4);
         assert!(matches!(
             state.screen().palette_candidates().get(selected(&state)),
             Some(CompletionItem::Command(id)) if id.as_str() == LAYOUT_COMMAND
@@ -2680,7 +3121,7 @@ mod tests {
                 .screen()
                 .composer()
                 .palette_selected_item(state.registry()),
-            Some(CompletionItem::Command(id)) if id.as_str() == DIFF_COMMAND
+                Some(CompletionItem::Command(id)) if id.as_str() == crate::ui::command::CONTEXT_COMMAND
         ));
     }
 
@@ -2700,6 +3141,7 @@ mod tests {
         let mut group_state = UiState::new(test_registry());
         group_state.screen_mut().set_input("/");
         group_state.reduce(UiEvent::Key(Key::Up));
+        group_state.reduce(UiEvent::Key(Key::Down));
         group_state.reduce(UiEvent::Key(Key::Down));
         assert_eq!(
             group_state.reduce(UiEvent::Key(Key::Enter)),

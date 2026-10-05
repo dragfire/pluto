@@ -36,6 +36,8 @@ pub const PERMISSIONS_COMMAND: &str = "pluto.session.permissions";
 pub const YOLO_COMMAND: &str = "pluto.ui.yolo";
 pub const ACTIVITY_COMMAND: &str = "pluto.ui.activity";
 pub const COMPACT_COMMAND: &str = "pluto.context.compact";
+/// Displays the most recent engine-owned request-sizing snapshot.
+pub const CONTEXT_COMMAND: &str = "pluto.context.show";
 /// Show this session's cumulative workspace changes. The optional argument is
 /// a single path to narrow the report to.
 pub const DIFF_COMMAND: &str = "pluto.session.diff";
@@ -1204,7 +1206,7 @@ mod tests {
     #[test]
     fn builtins_are_catalog_backed_and_deterministic() {
         let registry = test_registry();
-        assert_eq!(registry.commands().len(), 16);
+        assert_eq!(registry.commands().len(), 17);
         assert_eq!(registry.commands()[0].path().display(), "/theme");
         let theme = registry.command_by_str(THEME_SELECT_COMMAND).unwrap();
         let ArgumentSchema::Enum(values) = theme.schema() else {

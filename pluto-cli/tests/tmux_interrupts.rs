@@ -2,17 +2,477 @@
 
 pub mod support;
 
+#[path = "support/mock_llm.rs"]
+mod mock_llm;
+
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use mock_llm::{MockLlm, Turn};
 use support::{IsolatedHome, LaunchSpec, TmuxAppState, TmuxSession, require_tmux};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const TIMEOUT: Duration = Duration::from_secs(15);
+const COMPACTION_TIMEOUT: Duration = Duration::from_secs(45);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_compaction_stops_provider_work_and_checkpoint_resumes_in_a_new_process() {
+    if !require_tmux("tmux compaction cancellation and restart regression") {
+        return;
+    }
+
+    let mut turns = vec![
+        Turn::summary(compaction_briefing("CHECKPOINT-ONE-TUI")),
+        Turn::summary(compaction_briefing("CHECKPOINT-TWO-TUI")).wait_for_disconnect(30_000),
+        Turn::summary(compaction_briefing("CHECKPOINT-THREE-TUI")),
+    ];
+    let workspace = tempfile::tempdir().expect("workspace");
+    let mut files = Vec::new();
+    turns.push(
+        Turn::text(format!("PRE-CHECKPOINT-ANSWER {}", "x".repeat(50 * 1024)))
+            .text_chunk_chars(8_192)
+            .calling(
+                "read_file",
+                "tui-group-01",
+                serde_json::json!({"absolute_path": "tui-group-01.txt"}),
+            ),
+    );
+    files.push((
+        "tui-group-01.txt".to_string(),
+        "first group data".to_string(),
+    ));
+    for group in 2..=34 {
+        let path = format!("tui-group-{group:02}.txt");
+        files.push((
+            path.clone(),
+            format!("FILE-GROUP-{group:02}\n{}", "t".repeat(3_900)),
+        ));
+        turns.push(
+            Turn::text(format!("ASSISTANT-GROUP-{group:02} {}", "a".repeat(5_000)))
+                .text_chunk_chars(8_192)
+                .calling(
+                    "read_file",
+                    format!("tui-group-{group:02}"),
+                    serde_json::json!({"absolute_path": path}),
+                ),
+        );
+    }
+    turns.extend([
+        Turn::text("POST-CANCEL-ANSWER").when_user_contains("prompt after cancelled summary"),
+        Turn::text("POST-RESTART-ANSWER").when_user_contains("prompt after process restart"),
+    ]);
+    for (path, contents) in files {
+        std::fs::write(workspace.path().join(path), contents).expect("write fixture file");
+    }
+
+    let mock = MockLlm::serving_in_order(&turns);
+    let home = IsolatedHome::with_config(&format!(
+        r#"default_model = "mock/mock"
+
+[model_catalog]
+auto_refresh = false
+metadata_enrichment = false
+
+[agent]
+active_provider = "mock"
+
+[models."mock/mock"]
+max_context_size = 50000
+supports_tools = true
+model = "mock/replay"
+provider = "mock"
+
+[providers.mock]
+api_key_env = "PLUTO_TEST_API_KEY"
+base_url = "{}"
+model = "mock/replay"
+type = "openai"
+
+[ui]
+context_limit = 50000
+
+[context]
+compaction = "summarize"
+"#,
+        mock.api_base_url()
+    ));
+    let first = TmuxSession::start(
+        home.clone(),
+        LaunchSpec {
+            binary: Path::new(env!("CARGO_BIN_EXE_pluto")),
+            args: Vec::new(),
+            workspace: workspace.path(),
+            width: 100,
+            height: 30,
+            linger_after_exit: false,
+        },
+    )
+    .expect("launch first Pluto process");
+    wait_for_initial_composer(&first);
+    first
+        .send_text("TUI-OPENING-PROMPT-PIN: continue this task")
+        .unwrap();
+    first.send_enter().unwrap();
+
+    // Wait for the first completion to reach the transcript before attributing
+    // the visible busy marker to the second summary request.
+    let summarizing = first.capture_until(COMPACTION_TIMEOUT, |pane| {
+        pane.contains("Context summarized:")
+            && pane_tail(pane, 12).contains("Summarizing context…")
+            && mock.summary_requests().len() == 2
+            && mock_disconnect_log(&mock).contains("disconnect_hold_started")
+    });
+    let request_outline = mock_request_outline(&mock.requests());
+    assert!(
+        summarizing.contains("Context summarized:"),
+        "the first checkpoint completion was not rendered before the second busy marker:\n{}",
+        pane_tail(&summarizing, 36)
+    );
+    assert!(
+        pane_tail(&summarizing, 12).contains("Summarizing context…"),
+        "second compaction did not become visibly busy ({} requests, {} summaries):\n{}\nrequests:\n{request_outline}",
+        mock.requests().len(),
+        mock.summary_requests().len(),
+        pane_tail(&summarizing, 36)
+    );
+    assert_eq!(mock.summary_requests().len(), 2, "{summarizing}");
+    let hold_log_before_context = mock_disconnect_log(&mock);
+    assert!(
+        hold_log_before_context.contains("disconnect_hold_started")
+            && !hold_log_before_context.contains("disconnect_hold_ended"),
+        "the scripted second summary was not held pending before /context:\n{hold_log_before_context}"
+    );
+    let (session_id, before_cancel) = load_only_session(home.path()).await;
+    let tool_calls_before_cancel = stored_tool_call_count(&before_cancel);
+    let checkpoint_boundaries_before_cancel = checkpoint_coverages(&before_cancel);
+    assert_eq!(
+        checkpoint_boundaries_before_cancel.len(),
+        1,
+        "the second summary must still be in flight with exactly one committed checkpoint"
+    );
+    let requests_before_context = mock.requests().len();
+
+    first.send_text("/context").unwrap();
+    first.send_enter().unwrap();
+    let context_report = first
+        .capture_when_stable_projected(
+            TIMEOUT,
+            |pane| {
+                pane.contains("Prompt occupancy limit:")
+                    && pane.contains("Active request demand before trimming:")
+                    && pane.contains("Active request byte budget:")
+            },
+            context_report_projection,
+        )
+        .unwrap_or_else(|error| panic!("/context report did not settle: {error}"));
+    let context_tail = pane_tail(&context_report, 36);
+    let requests_during_context = mock.requests();
+    let summaries_during_context = mock.summary_requests();
+    let (_, during_context) = load_only_session(home.path()).await;
+    let durable_summaries = during_context
+        .iter()
+        .filter_map(|entry| match entry {
+            pluto_engine::history::HistoryEntry::Summary {
+                covers_through_id,
+                content,
+            } => Some((
+                covers_through_id,
+                content.len(),
+                content.chars().take(48).collect::<String>(),
+            )),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let durable_interruptions = during_context
+        .iter()
+        .filter_map(|entry| match entry {
+            pluto_engine::history::HistoryEntry::TurnInterrupted { cause } => Some(cause),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let hold_log_during_context = mock_disconnect_log(&mock);
+    assert!(
+        [
+            "Prompt occupancy limit:",
+            "Active request demand before trimming:",
+            "Active request byte budget:",
+        ]
+        .iter()
+        .all(|label| context_report_field_has_measurement(&context_report, label)),
+        "the live /context command did not report measured limit and demand while summarizing:\n{context_tail}"
+    );
+    assert!(
+        pane_tail(&context_report, 12).contains("Summarizing context…"),
+        "/context interrupted or hid the in-flight summary ({} wire requests, {} summaries, durable checkpoints={durable_summaries:?}, interruption causes={durable_interruptions:?}):\nmock server log:\n{}\nrequests:\n{}\npane:\n{context_tail}",
+        requests_during_context.len(),
+        summaries_during_context.len(),
+        mock.server_log(),
+        mock_request_outline(&requests_during_context)
+    );
+    assert_eq!(
+        checkpoint_coverages(&during_context),
+        checkpoint_boundaries_before_cancel,
+        "the second summary completed or changed its checkpoint while /context was displayed"
+    );
+    assert!(
+        hold_log_during_context.contains("disconnect_hold_started")
+            && !hold_log_during_context.contains("disconnect_hold_ended"),
+        "the mock server completed the held summary while /context was displayed:\n{hold_log_during_context}"
+    );
+    assert!(
+        durable_interruptions.is_empty(),
+        "/context persisted a turn interruption: {durable_interruptions:?}"
+    );
+    let requests_before_cancel = mock.requests().len();
+    assert_eq!(
+        requests_before_cancel, requests_before_context,
+        "/context dispatched a provider request: {context_tail}"
+    );
+    assert_eq!(
+        summaries_during_context.len(),
+        2,
+        "summary requests changed during /context: {context_tail}"
+    );
+    assert_eq!(
+        stored_tool_call_count(&during_context),
+        tool_calls_before_cancel,
+        "/context caused a tool side effect"
+    );
+
+    first.send_escape().unwrap();
+    let cancelled = first.capture_until(TIMEOUT, |pane| {
+        pane.contains("│ ❯")
+            && !pane.contains("Thinking")
+            && !pane.contains("Cancelling")
+            && !pane.contains("Summarizing context…")
+    });
+    assert!(
+        cancelled.contains("│ ❯")
+            && !cancelled.contains("Thinking")
+            && !cancelled.contains("Cancelling")
+            && !cancelled.contains("Summarizing context…"),
+        "Esc did not restore an idle composer:\n{cancelled}"
+    );
+    first.capture_until(TIMEOUT, |_| {
+        mock_disconnect_log(&mock).contains("disconnect_hold_ended peer_eof")
+    });
+    let hold_log_after_cancel = mock_disconnect_log(&mock);
+    assert!(
+        hold_log_after_cancel.contains("disconnect_hold_ended peer_eof"),
+        "Esc did not close the held summary provider connection:\n{hold_log_after_cancel}"
+    );
+    assert_eq!(
+        mock.requests().len(),
+        requests_before_cancel,
+        "cancellation started another provider request before a new prompt"
+    );
+    let (_, after_cancel) = load_only_session(home.path()).await;
+    assert_eq!(
+        tool_calls_before_cancel,
+        stored_tool_call_count(&after_cancel),
+        "cancellation ran a tool after the summary was stopped"
+    );
+
+    let before_followup_request = mock.requests().len();
+    let before_followup_conversation_requests = mock.conversation_requests().len();
+    let before_followup_summaries = mock.summary_requests().len();
+    first.send_text("prompt after cancelled summary").unwrap();
+    first.send_enter().unwrap();
+    let after_cancel_prompt = first.capture_until(TIMEOUT, |pane| {
+        pane.contains("POST-CANCEL-ANSWER") && pane.contains("│ ❯") && !pane.contains("Thinking")
+    });
+    assert!(
+        after_cancel_prompt.contains("POST-CANCEL-ANSWER"),
+        "the composer did not accept a follow-up after cancellation:\n{after_cancel_prompt}"
+    );
+    assert_eq!(
+        mock.conversation_requests().len(),
+        before_followup_conversation_requests + 1,
+        "the post-cancel prompt did not produce exactly one conversation request"
+    );
+    assert_eq!(
+        mock.summary_requests().len(),
+        before_followup_summaries + 1,
+        "the explicit post-cancel prompt did not make one fresh summary attempt"
+    );
+    let (_, after_followup) = load_only_session(home.path()).await;
+    assert_eq!(
+        tool_calls_before_cancel,
+        stored_tool_call_count(&after_followup),
+        "the post-cancel prompt dispatched a tool unexpectedly"
+    );
+    assert!(
+        mock.requests().len() > before_followup_request,
+        "the post-cancel prompt produced no provider requests"
+    );
+    exit_cleanly(&first);
+    drop(first);
+
+    let (resumed_id, before_restart) = load_only_session(home.path()).await;
+    assert_eq!(resumed_id, session_id);
+    assert!(
+        before_restart.iter().any(|entry| entry.is_summary()),
+        "the committed checkpoint did not survive the first process"
+    );
+    assert!(
+        before_restart.iter().any(|entry| match entry {
+            pluto_engine::history::HistoryEntry::Message(message) => {
+                message.role == pluto_engine::history::Role::User
+                    && message.content.contains("TUI-OPENING-PROMPT-PIN")
+            }
+            _ => false,
+        }),
+        "the pinned opening instruction was not durable across process exit"
+    );
+    let checkpoint_boundaries = checkpoint_coverages(&before_restart);
+    assert!(
+        !checkpoint_boundaries.is_empty(),
+        "the persisted transcript has no checkpoint coverage boundary"
+    );
+    let requests_before_restart = mock.requests().len();
+    let second = TmuxSession::start(
+        home,
+        LaunchSpec {
+            binary: Path::new(env!("CARGO_BIN_EXE_pluto")),
+            args: vec!["--resume".to_string(), session_id],
+            workspace: workspace.path(),
+            width: 100,
+            height: 30,
+            linger_after_exit: false,
+        },
+    )
+    .expect("launch second Pluto process with the same session");
+    let resumed = second.capture_until(TIMEOUT, |pane| {
+        pane.contains("Context summarized")
+            && pane.contains("POST-CANCEL-ANSWER")
+            && pane.contains("│ ❯")
+    });
+    assert!(resumed.contains("Context summarized"), "{resumed}");
+    assert!(resumed.contains("POST-CANCEL-ANSWER"), "{resumed}");
+    assert_eq!(
+        mock.requests().len(),
+        requests_before_restart,
+        "resume implicitly restarted model work"
+    );
+    let (_, after_resume_startup) = load_only_session(second.home()).await;
+    assert_eq!(
+        checkpoint_coverages(&after_resume_startup),
+        checkpoint_boundaries,
+        "reopening the process changed checkpoint count or coverage boundaries"
+    );
+
+    let before_restart_followup = mock.requests().len();
+    let before_restart_conversation_requests = mock.conversation_requests().len();
+    let before_restart_summaries = mock.summary_requests().len();
+    second.send_text("prompt after process restart").unwrap();
+    second.send_enter().unwrap();
+    let after_restart_prompt = second.capture_until(TIMEOUT, |pane| {
+        pane.contains("POST-RESTART-ANSWER") && pane.contains("│ ❯") && !pane.contains("Thinking")
+    });
+    assert!(
+        after_restart_prompt.contains("POST-RESTART-ANSWER"),
+        "resumed composer did not accept a new prompt:\n{after_restart_prompt}"
+    );
+    assert_eq!(
+        mock.conversation_requests().len(),
+        before_restart_conversation_requests + 1,
+        "the resumed prompt did not produce exactly one conversation request"
+    );
+    assert_eq!(
+        mock.summary_requests().len(),
+        before_restart_summaries,
+        "the restored checkpoint required an unexpected summary request"
+    );
+    assert!(
+        mock.requests().len() > before_restart_followup,
+        "the resumed prompt produced no provider requests"
+    );
+    let resumed_request = mock
+        .conversation_requests()
+        .into_iter()
+        .next_back()
+        .expect("the post-resume prompt reached the provider");
+    let resumed_request_text = serde_json::to_string(&resumed_request).unwrap();
+    assert!(
+        resumed_request_text.contains("TUI-OPENING-PROMPT-PIN"),
+        "the restored provider request omitted the pinned opening instruction:\n{resumed_request_text}"
+    );
+    assert!(
+        resumed_request_text.contains("prompt after process restart"),
+        "the resumed request omitted the new composer prompt:\n{resumed_request_text}"
+    );
+    assert!(
+        !resumed_request_text.contains("PRE-CHECKPOINT-ANSWER")
+            && !resumed_request_text.contains("ASSISTANT-GROUP-01"),
+        "the resumed request re-sent raw content archived by the checkpoint:\n{resumed_request_text}"
+    );
+    let (_, after_restart_followup) = load_only_session(second.home()).await;
+    assert_eq!(
+        stored_tool_call_count(&after_followup),
+        stored_tool_call_count(&after_restart_followup),
+        "the resumed prompt dispatched a tool unexpectedly"
+    );
+    exit_cleanly(&second);
+}
+
+fn compaction_briefing(label: &str) -> String {
+    format!(
+        "{label}\nTHE TASK: Continue the user's requested work.\n\
+         CONSTRAINTS: Preserve the exact opening instruction and its scope.\n\
+         DECISIONS: Keep the established implementation choices.\n\
+         COMPLETED WORK: Earlier work has been recorded in this checkpoint.\n\
+         VERIFICATION: The relevant checks were run and their results recorded.\n\
+         UNRESOLVED: Continue checking the remaining open items.\n\
+         RELEVANT PATHS: Use the paths named in the conversation.\n\
+         NEXT STEPS: Continue from the most recent uncovered messages."
+    )
+}
+
+async fn load_only_session(home: &Path) -> (String, Vec<pluto_engine::history::HistoryEntry>) {
+    let history = pluto_engine::history::History::connect(home.join(".pluto/pluto.db"))
+        .await
+        .expect("open persisted transcript");
+    let sessions = history.list_sessions().await.expect("list sessions");
+    assert_eq!(
+        sessions.len(),
+        1,
+        "expected one isolated session: {sessions:?}"
+    );
+    let session_id = sessions[0].id.clone();
+    let entries = history
+        .load_entries(&session_id)
+        .await
+        .expect("load persisted transcript");
+    (session_id, entries)
+}
+
+fn stored_tool_call_count(entries: &[pluto_engine::history::HistoryEntry]) -> usize {
+    entries
+        .iter()
+        .map(|entry| match entry {
+            pluto_engine::history::HistoryEntry::Message(message) => message.tool_calls.len(),
+            _ => 0,
+        })
+        .sum()
+}
+
+fn checkpoint_coverages(
+    entries: &[pluto_engine::history::HistoryEntry],
+) -> Vec<pluto_engine::history::MessageId> {
+    entries
+        .iter()
+        .filter_map(|entry| match entry {
+            pluto_engine::history::HistoryEntry::Summary {
+                covers_through_id, ..
+            } => Some(*covers_through_id),
+            _ => None,
+        })
+        .collect()
+}
 
 /// An unusable startup theme must not cost the user their session.
 ///
@@ -117,6 +577,89 @@ async fn an_unusable_startup_theme_warns_and_leaves_the_session_usable() {
             "{label}: did not exit cleanly"
         );
     }
+}
+
+fn mock_request_outline(requests: &[serde_json::Value]) -> String {
+    requests
+        .iter()
+        .enumerate()
+        .map(|(index, request)| {
+            let messages = request["messages"].as_array().cloned().unwrap_or_default();
+            let assistant_bytes = messages
+                .iter()
+                .rev()
+                .filter(|message| message["role"] == "assistant")
+                .filter_map(|message| message["content"].as_str())
+                .map(str::len)
+                .sum::<usize>();
+            let tool_bytes = messages
+                .iter()
+                .filter(|message| message["role"] == "tool")
+                .filter_map(|message| message["content"].as_str())
+                .map(str::len)
+                .sum::<usize>();
+            let tool_calls = messages
+                .iter()
+                .map(|message| message["tool_calls"].as_array().map_or(0, Vec::len))
+                .sum::<usize>();
+            let latest_assistant = messages
+                .iter()
+                .rev()
+                .find(|message| message["role"] == "assistant")
+                .and_then(|message| message["content"].as_str())
+                .unwrap_or_default()
+                .chars()
+                .take(48)
+                .collect::<String>();
+            let wire_bytes = serde_json::to_vec(request).map_or(0, |body| body.len());
+            format!(
+                "#{index}: wire={wire_bytes}B assistant={assistant_bytes}B tool-results={tool_bytes}B calls={tool_calls} latest={latest_assistant:?}"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn mock_disconnect_log(mock: &MockLlm) -> String {
+    mock.server_log()
+        .lines()
+        .filter(|line| line.contains("disconnect_hold_"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn pane_tail(pane: &str, lines: usize) -> String {
+    pane.lines()
+        .rev()
+        .take(lines)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn context_report_field_has_measurement(report: &str, label: &str) -> bool {
+    report
+        .lines()
+        .find(|line| line.starts_with(label))
+        .and_then(|line| line.split_once(':'))
+        .is_some_and(|(_, value)| value.chars().any(|character| character.is_ascii_digit()))
+}
+
+fn context_report_projection(pane: &str) -> String {
+    const REPORT_LINES: [&str; 3] = [
+        "Prompt occupancy limit:",
+        "Active request demand before trimming:",
+        "Active request byte budget:",
+    ];
+    pane.lines()
+        .filter(|line| {
+            REPORT_LINES.iter().any(|marker| line.contains(marker))
+                || line.contains("· Summarizing context… ·")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The first run of a fresh install.

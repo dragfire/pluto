@@ -112,8 +112,10 @@ enabled = true
 # default_max_results = 5
 
 # [context]
-# compaction = "auto"            # "auto" compacts history near the context
-#                                # limit; "off" disables. Toggle with /compact.
+# compaction = "summarize"       # "summarize" checkpoints older context;
+#                                # "trim" elides tool output and drops messages
+#                                # ("auto" is the old spelling of "trim");
+#                                # "off" disables. Toggle with /compact.
 
 # [theme]
 # name = "ember-dark"            # built-in theme name; this is the default
@@ -356,11 +358,7 @@ impl CliConfig {
         let content = fs::read_to_string(path)
             .with_context(|| format!("Failed to read config file at {}", path.display()))?;
         let mut doc = parse_config_doc(&content, path)?;
-        let value = match mode {
-            pluto_engine::config::CompactionMode::Auto => "auto",
-            pluto_engine::config::CompactionMode::Off => "off",
-        };
-        set_config_value(&mut doc, "context", "compaction", value)?;
+        set_config_value(&mut doc, "context", "compaction", mode.label())?;
         write_config_doc(path, &doc)
     }
 

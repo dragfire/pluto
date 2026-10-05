@@ -1,5 +1,6 @@
 ---
 source: pluto-cli/src/ui/view/tests.rs
+assertion_line: 3010
 expression: "text.join(\"\\n\")"
 ---
 ────────────────────────────────────────────────────────────────────────────────
@@ -7,7 +8,8 @@ Command palette (type to search)
 ↑↓ navigate • →/Enter open • ← back • Tab complete • Esc cancel
 
 SESSION
-› resume       resume a past session  ▸
+› context      show the latest request sizing and compaction pressure
+  resume       resume a past session  ▸
   diff         show this session's workspace changes
   quit         exit pluto
   clear        clear the transcript

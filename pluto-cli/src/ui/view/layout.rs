@@ -274,7 +274,10 @@ fn render_input_tail(ctx: &mut ViewContext) {
     InputView.render(ctx);
     // Zen hides ordinary status metrics, but an automatic host-approval
     // indicator is a security boundary and must remain visible.
-    if ctx.env.screen.statusline_state().layout().shows_status() || ctx.env.screen.auto_approve() {
+    if ctx.env.screen.statusline_state().layout().shows_status()
+        || ctx.env.screen.auto_approve()
+        || ctx.env.screen.context_state().is_compacting()
+    {
         StatusView.render(ctx);
     }
     ExitConfirmationView.render(ctx);

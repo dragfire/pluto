@@ -16,6 +16,7 @@ use crate::ui::task_list::TaskListState;
 use crate::ui::transcript::Transcript;
 
 mod agent;
+mod context;
 
 /// Test-only conveniences (`ScreenTestExt`): fixture adapters for injected
 /// registries plus direct field accessors for setup that is impractical to
@@ -49,6 +50,9 @@ pub struct Screen {
     /// window is, the session's cumulative spend, and the ceiling it divides
     /// by. See `token_meter`.
     tokens: token_meter::TokenMeter,
+    /// The request-sizing snapshot and live compaction indicator displayed by
+    /// the context status segment and `/context`.
+    context: context::ContextState,
     /// The composer: input buffer, recall history, pending steers, and the
     /// prompt block that gates submission. See `composer`.
     composer: composer::Composer,
@@ -122,6 +126,24 @@ impl Screen {
         &mut self.tokens
     }
 
+    pub(crate) fn context_state(&self) -> &context::ContextState {
+        &self.context
+    }
+
+    pub(crate) fn context_report(&self) -> String {
+        self.context.report()
+    }
+
+    pub(crate) fn set_compaction_mode(&mut self, mode: pluto_engine::config::CompactionMode) {
+        self.context.set_mode(mode);
+    }
+
+    pub(crate) fn invalidate_context_for_model_switch(&mut self, context_tokens: u32) {
+        self.context.invalidate_for_model_switch();
+        self.tokens.reset_context();
+        self.tokens.set_context_limit(context_tokens);
+    }
+
     pub(crate) fn turn(&self) -> &turn::TurnState {
         &self.turn
     }
@@ -154,6 +176,7 @@ impl Screen {
         Self {
             transcript: Transcript::default(),
             tokens: token_meter::TokenMeter::new(),
+            context: context::ContextState::default(),
             composer: composer::Composer::new(),
             selection: selection::Selection::new(),
             pending_plan_handoff: None,

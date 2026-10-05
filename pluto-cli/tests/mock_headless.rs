@@ -668,3 +668,894 @@ fn a_run_making_novel_calls_is_never_stopped_for_lack_of_progress() {
         run.summary()
     );
 }
+
+// ---------------------------------------------------------------------------
+// Summarizing compaction.
+
+fn compaction_briefing(label: &str) -> String {
+    format!(
+        "{label}\nTHE TASK: Continue the user's requested work.\n\
+         CONSTRAINTS: Preserve the exact opening instruction and its scope.\n\
+         DECISIONS: Keep the established implementation choices.\n\
+         COMPLETED WORK: Earlier work has been recorded in this checkpoint.\n\
+         VERIFICATION: The relevant checks were run and their results recorded.\n\
+         UNRESOLVED: Continue checking the remaining open items.\n\
+         RELEVANT PATHS: Use the paths named in the conversation.\n\
+         NEXT STEPS: Continue from the most recent uncovered messages."
+    )
+}
+
+fn json_messages(request: &serde_json::Value) -> &[serde_json::Value] {
+    request["messages"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+
+fn request_text(request: &serde_json::Value) -> String {
+    json_messages(request)
+        .iter()
+        .filter_map(|message| message["content"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn request_content_bytes(request: &serde_json::Value) -> usize {
+    serde_json::to_vec(json_messages(request))
+        .expect("serialize captured messages")
+        .len()
+}
+
+fn assistant_group_numbers(text: &str) -> Vec<usize> {
+    let mut groups = text
+        .match_indices("ASSISTANT-GROUP-")
+        .filter_map(|(start, _)| {
+            text[start + "ASSISTANT-GROUP-".len()..]
+                .get(..2)?
+                .parse()
+                .ok()
+        })
+        .collect::<Vec<_>>();
+    if text.contains("INITIAL-LARGE-SPAN-SENTINEL") {
+        groups.push(1);
+    }
+    groups
+}
+
+fn assert_tool_groups_close(request: &serde_json::Value) {
+    use std::collections::HashSet;
+
+    let mut calls = HashSet::new();
+    let mut results = HashSet::new();
+    for message in json_messages(request) {
+        if let Some(tool_calls) = message["tool_calls"].as_array() {
+            for call in tool_calls {
+                if let Some(id) = call["id"].as_str() {
+                    calls.insert(id.to_string());
+                }
+            }
+        }
+        if message["role"] == "tool"
+            && let Some(id) = message["tool_call_id"].as_str()
+        {
+            results.insert(id.to_string());
+        }
+    }
+    assert_eq!(calls, results, "the summary input split a tool-call group");
+}
+
+fn reopen_entries(run: &mock_llm::RunOutcome) -> Vec<pluto_engine::history::HistoryEntry> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build history runtime");
+    let history = runtime
+        .block_on(pluto_engine::history::History::connect(run.database_path()))
+        .expect("reopen the run database after Pluto exited");
+    runtime
+        .block_on(history.load_entries(run.session_id().expect("session id")))
+        .expect("read durable session history")
+}
+
+fn repeated_compaction_fixture() -> (Vec<Turn>, Vec<(String, String)>) {
+    let mut turns = vec![
+        Turn::summary(compaction_briefing("CHECKPOINT-ONE-DISTINCT")).without_usage(),
+        Turn::summary(compaction_briefing("CHECKPOINT-TWO-DISTINCT")),
+        Turn::text(format!(
+            "INITIAL-LARGE-SPAN-SENTINEL {}",
+            "x".repeat(24 * 1024)
+        ))
+        .thinking(format!(
+            "REASONING-INITIAL-SPAN-SENTINEL {}",
+            "r".repeat(35 * 1024)
+        ))
+        .calling(
+            "read_file",
+            "group-01",
+            json!({"absolute_path": "group-01.txt"}),
+        ),
+    ];
+    let mut files = vec![("group-01.txt".to_string(), "first tool result".to_string())];
+    for group in 2..=34 {
+        let path = format!("group-{group:02}.txt");
+        let marker = format!("TOOL-GROUP-{group:02}-SENTINEL");
+        files.push((path.clone(), format!("{marker}\n{}", "t".repeat(3_900))));
+        turns.push(
+            Turn::text(format!(
+                "ASSISTANT-GROUP-{group:02}-SENTINEL {}",
+                "a".repeat(2_500)
+            ))
+            .calling(
+                "read_file",
+                format!("group-{group:02}"),
+                json!({"absolute_path": path}),
+            ),
+        );
+    }
+    turns.push(Turn::text("All groups processed."));
+    (turns, files)
+}
+
+#[test]
+fn repeated_compaction_reconstructs_a_bounded_checkpoint_and_preserves_the_archive() {
+    let (turns, files) = repeated_compaction_fixture();
+    let mock = MockLlm::serving_in_order(&turns);
+    let mut headless = Headless::new(&mock)
+        .context_limit(53_000)
+        .max_output_bytes(4_096)
+        .max_model_requests(40)
+        .max_total_tokens(1_000_000)
+        .compaction_mode("summarize")
+        .with_file("group-01.txt", &files[0].1);
+    for (path, contents) in files.iter().skip(1) {
+        headless = headless.with_file(path, contents);
+    }
+    let run = headless.run("PROMPT-PIN-SENTINEL: keep this original task intact.");
+
+    assert_eq!(
+        run.terminal_status(),
+        Some("completed"),
+        "{}",
+        run.summary()
+    );
+    assert!(
+        run.events.iter().any(|event| {
+            event["kind"] == "warning" && event["warning"] == "token_usage_unavailable"
+        }),
+        "a summary with missing usage was treated like zero spend:\n{}",
+        run.summary()
+    );
+    assert_eq!(
+        run.events
+            .iter()
+            .filter(|event| event["kind"] == "context_compacted")
+            .count(),
+        2,
+        "both old spans should compact once pressure returns; summary bytes={:?}, ordinary request bytes={:?}:\n{}",
+        mock.summary_requests()
+            .iter()
+            .map(request_content_bytes)
+            .collect::<Vec<_>>(),
+        mock.conversation_requests()
+            .iter()
+            .map(request_content_bytes)
+            .collect::<Vec<_>>(),
+        run.summary()
+    );
+
+    let summaries = mock.summary_requests();
+    assert_eq!(summaries.len(), 2, "requests:\n{}", run.summary());
+    let first = &summaries[0];
+    let first_text = request_text(first);
+    assert!(first_text.contains("PROMPT-PIN-SENTINEL"), "{first_text}");
+    assert!(
+        first_text.contains("INITIAL-LARGE-SPAN-SENTINEL"),
+        "{first_text}"
+    );
+    assert!(
+        serde_json::to_string(first)
+            .expect("serialize first summary request")
+            .contains("REASONING-INITIAL-SPAN-SENTINEL"),
+        "the summary request omitted the stored reasoning bytes"
+    );
+    let first_groups = assistant_group_numbers(&first_text);
+    let first_boundary_group = first_groups
+        .iter()
+        .copied()
+        .max()
+        .expect("the first span includes a uniquely marked tool group");
+    let first_tail = first_boundary_group + 1;
+    assert!(
+        !first_text.contains(&format!("ASSISTANT-GROUP-{first_tail:02}-SENTINEL")),
+        "the first summary crossed the selected boundary at group {first_boundary_group}:\n{first_text}"
+    );
+    assert_tool_groups_close(first);
+
+    let second = &summaries[1];
+    let second_text = request_text(second);
+    assert!(second_text.contains("PROMPT-PIN-SENTINEL"), "{second_text}");
+    assert!(
+        second_text.contains("CHECKPOINT-ONE-DISTINCT"),
+        "{second_text}"
+    );
+    let second_groups = assistant_group_numbers(&second_text);
+    let second_boundary_group = second_groups
+        .iter()
+        .copied()
+        .max()
+        .expect("the next span includes a uniquely marked tool group");
+    assert!(
+        second_groups
+            .iter()
+            .any(|group| *group > first_boundary_group),
+        "the second summary did not extend the active checkpoint with newer history:\n{second_text}"
+    );
+    let second_tail = second_boundary_group + 1;
+    assert!(
+        !second_text.contains(&format!("ASSISTANT-GROUP-{second_tail:02}-SENTINEL")),
+        "the second summary crossed its selected boundary at group {second_boundary_group}:\n{second_text}"
+    );
+    assert!(
+        !second_text.contains("INITIAL-LARGE-SPAN-SENTINEL"),
+        "the old raw span was resummarized instead of composing the checkpoint:\n{second_text}"
+    );
+    assert_tool_groups_close(second);
+    for request in &summaries {
+        let output_limit = request["max_tokens"]
+            .as_u64()
+            .or_else(|| request["max_completion_tokens"].as_u64());
+        assert!(
+            output_limit.is_some_and(|limit| limit <= 2_048),
+            "{request}"
+        );
+        assert!(
+            request_content_bytes(request) < 160 * 1024,
+            "summary request exceeded its measured test bound: {} bytes",
+            request_content_bytes(request)
+        );
+    }
+
+    let ordinary = mock.conversation_requests();
+    assert!(ordinary.len() >= 18, "{}", run.summary());
+    let all_requests = mock.requests();
+    let after_first = request_text(conversation_after_summary(&all_requests, 0));
+    assert!(
+        after_first.contains("CHECKPOINT-ONE-DISTINCT"),
+        "{after_first}"
+    );
+    assert!(
+        !after_first.contains("INITIAL-LARGE-SPAN-SENTINEL"),
+        "the active request still carries the archived raw span:\n{after_first}"
+    );
+    let after_second = request_text(conversation_after_summary(&all_requests, 1));
+    assert!(
+        after_second.contains("CHECKPOINT-TWO-DISTINCT"),
+        "{after_second}"
+    );
+    assert!(
+        !after_second.contains("INITIAL-LARGE-SPAN-SENTINEL"),
+        "the active context regrew from archived messages:\n{after_second}"
+    );
+    assert!(
+        after_second.contains(&format!(
+            "ASSISTANT-GROUP-{:02}-SENTINEL",
+            second_boundary_group + 1
+        )),
+        "the live request dropped the recent group beyond the checkpoint boundary:\n{after_second}"
+    );
+
+    // The process has exited and the database has been reopened above: old
+    // transcript rows remain durable while the actual final provider request
+    // is smaller than the archived conversation.
+    let entries = reopen_entries(&run);
+    let stored_summaries = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            pluto_engine::history::HistoryEntry::Summary { content, .. } => Some(content.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(stored_summaries.len(), 2);
+    let archived_content_bytes: usize = entries
+        .iter()
+        .map(|entry| {
+            let message = entry.clone().into_message();
+            message.content.len()
+                + message.reasoning.as_ref().map_or(0, String::len)
+                + message
+                    .tool_calls
+                    .iter()
+                    .map(|call| call.name.len() + call.args.len() + call.id.as_str().len())
+                    .sum::<usize>()
+        })
+        .sum();
+    assert!(
+        archived_content_bytes > request_content_bytes(ordinary.last().unwrap()),
+        "archive={archived_content_bytes} final_request={}",
+        request_content_bytes(ordinary.last().unwrap())
+    );
+    assert!(
+        entries.iter().any(|entry| match entry {
+            pluto_engine::history::HistoryEntry::Message(message) => {
+                message.content.contains("INITIAL-LARGE-SPAN-SENTINEL")
+                    && message.reasoning.as_deref().is_some_and(|reasoning| {
+                        reasoning.contains("REASONING-INITIAL-SPAN-SENTINEL")
+                    })
+            }
+            _ => false,
+        }),
+        "compaction deleted source history instead of publishing a checkpoint"
+    );
+}
+
+#[test]
+fn failed_compaction_trim_preserves_checkpoint_pins_and_complete_tool_groups() {
+    let mut turns = vec![
+        Turn::summary(compaction_briefing("CHECKPOINT-ONE-DISTINCT")),
+        Turn::summary("unused provider failure").http_error(503),
+        Turn::summary("unused provider failure").http_error(503),
+        Turn::summary("unused provider failure").http_error(503),
+    ];
+    let mut files = Vec::new();
+    for group in 1..=28 {
+        let path = format!("trim-group-{group:02}.txt");
+        files.push((
+            path.clone(),
+            format!("FILE-GROUP-{group:02}-SENTINEL\n{}", "t".repeat(10 * 1024)),
+        ));
+        let response = if group == 1 {
+            format!("INITIAL-LARGE-SPAN-SENTINEL {}", "x".repeat(24 * 1024))
+        } else {
+            format!("ASSISTANT-GROUP-{group:02}-SENTINEL")
+        };
+        let reasoning = if group == 1 {
+            "REASONING-INITIAL-SPAN-SENTINEL".to_string()
+        } else {
+            format!("REASONING-GROUP-{group:02}-SENTINEL")
+        };
+        turns.push(
+            Turn::text(response)
+                .thinking(format!("{reasoning} {}", "r".repeat(50 * 1024)))
+                .text_chunk_chars(8_192)
+                .calling(
+                    "read_file",
+                    format!("trim-group-{group:02}"),
+                    json!({"absolute_path": path}),
+                ),
+        );
+    }
+    turns.push(Turn::text("TAIL-COMPLETE-ANSWER"));
+
+    let mock = MockLlm::serving_in_order(&turns);
+    let mut headless = Headless::new(&mock)
+        .context_limit(333_333)
+        .max_output_bytes(16 * 1024)
+        .max_model_requests(48)
+        .max_total_tokens(1_000_000)
+        .compaction_mode("summarize");
+    for (path, contents) in files {
+        headless = headless.with_file(&path, &contents);
+    }
+    let run = headless.run("PROMPT-PIN-SENTINEL: preserve the opening task.");
+
+    assert_eq!(
+        run.terminal_status(),
+        Some("completed"),
+        "{}",
+        run.summary()
+    );
+    let stage_two_failure = run
+        .events
+        .iter()
+        .position(|event| {
+            event["kind"] == "context_compaction_failed"
+                && event["elided"].as_u64().unwrap_or_default() > 0
+                && event["dropped"].as_u64().unwrap_or_default() > 0
+        })
+        .unwrap_or_else(|| {
+            let failures = run
+                .events
+                .iter()
+                .filter(|event| event["kind"] == "context_compaction_failed")
+                .collect::<Vec<_>>();
+            panic!(
+                "a provider failure must reach stage-two trimming after elision; failures={failures:#?}\n{}",
+                run.summary()
+            )
+        });
+    assert!(
+        run.events[..stage_two_failure]
+            .iter()
+            .filter(|event| {
+                event["kind"] == "context_compaction_failed"
+                    && event["reason"].get("provider").is_some()
+            })
+            .count()
+            >= 2,
+        "the stage-two trim should follow real summary provider failures:\n{}",
+        run.summary()
+    );
+    let latest_group = run.events[..stage_two_failure]
+        .iter()
+        .rev()
+        .find(|event| event["kind"] == "tool_started")
+        .and_then(|event| event["id"].as_str())
+        .and_then(|id| id.strip_prefix("trim-group-"))
+        .and_then(|suffix| suffix.parse::<usize>().ok())
+        .expect("the trim followed a completed scripted tool group");
+
+    let requests = mock.requests();
+    let summaries = mock.summary_requests();
+    assert!(summaries.len() >= 3, "{}", run.summary());
+    let second_summary_position = requests
+        .iter()
+        .enumerate()
+        .filter_map(|(index, request)| is_summary_request(request).then_some(index))
+        .nth(1)
+        .expect("the mock observed a provider retry after the checkpoint");
+    let after_first_failure = requests[second_summary_position + 1..]
+        .iter()
+        .filter(|request| !is_summary_request(request))
+        .collect::<Vec<_>>();
+    assert!(
+        after_first_failure.len() >= 2,
+        "the failed-summary fallback was not followed by repeated provider requests:\n{}",
+        run.summary()
+    );
+
+    for request in &after_first_failure {
+        let text = request_text(request);
+        assert!(
+            text.contains("CHECKPOINT-ONE-DISTINCT"),
+            "stage-two trimming removed the durable checkpoint prose:\n{text}"
+        );
+        assert!(
+            text.contains("PROMPT-PIN-SENTINEL"),
+            "stage-two trimming removed the opening user instruction:\n{text}"
+        );
+        assert!(
+            !text.contains("INITIAL-LARGE-SPAN-SENTINEL"),
+            "the request replayed raw history already covered by the checkpoint:\n{text}"
+        );
+        assert_tool_groups_close(request);
+    }
+    let stage_two_request_index = requests
+        .iter()
+        .enumerate()
+        .skip(second_summary_position + 1)
+        .find(|(_, request)| {
+            !is_summary_request(request)
+                && request_text(request)
+                    .contains(&format!("ASSISTANT-GROUP-{latest_group:02}-SENTINEL"))
+        })
+        .map(|(index, _)| index)
+        .expect("the request after stage-two trimming retained the latest completed group");
+    let stage_two_request = &requests[stage_two_request_index];
+    assert!(
+        request_text(stage_two_request)
+            .contains(&format!("ASSISTANT-GROUP-{latest_group:02}-SENTINEL")),
+        "stage-two trimming dropped the latest completed raw tool group {latest_group}:\n{}",
+        request_text(stage_two_request)
+    );
+    assert!(
+        requests[stage_two_request_index + 1..]
+            .iter()
+            .filter(|request| !is_summary_request(request))
+            .any(|request| request_text(request)
+                .contains(&format!("ASSISTANT-GROUP-{:02}-SENTINEL", latest_group + 1))),
+        "subsequent requests did not retain the advancing raw tail"
+    );
+
+    let entries = reopen_entries(&run);
+    let checkpoints = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            pluto_engine::history::HistoryEntry::Summary {
+                covers_through_id,
+                content,
+            } => Some((*covers_through_id, content)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        checkpoints.len(),
+        1,
+        "failed summaries must not replace the durable checkpoint"
+    );
+    assert_eq!(
+        checkpoints[0].1,
+        &compaction_briefing("CHECKPOINT-ONE-DISTINCT"),
+        "trim changed the persisted checkpoint prose"
+    );
+    assert!(
+        entries.iter().any(|entry| match entry {
+            pluto_engine::history::HistoryEntry::Message(message) => {
+                message.content.contains("INITIAL-LARGE-SPAN-SENTINEL")
+            }
+            _ => false,
+        }),
+        "trim deleted original history from the durable archive"
+    );
+}
+
+#[test]
+fn unusable_summary_responses_never_become_checkpoints() {
+    let invalid_summaries = [
+        ("empty", Turn::summary("")),
+        (
+            "truncated",
+            Turn::summary(compaction_briefing("TRUNCATED")).finishing("length"),
+        ),
+        ("provider error", Turn::summary("unused").http_error(500)),
+        (
+            "tool call",
+            Turn::summary(compaction_briefing("TOOL-CALL-SUMMARY")).calling(
+                "read_file",
+                "summary-tool",
+                json!({"absolute_path": "never.txt"}),
+            ),
+        ),
+        (
+            "eof",
+            Turn::summary(compaction_briefing("EOF-SUMMARY")).eof(),
+        ),
+        (
+            "silence timeout",
+            Turn::summary(compaction_briefing("SLOW-SUMMARY")).delay_ms(1_500),
+        ),
+    ];
+
+    for (label, invalid) in invalid_summaries {
+        let mut turns = vec![invalid];
+        for index in 0..12 {
+            let call = format!("read-{index}");
+            turns.push(
+                Turn::text(format!("reading {index} {}", "a".repeat(2_000))).calling(
+                    "read_file",
+                    call,
+                    json!({"absolute_path": format!("f{index}.txt")}),
+                ),
+            );
+        }
+        turns.push(Turn::text("continued after failed compaction"));
+        let mock = MockLlm::serving_in_order(&turns);
+        let mut headless = Headless::new(&mock)
+            .context_limit(45_000)
+            .max_model_silence_secs(1)
+            .max_output_bytes(64 * 1024)
+            .max_model_requests(20)
+            .compaction_mode("summarize")
+            .with_file(
+                "f0.txt",
+                &format!("BIG-TRIGGER-SENTINEL\n{}", "x\n".repeat(80_000)),
+            );
+        for index in 1..12 {
+            headless = headless.with_file(
+                &format!("f{index}.txt"),
+                &format!("SMALL-GROUP-{index}\n{}", "s".repeat(1_500)),
+            );
+        }
+        let run = headless.run("PROMPT-PIN-SENTINEL: continue the same task");
+
+        assert!(
+            run.has_kind("context_compaction_failed"),
+            "{label} should take the reported fallback path:\n{}",
+            run.summary()
+        );
+        assert_eq!(
+            run.terminal_status(),
+            Some("completed"),
+            "{label} prevented the ordinary turn from continuing:\n{}",
+            run.summary()
+        );
+        assert!(
+            !reopen_entries(&run).iter().any(|entry| entry.is_summary()),
+            "{label} summary was persisted as a checkpoint"
+        );
+        assert!(
+            !mock.summary_requests().is_empty(),
+            "{label} did not reach the summary provider:\n{}",
+            run.summary()
+        );
+    }
+}
+
+#[test]
+fn an_ineffective_checkpoint_still_invalidates_file_read_visibility() {
+    let mut turns = vec![Turn::summary(compaction_briefing("INEFFECTIVE-CHECKPOINT"))];
+    turns.push(Turn::text("Read the small file first.").calling(
+        "read_file",
+        "small-first-read",
+        json!({"absolute_path": "reread.txt"}),
+    ));
+    for group in 2..=7 {
+        let path = format!("heavy-{group}.txt");
+        turns.push(Turn::text(format!("Read heavy file {group}.")).calling(
+            "read_file",
+            format!("heavy-{group}"),
+            json!({"absolute_path": path}),
+        ));
+    }
+    turns.push(
+        Turn::text("Read the opening file again after compaction.").calling(
+            "read_file",
+            "small-reread",
+            json!({"absolute_path": "reread.txt"}),
+        ),
+    );
+    turns.push(Turn::text("The file bytes are available again."));
+
+    let mock = MockLlm::serving_in_order(&turns);
+    let mut headless = Headless::new(&mock)
+        .context_limit(70_000)
+        .max_output_bytes(24 * 1024)
+        .max_model_requests(20)
+        .compaction_mode("summarize")
+        .with_file(
+            "reread.txt",
+            "READ-AFTER-COMPACTION-SENTINEL\nopening file bytes",
+        );
+    for group in 2..=7 {
+        let contents = format!(
+            "HEAVY-GROUP-{group}-SENTINEL\n{}",
+            "heavy line content\n".repeat(1_600)
+        );
+        headless = headless.with_file(&format!("heavy-{group}.txt"), &contents);
+    }
+    let run = headless.run("Read the file and keep its contents available.");
+
+    assert_eq!(
+        run.terminal_status(),
+        Some("completed"),
+        "{}",
+        run.summary()
+    );
+    let ineffective = run.events.iter().find(|event| {
+        event["kind"] == "context_compaction_failed"
+            && event["reason"]
+                .to_string()
+                .to_lowercase()
+                .contains("ineffective")
+    });
+    assert!(
+        ineffective.is_some(),
+        "fixture should commit a checkpoint that misses the reclaim target:\n{}",
+        run.summary()
+    );
+    assert!(
+        reopen_entries(&run).iter().any(|entry| entry.is_summary()),
+        "the ineffective checkpoint was not committed"
+    );
+    let reread = run
+        .tool_results()
+        .into_iter()
+        .rfind(|result| result.name == "read_file")
+        .unwrap_or_else(|| panic!("no reread result:\n{}", run.summary()));
+    assert_eq!(reread.status, "ok", "{}", run.summary());
+    assert!(
+        reread.output.contains("READ-AFTER-COMPACTION-SENTINEL"),
+        "reread returned only the old visibility marker:\n{}",
+        run.summary()
+    );
+}
+
+#[test]
+fn summary_usage_counts_toward_spend_and_stops_before_the_next_turn_request() {
+    let (turns, files) = repeated_compaction_fixture();
+    let turns = turns
+        .into_iter()
+        .enumerate()
+        .map(|(index, turn)| match index {
+            0 => turn.with_usage(50_000, 1_000),
+            1 => turn.with_usage(1, 1),
+            _ => turn.with_usage(1, 1),
+        })
+        .collect::<Vec<_>>();
+    let mock = MockLlm::serving_in_order(&turns);
+    let mut headless = Headless::new(&mock)
+        .context_limit(53_000)
+        .max_output_bytes(4_096)
+        .max_model_requests(40)
+        .max_total_tokens(40_000)
+        .compaction_mode("summarize")
+        .with_file("group-01.txt", &files[0].1);
+    for (path, contents) in files.iter().skip(1) {
+        headless = headless.with_file(path, contents);
+    }
+    let run = headless.run("PROMPT-PIN-SENTINEL: keep this original task intact.");
+
+    let stopped = run
+        .events
+        .iter()
+        .find(|event| event["kind"] == "budget_exhausted" && event["budget"] == "total_tokens");
+    assert!(
+        stopped.is_some(),
+        "summary spend did not exhaust the configured token cap:\n{}",
+        run.summary()
+    );
+    assert_eq!(mock.summary_requests().len(), 1, "{}", run.summary());
+    assert_eq!(
+        mock.conversation_requests().len(),
+        9,
+        "the primary request after the over-budget summary reached the provider"
+    );
+    let usage = &stopped.unwrap()["usage"];
+    assert_eq!(usage["round_trips"].as_u64(), Some(10));
+    assert_eq!(usage["reported_input_tokens"].as_u64(), Some(50_009));
+    assert_eq!(usage["reported_output_tokens"].as_u64(), Some(1_009));
+}
+
+#[test]
+fn compaction_requests_are_counted_as_spend_but_not_as_no_progress() {
+    let mut turns = Vec::new();
+    for index in 0..7 {
+        turns.push(Turn::text(format!("warm-up group {index}")).calling(
+            "read_file",
+            format!("warm-up-{index}"),
+            json!({"absolute_path": format!("warm-up-{index}.txt")}),
+        ));
+    }
+    turns.extend([
+        Turn::text(format!("INITIAL-TRIGGER {}", "x".repeat(64 * 1024))).calling(
+            "read_file",
+            "trigger-read",
+            json!({"absolute_path": "trigger.txt"}),
+        ),
+        Turn::summary("unused").http_error(500),
+    ]);
+    // The oversized response triggers summarization after enough ordinary
+    // history exists for a complete boundary. Failed reads then follow without
+    // another successful tool outcome resetting the NoProgress counter.
+    for index in 0..8 {
+        turns.push(
+            Turn::text(format!("retrying unavailable file {index}")).calling(
+                "read_file",
+                format!("missing-{index}"),
+                json!({"absolute_path": "absent.txt"}),
+            ),
+        );
+    }
+    turns.push(Turn::text("unreachable after no-progress stop"));
+
+    let mock = MockLlm::serving_in_order(&turns);
+    let config = r#"[runtime]
+model = "mock/replay"
+
+[runtime.budget]
+max_no_progress_model_requests = 5
+
+[context]
+compaction = "summarize"
+"#;
+    let mut headless = Headless::new(&mock)
+        .context_limit(53_000)
+        .max_output_bytes(4_096)
+        .max_model_requests(40)
+        .with_home_file(".pluto/config.toml", config)
+        .with_file("trigger.txt", "trigger read is successful");
+    for index in 0..7 {
+        headless = headless.with_file(&format!("warm-up-{index}.txt"), "warm-up read");
+    }
+    let run = headless.run("PROMPT-PIN-SENTINEL: keep this original task intact.");
+
+    let failed_reads = run
+        .tool_results()
+        .into_iter()
+        .filter(|result| result.status == "error")
+        .count();
+    assert_eq!(failed_reads, 4, "{}", run.summary());
+    let stopped = run
+        .events
+        .iter()
+        .find(|event| event["kind"] == "budget_exhausted" && event["budget"] == "no_progress");
+    let stopped = stopped.unwrap_or_else(|| panic!("{}", run.summary()));
+    assert_eq!(mock.summary_requests().len(), 1, "{}", run.summary());
+    assert!(
+        mock.conversation_requests().len() == 13,
+        "unexpected ordinary request count:\n{}",
+        run.summary()
+    );
+    assert_eq!(
+        stopped["usage"]["round_trips"].as_u64(),
+        Some(14),
+        "the auxiliary summary request must count toward spend:\n{}",
+        run.summary()
+    );
+}
+
+#[test]
+fn failed_summaries_wait_for_history_growth_and_report_abandonment_once() {
+    let mut turns = vec![
+        Turn::summary("unused").http_error(500),
+        Turn::summary("unused").http_error(500),
+        Turn::summary("unused").http_error(500),
+    ];
+    for group in 0..36 {
+        turns.push(
+            Turn::text(format!("group {group}: {}", "a".repeat(128))).calling(
+                "read_file",
+                format!("growth-{group}"),
+                json!({"absolute_path": format!("growth-{group}.txt")}),
+            ),
+        );
+    }
+    turns.push(Turn::text("finished after summarization was abandoned"));
+
+    let mock = MockLlm::serving_in_order(&turns);
+    let mut headless = Headless::new(&mock)
+        .context_limit(53_000)
+        .max_output_bytes(4_096)
+        .max_model_requests(80)
+        .compaction_mode("summarize");
+    for group in 0..36 {
+        headless = headless.with_file(
+            &format!("growth-{group}.txt"),
+            &format!("GROWTH-{group:02}-SENTINEL\n{}", "t".repeat(3_800)),
+        );
+    }
+    let run = headless.run("Keep processing these files in order.");
+
+    assert_eq!(
+        run.terminal_status(),
+        Some("completed"),
+        "{}",
+        run.summary()
+    );
+    let summaries = mock.summary_requests();
+    assert_eq!(summaries.len(), 3, "{}", run.summary());
+
+    let requests = mock.requests();
+    let summary_positions = requests
+        .iter()
+        .enumerate()
+        .filter_map(|(index, request)| is_summary_request(request).then_some(index))
+        .collect::<Vec<_>>();
+    assert_eq!(summary_positions.len(), 3);
+    assert!(
+        summary_positions
+            .windows(2)
+            .all(|pair| pair[1] - pair[0] >= 4),
+        "summarization retried without enough intervening history growth: {summary_positions:?}"
+    );
+
+    let abandonment_notices = run
+        .events
+        .iter()
+        .filter(|event| {
+            event["kind"] == "context_compaction_failed"
+                && event["message"]
+                    .as_str()
+                    .is_some_and(|reason| reason.contains("disabled for this session"))
+        })
+        .count();
+    assert_eq!(abandonment_notices, 1, "{}", run.summary());
+}
+
+fn is_summary_request(request: &serde_json::Value) -> bool {
+    let marker = pluto_engine::agent::SUMMARY_SYSTEM_PROMPT
+        .lines()
+        .next()
+        .unwrap_or_default();
+    request["messages"]
+        .as_array()
+        .and_then(|messages| messages.first())
+        .and_then(|message| message["content"].as_str())
+        .is_some_and(|content| content.starts_with(marker))
+}
+
+fn conversation_after_summary(
+    requests: &[serde_json::Value],
+    summary_index: usize,
+) -> &serde_json::Value {
+    let position = requests
+        .iter()
+        .enumerate()
+        .filter(|(_, request)| is_summary_request(request))
+        .nth(summary_index)
+        .map(|(position, _)| position)
+        .expect("summary request position");
+    requests[position + 1..]
+        .iter()
+        .find(|request| !is_summary_request(request))
+        .expect("ordinary request after summary")
+}

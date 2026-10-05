@@ -4,12 +4,59 @@ use serde::{Deserialize, Serialize};
 
 use super::AgentError;
 use super::budget::{BudgetKind, BudgetUsage, BudgetWarning};
-use crate::config::ReasoningEffort;
+use crate::config::{CompactionMode, ReasoningEffort};
+use crate::history::MessageId;
 use crate::providers::{StopReason, TokenUsage, ToolCall, ToolCallId};
 use crate::tools::{ApprovalReason, GrantResolution};
 
 pub const MAX_PENDING_STEERS: usize = 8;
 pub const MAX_PENDING_STEER_BYTES: usize = 32 * 1024;
+
+/// Origin of the byte limit used to assemble a provider request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextBudgetSource {
+    Automatic,
+    Explicit,
+    Unbounded,
+}
+
+/// Actor decision for a model-owned auxiliary request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompactionBudgetDecision {
+    Proceed,
+    Declined(BudgetKind),
+    StopTurn(BudgetKind),
+}
+
+/// The exact sizing snapshot used for the most recently assembled request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextSnapshot {
+    pub context_window_tokens: Option<u32>,
+    pub advertised_output_tokens: Option<u32>,
+    pub output_reserve_tokens: Option<u32>,
+    pub safety_tokens: Option<u32>,
+    pub context_limit_tokens: Option<u32>,
+    pub system_prompt_bytes: Option<u64>,
+    pub tool_schema_bytes: Option<u64>,
+    pub plan_bytes: Option<u64>,
+    pub overhead_bytes: Option<u64>,
+    pub overhead_tokens: Option<u64>,
+    pub history_budget_bytes: Option<u64>,
+    pub active_pressure_budget_bytes: Option<u64>,
+    pub compaction_threshold_bytes: Option<u64>,
+    pub budget_source: ContextBudgetSource,
+    pub active_pressure_bytes: u64,
+    pub archived_history_bytes: u64,
+    pub compaction_mode: CompactionMode,
+    pub summarization_abandoned: bool,
+    pub active_checkpoint_id: Option<MessageId>,
+    pub checkpoint_covers_through_id: Option<MessageId>,
+    pub active_summary_covered_entries: Option<u64>,
+    /// Fixed estimator input. Calibration requires observations from real
+    /// provider usage and is intentionally not inferred from one request.
+    pub bytes_per_token: u32,
+}
 
 /// Identity assigned by a frontend to one steering message.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -216,6 +263,38 @@ pub enum AgentInput {
         /// request, which is what `BudgetWarning::TokenUsageUnavailable` says.
         usage: Option<TokenUsage>,
     },
+    /// A summarization request is about to be sent.
+    ///
+    /// This is the *reservation*, and it is a separate message from the spend
+    /// below because the two are known at different times and mean different
+    /// things: the request is countable the moment it is issued, while its
+    /// tokens are only known once the provider reports them, and a failed
+    /// summarization still consumed a request. `run_loop` counts it against
+    /// the model-request budget and never against `NoProgress`.
+    ///
+    /// Affordability was checked before the stream task was spawned, so this
+    /// message reports a decision rather than asking permission — nothing else
+    /// consumes model requests while a turn sits in `AwaitingLlm`.
+    CompactionStarted {
+        /// Conservative token reservation for summary input and output.
+        reserved_tokens: u64,
+        /// The actor acknowledges the reservation before provider dispatch.
+        decision: Option<tokio::sync::oneshot::Sender<CompactionBudgetDecision>>,
+    },
+    /// A summarization request finished, with whatever the provider reported.
+    ///
+    /// `None` when the provider sent no usage, exactly as for
+    /// [`Self::LlmCompleted`]. Folded into the prompt turn's spend; deliberately
+    /// not emitted as `AgentEvent::StreamUsage`, because that event drives the
+    /// context-occupancy meter and a short summarization request would make the
+    /// meter report a context far emptier than the turn's own.
+    CompactionFinished {
+        reserved_tokens: u64,
+        usage: Option<TokenUsage>,
+        /// The actor closes the turn when the reported summary spend exhausts
+        /// the token budget; no main request may follow that decision.
+        continue_turn: Option<tokio::sync::oneshot::Sender<bool>>,
+    },
     /// LLM stream aborted with an unrecoverable error (network, parse, etc.).
     LlmFailed(AgentError),
     /// LLM stream was cancelled via `CancellationToken`. No payload — the
@@ -386,6 +465,14 @@ pub enum AgentEvent {
         /// exhaustion, which is exactly the run that never gets diagnosed.
         cache_write_tokens: u64,
     },
+    /// Usage from an engine-owned request. Adds to spend totals without
+    /// changing the latest user-request context occupancy.
+    AuxiliaryUsage {
+        usage: Option<TokenUsage>,
+    },
+    /// Sizing inputs and active/durable history pressure for the latest
+    /// request, emitted before the fallback trim runs.
+    ContextSnapshot(ContextSnapshot),
     /// The prompt turn ran out of budget and stopped. Terminal, and *not* an
     /// error: partial work is already persisted, the session is back in `Idle`,
     /// and a follow-up prompt continues from durable history under a fresh
@@ -465,4 +552,76 @@ pub enum AgentEvent {
     /// distinct from [`AgentEvent::Notice`] prevents a context-trim message
     /// from being mistaken for the end of a request by a frontend.
     Progress(String),
+    /// A summarizing compaction has started. The pending state normally ends
+    /// with [`AgentEvent::ContextCompacted`] or
+    /// [`AgentEvent::ContextCompactionFailed`], but the turn may instead end
+    /// through cancellation, budget exhaustion, or an error.
+    ///
+    /// Its own variant rather than a `Progress` string because a frontend has
+    /// to render it as a *pending* state — the work takes a provider round trip
+    /// — and because the pair brackets an interval a progress line cannot.
+    ContextCompacting,
+    /// A checkpoint was published and the request now carries it.
+    ContextCompacted {
+        /// Bytes the checkpoint removed from the assembled request.
+        reclaimed_bytes: usize,
+        /// Entries the checkpoint now stands in for.
+        covered_entries: usize,
+    },
+    /// Compaction did not provide enough pressure relief, and the request was
+    /// assembled by trimming. A valid but ineffective checkpoint may already
+    /// have been persisted.
+    ///
+    /// Carries what trimming then did, because "compaction failed" and "and
+    /// here is what you lost as a result" are the same event for a user: the
+    /// fallback is the part that cost them context.
+    ContextCompactionFailed {
+        reason: CompactionFailure,
+        elided: usize,
+        dropped: usize,
+    },
+}
+
+/// Why a summarizing compaction did not provide enough pressure relief to
+/// avoid trimming. A valid but ineffective checkpoint may have been persisted.
+///
+/// Typed rather than a string so a frontend can tell a transient failure from
+/// one that has disabled summarization for the session, and so the retry
+/// policy and the message cannot disagree about which happened.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionFailure {
+    /// The provider failed or timed out.
+    Provider(String),
+    /// The summary came back empty or truncated.
+    Unusable(String),
+    /// The summary was valid but reclaimed too little to be worth repeating.
+    Ineffective {
+        reclaimed_bytes: usize,
+        required_bytes: usize,
+    },
+    /// Summarization has failed enough times that the session has stopped
+    /// attempting it.
+    Abandoned,
+}
+
+impl CompactionFailure {
+    /// One line naming what went wrong, for a frontend with nowhere structured
+    /// to put it.
+    pub fn message(&self) -> String {
+        match self {
+            Self::Provider(detail) => format!("the summarization request failed: {detail}"),
+            Self::Unusable(detail) => format!("the summary was unusable: {detail}"),
+            Self::Ineffective {
+                reclaimed_bytes,
+                required_bytes,
+            } => format!(
+                "the summary reclaimed {reclaimed_bytes} bytes of the {required_bytes} needed"
+            ),
+            Self::Abandoned => {
+                "summarization has been disabled for this session after repeated failures"
+                    .to_string()
+            }
+        }
+    }
 }

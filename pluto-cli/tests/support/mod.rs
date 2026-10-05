@@ -658,6 +658,47 @@ impl TmuxSession {
         }
     }
 
+    /// Capture once a caller-selected view is stable, while returning the
+    /// complete pane. Useful when a live spinner changes unrelated rows during
+    /// an otherwise settled report.
+    pub fn capture_when_stable_projected(
+        &self,
+        timeout: Duration,
+        ready: impl Fn(&str) -> bool,
+        project: impl Fn(&str) -> String,
+    ) -> Result<String, String> {
+        const STABLE_POLLS: usize = 4;
+        let deadline = Instant::now() + timeout;
+        let mut last_projection = None;
+        let mut repeats = 0usize;
+        loop {
+            let capture = self.capture_pane(false);
+            if ready(&capture) {
+                let projection = project(&capture);
+                if last_projection.as_ref() == Some(&projection) {
+                    repeats += 1;
+                    if repeats >= STABLE_POLLS {
+                        return Ok(capture);
+                    }
+                } else {
+                    last_projection = Some(projection);
+                    repeats = 0;
+                }
+            } else {
+                last_projection = None;
+                repeats = 0;
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "pane view never settled within {timeout:?} \
+                     (ready={}, identical projections={repeats}):\n{capture}",
+                    ready(&capture)
+                ));
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        }
+    }
+
     pub fn capture_pane_until(
         &self,
         escapes: bool,

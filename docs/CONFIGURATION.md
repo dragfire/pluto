@@ -77,18 +77,55 @@ picker rather than offered as a choice every switch would reject.
 
 ## Context and compaction
 
-Pluto reports the active model's resolved context window in the status line. A configured `[ui] context_limit` overrides catalog metadata and remains authoritative after model switches.
+The status line reports the most recent provider request's input-token usage
+against its effective input limit. For an automatically sized model, that
+limit is the context window minus the output and safety reservations; the
+request numerator includes the system prompt, tool schemas, and plan text. A
+configured `[ui] context_limit` supplies the model-window override used during
+request sizing. `/context` shows the exact sizing inputs and active-history
+demand from the latest request. Before a request has been assembled for the
+current model, it says that no snapshot is available; switching models clears
+the previous model's occupancy and snapshot.
 
-Conversation compaction is global and defaults to automatic:
+Conversation compaction is global and defaults to summarization:
 
 ```toml
 [context]
-compaction = "auto" # "auto" or "off"
+compaction = "summarize" # "summarize", "trim", or "off"
 ```
 
-Automatic mode reserves the model's advertised maximum output, tokenizer safety headroom, the system message, and enabled tool schemas before sizing durable conversation history. `/compact auto|off` changes the next provider request and persists the setting.
+Summarize mode creates a model-generated checkpoint when active history reaches
+its soft threshold. The checkpoint is stored alongside durable history and is
+used in the active request view; it does not delete the original transcript.
+Summary usage counts toward session spend but does not replace the main request
+occupancy in the meter. Provider and validation failures back off until history
+grows; three consecutive failures of those kinds disable summarization for the
+session. A valid checkpoint that provides too little relief does not count as
+a failure: it remains eligible after the base history-growth gap. Fallback
+trimming preserves the active checkpoint and pinned prompts in the request.
+Failures and trim outcomes are reported in the transcript. Cancellation during
+summary ends the turn without sending another provider request.
 
-With `compaction = "off"`, Pluto sends complete durable history and does not silently retry an oversized request with trimming. An agent's explicit `max_history_bytes` remains authoritative in either mode.
+Trim mode skips summary requests and applies the byte budget directly. `auto`
+is accepted as a legacy spelling for `trim`; it does not request a summary.
+`/compact summarize|trim|off` changes the mode for the next provider request
+and persists it. An agent's explicit `max_history_bytes` remains authoritative
+in every mode. Off disables future summary attempts and the automatic
+window-derived budget and fallback trim. A checkpoint already written remains
+in the active request view; Off does not expand it back into the archived
+messages. An explicit agent byte cap still applies, while an unbounded request
+is left for the provider to reject if it exceeds the model's window.
+
+Automatic sizing reserves output and safety headroom before budgeting active
+history, and accounts for the system prompt, enabled tool schemas, and plan
+text as request overhead. `/context` reports the engine's actual budget and
+pre-trim active demand, total retained original durable-history bytes
+(including the active tail), and any active summary checkpoint. Its
+bytes-per-token figure is the fixed conservative estimator; adaptive
+calibration is deferred. The `context`
+status-line segment shows main-request occupancy and active demand against its
+byte cap where one exists. `/context` is a transcript command and can be used
+while a turn is running without releasing the busy state.
 
 ## Top-level keys
 
@@ -179,7 +216,7 @@ configurable.
 | `activity_detail` | `compact`, `verbose` | `compact` |
 | `statusline` / `statusline_order` | indicator names (`agent`, `layout`, `context`, `input`, `output`, `model`, `approval`) | all seven shown, in that order |
 | `resize_reflow_max_rows` | rows replayed after a resize; `0` = unlimited | `10000` |
-| `context_limit` | tokens; context-meter denominator | catalog metadata |
+| `context_limit` | tokens; overrides the model context window for request sizing | catalog metadata |
 | `experiments` | opt-in experiment labels | `[]`; unknown labels warn and are ignored |
 
 ## `[tools]`

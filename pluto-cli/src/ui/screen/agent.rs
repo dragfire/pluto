@@ -79,6 +79,18 @@ impl Screen {
                 cached_input_tokens: _,
                 cache_write_tokens: _,
             } => self.tokens.record_usage(input_tokens, output_tokens),
+            AgentEvent::AuxiliaryUsage { usage } => {
+                if let Some(usage) = usage {
+                    self.tokens
+                        .record_auxiliary_usage(usage.input_tokens, usage.output_tokens);
+                }
+            }
+            AgentEvent::ContextSnapshot(snapshot) => {
+                if let Some(context_limit) = snapshot.context_limit_tokens {
+                    self.tokens.set_context_limit(context_limit);
+                }
+                self.context.update(snapshot);
+            }
             AgentEvent::PromptTurnComplete { response } => {
                 self.on_prompt_turn_complete();
                 if self.selection.agent() == "plan" {
@@ -122,6 +134,31 @@ impl Screen {
             AgentEvent::Error(message) => self.on_error(message),
             AgentEvent::Notice(message) => self.on_notice(message),
             AgentEvent::Progress(message) => self.on_progress(message),
+            // The in-flight message belongs in the repainted status band; a
+            // scrollback record is appended only once the outcome is known.
+            AgentEvent::ContextCompacting => self.context.begin_compaction(),
+            AgentEvent::ContextCompacted {
+                reclaimed_bytes,
+                covered_entries,
+            } => {
+                self.context.finish_compaction();
+                self.on_progress(format!(
+                    "Context summarized: {covered_entries} earlier entries replaced, {} KB reclaimed",
+                    reclaimed_bytes / 1024
+                ));
+            }
+            AgentEvent::ContextCompactionFailed {
+                reason,
+                elided,
+                dropped,
+            } => {
+                self.context.finish_compaction();
+                self.on_progress(format!(
+                    "Context summarization failed — {}. Trimmed instead: \
+                     elided {elided} tool results, dropped {dropped} messages.",
+                    reason.message()
+                ));
+            }
         }
     }
 
@@ -235,6 +272,7 @@ impl Screen {
     }
 
     pub fn on_prompt_turn_complete(&mut self) {
+        self.context.finish_compaction();
         self.end_turn();
         self.settle_task_list_if_ready();
         self.turn.finish_turn();
@@ -242,6 +280,7 @@ impl Screen {
     }
 
     pub fn on_prompt_turn_cancelled(&mut self) {
+        self.context.finish_compaction();
         self.end_turn();
         self.transcript
             .cement(LiveContent::Notice("Interrupted by user".to_string()));
@@ -281,6 +320,7 @@ impl Screen {
     /// variant that renders differently cannot also clear differently: what a
     /// turn ending normally clears is a routing decision, not a rendering one.
     fn cement_terminal(&mut self, content: LiveContent) {
+        self.context.finish_compaction();
         self.settle_live_region();
         self.transcript.cement(content);
         self.transcript.end_turn_dispatch();

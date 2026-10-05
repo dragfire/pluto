@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use chrono::{SecondsFormat, Utc};
 use pluto_engine::agent::{
-    AgentEvent, ApprovalDecision, BudgetUsage, PromptTurnBudget, ToolStatus,
+    AgentEvent, ApprovalDecision, BudgetUsage, CompactionFailure, PromptTurnBudget, ToolStatus,
 };
 use pluto_engine::config::{EngineConfig, ModelDescriptor};
 use pluto_engine::history::{History, WorkspaceKey};
@@ -22,17 +22,14 @@ use super::session;
 use crate::config::ensure_config_file;
 use crate::paths::StateLayout;
 
-/// v3 adds the `progress` and `session_diff` kinds. Every version closes `kind`
-/// to a fixed enum, so adding one is never additive — a consumer validating
-/// against the older published schema rejects the stream. Older schema files
-/// stay on disk unchanged as the historical contract; the binary emits the
-/// newest only.
+/// v4 adds summarization lifecycle records and separate auxiliary-request
+/// usage. Older schema files stay on disk unchanged as the historical
+/// contract; the binary emits the newest only.
 ///
-/// `session_diff` predates v3 and was emitted under the v2 discriminator
-/// without ever appearing in its enum, so v2 streams from that period do not
-/// validate against v2. Listing it here is what makes the published contract
-/// and the binary agree.
-const EVENT_SCHEMA: &str = "pluto.events/v3";
+/// v3 added `progress` and `session_diff`. `session_diff` predates it and was
+/// emitted under the v2 discriminator without ever appearing in its enum, so v2
+/// streams from that period do not validate against v2.
+const EVENT_SCHEMA: &str = "pluto.events/v4";
 
 /// One rendered `/diff` file in a `SessionDone` payload: the workspace-relative
 /// path, what the session did to it, and the unified diff against the session
@@ -74,6 +71,15 @@ struct RunArgs {
     /// Narrows the recorded session diff to one path (`--diff <path>`); the
     /// whole workspace's changes are recorded when absent.
     diff: Option<String>,
+    /// Context window to size the history budget against, overriding the
+    /// catalog.
+    ///
+    /// The interactive frontend has `[ui] context_limit`; headless had no
+    /// equivalent and took the catalog's word, which left the compaction
+    /// threshold unreachable without a conversation the size of a real
+    /// window. Same precedence as the interactive setting: a stated intent
+    /// outranks the catalog.
+    context_limit: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -157,11 +163,31 @@ enum EventData {
         /// only visible with both numbers.
         cache_write_tokens: u64,
     },
+    AuxiliaryUsage {
+        input_tokens: u64,
+        output_tokens: u64,
+        cached_input_tokens: u64,
+        cache_write_tokens: u64,
+    },
     Error {
         message: String,
     },
     Progress {
         message: String,
+    },
+    /// A summarizing compaction started. Recorded as its own event rather than
+    /// a `Progress` string so a consumer can bracket the interval and tell a
+    /// summarization that never completed from one that failed.
+    ContextCompacting,
+    ContextCompacted {
+        reclaimed_bytes: usize,
+        covered_entries: usize,
+    },
+    ContextCompactionFailed {
+        reason: CompactionFailure,
+        message: String,
+        elided: usize,
+        dropped: usize,
     },
     SessionDiff {
         path: Option<String>,
@@ -304,10 +330,11 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
         runtime.max_file_bytes,
     )
     .with_approval(approval)
-    // `[ui] context_limit` is interactive-frontend configuration and headless
-    // never loads it, so the catalog is the only source here.
+    // `[ui] context_limit` is interactive-frontend configuration that headless
+    // does not load, so `--context-limit` is the explicit equivalent and the
+    // catalog is the fallback.
     .with_model_context(pluto_engine::runtime::ModelContext::for_model(
-        None,
+        args.context_limit,
         runtime
             .catalog_id
             .as_deref()
@@ -425,6 +452,16 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
                             cache_write_tokens,
                         })?;
                     }
+                    AgentEvent::AuxiliaryUsage { usage: Some(usage) } => {
+                        recorder.record(EventData::AuxiliaryUsage {
+                            input_tokens: usage.input_tokens,
+                            output_tokens: usage.output_tokens,
+                            cached_input_tokens: usage.cached_input_tokens,
+                            cache_write_tokens: usage.cache_write_tokens,
+                        })?;
+                    }
+                    AgentEvent::AuxiliaryUsage { usage: None }
+                    | AgentEvent::ContextSnapshot(_) => {}
                     AgentEvent::BudgetWarning(warning) => {
                         eprintln!("pluto: {}", warning.message());
                         recorder.record(EventData::Warning {
@@ -502,6 +539,43 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
                     AgentEvent::Progress(message) => {
                         eprintln!("pluto: {message}");
                         recorder.record(EventData::Progress { message })?;
+                    }
+                    // Nonterminal, exactly like `Progress`: compaction happens
+                    // inside a turn that is still waiting for the model.
+                    AgentEvent::ContextCompacting => {
+                        eprintln!("pluto: Summarizing context…");
+                        recorder.record(EventData::ContextCompacting)?;
+                    }
+                    AgentEvent::ContextCompacted {
+                        reclaimed_bytes,
+                        covered_entries,
+                    } => {
+                        eprintln!(
+                            "pluto: Context summarized ({covered_entries} entries, \
+                             {} KB reclaimed)",
+                            reclaimed_bytes / 1024
+                        );
+                        recorder.record(EventData::ContextCompacted {
+                            reclaimed_bytes,
+                            covered_entries,
+                        })?;
+                    }
+                    AgentEvent::ContextCompactionFailed {
+                        reason,
+                        elided,
+                        dropped,
+                    } => {
+                        let message = reason.message();
+                        eprintln!(
+                            "pluto: context summarization failed — {message}; trimmed instead \
+                             (elided {elided}, dropped {dropped})"
+                        );
+                        recorder.record(EventData::ContextCompactionFailed {
+                            reason,
+                            message,
+                            elided,
+                            dropped,
+                        })?;
                     }
                     AgentEvent::Error(message) => {
                         eprintln!("pluto agent: {message}");
@@ -651,6 +725,9 @@ fn parse_args(args: &[String]) -> Result<RunArgs> {
                 parsed.max_file_bytes = Some(value.parse().context("invalid --max-file-bytes")?)
             }
             "--diff" => parsed.diff = Some(value.clone()),
+            "--context-limit" => {
+                parsed.context_limit = Some(value.parse().context("invalid --context-limit")?)
+            }
             _ => bail!("unknown pluto run argument: {flag}"),
         }
         index += 2;
@@ -893,16 +970,16 @@ mod tests {
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .parent()
                 .expect("workspace root")
-                .join("docs/pluto.events.v3.schema.json"),
+                .join("docs/pluto.events.v4.schema.json"),
         )
-        .expect("read the published v3 schema");
+        .expect("read the published v4 schema");
         let schema: serde_json::Value =
             serde_json::from_str(&schema_source).expect("the published schema is valid JSON");
         assert_eq!(
             schema["properties"]["schema_version"]["const"], EVENT_SCHEMA,
             "the schema file and the emitted discriminator disagree"
         );
-        let validator = jsonschema::validator_for(&schema).expect("compile the v3 schema");
+        let validator = jsonschema::validator_for(&schema).expect("compile the v4 schema");
 
         let usage = pluto_engine::agent::BudgetUsage {
             model_requests: 800,
@@ -914,6 +991,82 @@ mod tests {
             cache_write_tokens: 250,
         };
         let warning = pluto_engine::agent::BudgetWarning::TokenUsageUnavailable;
+        let compaction_failures = vec![
+            CompactionFailure::Provider("connection refused".to_string()),
+            CompactionFailure::Unusable("the summary was empty".to_string()),
+            CompactionFailure::Ineffective {
+                reclaimed_bytes: 128,
+                required_bytes: 512,
+            },
+            CompactionFailure::Abandoned,
+        ];
+
+        fn compaction_failure_variant(failure: &CompactionFailure) -> &'static str {
+            match failure {
+                CompactionFailure::Provider(_) => "provider",
+                CompactionFailure::Unusable(_) => "unusable",
+                CompactionFailure::Ineffective { .. } => "ineffective",
+                CompactionFailure::Abandoned => "abandoned",
+            }
+        }
+
+        let sampled_compaction_failures: std::collections::BTreeSet<String> = compaction_failures
+            .iter()
+            .map(|failure| {
+                let serialized = serde_json::to_value(failure)
+                    .expect("CompactionFailure serializes as a JSON enum");
+                let serialized_variant = match serialized {
+                    serde_json::Value::String(variant) => variant,
+                    serde_json::Value::Object(fields) => {
+                        fields
+                            .into_iter()
+                            .next()
+                            .expect("externally tagged variant has a field")
+                            .0
+                    }
+                    other => panic!("unexpected CompactionFailure serialization: {other}"),
+                };
+                assert_eq!(
+                    serialized_variant,
+                    compaction_failure_variant(failure),
+                    "serde's enum tag and Rust variant must stay aligned"
+                );
+                serialized_variant
+            })
+            .collect();
+        let published_compaction_failures: std::collections::BTreeSet<String> =
+            schema["allOf"]
+                .as_array()
+                .expect("schema has conditional record contracts")
+                .iter()
+                .find(|condition| {
+                    condition["if"]["properties"]["kind"]["const"] == "context_compaction_failed"
+                })
+                .expect("schema has a failed-compaction contract")["then"]["properties"]["reason"]
+                ["oneOf"]
+                .as_array()
+                .expect("reason is a closed set of variants")
+                .iter()
+                .map(|variant| {
+                    if variant["type"] == "string" {
+                        variant["const"]
+                            .as_str()
+                            .expect("unit variant has a string tag")
+                            .to_string()
+                    } else {
+                        variant["properties"]
+                            .as_object()
+                            .and_then(|properties| properties.keys().next())
+                            .map(String::as_str)
+                            .unwrap_or("<untagged object>")
+                            .to_string()
+                    }
+                })
+                .collect();
+        assert_eq!(
+            sampled_compaction_failures, published_compaction_failures,
+            "serialized CompactionFailure variants and schema variants must match exactly"
+        );
 
         // One of every kind the binary can write, including each terminal
         // status: the schema closes both `kind` and `terminal.status`, so an
@@ -948,6 +1101,12 @@ mod tests {
                 cached_input_tokens: 6,
                 cache_write_tokens: 2,
             },
+            EventData::AuxiliaryUsage {
+                input_tokens: 120,
+                output_tokens: 48,
+                cached_input_tokens: 24,
+                cache_write_tokens: 6,
+            },
             EventData::Warning {
                 warning: warning.as_str(),
                 message: warning.message(),
@@ -962,6 +1121,11 @@ mod tests {
             },
             EventData::Progress {
                 message: "elided 2 earlier tool results".to_string(),
+            },
+            EventData::ContextCompacting,
+            EventData::ContextCompacted {
+                reclaimed_bytes: 48_000,
+                covered_entries: 26,
             },
             EventData::SessionDiff {
                 path: Some("src/main.rs".to_string()),
@@ -1001,6 +1165,15 @@ mod tests {
         ] {
             events.push(EventData::Terminal { status });
         }
+        for reason in compaction_failures {
+            let message = reason.message();
+            events.push(EventData::ContextCompactionFailed {
+                reason,
+                message,
+                elided: 3,
+                dropped: 1,
+            });
+        }
 
         let dir = tempfile::tempdir().expect("tempdir");
         let events_path = dir.path().join("events.jsonl");
@@ -1034,8 +1207,12 @@ mod tests {
                 EventKind::ToolResult => "tool_result",
                 EventKind::ApprovalDenied => "approval_denied",
                 EventKind::Usage => "usage",
+                EventKind::AuxiliaryUsage => "auxiliary_usage",
                 EventKind::Error => "error",
                 EventKind::Progress => "progress",
+                EventKind::ContextCompacting => "context_compacting",
+                EventKind::ContextCompacted => "context_compacted",
+                EventKind::ContextCompactionFailed => "context_compaction_failed",
                 EventKind::SessionDiff => "session_diff",
                 EventKind::Warning => "warning",
                 EventKind::BudgetExhausted => "budget_exhausted",
@@ -1081,12 +1258,31 @@ mod tests {
         let written = fs::read_to_string(&events_path).expect("read events");
         let lines: Vec<&str> = written.lines().collect();
         assert_eq!(lines.len(), expected, "every event must be written");
-        for line in lines {
+        for &line in &lines {
             let record: serde_json::Value =
                 serde_json::from_str(line).expect("each line is one JSON object");
             if let Err(error) = validator.validate(&record) {
                 panic!("emitted record violates the published schema: {error}\n{line}");
             }
+        }
+
+        let failed_compaction = lines
+            .iter()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("valid event"))
+            .find(|record| record["kind"] == "context_compaction_failed")
+            .expect("the emitted records include failed compaction variants");
+        for stale_reason in [
+            serde_json::json!("no_boundary"),
+            serde_json::json!({"unaffordable": "active_time"}),
+            serde_json::json!({"ineffective": {"reclaimed_bytes": 128}}),
+            serde_json::json!({"provider": "failed", "unusable": "empty"}),
+        ] {
+            let mut invalid_record = failed_compaction.clone();
+            invalid_record["reason"] = stale_reason;
+            assert!(
+                validator.validate(&invalid_record).is_err(),
+                "schema accepted an unknown or malformed CompactionFailure: {invalid_record}"
+            );
         }
     }
 
@@ -1364,6 +1560,9 @@ max_output_bytes = 400000
 max_file_bytes = 400000
 approval = "auto_approve"
 
+[context]
+compaction = "trim"
+
 [providers.acme]
 base_url = "{}/v1"
 api_key_env = "PLUTO_SMALL_WINDOW_KEY"
@@ -1503,7 +1702,7 @@ max_output_size = 4000
 
         assert_eq!(run_inner(&args).await.unwrap(), 0);
         let recorded = fs::read_to_string(events).unwrap();
-        assert!(recorded.contains("\"schema_version\":\"pluto.events/v3\""));
+        assert!(recorded.contains("\"schema_version\":\"pluto.events/v4\""));
         assert!(recorded.contains("\"status\":\"completed\""));
         assert!(recorded.contains("\"content\":\"done\""));
         assert!(!recorded.contains("private"));

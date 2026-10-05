@@ -400,7 +400,7 @@ mod tests {
     fn enum_tab_completion_dismisses_and_selected_value_enters() {
         let registry = test_registry();
         let mut state = UiState::new(registry);
-        for key in [Key::Char('/'), Key::Char('t'), Key::Tab] {
+        for key in [Key::Char('/'), Key::Char('t'), Key::Char('h'), Key::Tab] {
             state.reduce(UiEvent::Key(key));
         }
         assert_eq!(state.screen().composer().text(), "/theme ");

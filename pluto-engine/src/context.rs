@@ -8,7 +8,7 @@
 use std::{collections::HashMap, path::Path};
 
 use crate::agent::AgentCapabilitySnapshot;
-use crate::history::{Message, Role};
+use crate::history::{HistoryEntry, Message, Role};
 
 /// Loads, trims, and frames a session history into a provider-ready prompt.
 #[derive(Debug)]
@@ -47,50 +47,141 @@ impl ResolvedHistoryBudget {
         system_bytes: usize,
         tool_schema_bytes: usize,
     ) -> Option<usize> {
-        let window = context_tokens as usize;
-        let default_output = || (window / 4).min(32_768);
-        // A catalog that advertises a maximum output at least as large as the
-        // whole context window is not describing a split between input and
-        // output — it is repeating the window, which several OpenRouter entries
-        // do verbatim (`z-ai/glm-5.2:free` publishes 256000 for both). Taken at
-        // face value the reservation consumes the entire window, the
-        // subtraction below underflows, and a perfectly usable model is
-        // rejected at the first prompt as "context window too small". A value
-        // that says nothing about the split is treated as absent.
-        let output = match max_output_tokens {
-            Some(tokens) if (tokens as usize) < window => tokens as usize,
-            Some(tokens) => {
-                tracing::warn!(
-                    max_output_tokens = tokens,
-                    context_tokens,
-                    "advertised maximum output is not smaller than the context \
-                     window; sizing history from the window instead"
-                );
-                default_output()
-            }
-            None => default_output(),
-        };
-        let safety = (window / 100).clamp(1_024, 8_192);
-        let overhead_tokens = system_bytes
-            .saturating_add(tool_schema_bytes)
-            .div_ceil(BYTES_PER_TOKEN);
-        window
-            .checked_sub(
-                output
-                    .saturating_add(safety)
-                    .saturating_add(overhead_tokens),
-            )
-            .map(|tokens| tokens.saturating_mul(BYTES_PER_TOKEN))
-            .filter(|bytes| *bytes >= MIN_AUTOMATIC_HISTORY_BYTES)
+        let overhead_bytes = system_bytes.saturating_add(tool_schema_bytes);
+        automatic_budget(context_tokens, max_output_tokens, overhead_bytes)
+            .map(|sizing| sizing.history_budget_bytes)
     }
+
+    pub(crate) fn automatic_sizing(
+        context_tokens: u32,
+        max_output_tokens: Option<u32>,
+        system_bytes: usize,
+        tool_schema_bytes: usize,
+        plan_bytes: usize,
+    ) -> Option<AutomaticBudgetSizing> {
+        let overhead_bytes = system_bytes
+            .saturating_add(tool_schema_bytes)
+            .saturating_add(plan_bytes);
+        automatic_budget(context_tokens, max_output_tokens, overhead_bytes)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AutomaticBudgetSizing {
+    pub(crate) history_budget_bytes: usize,
+    pub(crate) context_limit_tokens: u32,
+    pub(crate) output_reserve_tokens: u32,
+    pub(crate) safety_tokens: u32,
+    pub(crate) overhead_bytes: usize,
+    pub(crate) overhead_tokens: u32,
+}
+
+fn automatic_budget(
+    context_tokens: u32,
+    max_output_tokens: Option<u32>,
+    overhead_bytes: usize,
+) -> Option<AutomaticBudgetSizing> {
+    let window = context_tokens as usize;
+    // Advertised output is model capability, not a reservation. Clamp it to a
+    // quarter of the window and a fixed ceiling; preserve smaller values.
+    let share = window / OUTPUT_RESERVE_SHARE;
+    let advertised = max_output_tokens.map(|tokens| tokens as usize);
+    let output = advertised
+        .unwrap_or(DEFAULT_OUTPUT_RESERVE)
+        .min(share)
+        .min(OUTPUT_RESERVE_CEILING);
+    if let Some(advertised) = advertised
+        && advertised > output
+    {
+        tracing::warn!(
+            max_output_tokens = advertised,
+            context_tokens,
+            reserved = output,
+            "advertised maximum output exceeds the share of the window Pluto \
+                 will reserve for it; reserving the clamped value instead"
+        );
+    }
+    let safety = (window / 100).clamp(1_024, 8_192);
+    let overhead_tokens = overhead_bytes.div_ceil(BYTES_PER_TOKEN);
+    let context_limit_tokens = window.checked_sub(output.saturating_add(safety))?;
+    let history_tokens = window.checked_sub(
+        output
+            .saturating_add(safety)
+            .saturating_add(overhead_tokens),
+    )?;
+    let history_budget_bytes = history_tokens.saturating_mul(BYTES_PER_TOKEN);
+    (history_budget_bytes >= MIN_AUTOMATIC_HISTORY_BYTES).then_some(AutomaticBudgetSizing {
+        history_budget_bytes,
+        context_limit_tokens: u32::try_from(context_limit_tokens).ok()?,
+        output_reserve_tokens: u32::try_from(output).ok()?,
+        safety_tokens: u32::try_from(safety).ok()?,
+        overhead_bytes,
+        overhead_tokens: u32::try_from(overhead_tokens).ok()?,
+    })
+}
+
+pub(crate) fn explicit_context_limit_tokens(
+    history_budget_bytes: usize,
+    overhead_bytes: usize,
+) -> Option<u32> {
+    u32::try_from(
+        history_budget_bytes
+            .saturating_add(overhead_bytes)
+            .div_ceil(BYTES_PER_TOKEN),
+    )
+    .ok()
 }
 
 const MIN_AUTOMATIC_HISTORY_BYTES: usize = 4 * 1024;
 
+/// Largest share of the context window reserved for the completion, as a
+/// divisor. A reservation past a quarter of the window is a catalog restating
+/// the model's headline output capability, not describing an input/output
+/// split.
+const OUTPUT_RESERVE_SHARE: usize = 4;
+
+/// Ceiling on a reservation taken from a catalog's advertised maximum output.
+///
+/// Pluto sends no `max_tokens` on a turn request, so this reservation is
+/// headroom rather than a declaration the provider enforces. Too small risks a
+/// completion that does not fit; too large costs history. Past about this much
+/// the headroom exceeds anything a turn's completion has needed.
+const OUTPUT_RESERVE_CEILING: usize = 65_536;
+
+/// Fallback when the catalog advertises no maximum output. It stays below the
+/// absolute ceiling so an unknown output size does not consume extra history.
+const DEFAULT_OUTPUT_RESERVE: usize = 32_768;
+
 impl ContextAssembler<'_> {
-    pub(crate) fn assemble(&self, mut history: Vec<Message>) -> PreparedContext {
+    pub(crate) fn assemble(&self, history: Vec<Message>) -> PreparedContext {
+        self.assemble_inner(history, 0)
+    }
+
+    /// Assemble history while retaining a structured prefix that has already
+    /// been selected by the history store (pinned prompts and its checkpoint).
+    pub(crate) fn assemble_with_protected_prefix(
+        &self,
+        history: Vec<Message>,
+        protected_prefix_len: usize,
+    ) -> PreparedContext {
+        if protected_prefix_len == 0 {
+            self.assemble(history)
+        } else {
+            self.assemble_inner(history, protected_prefix_len)
+        }
+    }
+
+    fn assemble_inner(
+        &self,
+        mut history: Vec<Message>,
+        protected_prefix_len: usize,
+    ) -> PreparedContext {
         let trim = self.budget.map_or_else(TrimOutcome::default, |budget| {
-            trim_history(&mut history, budget)
+            if protected_prefix_len == 0 {
+                trim_history(&mut history, budget)
+            } else {
+                trim_history_with_protected_prefix(&mut history, budget, protected_prefix_len)
+            }
         });
         history.insert(
             0,
@@ -187,19 +278,38 @@ pub const BYTES_PER_TOKEN: usize = 3;
 /// with the registry, not the conversation), and the completion itself.
 /// Bytes a message contributes to the request.
 pub(crate) fn message_bytes(message: &Message) -> usize {
-    const FRAMING: usize = 32; // role, delimiters, JSON punctuation
-    message.content.len()
-        + message.tool_call_id.as_ref().map_or(0, String::len)
+    plain_message_bytes(&message.content)
+        .saturating_add(message.tool_call_id.as_ref().map_or(0, String::len))
+        .saturating_add(message.reasoning.as_ref().map_or(0, String::len))
         // Replayed on every request, and on a thinking model routinely larger
         // than the content it accompanies — a trim that ignored it would size
         // the window against a fraction of what actually goes on the wire.
-        + message.reasoning.as_ref().map_or(0, String::len)
-        + message
-            .tool_calls
-            .iter()
-            .map(|call| call.name.len() + call.args.len() + call.id.as_str().len())
-            .sum::<usize>()
-        + FRAMING
+        .saturating_add(
+            message
+                .tool_calls
+                .iter()
+                .map(|call| call.name.len() + call.args.len() + call.id.as_str().len())
+                .sum::<usize>(),
+        )
+}
+
+pub(crate) fn plain_message_bytes(content: &str) -> usize {
+    content.len().saturating_add(32)
+}
+
+pub(crate) fn history_entry_bytes(entry: &HistoryEntry) -> usize {
+    match entry {
+        HistoryEntry::Message(message) => message_bytes(message),
+        HistoryEntry::Summary { content, .. } => plain_message_bytes(content),
+        HistoryEntry::ToolCancelled {
+            tool_call_id,
+            cause,
+        } => plain_message_bytes(cause.tool_result()).saturating_add(tool_call_id.as_str().len()),
+        HistoryEntry::TurnInterrupted { cause } => plain_message_bytes(cause.annotation()),
+        HistoryEntry::AgentTransition { transition } => {
+            plain_message_bytes(&crate::store::transition_annotation(transition))
+        }
+    }
 }
 
 /// What a trim removed, split by how recoverable the loss is.
@@ -272,11 +382,8 @@ fn retention_cutoff(history: &[Message], elidable: &[usize], budget: usize) -> u
 /// Replace the oldest tool results with a stub naming what produced them, and
 /// report how many bytes that reclaimed.
 ///
-/// Tool results are 98.7% of conversation bytes in practice (measured across a
-/// 5.8 MB session database) and are the one part of a conversation that is
-/// re-derivable: the file is still on disk, the command can be re-run. Assistant
-/// reasoning is the irreplaceable part and is 1.2% of the bytes. Eliding the
-/// former to preserve the latter is the whole trade.
+/// Tool results can be re-derived by repeating their calls. Reasoning and
+/// assistant explanations cannot, so this pass preserves them when it can.
 ///
 /// The stub names the tool because the call it answers may itself be far above
 /// the model's attention; "a `read_file` result was here" is what lets the model
@@ -344,8 +451,20 @@ fn elide_oldest_tool_results(history: &mut [Message], target: usize, budget: usi
 ///
 /// Return removals so the caller can report lost context.
 pub(crate) fn trim_history(history: &mut Vec<Message>, budget: usize) -> TrimOutcome {
+    trim_history_with_protected_prefix(history, budget, 0)
+}
+
+fn trim_history_with_protected_prefix(
+    history: &mut Vec<Message>,
+    budget: usize,
+    protected_prefix_len: usize,
+) -> TrimOutcome {
     let total: usize = history.iter().map(message_bytes).sum();
     if total <= budget || history.is_empty() {
+        return TrimOutcome::default();
+    }
+    let protected_prefix_len = protected_prefix_len.min(history.len());
+    if protected_prefix_len == history.len() {
         return TrimOutcome::default();
     }
 
@@ -376,7 +495,7 @@ pub(crate) fn trim_history(history: &mut Vec<Message>, budget: usize) -> TrimOut
         reclaimed,
         elided,
         elided_tool_calls,
-    } = elide_oldest_tool_results(history, target, budget);
+    } = elide_oldest_tool_results(&mut history[protected_prefix_len..], target, budget);
     if reclaimed >= target {
         tracing::debug!(
             elided,
@@ -393,19 +512,13 @@ pub(crate) fn trim_history(history: &mut Vec<Message>, budget: usize) -> TrimOut
 
     // Stage 2: eliding everything eligible was not enough — a conversation of
     // reasoning and prompts alone can still overflow. Drop from the front.
-    let mut dropped_bytes = reclaimed;
-    let mut start = 0usize;
-    while start < history.len() && dropped_bytes < target {
-        dropped_bytes += message_bytes(&history[start]);
-        start += 1;
+    // Never drop the newest message or leave its tool result without the call
+    // that produced it. A too-large final group is the irreducible remainder.
+    let mut max_start = history.len() - 1;
+    while max_start > protected_prefix_len && history[max_start].role == Role::Tool {
+        max_start -= 1;
     }
-    // Never drop the newest message; a single message larger than the budget
-    // would otherwise empty the request entirely.
-    start = start.min(history.len() - 1);
-    while start > 0 && history[start].role == Role::Tool {
-        start -= 1;
-    }
-    if start == 0 {
+    if max_start <= protected_prefix_len {
         return TrimOutcome {
             dropped: 0,
             elided,
@@ -413,17 +526,64 @@ pub(crate) fn trim_history(history: &mut Vec<Message>, budget: usize) -> TrimOut
         };
     }
 
-    let pinned = pinned_prompts(history, start);
-    let dropped = start - pinned.len();
-    history.drain(..start);
-    // Front insertion keeps the pinned prefix byte-identical between trims, so
-    // it costs the prompt cache nothing — see the chunking rationale above.
-    for (offset, prompt) in pinned.into_iter().enumerate() {
-        history.insert(offset, prompt);
+    let first_user = history
+        .iter()
+        .position(|message| message.role == Role::User);
+    let last_user = history
+        .iter()
+        .rposition(|message| message.role == Role::User);
+    let mut start = protected_prefix_len;
+    let mut previous_start = protected_prefix_len;
+    let mut removed_bytes = 0usize;
+    let mut selected_start = protected_prefix_len;
+    let mut selected_pin_indexes = [None, None];
+    let mut selected_reclaimed = reclaimed;
+    while start < max_start {
+        start += 1;
+        // A cut immediately before a tool result would leave a dangling reply.
+        // Advance through the entire result group, stopping at the next turn.
+        while start < max_start && history[start].role == Role::Tool {
+            start += 1;
+        }
+        removed_bytes = removed_bytes.saturating_add(
+            history[previous_start..start]
+                .iter()
+                .map(message_bytes)
+                .sum::<usize>(),
+        );
+        previous_start = start;
+        let pin_indexes =
+            prompt_indexes_to_restore(protected_prefix_len, start, first_user, last_user);
+        let pin_bytes = pin_indexes
+            .into_iter()
+            .flatten()
+            .map(|index| message_bytes(&history[index]))
+            .sum::<usize>();
+        let actual_reclaimed = reclaimed.saturating_add(removed_bytes.saturating_sub(pin_bytes));
+        selected_start = start;
+        selected_pin_indexes = pin_indexes;
+        selected_reclaimed = actual_reclaimed;
+        if actual_reclaimed >= target {
+            break;
+        }
+    }
+    let removed_messages = selected_start - protected_prefix_len;
+    let selected_pins: Vec<Message> = selected_pin_indexes
+        .into_iter()
+        .flatten()
+        .map(|index| history[index].clone())
+        .collect();
+    let dropped = removed_messages - selected_pins.len();
+    history.drain(protected_prefix_len..selected_start);
+    // Keep checkpoint and pinned prompts in their existing prefix; any user
+    // prompts restored from the removed tail follow it in their original order.
+    for (offset, prompt) in selected_pins.into_iter().enumerate() {
+        history.insert(protected_prefix_len + offset, prompt);
     }
     tracing::debug!(
         dropped,
         elided,
+        reclaimed = selected_reclaimed,
         remaining = history.len(),
         budget,
         "trimmed conversation history to fit the request budget"
@@ -433,6 +593,19 @@ pub(crate) fn trim_history(history: &mut Vec<Message>, budget: usize) -> TrimOut
         elided,
         elided_tool_calls,
     }
+}
+
+fn prompt_indexes_to_restore(
+    protected_prefix_len: usize,
+    start: usize,
+    first_user: Option<usize>,
+    last_user: Option<usize>,
+) -> [Option<usize>; 2] {
+    let opening = first_user.filter(|index| *index >= protected_prefix_len && *index < start);
+    let latest = last_user.filter(|index| {
+        *index >= protected_prefix_len && *index < start && Some(*index) != opening
+    });
+    [opening, latest]
 }
 
 /// The user messages before `start` that must survive the drop: the session's
@@ -647,12 +820,16 @@ mod tests {
     }
 
     mod window {
+        use crate::agent::{AgentCapabilitySnapshot, AgentTransition, BudgetKind};
         use crate::context::{
-            BYTES_PER_TOKEN, DEFAULT_MAX_HISTORY_BYTES, RETAINED_TOOL_RESULT_BUDGET_SHARE,
-            RETAINED_TOOL_RESULTS, ResolvedHistoryBudget, TrimOutcome, message_bytes, trim_history,
+            BYTES_PER_TOKEN, ContextAssembler, DEFAULT_MAX_HISTORY_BYTES,
+            RETAINED_TOOL_RESULT_BUDGET_SHARE, RETAINED_TOOL_RESULTS, ResolvedHistoryBudget,
+            TrimOutcome, explicit_context_limit_tokens, history_entry_bytes, message_bytes,
+            trim_history, trim_history_with_protected_prefix,
         };
         use crate::providers::{ToolCall, ToolCallId};
-        use crate::store::{Message, Role};
+        use crate::store::{HistoryEntry, InterruptionCause, Message, MessageId, Role};
+        use std::path::Path;
 
         fn message(role: Role, content: &str) -> Message {
             Message {
@@ -692,6 +869,53 @@ mod tests {
         }
 
         #[test]
+        fn every_history_entry_estimate_matches_its_flattened_message() {
+            let interruption_causes = [
+                InterruptionCause::UserCancellation,
+                InterruptionCause::ProcessEnded,
+                InterruptionCause::AgentFault,
+                InterruptionCause::BudgetExhausted(BudgetKind::ModelRequests),
+                InterruptionCause::BudgetExhausted(BudgetKind::ActiveTime),
+                InterruptionCause::BudgetExhausted(BudgetKind::TotalTokens),
+                InterruptionCause::BudgetExhausted(BudgetKind::NoProgress),
+            ];
+            let mut entries = vec![
+                HistoryEntry::Message({
+                    let mut message = call("sized-call");
+                    message.content = "assistant text".to_string();
+                    message.reasoning = Some("separate reasoning".to_string());
+                    message
+                }),
+                HistoryEntry::Summary {
+                    covers_through_id: MessageId::from(9),
+                    content: "checkpoint prose".to_string(),
+                },
+                HistoryEntry::AgentTransition {
+                    transition: AgentTransition::new(
+                        AgentCapabilitySnapshot::new("before", vec!["read_file".into()]),
+                        AgentCapabilitySnapshot::new("after", vec!["write_file".into()]),
+                    ),
+                },
+            ];
+            for cause in interruption_causes {
+                entries.push(HistoryEntry::ToolCancelled {
+                    tool_call_id: ToolCallId::new("cancelled-call".to_string()),
+                    cause,
+                });
+                entries.push(HistoryEntry::TurnInterrupted { cause });
+            }
+
+            for entry in entries {
+                let flattened_bytes = message_bytes(&entry.clone().into_message());
+                assert_eq!(
+                    history_entry_bytes(&entry),
+                    flattened_bytes,
+                    "the sizing representation diverged for {entry:?}"
+                );
+            }
+        }
+
+        #[test]
         fn a_history_within_budget_is_untouched() {
             let mut history = vec![message(Role::User, "task"), message(Role::Assistant, "ok")];
             let before = history.clone();
@@ -724,6 +948,138 @@ mod tests {
                 history.last().unwrap().content.starts_with("xxxx"),
                 "the newest result was elided"
             );
+        }
+
+        #[test]
+        fn checkpoint_prefix_and_global_prompts_survive_fallback_trim() {
+            let budget = 16 * 1024;
+            let checkpoint_text = "checkpoint: completed work and current constraints";
+            let opening = message(Role::User, "opening task");
+            let checkpoint = message(Role::System, checkpoint_text);
+            let mut history = vec![
+                opening.clone(),
+                checkpoint.clone(),
+                message(Role::System, "obsolete lifecycle annotation"),
+            ];
+            for index in 0..32 {
+                let mut assistant = call(&format!("checkpoint-call-{index}"));
+                assistant.reasoning = Some(format!("reasoning {index}: {}", "r".repeat(1800)));
+                history.push(assistant);
+                history.push(result(
+                    &format!("checkpoint-call-{index}"),
+                    &"o".repeat(1024),
+                ));
+                if index == 4 {
+                    history.push(message(Role::User, "latest instruction"));
+                }
+            }
+            let assembler = ContextAssembler {
+                system_prompt: "current system prompt",
+                workspace_root: Path::new("/workspace"),
+                capabilities: &AgentCapabilitySnapshot::new("build", vec!["read_file".into()]),
+                budget: Some(budget),
+                plan: None,
+            };
+
+            let prepared = assembler.assemble_with_protected_prefix(history, 2);
+            let retained = &prepared.messages[1..];
+            assert!(prepared.dropped > 0, "fallback did not drop history");
+            assert!(prepared.elided > 0, "stage 1 did not elide tool results");
+            assert!(
+                retained
+                    .iter()
+                    .any(|message| message.content == opening.content)
+            );
+            assert!(
+                retained
+                    .iter()
+                    .any(|message| message.content == checkpoint_text)
+            );
+            assert_eq!(
+                retained
+                    .iter()
+                    .filter(|message| message.content == "latest instruction")
+                    .count(),
+                1,
+                "the latest user instruction must survive without duplication"
+            );
+            assert!(
+                !retained
+                    .iter()
+                    .any(|message| message.content == "obsolete lifecycle annotation"),
+                "only the store-selected checkpoint and pins are protected"
+            );
+
+            let calls: std::collections::HashSet<&str> = retained
+                .iter()
+                .flat_map(|message| message.tool_calls.iter())
+                .map(|call| call.id.as_str())
+                .collect();
+            let results: std::collections::HashSet<&str> = retained
+                .iter()
+                .filter_map(|message| message.tool_call_id.as_deref())
+                .collect();
+            assert_eq!(calls, results, "trim left an incomplete tool-call group");
+            let history_bytes: usize = retained.iter().map(message_bytes).sum();
+            assert!(
+                history_bytes <= budget,
+                "safe complete-group trimming should fit: {history_bytes} > {budget}"
+            );
+        }
+
+        #[test]
+        fn complete_group_can_fit_below_the_rounded_trim_target() {
+            let budget = 16 * 1024;
+            let prefix = [
+                message(Role::User, &"p".repeat(2048)),
+                message(Role::System, &"s".repeat(4096)),
+            ];
+            let prefix_bytes: usize = prefix.iter().map(message_bytes).sum();
+            let old_call = call("old-group");
+            let old_result = result("old-group", "ok");
+            let group_bytes = message_bytes(&old_call) + message_bytes(&old_result);
+            let newest = message(Role::Assistant, &"n".repeat(budget - prefix_bytes - 32));
+            let mut history = Vec::from(prefix);
+            history.extend([old_call, old_result, newest]);
+            assert_eq!(
+                history.iter().map(message_bytes).sum::<usize>(),
+                budget + group_bytes
+            );
+
+            let trim = trim_history_with_protected_prefix(&mut history, budget, 2);
+
+            assert_eq!(
+                trim.dropped, 2,
+                "the old tool-call group should be removed whole"
+            );
+            assert_eq!(history.iter().map(message_bytes).sum::<usize>(), budget);
+            let calls: std::collections::HashSet<&str> = history
+                .iter()
+                .flat_map(|message| message.tool_calls.iter())
+                .map(|call| call.id.as_str())
+                .collect();
+            let results: std::collections::HashSet<&str> = history
+                .iter()
+                .filter_map(|message| message.tool_call_id.as_deref())
+                .collect();
+            assert_eq!(calls, results);
+        }
+
+        #[test]
+        fn an_irreducible_protected_prefix_and_newest_message_remain_over_budget() {
+            let budget = 16 * 1024;
+            let mut history = vec![
+                message(Role::User, &"p".repeat(2048)),
+                message(Role::System, &"s".repeat(4096)),
+                message(Role::Assistant, &"n".repeat(11 * 1024)),
+            ];
+            let before = history.clone();
+            assert!(history.iter().map(message_bytes).sum::<usize>() > budget);
+
+            let trim = trim_history_with_protected_prefix(&mut history, budget, 2);
+
+            assert_eq!(trim, TrimOutcome::default());
+            assert_eq!(history, before);
         }
 
         /// A window starting on a tool result orphans it: its `tool_call_id` names
@@ -847,11 +1203,8 @@ mod tests {
             assert_eq!(history[1].content, "hey");
         }
 
-        /// The measurement this stage exists for: tool results were 98.7% of the
-        /// bytes across a real 5.8 MB session database, and 50% of the bytes
-        /// `read_file` ever returned re-read a path already read in that session,
-        /// because the trim had dropped the evidence. Eliding the output keeps the
-        /// reasoning — the agent still knows it read the file.
+        /// Reasoning remains in the request when only tool-result content is
+        /// elided.
         #[test]
         fn eliding_tool_output_keeps_every_message_and_the_reasoning() {
             let mut history = vec![message(Role::User, "add an outline tool")];
@@ -879,6 +1232,44 @@ mod tests {
             assert_eq!(reasoning, 40, "every reasoning trace survived");
             let total: usize = history.iter().map(message_bytes).sum();
             assert!(total <= 32 * 1024, "still over budget: {total}");
+        }
+
+        #[test]
+        fn reasoning_heavy_history_exhausts_elision_and_escalates_to_dropping() {
+            let budget = 320 * 1024;
+            let mut history = vec![message(Role::User, "task")];
+            for index in 0..16 {
+                let mut assistant = call(&format!("c{index}"));
+                assistant.reasoning = Some("r".repeat(31_000));
+                assistant.tool_calls[0].args = "a".repeat(16_000);
+                history.push(assistant);
+                history.push(result(&format!("c{index}"), &"x".repeat(10_000)));
+            }
+            let total_bytes = history.iter().map(message_bytes).sum::<usize>();
+            let max_elidable_bytes = history
+                .iter()
+                .filter(|entry| entry.role == Role::Tool)
+                .map(message_bytes)
+                .sum::<usize>();
+            let chunk = (budget / 2).max(1);
+            let target = (total_bytes - budget).div_ceil(chunk) * chunk;
+            assert!(max_elidable_bytes < target);
+
+            let trim = trim_history(&mut history, budget);
+
+            assert!(trim.elided > 0);
+            assert!(
+                trim.dropped > 0,
+                "stage 2 must run when output cannot meet target"
+            );
+            assert!(
+                history
+                    .iter()
+                    .filter(|entry| entry.reasoning.is_some())
+                    .count()
+                    < 16,
+                "some reasoning is lost when the tool-output stage cannot reclaim enough"
+            );
         }
 
         /// The two halves of this optimisation must not deadlock. Eliding a
@@ -1101,19 +1492,46 @@ mod tests {
             );
         }
 
+        #[test]
+        fn automatic_meter_denominator_reconciles_from_the_budget_and_overhead() {
+            let sizing = ResolvedHistoryBudget::automatic_sizing(
+                1_048_576,
+                Some(943_718),
+                12_032,
+                6_007,
+                553,
+            )
+            .expect("the context window is large enough");
+
+            assert_eq!(
+                sizing.history_budget_bytes / BYTES_PER_TOKEN + sizing.overhead_tokens as usize,
+                sizing.context_limit_tokens as usize
+            );
+            assert_eq!(sizing.overhead_bytes, 18_592);
+        }
+
+        #[test]
+        fn an_explicit_meter_denominator_includes_request_overhead() {
+            assert_eq!(explicit_context_limit_tokens(3_000, 1_000), Some(1_334));
+            assert_eq!(explicit_context_limit_tokens(usize::MAX, usize::MAX), None);
+        }
+
         /// Several OpenRouter catalog entries publish a maximum output equal to
         /// the context window — `z-ai/glm-5.2:free` reports 256000 for both.
         /// Reserving that leaves nothing, and the model was rejected at the
         /// first prompt with "model context window is too small after output
         /// and request overhead" immediately after being selected.
         #[test]
-        fn an_advertised_output_as_large_as_the_window_is_sized_from_the_window() {
+        fn an_advertised_output_as_large_as_the_window_falls_to_the_structural_cap() {
             let budget =
                 ResolvedHistoryBudget::automatic_bytes(256_000, Some(256_000), 3_000, 6_000)
                     .expect("a 256k window is usable however its output is advertised");
-            // Sized as if the catalog had said nothing: the default reservation
-            // is `(window / 4).min(32_768)`.
-            assert_eq!(budget, (256_000 - 32_768 - 2_560 - 3_000) * BYTES_PER_TOKEN);
+            // The share, not `DEFAULT_OUTPUT_RESERVE`. A figure this large says
+            // nothing about the split, so the reservation falls to the
+            // structural cap rather than to the guess used when a catalog is
+            // silent — a silent catalog and an implausible one are different
+            // states, and the cap is the safe direction for a reservation.
+            assert_eq!(budget, (256_000 - 64_000 - 2_560 - 3_000) * BYTES_PER_TOKEN);
 
             // A window *smaller* than the advertised output is the same claim,
             // and gets the same treatment.
@@ -1123,6 +1541,30 @@ mod tests {
             assert_eq!(
                 ResolvedHistoryBudget::automatic_bytes(256_000, Some(64_000), 0, 0),
                 Some((256_000 - 64_000 - 2_560) * BYTES_PER_TOKEN)
+            );
+        }
+
+        /// `deepseek/deepseek-v4.1-flash` publishes `max_output_size = 943718`
+        /// against `max_context_size = 1048576` — 90% of the window. Subtracted
+        /// at face value it left a 265 KB history budget on a megabyte window,
+        /// and a session using 5% of its real context compacted on every turn
+        /// while the status line reported ample room.
+        ///
+        /// The assertion is a floor on the share of the window that survives,
+        /// not the exact budget: pinning the arithmetic would make this a second
+        /// copy of `the_automatic_budget_reserves_output_safety_and_overhead`
+        /// and would pass against any reservation policy that happened to
+        /// produce the same number.
+        #[test]
+        fn an_advertised_output_near_the_whole_window_still_leaves_most_of_it() {
+            let window = 1_048_576u32;
+            let budget =
+                ResolvedHistoryBudget::automatic_bytes(window, Some(943_718), 12_000, 6_000)
+                    .expect("a megabyte window is usable however its output is advertised");
+            let history_tokens = budget / BYTES_PER_TOKEN;
+            assert!(
+                history_tokens > window as usize / 2,
+                "a {window}-token window left only {history_tokens} tokens of history"
             );
         }
 

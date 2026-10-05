@@ -216,7 +216,7 @@ impl EffectDeps {
             UiEffect::SetCompaction(mode) => {
                 self.runner.set_compaction_mode(mode);
                 let path = self.layout.config();
-                CliConfig::persist_compaction(&path, mode)?;
+                Self::persist_compaction_or_report(&self.runner, &path, mode).await;
                 ExecutionOutcome::Continue
             }
             UiEffect::ClearTranscript => {
@@ -264,6 +264,32 @@ impl EffectDeps {
             UiEffect::Quit => ExecutionOutcome::Quit,
         };
         Ok(outcome)
+    }
+
+    async fn persist_compaction_or_report(
+        runner: &AgentRunner,
+        path: &Path,
+        mode: pluto_engine::config::CompactionMode,
+    ) {
+        if let Err(error) = CliConfig::persist_compaction(path, mode) {
+            // The live runner already applied the choice. Keep the active turn
+            // running, but make the persistence failure visible in its transcript.
+            tracing::warn!(
+                %error,
+                config_path = %path.display(),
+                "context compaction changed for this run but could not be saved"
+            );
+            let message = format!(
+                "Compaction mode changed for this run, but could not save {}: {error}",
+                path.display()
+            );
+            if let Err(send) = runner
+                .emit(pluto_engine::agent::AgentEvent::Progress(message))
+                .await
+            {
+                tracing::warn!(%send, "could not report compaction config persistence failure");
+            }
+        }
     }
 
     /// Spawn the `/resume` listing.
@@ -665,32 +691,39 @@ fn humanize(left: std::time::Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pluto_engine::agent::{Agent, AgentSpec, PromptTurnBudget, ToolFilter};
+    use pluto_engine::agent::{Agent, AgentEvent, AgentSpec, PromptTurnBudget, ToolFilter};
     use pluto_engine::history::History;
     use pluto_engine::registry::Registry;
     use pluto_engine::tools::ExecutionContext;
     use tokio::sync::mpsc;
 
-    async fn runner() -> Arc<AgentRunner> {
+    async fn runner_with_events() -> (Arc<AgentRunner>, mpsc::Receiver<AgentEvent>) {
         let store = Arc::new(History::in_memory().await.expect("in-memory history"));
-        let (event_tx, _event_rx) = mpsc::channel(16);
+        let (event_tx, event_rx) = mpsc::channel(16);
         let (input_tx, _input_rx) = mpsc::channel(16);
-        Arc::new(AgentRunner::new(
-            store,
-            Registry::new(),
-            Registry::new(),
-            ExecutionContext::with_test_policy(std::env::current_dir().expect("cwd")),
-            event_tx,
-            input_tx,
-            Arc::new(AgentSpec {
-                name: "build".to_string(),
-                provider: String::new(),
-                system_prompt: "test".to_string(),
-                tools: ToolFilter::All,
-                budget: PromptTurnBudget::default(),
-                max_history_bytes: None,
-            }) as Arc<dyn Agent>,
-        ))
+        (
+            Arc::new(AgentRunner::new(
+                store,
+                Registry::new(),
+                Registry::new(),
+                ExecutionContext::with_test_policy(std::env::current_dir().expect("cwd")),
+                event_tx,
+                input_tx,
+                Arc::new(AgentSpec {
+                    name: "build".to_string(),
+                    provider: String::new(),
+                    system_prompt: "test".to_string(),
+                    tools: ToolFilter::All,
+                    budget: PromptTurnBudget::default(),
+                    max_history_bytes: None,
+                }) as Arc<dyn Agent>,
+            )),
+            event_rx,
+        )
+    }
+
+    async fn runner() -> Arc<AgentRunner> {
+        runner_with_events().await.0
     }
 
     /// Every effect that spawns must hand its task to the session rather than
@@ -744,5 +777,58 @@ mod tests {
             ],
             "a spawning effect detached its task instead of registering it"
         );
+    }
+
+    #[tokio::test]
+    async fn set_compaction_keeps_live_mode_and_emits_progress_when_persistence_fails() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let config_path = root.path().join("config.toml");
+        std::fs::create_dir(&config_path).expect("directory at config path");
+        let (runner, mut event_rx) = runner_with_events().await;
+        let (control_tx, _control_rx) = mpsc::channel(1);
+        let deps = EffectDeps::new(EffectParts {
+            runner: Arc::clone(&runner),
+            session_id: "s-1".to_string(),
+            catalog: ThemeCatalog::load(root.path()),
+            workspace: root.path().to_path_buf(),
+            control: control_tx,
+            tasks: TaskRegistrar::for_test(mpsc::unbounded_channel().0),
+            refresh: None,
+            layout: StateLayout::at(root.path()),
+        });
+        let renderer = crate::runtime::renderer::ActiveRenderer::new(
+            pluto_tui::theme::Theme::dark(),
+            80,
+            24,
+            pluto_tui::geometry::Position::new(0, 0),
+            Some(10_000),
+        );
+        let mut host = HostState::new(
+            renderer,
+            ThemeSelection::Bundled("kanagawa-wave".to_string()),
+            CliState::default(),
+        );
+        let state = crate::ui::state::UiState::new(crate::ui::command::test_registry());
+
+        let result = deps
+            .execute(
+                UiEffect::SetCompaction(pluto_engine::config::CompactionMode::Trim),
+                &mut host,
+                PromptDispatch::SubmitToRunner,
+                state.screen(),
+            )
+            .await
+            .expect("config failure is nonfatal");
+
+        assert_eq!(result, ExecutionOutcome::Continue);
+        assert_eq!(
+            runner.compaction_mode(),
+            pluto_engine::config::CompactionMode::Trim
+        );
+        let Some(AgentEvent::Progress(message)) = event_rx.recv().await else {
+            panic!("failed persistence must emit a nonterminal progress event");
+        };
+        assert!(message.contains("Compaction mode changed for this run"));
+        assert!(message.contains(&config_path.display().to_string()));
     }
 }

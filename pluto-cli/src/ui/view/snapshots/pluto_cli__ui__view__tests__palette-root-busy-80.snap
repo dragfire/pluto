@@ -1,5 +1,6 @@
 ---
 source: pluto-cli/src/ui/view/tests.rs
+assertion_line: 3104
 expression: "text.join(\"\\n\")"
 ---
 ❯ work in progress
@@ -9,8 +10,9 @@ Command palette (type to search)
 ↑↓ navigate • →/Enter open • ← back • Tab complete • Esc cancel
 
 SESSION
+› context      show the latest request sizing and compaction pressure
   resume       unavailable while a turn is running  ✕
-› diff         show this session's workspace changes
+  diff         show this session's workspace changes
   quit         exit pluto
   clear        unavailable while a turn is running  ✕
 CONFIGURE

@@ -30,6 +30,8 @@ pub struct OpenAiCompatibleProvider {
     /// comparison at request time: the endpoint does not decide the spelling,
     /// the model does, and one endpoint serves models of both shapes.
     reasoning_style: ReasoningStyle,
+    summary_effort_levels: Option<Vec<ReasoningEffort>>,
+    summary_reasoning_effort: Option<ReasoningEffort>,
     supports_tools: bool,
 }
 
@@ -49,6 +51,8 @@ impl OpenAiCompatibleProvider {
             name,
             reasoning_key: None,
             reasoning_style: ReasoningStyle::None,
+            summary_effort_levels: None,
+            summary_reasoning_effort: None,
             supports_tools: true,
         }
     }
@@ -60,7 +64,42 @@ impl OpenAiCompatibleProvider {
 
     pub fn with_reasoning_style(mut self, style: ReasoningStyle) -> Self {
         self.reasoning_style = style;
+        self.summary_reasoning_effort = self
+            .summary_effort_levels
+            .as_deref()
+            .and_then(|efforts| self.select_summary_reasoning_effort(efforts));
         self
+    }
+
+    pub(crate) fn with_summary_reasoning_effort(
+        mut self,
+        supported_efforts: &[ReasoningEffort],
+    ) -> Self {
+        self.summary_effort_levels = Some(supported_efforts.to_vec());
+        self.summary_reasoning_effort = self.select_summary_reasoning_effort(supported_efforts);
+        self
+    }
+
+    fn select_summary_reasoning_effort(
+        &self,
+        supported_efforts: &[ReasoningEffort],
+    ) -> Option<ReasoningEffort> {
+        match self.reasoning_style {
+            ReasoningStyle::None => None,
+            ReasoningStyle::Flat | ReasoningStyle::Nested => {
+                Some(match supported_efforts.iter().copied().min() {
+                    Some(effort) => effort,
+                    None => {
+                        tracing::warn!(
+                            provider = self.name,
+                            model = self.model,
+                            "model supports selectable reasoning but does not list its levels; using low for summaries"
+                        );
+                        ReasoningEffort::Low
+                    }
+                })
+            }
+        }
     }
 
     pub fn with_tool_support(mut self, supported: bool) -> Self {
@@ -414,6 +453,10 @@ fn encode_messages(history: &[Message]) -> Vec<serde_json::Value> {
 
 #[async_trait]
 impl LlmProvider for OpenAiCompatibleProvider {
+    fn summary_reasoning_effort(&self) -> Option<ReasoningEffort> {
+        self.summary_reasoning_effort
+    }
+
     async fn stream(
         &self,
         history: &[Message],
@@ -432,6 +475,10 @@ impl LlmProvider for OpenAiCompatibleProvider {
         });
 
         apply_reasoning_options(&mut payload, self.reasoning_style, options);
+
+        if let Some(limit) = options.max_output_tokens {
+            payload["max_tokens"] = serde_json::json!(limit);
+        }
 
         if !tools.is_empty() && self.supports_tools {
             payload["tools"] = serde_json::json!(tools);
@@ -697,11 +744,175 @@ pub(crate) fn models_url(base_url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        Message, OpenAiParser, Role, SseStreamParser, StreamEvent, apply_reasoning_options,
-        encode_messages, models_url, rejection,
+        Message, OpenAiCompatibleProvider, OpenAiParser, Role, SseStreamParser, StreamEvent,
+        apply_reasoning_options, encode_messages, models_url, rejection,
     };
-    use crate::config::{ReasoningEffort, ReasoningStyle};
-    use crate::providers::{LlmRequestOptions, ToolCallDraft};
+    use crate::config::{ModelDescriptor, ReasoningEffort, ReasoningStyle};
+    use crate::providers::{LlmProvider, LlmRequestOptions, ToolCallDraft};
+
+    #[test]
+    fn summary_effort_uses_lowest_advertised_and_falls_back_only_for_reasoning_models() {
+        let make_provider = |style| {
+            OpenAiCompatibleProvider::new(
+                reqwest::Client::new(),
+                "http://localhost/chat/completions".to_string(),
+                "model".to_string(),
+                crate::credentials::SecretString::from("key"),
+                "test",
+            )
+            .with_reasoning_style(style)
+        };
+
+        let listed = make_provider(ReasoningStyle::Flat).with_summary_reasoning_effort(&[
+            ReasoningEffort::High,
+            ReasoningEffort::Low,
+            ReasoningEffort::Minimal,
+        ]);
+        assert_eq!(
+            listed.summary_reasoning_effort(),
+            Some(ReasoningEffort::Minimal)
+        );
+
+        let missing = make_provider(ReasoningStyle::Nested).with_summary_reasoning_effort(&[]);
+        assert_eq!(
+            missing.summary_reasoning_effort(),
+            Some(ReasoningEffort::Low)
+        );
+
+        let ordinary = make_provider(ReasoningStyle::None)
+            .with_summary_reasoning_effort(&[ReasoningEffort::High]);
+        assert_eq!(ordinary.summary_reasoning_effort(), None);
+
+        let reordered = OpenAiCompatibleProvider::new(
+            reqwest::Client::new(),
+            "http://localhost/chat/completions".to_string(),
+            "model".to_string(),
+            crate::credentials::SecretString::from("key"),
+            "test",
+        )
+        .with_summary_reasoning_effort(&[ReasoningEffort::High, ReasoningEffort::Low])
+        .with_reasoning_style(ReasoningStyle::Flat);
+        assert_eq!(
+            reordered.summary_reasoning_effort(),
+            Some(ReasoningEffort::Low)
+        );
+    }
+
+    #[tokio::test]
+    async fn summary_wire_request_uses_supported_low_effort_without_changing_normal_request() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use futures::StreamExt;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let summary =
+            "## Current work\nThe task, decisions, and remaining work are preserved. ".repeat(6);
+        let summary_chunk = serde_json::json!({
+            "choices": [{
+                "index": 0,
+                "delta": {"content": summary},
+                "finish_reason": null
+            }]
+        });
+        let done_chunk = serde_json::json!({
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+        });
+        let response = format!(
+            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            summary_chunk, done_chunk,
+        );
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(response, "text/event-stream"))
+            .expect(4)
+            .mount(&server)
+            .await;
+
+        let make_provider = |model: &str, style, support_efforts| {
+            let descriptor = ModelDescriptor {
+                wire_model: model.to_string(),
+                reasoning_style: style,
+                support_efforts,
+                ..ModelDescriptor::default()
+            };
+            Arc::new(crate::providers::openai_compatible_for_model(
+                reqwest::Client::new(),
+                &format!("{}/v1", server.uri()),
+                crate::credentials::SecretString::from("key"),
+                "mock",
+                &descriptor,
+            ))
+        };
+        let provider = make_provider(
+            "deepseek/model",
+            ReasoningStyle::Flat,
+            vec![ReasoningEffort::High, ReasoningEffort::Low],
+        );
+        let compactor = crate::agent::ModelCompactor::new(
+            Arc::clone(&provider) as Arc<dyn LlmProvider>,
+            Duration::from_secs(1),
+        );
+        let outcome = compactor
+            .compact(crate::agent::CompactionRequest {
+                covered: vec![message(Role::User, "Continue the task", None)],
+            })
+            .await
+            .expect("the mock summary completes");
+        assert_eq!(outcome.stop_reason, crate::providers::StopReason::EndTurn);
+
+        let mut normal = provider
+            .stream(
+                &[message(Role::User, "Answer the user", None)],
+                &[],
+                LlmRequestOptions::default(),
+            )
+            .await
+            .expect("the normal request starts");
+        while normal.next().await.is_some() {}
+
+        for (style, efforts) in [
+            (
+                ReasoningStyle::Nested,
+                vec![ReasoningEffort::High, ReasoningEffort::Minimal],
+            ),
+            (ReasoningStyle::Flat, Vec::new()),
+        ] {
+            let provider = make_provider("reasoning/model", style, efforts);
+            crate::agent::ModelCompactor::new(
+                Arc::clone(&provider) as Arc<dyn LlmProvider>,
+                Duration::from_secs(1),
+            )
+            .compact(crate::agent::CompactionRequest {
+                covered: vec![message(Role::User, "Continue the task", None)],
+            })
+            .await
+            .expect("the mock summary completes");
+        }
+
+        let requests = server.received_requests().await.expect("requests recorded");
+        assert_eq!(requests.len(), 4);
+        let summary_payload: serde_json::Value =
+            requests[0].body_json().expect("summary request is JSON");
+        assert_eq!(summary_payload["reasoning_effort"], "low");
+        assert_eq!(summary_payload["max_tokens"], 2_048);
+
+        let normal_payload: serde_json::Value =
+            requests[1].body_json().expect("normal request is JSON");
+        assert!(normal_payload.get("reasoning_effort").is_none());
+        assert!(normal_payload.get("max_tokens").is_none());
+
+        let nested_payload: serde_json::Value =
+            requests[2].body_json().expect("summary request is JSON");
+        assert_eq!(nested_payload["reasoning"]["effort"], "minimal");
+        assert!(nested_payload.get("reasoning_effort").is_none());
+
+        let fallback_payload: serde_json::Value =
+            requests[3].body_json().expect("summary request is JSON");
+        assert_eq!(fallback_payload["reasoning_effort"], "low");
+    }
 
     fn message(role: Role, content: &str, reasoning: Option<&str>) -> Message {
         Message {
@@ -984,6 +1195,7 @@ mod tests {
             style,
             LlmRequestOptions {
                 reasoning_effort: effort,
+                ..LlmRequestOptions::default()
             },
         );
         payload

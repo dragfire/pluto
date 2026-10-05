@@ -6,14 +6,16 @@ use sqlx::{
     types::Json,
 };
 
+use std::collections::HashSet;
 use std::time::{Duration, SystemTime};
 
 use crate::{
     agent::{AgentCapabilitySnapshot, AgentState, AgentTransition},
     providers::{ToolCall, ToolCallId},
     store::{
-        GrantId, HistoryEntry, HistoryError, HistoryStore, InterruptionCause, Message, Result,
-        Role, SessionSummary, StoredGrant, ToolOutcome, WorkspaceKey,
+        Checkpoint, CompactedHistory, GrantId, HistoryEntry, HistoryError, HistoryStore,
+        IdentifiedHistoryEntry, InterruptionCause, Message, MessageId, Result, Role,
+        SessionSummary, StoredGrant, ToolOutcome, WorkspaceKey,
     },
     tools::{ApprovalReason, GrantKey, GrantScope, PermissionRule},
 };
@@ -188,122 +190,379 @@ impl SqliteStore {
     }
 }
 
+/// One `messages` row as SQLite hands it over, id included.
+type RawEntry = (
+    i64,
+    Role,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+);
+
+/// The column list every entry query selects, in the order [`RawEntry`]
+/// destructures.
+///
+/// The macro expands to a literal for `concat!`; keeping this column list in
+/// one place prevents the decoder order from drifting across queries.
+macro_rules! entry_columns {
+    () => {
+        "id, role, content, tool_call_id, tool_calls_json, reasoning, tool_status, \
+         entry_kind, interruption_cause, agent_transition_json, covers_through_id"
+    };
+}
+
+fn decode_entry(session_id: &str, raw: RawEntry) -> Result<(MessageId, HistoryEntry)> {
+    let (
+        id,
+        role,
+        content,
+        tool_call_id,
+        tool_calls_json,
+        reasoning,
+        tool_status,
+        entry_kind,
+        interruption_cause,
+        agent_transition_json,
+        covers_through_id,
+    ) = raw;
+    let id = MessageId::from(id);
+    let cause = || {
+        interruption_cause
+            .as_deref()
+            .and_then(InterruptionCause::from_db_str)
+            .ok_or_else(|| HistoryError::InvalidEntry {
+                session_id: session_id.to_string(),
+                detail: format!("unknown interruption cause {interruption_cause:?}"),
+            })
+    };
+    if entry_kind == "turn_interrupted" {
+        return Ok((id, HistoryEntry::TurnInterrupted { cause: cause()? }));
+    }
+    if entry_kind == "tool_cancelled" {
+        let call_id = tool_call_id.ok_or_else(|| HistoryError::InvalidEntry {
+            session_id: session_id.to_string(),
+            detail: "cancelled tool entry has no tool_call_id".to_string(),
+        })?;
+        return Ok((
+            id,
+            HistoryEntry::ToolCancelled {
+                tool_call_id: ToolCallId::new(call_id),
+                cause: cause()?,
+            },
+        ));
+    }
+    if entry_kind == "agent_transition" {
+        let json = agent_transition_json.ok_or_else(|| HistoryError::InvalidTransition {
+            session_id: session_id.to_string(),
+            detail: "transition entry has no JSON payload".to_string(),
+        })?;
+        let dto: AgentTransitionDto =
+            serde_json::from_str(&json).map_err(|source| HistoryError::InvalidTransition {
+                session_id: session_id.to_string(),
+                detail: source.to_string(),
+            })?;
+        return dto
+            .into_domain(session_id)
+            .map(|transition| (id, HistoryEntry::AgentTransition { transition }));
+    }
+    if entry_kind == "summary" {
+        // A summary without its coverage is unusable, not merely incomplete:
+        // nothing says which rows it stands in for, so it can neither be
+        // applied nor safely ignored. Typed error rather than a silent skip.
+        let covers = covers_through_id.ok_or_else(|| HistoryError::InvalidEntry {
+            session_id: session_id.to_string(),
+            detail: "summary entry has no covers_through_id".to_string(),
+        })?;
+        return Ok((
+            id,
+            HistoryEntry::Summary {
+                covers_through_id: MessageId::from(covers),
+                content,
+            },
+        ));
+    }
+    if entry_kind != "message" {
+        return Err(HistoryError::InvalidEntry {
+            session_id: session_id.to_string(),
+            detail: format!("unknown entry kind {entry_kind:?}"),
+        });
+    }
+    let tool_calls = tool_calls_json
+        .map(|json| {
+            serde_json::from_str(&json).map_err(|source| HistoryError::InvalidMessage {
+                session_id: session_id.to_string(),
+                source,
+            })
+        })
+        .transpose()?
+        .unwrap_or_default();
+    let tool_status = tool_status
+        .map(|status| match status.as_str() {
+            "ok" => Ok(ToolOutcome::Ok),
+            "err" => Ok(ToolOutcome::Err),
+            "cancelled" => Ok(ToolOutcome::Cancelled),
+            other => Err(HistoryError::InvalidEntry {
+                session_id: session_id.to_string(),
+                detail: format!("unknown tool status {other:?}"),
+            }),
+        })
+        .transpose()?;
+    Ok((
+        id,
+        HistoryEntry::Message(Message {
+            role,
+            content,
+            tool_call_id,
+            tool_calls,
+            reasoning,
+            tool_status,
+        }),
+    ))
+}
+
+impl SqliteStore {
+    /// Every entry with its id, oldest first.
+    async fn load_identified(&self, session_id: &str) -> Result<Vec<(MessageId, HistoryEntry)>> {
+        let rows: Vec<RawEntry> = sqlx::query_as(concat!(
+            "SELECT ",
+            entry_columns!(),
+            " FROM messages WHERE session_id = ? ORDER BY id"
+        ))
+        .bind(session_id)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|raw| decode_entry(session_id, raw))
+            .collect()
+    }
+}
+
 #[async_trait]
 impl HistoryStore for SqliteStore {
     async fn load_entries(&self, session_id: &str) -> Result<Vec<HistoryEntry>> {
-        let rows: Vec<(
-            Role,
-            String,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            String,
-            Option<String>,
-            Option<String>,
-        )> =
-            sqlx::query_as(
-                "SELECT role, content, tool_call_id, tool_calls_json, reasoning, tool_status, entry_kind, interruption_cause, agent_transition_json
-             FROM messages WHERE session_id = ? ORDER BY id",
-            )
-            .bind(session_id)
-            .fetch_all(&self.pool)
-            .await?;
+        Ok(self
+            .load_identified(session_id)
+            .await?
+            .into_iter()
+            .map(|(_, entry)| entry)
+            .collect())
+    }
 
+    async fn load_entries_span(
+        &self,
+        session_id: &str,
+        after: Option<MessageId>,
+        through: MessageId,
+    ) -> Result<Vec<IdentifiedHistoryEntry>> {
+        let rows: Vec<RawEntry> = sqlx::query_as(concat!(
+            "SELECT ",
+            entry_columns!(),
+            " FROM messages WHERE session_id = ? AND id <= ? AND entry_kind != 'summary'",
+            " AND (? IS NULL OR id > ?) ORDER BY id"
+        ))
+        .bind(session_id)
+        .bind(through.as_i64())
+        .bind(after.map(MessageId::as_i64))
+        .bind(after.map(MessageId::as_i64))
+        .fetch_all(&self.pool)
+        .await?;
         rows.into_iter()
-            .map(
-                |(
-                    role,
-                    content,
-                    tool_call_id,
-                    tool_calls_json,
-                    reasoning,
-                    tool_status,
-                    entry_kind,
-                    interruption_cause,
-                    agent_transition_json,
-                )| {
-                    let cause = || {
-                        interruption_cause
-                            .as_deref()
-                            .and_then(InterruptionCause::from_db_str)
-                            .ok_or_else(|| HistoryError::InvalidEntry {
-                                session_id: session_id.to_string(),
-                                detail: format!(
-                                    "unknown interruption cause {interruption_cause:?}"
-                                ),
-                            })
-                    };
-                    if entry_kind == "turn_interrupted" {
-                        return Ok(HistoryEntry::TurnInterrupted { cause: cause()? });
-                    }
-                    if entry_kind == "tool_cancelled" {
-                        let id = tool_call_id.ok_or_else(|| HistoryError::InvalidEntry {
-                            session_id: session_id.to_string(),
-                            detail: "cancelled tool entry has no tool_call_id".to_string(),
-                        })?;
-                        return Ok(HistoryEntry::ToolCancelled {
-                            tool_call_id: ToolCallId::new(id),
-                            cause: cause()?,
-                        });
-                    }
-                    if entry_kind == "agent_transition" {
-                        let json = agent_transition_json.ok_or_else(|| {
-                            HistoryError::InvalidTransition {
-                                session_id: session_id.to_string(),
-                                detail: "transition entry has no JSON payload".to_string(),
-                            }
-                        })?;
-                        let dto: AgentTransitionDto =
-                            serde_json::from_str(&json).map_err(|source| {
-                                HistoryError::InvalidTransition {
-                                    session_id: session_id.to_string(),
-                                    detail: source.to_string(),
-                                }
-                            })?;
-                        return dto
-                            .into_domain(session_id)
-                            .map(|transition| HistoryEntry::AgentTransition { transition });
-                    }
-                    if entry_kind != "message" {
-                        return Err(HistoryError::InvalidEntry {
-                            session_id: session_id.to_string(),
-                            detail: format!("unknown entry kind {entry_kind:?}"),
-                        });
-                    }
-                    let tool_calls = tool_calls_json
-                        .map(|json| {
-                            serde_json::from_str(&json).map_err(|source| {
-                                HistoryError::InvalidMessage {
-                                    session_id: session_id.to_string(),
-                                    source,
-                                }
-                            })
-                        })
-                        .transpose()?
-                        .unwrap_or_default();
-                    let tool_status = tool_status
-                        .map(|status| match status.as_str() {
-                            "ok" => Ok(ToolOutcome::Ok),
-                            "err" => Ok(ToolOutcome::Err),
-                            "cancelled" => Ok(ToolOutcome::Cancelled),
-                            other => Err(HistoryError::InvalidEntry {
-                                session_id: session_id.to_string(),
-                                detail: format!("unknown tool status {other:?}"),
-                            }),
-                        })
-                        .transpose()?;
-                    Ok(HistoryEntry::Message(Message {
-                        role,
-                        content,
-                        tool_call_id,
-                        tool_calls,
-                        reasoning,
-                        tool_status,
-                    }))
-                },
-            )
+            .map(|raw| {
+                let (id, entry) = decode_entry(session_id, raw)?;
+                Ok(IdentifiedHistoryEntry { id, entry })
+            })
             .collect()
+    }
+
+    async fn load_compacted(&self, session_id: &str) -> Result<CompactedHistory> {
+        // Deterministic even when two summaries share a boundary, which a
+        // retried compaction produces: coverage first, then the row's own id.
+        // `ORDER BY covers_through_id DESC` alone leaves the choice to SQLite.
+        let checkpoint: Option<RawEntry> = sqlx::query_as(concat!(
+            "SELECT ",
+            entry_columns!(),
+            " FROM messages WHERE session_id = ? AND entry_kind = 'summary'
+              ORDER BY covers_through_id DESC, id DESC LIMIT 1"
+        ))
+        .bind(session_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        let checkpoint = checkpoint
+            .map(|raw| decode_entry(session_id, raw))
+            .transpose()?
+            .map(|(id, entry)| match entry {
+                HistoryEntry::Summary {
+                    covers_through_id,
+                    content,
+                } => Ok(Checkpoint {
+                    id,
+                    covers_through_id,
+                    content,
+                }),
+                HistoryEntry::Message(_)
+                | HistoryEntry::ToolCancelled { .. }
+                | HistoryEntry::TurnInterrupted { .. }
+                | HistoryEntry::AgentTransition { .. } => Err(HistoryError::InvalidEntry {
+                    session_id: session_id.to_string(),
+                    detail: "checkpoint query decoded a non-summary entry".to_string(),
+                }),
+            })
+            .transpose()?;
+
+        let Some(checkpoint) = checkpoint else {
+            let tail = self.load_entries(session_id).await?;
+            let durable_history_bytes = tail.iter().map(crate::context::history_entry_bytes).sum();
+            return Ok(CompactedHistory {
+                checkpoint: None,
+                pinned: Vec::new(),
+                tail,
+                durable_history_bytes,
+                active_summary_covered_entries: None,
+            });
+        };
+
+        // Summaries are excluded from both halves: the active one is returned
+        // separately, and a superseded one is not conversation. Including them
+        // in the tail would put the active checkpoint in its own tail.
+        let (covered, tail): (Vec<_>, Vec<_>) = self
+            .load_identified(session_id)
+            .await?
+            .into_iter()
+            .filter(|(_, entry)| !entry.is_summary())
+            .partition(|(id, _)| *id <= checkpoint.covers_through_id);
+
+        let active_summary_covered_entries = Some(covered.len() as u64);
+        let durable_history_bytes = covered
+            .iter()
+            .chain(tail.iter())
+            .map(|(_, entry)| crate::context::history_entry_bytes(entry))
+            .sum();
+
+        let covered: Vec<Message> = covered
+            .into_iter()
+            .map(|(_, entry)| entry.into_message())
+            .collect();
+        let tail: Vec<HistoryEntry> = tail.into_iter().map(|(_, entry)| entry).collect();
+
+        // The same definition the in-request trim uses, applied to the span the
+        // checkpoint covers. Covered rows cannot collide with the tail by id,
+        // so the only duplication worth avoiding is semantic: when the tail
+        // already carries a user instruction, the newest *covered* one is no
+        // longer current and pinning it presents stale direction as live.
+        let mut pinned = crate::context::pinned_prompts(&covered, covered.len());
+        if tail.iter().any(
+            |entry| matches!(entry, HistoryEntry::Message(message) if message.role == Role::User),
+        ) {
+            pinned.truncate(1);
+        }
+
+        Ok(CompactedHistory {
+            checkpoint: Some(checkpoint),
+            pinned,
+            tail,
+            durable_history_bytes,
+            active_summary_covered_entries,
+        })
+    }
+
+    async fn save_checkpoint(
+        &self,
+        session_id: &str,
+        covers_through_id: MessageId,
+        content: &str,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO messages
+             (session_id, role, content, entry_kind, covers_through_id)
+             VALUES (?, 'system', ?, 'summary', ?)",
+        )
+        .bind(session_id)
+        .bind(content)
+        .bind(covers_through_id.as_i64())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn covered_tool_call_ids(
+        &self,
+        session_id: &str,
+        boundary: MessageId,
+    ) -> Result<Vec<String>> {
+        let rows: Vec<(Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT tool_calls_json, tool_call_id FROM messages
+             WHERE session_id = ? AND id <= ? AND entry_kind != 'summary'",
+        )
+        .bind(session_id)
+        .bind(boundary.as_i64())
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut ids = Vec::new();
+        for (tool_calls_json, tool_call_id) in rows {
+            ids.extend(tool_call_id);
+            if let Some(json) = tool_calls_json {
+                let calls: Vec<ToolCall> =
+                    serde_json::from_str(&json).map_err(|source| HistoryError::InvalidMessage {
+                        session_id: session_id.to_string(),
+                        source,
+                    })?;
+                ids.extend(calls.into_iter().map(|call| call.id.as_str().to_string()));
+            }
+        }
+        Ok(ids)
+    }
+
+    async fn checkpoint_boundary(
+        &self,
+        session_id: &str,
+        keep_recent: usize,
+    ) -> Result<Option<MessageId>> {
+        let entries: Vec<(MessageId, HistoryEntry)> = self
+            .load_identified(session_id)
+            .await?
+            .into_iter()
+            .filter(|(_, entry)| !entry.is_summary())
+            .collect();
+
+        // One past the newest entry a boundary may sit at. `keep_recent`
+        // entries stay out of every summary so the working set is never
+        // described in prose while it is still being worked on.
+        let ceiling = entries.len().saturating_sub(keep_recent);
+
+        let mut pending: HashSet<String> = HashSet::new();
+        let mut boundary = None;
+        for (index, (id, entry)) in entries.iter().enumerate() {
+            match entry {
+                HistoryEntry::Message(message) => {
+                    for call in &message.tool_calls {
+                        pending.insert(call.id.as_str().to_string());
+                    }
+                    if let Some(call_id) = &message.tool_call_id {
+                        pending.remove(call_id);
+                    }
+                }
+                HistoryEntry::ToolCancelled { tool_call_id, .. } => {
+                    pending.remove(tool_call_id.as_str());
+                }
+                HistoryEntry::TurnInterrupted { .. } | HistoryEntry::AgentTransition { .. } => {}
+                HistoryEntry::Summary { .. } => continue,
+            }
+            // Recorded only where no call is outstanding, which is what keeps a
+            // boundary from splitting a tool-call group and opening the tail
+            // with a result whose call is gone.
+            if index < ceiling && pending.is_empty() {
+                boundary = Some(*id);
+            }
+        }
+        Ok(boundary)
     }
 
     async fn save_message(&self, session_id: &str, msg: Message) -> Result<()> {
@@ -1141,7 +1400,7 @@ mod tests {
                 .fetch_all(&store.pool)
                 .await
                 .unwrap();
-        assert_eq!(versions, vec![1, 2]);
+        assert_eq!(versions, vec![1, 2, 3]);
 
         let messages_table: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'messages'",
@@ -1157,7 +1416,7 @@ mod tests {
             .fetch_one(&store.pool)
             .await
             .unwrap();
-        assert_eq!(applied_count, 2);
+        assert_eq!(applied_count, 3);
     }
 
     #[tokio::test]
@@ -1645,6 +1904,407 @@ mod tests {
                 serde_json::to_string(&role).unwrap(),
                 format!("\"{stored}\"")
             );
+        }
+    }
+
+    mod checkpoints {
+        use super::super::SqliteStore;
+        use crate::history::{Message, Role};
+        use crate::providers::{ToolCall, ToolCallId};
+        use crate::store::{HistoryEntry, HistoryStore, MessageId, ToolOutcome};
+
+        const SESSION: &str = "checkpoint-session";
+
+        fn user(text: &str) -> Message {
+            Message {
+                role: Role::User,
+                content: text.to_string(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+                reasoning: None,
+                tool_status: None,
+            }
+        }
+
+        fn assistant_calling(text: &str, id: &str, name: &str) -> Message {
+            Message {
+                role: Role::Assistant,
+                content: text.to_string(),
+                tool_call_id: None,
+                tool_calls: vec![ToolCall {
+                    id: ToolCallId::from(id),
+                    name: name.to_string(),
+                    args: "{}".to_string(),
+                }],
+                reasoning: None,
+                tool_status: None,
+            }
+        }
+
+        fn tool_result(id: &str, output: &str) -> Message {
+            Message {
+                role: Role::Tool,
+                content: output.to_string(),
+                tool_call_id: Some(id.to_string()),
+                tool_calls: Vec::new(),
+                reasoning: None,
+                tool_status: Some(ToolOutcome::Ok),
+            }
+        }
+
+        async fn seeded(path: &str) -> SqliteStore {
+            let store = SqliteStore::connect(path).await.unwrap();
+            store
+                .save_messages(
+                    SESSION,
+                    &[
+                        user("the original task"),
+                        assistant_calling("reading", "c1", "read_file"),
+                        tool_result("c1", "file contents"),
+                        Message {
+                            role: Role::Assistant,
+                            content: "done reading".to_string(),
+                            tool_call_id: None,
+                            tool_calls: Vec::new(),
+                            reasoning: Some("a long chain of thought".to_string()),
+                            tool_status: None,
+                        },
+                    ],
+                )
+                .await
+                .unwrap();
+            store
+        }
+
+        #[tokio::test]
+        async fn a_session_without_a_checkpoint_reads_as_an_uncompacted_tail() {
+            let store = seeded(":memory:").await;
+            let compacted = store.load_compacted(SESSION).await.unwrap();
+
+            assert!(compacted.checkpoint.is_none());
+            assert!(compacted.pinned.is_empty());
+            assert_eq!(compacted.tail.len(), 4);
+            assert_eq!(compacted.durable_history_bytes, 215);
+            assert_eq!(compacted.active_summary_covered_entries, None);
+        }
+
+        /// The naive tail predicate is `id > covers_through_id`, which includes
+        /// summary rows: a checkpoint at id 5 covering through 2 is both the
+        /// active checkpoint and a member of its own tail, and a superseded one
+        /// rides along beside it. Both land in the request as prose stating the
+        /// same work twice.
+        #[tokio::test]
+        async fn no_summary_reaches_the_tail_or_appears_twice() {
+            let store = seeded(":memory:").await;
+            let boundary = store
+                .checkpoint_boundary(SESSION, 0)
+                .await
+                .unwrap()
+                .expect("a complete history has a boundary");
+            store
+                .save_checkpoint(SESSION, boundary, "FIRST SUMMARY")
+                .await
+                .unwrap();
+            store
+                .save_messages(SESSION, &[user("more work")])
+                .await
+                .unwrap();
+            let second = store
+                .checkpoint_boundary(SESSION, 0)
+                .await
+                .unwrap()
+                .expect("a boundary after the first checkpoint");
+            store
+                .save_checkpoint(SESSION, second, "SECOND SUMMARY")
+                .await
+                .unwrap();
+
+            let compacted = store.load_compacted(SESSION).await.unwrap();
+            assert_eq!(compacted.durable_history_bytes, 256);
+            assert_eq!(compacted.active_summary_covered_entries, Some(5));
+            assert!(
+                !compacted.tail.iter().any(HistoryEntry::is_summary),
+                "a summary reached the tail: {:?}",
+                compacted.tail
+            );
+
+            let rendered = compacted.into_messages();
+            let summaries = rendered
+                .iter()
+                .filter(|message| message.content.ends_with("SUMMARY"))
+                .count();
+            assert_eq!(summaries, 1, "{rendered:?}");
+            assert!(
+                rendered.iter().any(|m| m.content == "SECOND SUMMARY"),
+                "the active checkpoint must be the newest one: {rendered:?}"
+            );
+        }
+
+        /// Without the `id DESC` tiebreak the choice between two summaries at
+        /// the same boundary — which a retried compaction produces — is
+        /// whatever SQLite returns.
+        #[tokio::test]
+        async fn two_checkpoints_at_one_boundary_select_the_newer_row() {
+            let store = seeded(":memory:").await;
+            let boundary = store
+                .checkpoint_boundary(SESSION, 0)
+                .await
+                .unwrap()
+                .unwrap();
+            store
+                .save_checkpoint(SESSION, boundary, "EARLIER")
+                .await
+                .unwrap();
+            store
+                .save_checkpoint(SESSION, boundary, "LATER")
+                .await
+                .unwrap();
+
+            for _ in 0..5 {
+                let compacted = store.load_compacted(SESSION).await.unwrap();
+                assert_eq!(compacted.checkpoint.expect("a checkpoint").content, "LATER");
+            }
+        }
+
+        /// The prompts `pinned_prompts` protects live *below* the boundary, in
+        /// the span the tail query excludes. A `load_compacted` that returned
+        /// only the checkpoint and the tail could not produce them at all, and
+        /// the opening task — the one message a session cannot re-derive —
+        /// would be gone from every request after the first compaction.
+        #[tokio::test]
+        async fn the_opening_task_survives_a_checkpoint_that_covers_it() {
+            let store = seeded(":memory:").await;
+            let boundary = store
+                .checkpoint_boundary(SESSION, 0)
+                .await
+                .unwrap()
+                .unwrap();
+            store
+                .save_checkpoint(SESSION, boundary, "SUMMARY")
+                .await
+                .unwrap();
+
+            let compacted = store.load_compacted(SESSION).await.unwrap();
+            assert!(
+                compacted
+                    .pinned
+                    .iter()
+                    .any(|message| message.content == "the original task"),
+                "pinned: {:?}",
+                compacted.pinned
+            );
+            let rendered = compacted.into_messages();
+            let task = rendered
+                .iter()
+                .position(|m| m.content == "the original task")
+                .expect("the opening task must be present");
+            let summary = rendered
+                .iter()
+                .position(|m| m.content == "SUMMARY")
+                .expect("the checkpoint must be present");
+            assert!(
+                task < summary,
+                "the task must precede the summary of work done on it: {rendered:?}"
+            );
+        }
+
+        /// A stale instruction presented as pinned reads as current direction.
+        #[tokio::test]
+        async fn a_covered_instruction_is_not_pinned_when_the_tail_has_a_newer_one() {
+            let store = seeded(":memory:").await;
+            store
+                .save_messages(SESSION, &[user("second instruction")])
+                .await
+                .unwrap();
+            let boundary = store
+                .checkpoint_boundary(SESSION, 0)
+                .await
+                .unwrap()
+                .unwrap();
+            store
+                .save_checkpoint(SESSION, boundary, "SUMMARY")
+                .await
+                .unwrap();
+            store
+                .save_messages(SESSION, &[user("third instruction")])
+                .await
+                .unwrap();
+
+            let compacted = store.load_compacted(SESSION).await.unwrap();
+            assert_eq!(compacted.pinned.len(), 1, "{:?}", compacted.pinned);
+            assert_eq!(compacted.pinned[0].content, "the original task");
+        }
+
+        /// A boundary inside a tool-call group opens the tail with a result
+        /// whose call is gone, which providers reject outright.
+        #[tokio::test]
+        async fn a_boundary_never_splits_a_tool_call_group() {
+            let store = SqliteStore::connect(":memory:").await.unwrap();
+            store
+                .save_messages(
+                    SESSION,
+                    &[
+                        user("task"),
+                        assistant_calling("calling", "open", "bash"),
+                        // No result for `open`: every boundary at or after the
+                        // call is illegal, so the only legal one is the prompt.
+                    ],
+                )
+                .await
+                .unwrap();
+
+            let boundary = store.checkpoint_boundary(SESSION, 0).await.unwrap();
+            assert_eq!(
+                boundary,
+                Some(MessageId::from(1)),
+                "the only complete prefix is the opening prompt"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_cancelled_result_closes_its_group_for_boundary_purposes() {
+            let store = SqliteStore::connect(":memory:").await.unwrap();
+            store
+                .save_messages(
+                    SESSION,
+                    &[user("task"), assistant_calling("calling", "c9", "bash")],
+                )
+                .await
+                .unwrap();
+            store
+                .finalize_interruption(
+                    SESSION,
+                    &[ToolCallId::from("c9")],
+                    crate::store::InterruptionCause::UserCancellation,
+                )
+                .await
+                .unwrap();
+
+            let boundary = store
+                .checkpoint_boundary(SESSION, 0)
+                .await
+                .unwrap()
+                .expect("a cancelled result still completes the group");
+            assert!(
+                boundary > MessageId::from(2),
+                "the boundary must be able to pass the closed group: {boundary:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn keep_recent_holds_the_newest_entries_out_of_every_summary() {
+            let store = seeded(":memory:").await;
+            let all = store.checkpoint_boundary(SESSION, 0).await.unwrap();
+            let held = store.checkpoint_boundary(SESSION, 4).await.unwrap();
+            assert!(all.is_some());
+            assert_eq!(held, None, "four held entries out of four leaves nothing");
+        }
+
+        #[tokio::test]
+        async fn durable_history_keeps_every_covered_row() {
+            let store = seeded(":memory:").await;
+            let before = store.load_entries(SESSION).await.unwrap().len();
+            let boundary = store
+                .checkpoint_boundary(SESSION, 0)
+                .await
+                .unwrap()
+                .unwrap();
+            store
+                .save_checkpoint(SESSION, boundary, "SUMMARY")
+                .await
+                .unwrap();
+
+            let after = store.load_entries(SESSION).await.unwrap();
+            assert_eq!(
+                after.iter().filter(|e| !e.is_summary()).count(),
+                before,
+                "a checkpoint must add, never replace"
+            );
+            // `load_history` is the durable view and must not carry the
+            // summary: a request with both states the same work twice.
+            let history = store.load_history(SESSION).await.unwrap();
+            assert!(!history.iter().any(|m| m.content == "SUMMARY"));
+        }
+
+        #[tokio::test]
+        async fn covered_call_ids_stop_at_the_boundary() {
+            let store = SqliteStore::connect(":memory:").await.unwrap();
+            store
+                .save_messages(
+                    SESSION,
+                    &[
+                        user("task"),
+                        assistant_calling("first", "old", "read_file"),
+                        tool_result("old", "contents"),
+                        assistant_calling("second", "new", "read_file"),
+                        tool_result("new", "contents"),
+                    ],
+                )
+                .await
+                .unwrap();
+
+            let covered = store
+                .covered_tool_call_ids(SESSION, MessageId::from(3))
+                .await
+                .unwrap();
+            assert!(covered.contains(&"old".to_string()), "{covered:?}");
+            assert!(
+                !covered.contains(&"new".to_string()),
+                "a call the request still carries must keep its evidence: {covered:?}"
+            );
+        }
+
+        /// The loader flattens entries and discards row ids, so a checkpoint
+        /// that only works while the in-process `Vec` is still around is
+        /// indistinguishable from one that works at all. This reopens the file.
+        #[tokio::test]
+        async fn a_checkpoint_reconstructs_identically_after_a_restart() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("pluto.db");
+            let path = path.to_str().unwrap();
+
+            let before = {
+                let store = seeded(path).await;
+                let boundary = store
+                    .checkpoint_boundary(SESSION, 0)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                store
+                    .save_checkpoint(SESSION, boundary, "SUMMARY OF THE WORK")
+                    .await
+                    .unwrap();
+                store.load_compacted(SESSION).await.unwrap().into_messages()
+            };
+
+            let reopened = SqliteStore::connect(path).await.unwrap();
+            let after = reopened
+                .load_compacted(SESSION)
+                .await
+                .unwrap()
+                .into_messages();
+
+            assert_eq!(before, after);
+            assert!(after.iter().any(|m| m.content == "SUMMARY OF THE WORK"));
+            assert!(after.iter().any(|m| m.content == "the original task"));
+        }
+
+        /// A summary row whose coverage is missing can neither be applied nor
+        /// safely ignored, so it is a typed error rather than a silent skip.
+        #[tokio::test]
+        async fn a_summary_without_coverage_is_rejected() {
+            let store = SqliteStore::connect(":memory:").await.unwrap();
+            sqlx::query(
+                "INSERT INTO messages (session_id, role, content, entry_kind)
+                 VALUES (?, 'system', 'orphan', 'summary')",
+            )
+            .bind(SESSION)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+
+            let error = store.load_entries(SESSION).await.expect_err("must reject");
+            assert!(error.to_string().contains("covers_through_id"), "{error}");
         }
     }
 }

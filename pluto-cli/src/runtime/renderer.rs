@@ -715,7 +715,9 @@ mod coordination_tests {
     use crate::ui::screen::test_api::ScreenTestExt;
     use crate::ui::state::UiState;
     use crate::ui::transcript::{CementedItem, LiveContent};
-    use pluto_engine::agent::AgentEvent;
+    use pluto_engine::agent::{AgentEvent, ContextBudgetSource, ContextSnapshot};
+    use pluto_engine::config::CompactionMode;
+    use pluto_engine::history::MessageId;
     use pluto_tui::backend::{Backend, ClearMode, CrosstermBackend, TerminalCommand};
     use pluto_tui::frame::{FrameCompiler, complete_emission_state};
     use pluto_tui::geometry::{Position, Size};
@@ -758,6 +760,99 @@ mod coordination_tests {
             Position::new(0, 0),
             max_rows,
         )
+    }
+
+    #[test]
+    fn context_progress_keeps_pending_compaction_marker_after_live_cement() {
+        const WIDTH: u16 = 100;
+        const HEIGHT: u16 = 30;
+
+        let mut state = session(0);
+        state.screen_mut().set_input("continue");
+        assert_eq!(
+            state.reduce(UiEvent::Key(Key::Enter)),
+            vec![UiEffect::SubmitPrompt("continue".to_string())]
+        );
+        state.reduce(UiEvent::App(PlutoEvent::Agent(
+            AgentEvent::ContextSnapshot(ContextSnapshot {
+                context_window_tokens: Some(1_048_576),
+                advertised_output_tokens: Some(943_718),
+                output_reserve_tokens: Some(65_536),
+                safety_tokens: Some(8_192),
+                context_limit_tokens: Some(974_848),
+                system_prompt_bytes: Some(12_000),
+                tool_schema_bytes: Some(6_000),
+                plan_bytes: Some(0),
+                overhead_bytes: Some(18_000),
+                overhead_tokens: Some(6_000),
+                history_budget_bytes: Some(2_906_544),
+                active_pressure_budget_bytes: Some(2_924_544),
+                compaction_threshold_bytes: Some(2_034_580),
+                budget_source: ContextBudgetSource::Automatic,
+                active_pressure_bytes: 1_200_000,
+                archived_history_bytes: 700_000,
+                compaction_mode: CompactionMode::Summarize,
+                summarization_abandoned: false,
+                active_checkpoint_id: Some(MessageId::from(44)),
+                checkpoint_covers_through_id: Some(MessageId::from(39)),
+                active_summary_covered_entries: Some(18),
+                bytes_per_token: 3,
+            }),
+        )));
+        state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::TextChunk(
+            "a".repeat(5_000),
+        ))));
+        state.reduce(UiEvent::App(PlutoEvent::Agent(
+            AgentEvent::ContextCompacting,
+        )));
+        let mut renderer = ActiveRenderer::with_backend(
+            VirtualTerminal::new(WIDTH, HEIGHT),
+            Theme::dark(),
+            WIDTH,
+            HEIGHT,
+            Position::new(0, 0),
+            None,
+        );
+        renderer
+            .render(&mut state, WIDTH, HEIGHT, FrameRequest::Update)
+            .expect("draw pending compaction over the live response");
+
+        state.screen_mut().set_input("/context");
+        assert!(state.reduce(UiEvent::Key(Key::Enter)).is_empty());
+        assert!(state.screen().turn().is_busy());
+        assert!(state.screen().context_state().is_compacting());
+        renderer
+            .render(&mut state, WIDTH, HEIGHT, FrameRequest::Update)
+            .expect("draw /context after live content is cemented");
+
+        let terminal = terminal(&renderer).join("\n");
+        let visible = renderer
+            .driver
+            .backend()
+            .visible_lines()
+            .into_iter()
+            .map(|row| row.split_whitespace().collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            terminal.contains("Contextwindow:1,048,576tokens"),
+            "the full measured context report was not rendered:\n{terminal}"
+        );
+        assert!(
+            terminal.contains("Promptoccupancylimit:974,848tokens"),
+            "the full measured context report was not rendered:\n{terminal}"
+        );
+        assert!(
+            terminal.contains("Activehistorydemandusedforcompactionthreshold:1,182,000B"),
+            "the full measured context report was not rendered:\n{terminal}"
+        );
+        assert!(
+            terminal.contains("Compactionthreshold(historyonly):2,034,580B"),
+            "{terminal}"
+        );
+        assert!(visible.contains("Summarizingcontext…"), "{visible}");
+        assert!(state.screen().turn().is_busy());
+        assert!(state.screen().context_state().is_compacting());
     }
 
     /// A backend whose writes always fail, for the one invariant a working

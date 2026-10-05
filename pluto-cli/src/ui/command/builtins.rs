@@ -13,7 +13,7 @@ use pluto_tui::theme::ThemeCatalog;
 use crate::ui::agent_picker::AgentChoice;
 use crate::ui::command::{
     ACTIVITY_COMMAND, AGENT_SELECT_COMMAND, ArgumentSchema, CLEAR_COMMAND, COMPACT_COMMAND,
-    CommandDescriptor, CommandId, CommandOrigin, CommandPath, CommandRegistry,
+    CONTEXT_COMMAND, CommandDescriptor, CommandId, CommandOrigin, CommandPath, CommandRegistry,
     CommandRegistryBuilder, DIFF_COMMAND, EXPAND_COMMAND, EnumSchema, EnumValue, GroupDescriptor,
     GroupId, LAYOUT_COMMAND, MODEL_REFRESH_COMMAND, MODEL_SAVE_COMMAND, MODEL_SELECT_COMMAND,
     PERMISSIONS_COMMAND, PROVIDER_ADD_COMMAND, PaletteAffordance, PaletteGroup, PaletteRisk,
@@ -244,6 +244,12 @@ pub fn builtin_registry_with_providers(
             )?
             .with_palette_risk(PaletteRisk::ChangesHostExecutionPolicy),
         ),
+        session(command(
+            CONTEXT_COMMAND,
+            &["context"],
+            "show the latest request sizing and compaction pressure",
+            ArgumentSchema::None,
+        )?),
         configure(command(
             ACTIVITY_COMMAND,
             &["activity"],
@@ -257,9 +263,14 @@ pub fn builtin_registry_with_providers(
             COMPACT_COMMAND,
             &["compact"],
             "choose conversation compaction",
-            ArgumentSchema::Enum(labelled(&[
-                ("auto", "compact against the model-aware budget"),
-                ("off", "send complete durable history"),
+            ArgumentSchema::Enum(EnumSchema::new([
+                EnumValue::new(
+                    "summarize",
+                    "summarize older context into a checkpoint",
+                    Vec::<&str>::new(),
+                ),
+                EnumValue::new("trim", "elide tool output and drop old messages", ["auto"]),
+                EnumValue::new("off", "disable automatic compaction", Vec::<&str>::new()),
             ])),
         )?),
         configure(command(

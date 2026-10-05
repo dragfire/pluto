@@ -7,6 +7,7 @@ Command palette /t
 ↑↓ navigate • →/Enter open • ← back • Tab complete • Esc cancel
 
 SESSION
+  context     show the latest request sizing and compaction pressure
   quit        exit pluto
 CONFIGURE
 › theme       choose a theme  ▸

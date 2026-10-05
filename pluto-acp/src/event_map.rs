@@ -173,6 +173,18 @@ impl EventForwarder {
                 )))
                 .await
             }
+            AgentEvent::AuxiliaryUsage { usage: Some(usage) } => {
+                self.send_notice(format!(
+                    "Context summary usage: {} input tokens, {} output tokens \
+                     ({} cached input, {} cache writes)",
+                    usage.input_tokens,
+                    usage.output_tokens,
+                    usage.cached_input_tokens,
+                    usage.cache_write_tokens,
+                ))
+                .await
+            }
+            AgentEvent::AuxiliaryUsage { usage: None } | AgentEvent::ContextSnapshot(_) => Ok(()),
             AgentEvent::BudgetWarning(warning) => {
                 self.send_notice(format!("Budget warning: {warning:?}"))
                     .await
@@ -254,6 +266,35 @@ impl EventForwarder {
                 Ok(())
             }
             AgentEvent::Progress(progress) => self.send_notice(progress).await,
+            // ACP has no pending-operation vocabulary short of a tool call, so
+            // compaction travels as notices. Each is nonterminal and must leave
+            // the prompt slot live, exactly like `Progress`.
+            AgentEvent::ContextCompacting => {
+                self.send_notice("Summarizing context…".to_string()).await
+            }
+            AgentEvent::ContextCompacted {
+                reclaimed_bytes,
+                covered_entries,
+            } => {
+                self.send_notice(format!(
+                    "Context summarized: {covered_entries} earlier entries, \
+                     {} KB reclaimed",
+                    reclaimed_bytes / 1024
+                ))
+                .await
+            }
+            AgentEvent::ContextCompactionFailed {
+                reason,
+                elided,
+                dropped,
+            } => {
+                self.send_notice(format!(
+                    "Context summarization failed ({}); trimmed instead \
+                     (elided {elided} tool results, dropped {dropped} messages)",
+                    reason.message()
+                ))
+                .await
+            }
             AgentEvent::Error(error) => {
                 self.end_turn(TurnEnd::Fault(error)).await;
                 Ok(())
@@ -345,6 +386,9 @@ pub(crate) fn history_entry_updates(entry: HistoryEntry) -> Vec<SessionUpdate> {
             transition.after.agent,
             display_tools(&transition.after.tools),
         ))],
+        HistoryEntry::Summary { .. } => {
+            vec![history_text_chunk("[pluto] Context summarized".to_string())]
+        }
     }
 }
 

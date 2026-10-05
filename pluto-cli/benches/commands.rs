@@ -2,8 +2,8 @@
 //!
 //! Two halves, and they carry different weight.
 //!
-//! The `production_registry` benchmarks — palette, statusline, `/yolo`, and
-//! `command/parser` — drive real UI paths over the real fifteen built-ins
+//! The `production_registry` benchmarks — palette, statusline, `/yolo`,
+//! `/context`, and `command/parser` — drive real UI paths over the built-ins
 //! through public entry points. They held within ~2% across repeated runs, so a
 //! change they report is worth reading.
 //!
@@ -20,8 +20,10 @@ use pluto_cli::ui::command::{
     ArgumentSchema, CommandDescriptor, CommandId, CommandOrigin, CommandPath, CommandRegistry,
     CommandRegistryBuilder, builtin_registry, parse,
 };
-use pluto_cli::ui::contract::{Key, Reducer, UiEvent};
+use pluto_cli::ui::contract::{Key, PlutoEvent, Reducer, UiEvent};
 use pluto_cli::ui::state::UiState;
+use pluto_engine::agent::{AgentEvent, ContextBudgetSource, ContextSnapshot};
+use pluto_engine::config::CompactionMode;
 use pluto_tui::theme::Theme;
 
 const SIZE: (u16, u16) = (120, 40);
@@ -126,6 +128,77 @@ fn statusline_auto_approve(c: &mut Criterion) {
                 state
             },
             |mut state| black_box(render(&mut state)),
+            BatchSize::SmallInput,
+        );
+    });
+}
+
+fn context_snapshot() -> ContextSnapshot {
+    ContextSnapshot {
+        context_window_tokens: Some(1_048_576),
+        advertised_output_tokens: Some(943_718),
+        output_reserve_tokens: Some(65_536),
+        safety_tokens: Some(8_192),
+        context_limit_tokens: Some(974_848),
+        system_prompt_bytes: Some(12_000),
+        tool_schema_bytes: Some(6_000),
+        plan_bytes: Some(0),
+        overhead_bytes: Some(18_000),
+        overhead_tokens: Some(6_000),
+        history_budget_bytes: Some(2_906_544),
+        active_pressure_budget_bytes: Some(2_924_544),
+        compaction_threshold_bytes: Some(2_034_580),
+        budget_source: ContextBudgetSource::Automatic,
+        active_pressure_bytes: 1_200_000,
+        archived_history_bytes: 700_000,
+        compaction_mode: CompactionMode::Summarize,
+        summarization_abandoned: false,
+        active_checkpoint_id: None,
+        checkpoint_covers_through_id: None,
+        active_summary_covered_entries: None,
+        bytes_per_token: 3,
+    }
+}
+
+fn context_statusline(c: &mut Criterion) {
+    let registry = production_registry();
+    c.bench_function("ui/statusline/context_sizing_and_pressure", |bencher| {
+        bencher.iter_batched(
+            || {
+                let mut state = UiState::new(Arc::clone(&registry));
+                state.reduce(UiEvent::App(PlutoEvent::Agent(
+                    AgentEvent::ContextSnapshot(context_snapshot()),
+                )));
+                state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::StreamUsage {
+                    input_tokens: 530_000,
+                    output_tokens: 1_024,
+                    cached_input_tokens: 0,
+                    cache_write_tokens: 0,
+                })));
+                state
+            },
+            |mut state| black_box(render(&mut state)),
+            BatchSize::SmallInput,
+        );
+    });
+}
+
+fn context_command(c: &mut Criterion) {
+    let registry = production_registry();
+    c.bench_function("ui/command/context_dispatch_and_report_render", |bencher| {
+        bencher.iter_batched(
+            || {
+                let mut state = UiState::new(Arc::clone(&registry));
+                state.reduce(UiEvent::App(PlutoEvent::Agent(
+                    AgentEvent::ContextSnapshot(context_snapshot()),
+                )));
+                reduce_chars(&mut state, "/context");
+                state
+            },
+            |mut state| {
+                black_box(state.reduce(UiEvent::Key(Key::Enter)));
+                black_box(render(&mut state))
+            },
             BatchSize::SmallInput,
         );
     });
@@ -271,7 +344,9 @@ criterion_group!(
     palette_navigation,
     statusline_reordering,
     statusline_auto_approve,
+    context_statusline,
     yolo_command,
+    context_command,
     parser,
     parser_scaling,
     completion_scaling

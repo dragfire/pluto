@@ -83,7 +83,7 @@ impl RuntimeOptions {
             offline: false,
             models: BTreeMap::new(),
             credentials: Credentials::default(),
-            compaction_mode: CompactionMode::Auto,
+            compaction_mode: CompactionMode::default(),
         }
     }
 
@@ -387,7 +387,7 @@ pub fn build_headless(options: HeadlessOptions) -> Result<RuntimeParts> {
         context_tokens,
         reasoning_effort: None,
         auto_approve: options.approval == ApprovalPolicy::AutoApprove,
-        compaction_mode: CompactionMode::Auto,
+        compaction_mode: CompactionMode::default(),
         // `build_headless` constructs its one provider directly rather than
         // from `[providers.*]`, so there is nothing that could have failed.
         provider_failures: Vec::new(),

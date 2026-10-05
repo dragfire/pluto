@@ -26,14 +26,37 @@
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
+use std::sync::{Arc, Mutex};
+
+const DEFAULT_TEXT_CHUNK_CHARS: usize = 24;
 
 /// One scripted assistant turn.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct Turn {
     content: String,
+    text_chunk_chars: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning: Option<String>,
     tool_calls: Vec<ScriptedCall>,
+    /// Answer a context-summarization request rather than the conversation.
+    summary: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    finish: Option<String>,
+    /// Serve this response when the latest user message contains this text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    match_user_text: Option<String>,
+    usage: Option<ScriptedUsage>,
+    omit_usage: bool,
+    delay_ms: u64,
+    wait_for_disconnect_ms: u64,
+    http_status: Option<u16>,
+    eof: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct ScriptedUsage {
+    prompt_tokens: u64,
+    completion_tokens: u64,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -47,9 +70,91 @@ impl Turn {
     pub fn text(content: impl Into<String>) -> Self {
         Self {
             content: content.into(),
+            text_chunk_chars: DEFAULT_TEXT_CHUNK_CHARS,
             reasoning: None,
             tool_calls: Vec::new(),
+            summary: false,
+            finish: None,
+            match_user_text: None,
+            usage: None,
+            omit_usage: false,
+            delay_ms: 0,
+            wait_for_disconnect_ms: 0,
+            http_status: None,
+            eof: false,
         }
+    }
+
+    /// A turn served to context-summarization requests instead of the
+    /// conversation. Summary turns form their own queue, so a test does not
+    /// have to predict how many conversation requests precede a compaction.
+    pub fn summary(content: impl Into<String>) -> Self {
+        Self {
+            summary: true,
+            ..Self::text(content)
+        }
+    }
+
+    /// Override `finish_reason`. `"length"` produces `StopReason::MaxTokens`,
+    /// which is the only way to script a truncated response — it is a terminal
+    /// result rather than an error, so nothing else provokes it.
+    pub fn finishing(mut self, reason: impl Into<String>) -> Self {
+        self.finish = Some(reason.into());
+        self
+    }
+
+    /// Serve this response when the latest user message contains `text`.
+    /// Conditional turns do not advance the ordinary scripted response queue.
+    pub fn when_user_contains(mut self, text: impl Into<String>) -> Self {
+        self.match_user_text = Some(text.into());
+        self
+    }
+
+    /// Set the maximum Unicode scalar values in each assistant text or
+    /// reasoning SSE delta. Tool arguments retain their normal small chunks.
+    pub fn text_chunk_chars(mut self, chars: usize) -> Self {
+        self.text_chunk_chars = chars.max(1);
+        self
+    }
+
+    /// Report chosen input/output totals on this streamed response.
+    pub fn with_usage(mut self, input_tokens: u64, output_tokens: u64) -> Self {
+        self.usage = Some(ScriptedUsage {
+            prompt_tokens: input_tokens,
+            completion_tokens: output_tokens,
+        });
+        self.omit_usage = false;
+        self
+    }
+
+    /// Simulate a provider that ends the response without usage metadata.
+    pub fn without_usage(mut self) -> Self {
+        self.omit_usage = true;
+        self
+    }
+
+    /// Return a provider HTTP failure for this turn.
+    pub fn http_error(mut self, status: u16) -> Self {
+        self.http_status = Some(status);
+        self
+    }
+
+    /// Close the SSE stream before a finish reason and `[DONE]`.
+    pub fn eof(mut self) -> Self {
+        self.eof = true;
+        self
+    }
+
+    /// Delay the response before its first event.
+    pub fn delay_ms(mut self, millis: u64) -> Self {
+        self.delay_ms = millis;
+        self
+    }
+
+    /// Hold an in-flight response until Pluto cancels its provider request.
+    pub fn wait_for_disconnect(mut self, timeout_ms: u64) -> Self {
+        self.wait_for_disconnect_ms = timeout_ms;
+        self
     }
 
     pub fn thinking(mut self, reasoning: impl Into<String>) -> Self {
@@ -104,6 +209,8 @@ pub struct MockLlm {
     port: u16,
     // Owns the fixture file for the server's lifetime.
     _directory: tempfile::TempDir,
+    request_log: PathBuf,
+    server_log: Arc<Mutex<String>>,
 }
 
 impl Drop for MockLlm {
@@ -128,9 +235,27 @@ impl MockLlm {
         )
         .expect("write fixture");
 
+        Self::spawn_owning(&fixture, &["--port", "0", "--untamed"], directory)
+    }
+
+    /// Serve `turns` in arrival order rather than by assistant-message count.
+    ///
+    /// Required for anything that compacts: a checkpoint replaces assistant
+    /// messages with one summary, so the stateless index goes *backwards* after
+    /// a compaction and the server starts replaying turns the session already
+    /// had.
+    pub fn serving_in_order(turns: &[Turn]) -> Self {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let fixture = directory.path().join("turns.json");
+        std::fs::write(
+            &fixture,
+            serde_json::to_string_pretty(turns).expect("serialize turns"),
+        )
+        .expect("write fixture");
+
         Self::spawn_owning(
             &fixture,
-            &["--port", "0", "--untamed", "--fixture"],
+            &["--port", "0", "--untamed", "--sequential"],
             directory,
         )
     }
@@ -149,13 +274,42 @@ impl MockLlm {
         args: &[&str],
         directory: tempfile::TempDir,
     ) -> Self {
+        let request_log = directory.path().join("requests.jsonl");
+        let server_log = Arc::new(Mutex::new(String::new()));
         let mut child = Command::new(env!("CARGO_BIN_EXE_mock-llm"))
             .args(args)
+            .arg("--request-log")
+            .arg(&request_log)
+            .arg("--fixture")
             .arg(fixture)
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
             .spawn()
             .expect("spawn mock-llm");
+
+        let stderr = child.stderr.take().expect("piped stderr");
+        let captured_server_log = Arc::clone(&server_log);
+        let stderr_reader = std::thread::spawn(move || {
+            let mut stderr = BufReader::new(stderr);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match stderr.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => captured_server_log
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push_str(&line),
+                    Err(error) => {
+                        captured_server_log
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push_str(&format!("mock-llm stderr read error: {error}\n"));
+                        break;
+                    }
+                }
+            }
+        });
 
         // Reading the announcement *is* the readiness wait: the line is written
         // after `bind`, so there is nothing left to poll for.
@@ -170,13 +324,21 @@ impl MockLlm {
             .and_then(|port| port.parse::<u16>().ok())
             .unwrap_or_else(|| {
                 let _ = child.kill();
-                panic!("mock-llm did not announce a port; said {announcement:?}")
+                let _ = child.wait();
+                stderr_reader.join().expect("join mock-llm stderr reader");
+                let stderr = server_log
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                panic!("mock-llm did not announce a port; said {announcement:?}; stderr: {stderr}")
             });
 
         Self {
             child,
             port,
             _directory: directory,
+            request_log,
+            server_log,
         }
     }
 
@@ -190,13 +352,61 @@ impl MockLlm {
             .join("tests/fixtures")
             .join(fixture);
         assert!(path.exists(), "missing fixture {}", path.display());
-        Self::spawn(&path, &["--port", "0", "--fixture"])
+        Self::spawn(&path, &["--port", "0"])
     }
 
     /// The `--base-url` headless Pluto should dial.
     pub fn base_url(&self) -> String {
         format!("http://127.0.0.1:{}/v1/chat/completions", self.port)
     }
+
+    pub fn api_base_url(&self) -> String {
+        format!("http://127.0.0.1:{}/v1", self.port)
+    }
+
+    /// Mock-server lifecycle output, captured incrementally for E2E diagnostics.
+    pub fn server_log(&self) -> String {
+        self.server_log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The exact chat-completion request bodies Pluto sent, in arrival order.
+    pub fn requests(&self) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(&self.request_log)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect()
+    }
+
+    pub fn summary_requests(&self) -> Vec<serde_json::Value> {
+        self.requests()
+            .into_iter()
+            .filter(is_summary_request)
+            .collect()
+    }
+
+    pub fn conversation_requests(&self) -> Vec<serde_json::Value> {
+        self.requests()
+            .into_iter()
+            .filter(|request| !is_summary_request(request))
+            .collect()
+    }
+}
+
+fn is_summary_request(request: &serde_json::Value) -> bool {
+    let marker = pluto_engine::agent::SUMMARY_SYSTEM_PROMPT
+        .lines()
+        .next()
+        .unwrap_or_default();
+    !marker.is_empty()
+        && request["messages"]
+            .as_array()
+            .and_then(|messages| messages.first())
+            .and_then(|message| message["content"].as_str())
+            .is_some_and(|content| content.starts_with(marker))
 }
 
 /// A configured, not-yet-executed headless Pluto run.
@@ -286,6 +496,27 @@ impl Headless {
     pub fn max_model_requests(mut self, limit: usize) -> Self {
         self.max_model_requests = limit;
         self
+    }
+
+    pub fn context_limit(self, tokens: u32) -> Self {
+        self.arg("--context-limit").arg(tokens.to_string())
+    }
+
+    pub fn compaction_mode(self, mode: &str) -> Self {
+        let config = format!("[context]\ncompaction = {mode:?}\n");
+        self.with_home_file(".pluto/config.toml", &config)
+    }
+
+    pub fn max_total_tokens(self, limit: u64) -> Self {
+        self.arg("--max-total-tokens").arg(limit.to_string())
+    }
+
+    pub fn max_model_silence_secs(self, limit: u64) -> Self {
+        self.arg("--max-model-silence-secs").arg(limit.to_string())
+    }
+
+    pub fn max_output_bytes(self, limit: usize) -> Self {
+        self.arg("--max-output-bytes").arg(limit.to_string())
     }
 
     /// Run `pluto run` to completion and collect what it recorded.
@@ -379,6 +610,16 @@ impl RunOutcome {
         self._home.path()
     }
 
+    pub fn database_path(&self) -> PathBuf {
+        self._output.path().join("state/pluto.db")
+    }
+
+    pub fn session_id(&self) -> Option<&str> {
+        self.events
+            .iter()
+            .find_map(|event| event["session_id"].as_str())
+    }
+
     pub fn kinds(&self) -> Vec<&str> {
         self.events
             .iter()
@@ -431,8 +672,19 @@ impl RunOutcome {
     /// unactionable when the run failed three steps earlier.
     pub fn summary(&self) -> String {
         let mut lines = vec![format!("exit={} events:", self.exit_code)];
+        let assistant_chunks = self
+            .events
+            .iter()
+            .filter(|event| event["kind"] == "assistant_delta")
+            .count();
+        if assistant_chunks > 0 {
+            lines.push(format!("  assistant text    {assistant_chunks} chunks"));
+        }
         for event in &self.events {
             let kind = event["kind"].as_str().unwrap_or("?");
+            if kind == "assistant_delta" {
+                continue;
+            }
             let detail = event["name"]
                 .as_str()
                 .or_else(|| event["status"].as_str())

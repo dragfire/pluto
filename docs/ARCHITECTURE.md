@@ -245,9 +245,9 @@ Net posture: filesystem tools are confined to the workspace; ordinary shell call
                                        │
                                        ▼
                           run_loop: Idle -> AwaitingLlm
-                          spawn_llm_task: loads history (trim_history
-                            applies the byte budget), prepends system
-                            message, calls provider.stream(history, schemas)
+                          spawn_llm_task: loads checkpoint + uncovered history,
+                            summarizes when requested, trims only as needed,
+                            records sizing, then calls provider.stream
                                        │
                      StreamEvent::{TextChunk,ReasoningChunk,ToolCalls,Done}
                                        │
@@ -276,13 +276,52 @@ Verified against `pluto-cli/src/runtime/event_loop.rs`, `pluto-cli/src/runtime/e
 
 `pluto-cli/src/runtime/headless.rs` obtains the same engine runtime through `runtime::build_headless` but replaces the terminal frontend with a JSONL event sink and reads the prompt from a file. Provider, tool, execution-policy, and runner construction remain inside `pluto-engine`. Because headless mode has no authenticated human interaction channel, it records and denies `ApprovalRequested` rather than silently authorizing host execution.
 
-## History trimming and the read ledger
+## Request sizing, summarization, and trimming
 
-`spawn_llm_task` (`agent/runner.rs`) resolves a provenance-aware history policy. An explicit agent `max_history_bytes` is always enforced. Automatic policy subtracts advertised maximum output, a clamped tokenizer safety margin, the system message, and enabled tool schemas from the model's raw context window, then converts the remainder with the conservative three-bytes-per-token estimate. `[context] compaction = "off"` bypasses only the automatic policy and sends complete durable history. Trimming elides old tool results to a stub or drops old messages outright. `ExecutionContext::forget_read` is called for every elided `read_file` result's path so the read ledger (`tools/context.rs`, `ReadLedger`) stops claiming "unchanged since you read it" for a file the model can no longer see in its context.
+`spawn_llm_task` (`agent/runner.rs`) resolves a provenance-aware history
+policy before each provider request. Automatic sizing reserves bounded output
+and safety headroom, accounts for the system prompt, enabled tool schemas, and
+plan text, then converts the remaining input allowance with the fixed
+three-bytes-per-token estimator. Explicit `max_history_bytes` remains an
+independent history cap. The engine emits `ContextSnapshot` from the exact
+assembled request view before fallback trimming; it includes the active
+request demand and byte cap, total original durable-history bytes (including
+the active tail), budget source,
+overhead breakdown, effective token denominator, and active checkpoint
+coverage. The UI consumes these values and does not reconstruct engine sizing.
+
+Every mode loads any existing checkpoint with the uncovered message tail;
+switching modes does not expand a checkpoint back into archived messages. In
+summarize mode, `ModelCompactor` may replace the covered portion of the active
+request view with a bounded model-generated summary when the soft threshold is
+reached. The summary is an additional `HistoryEntry::Summary`
+checkpoint with a `covers_through_id`; inserting it leaves durable messages
+untouched. Loading the active view selects the furthest covering checkpoint
+(with its row id as a retry tie-break), excludes summary records from the
+uncovered tail, and recovers pinned opening prompts from the covered span.
+Tool-call groups define safe checkpoint boundaries, and covered call ids are
+invalidated in the read ledger. Auxiliary summary usage adds to session spend
+but not to main-request occupancy. If summary generation is unavailable,
+invalid, ineffective, or fails, the request falls back to history trimming;
+cancellation ends the turn before the main provider request. Provider and
+validation failures back off until history grows, with a widening gap; only
+three consecutive failures of those kinds abandon summarization for the
+session. A valid checkpoint that misses the relief threshold resets that
+failure streak and becomes eligible again after the base growth gap. Fallback
+trimming protects the active checkpoint and pinned prompts as a prefix, so it
+can remove only eligible uncovered history.
+
+Trim mode skips the summary request and applies the budget directly. Off
+disables future summary requests, the automatic window-derived budget, and
+fallback trim; an explicit agent history cap still applies. Trimming can
+replace old tool results with a stub or omit old messages. For every elided tool call,
+`ExecutionContext::forget_read` removes the call's evidence so the read ledger
+(`tools/context.rs`, `ReadLedger`) cannot claim "unchanged since you read it"
+for a result the active request no longer contains.
 
 ## Persistence
 
-`pluto-engine/src/history.rs` is the public session boundary. The CLI chooses the history path and owns its lifetime, but it cannot name the backend, inspect raw agent state, or perform interruption finalization. `History::resume` resolves the requested session, reconciles stale active work, and returns its typed transcript as one operation. The private `store/` module contains the `sqlx`-backed SQLite implementation. Schema v4 stores `HistoryEntry::Message`, `ToolCancelled`, and `TurnInterrupted` with a typed `InterruptionCause`. Schema v6 binds each session to the `WorkspaceKey` — a canonicalized directory path — it was born in, first write wins. The store is global to the machine, so `SessionSelector::LatestIn` takes that key and scopes "latest" to one workspace; two checkouts of one project, including a git worktree and the clone it came from, are two workspaces on path alone, and nothing here consults git. Sessions recorded before v6 have no workspace and remain eligible only when the current workspace has none of its own. Resuming a session by id across workspaces stays allowed and is reported through `ResumedSession::workspace`: the process working directory remains authoritative for tools and the system prompt, and the frontend warns rather than relocating the agent. Cancellation finalization is one transaction: it inserts results only for unresolved calls, appends one interruption, and writes `Idle`. ACP uses the same operation for `session/load`: transcript updates are replayed, but no provider or tool work is restarted implicitly.
+`pluto-engine/src/history.rs` is the public session boundary. The CLI chooses the history path and owns its lifetime, but it cannot name the backend, inspect raw agent state, or perform interruption finalization. `History::resume` resolves the requested session, reconciles stale active work, and returns its typed transcript as one operation. The private `store/` module contains the `sqlx`-backed SQLite implementation. Schema v4 stores `HistoryEntry::Message`, `ToolCancelled`, and `TurnInterrupted` with a typed `InterruptionCause`; context checkpoints are additional summary rows with their covered-through message id, never destructive rewrites. Schema v6 binds each session to the `WorkspaceKey` — a canonicalized directory path — it was born in, first write wins. The store is global to the machine, so `SessionSelector::LatestIn` takes that key and scopes "latest" to one workspace; two checkouts of one project, including a git worktree and the clone it came from, are two workspaces on path alone, and nothing here consults git. Sessions recorded before v6 have no workspace and remain eligible only when the current workspace has none of its own. Resuming a session by id across workspaces stays allowed and is reported through `ResumedSession::workspace`: the process working directory remains authoritative for tools and the system prompt, and the frontend warns rather than relocating the agent. Cancellation finalization is one transaction: it inserts results only for unresolved calls, appends one interruption, and writes `Idle`. ACP uses the same operation for `session/load`: transcript updates are replayed, but no provider or tool work is restarted implicitly.
 
 `pluto-engine/src/runtime.rs` owns live runtime construction. The CLI supplies host-owned choices—workspace, history lifetime, active agent/model, optional context override, and approval mode—as `RuntimeOptions`. The engine constructs provider and tool registries, derives credential exclusions and execution policy, sizes the history budget, builds the switch resolver, and wires channels. `RuntimeParts` returns only the capabilities the host needs for process/task lifecycle. Headless construction follows the same boundary through `HeadlessOptions`; it does not assemble providers, tools, policies, or an `AgentRunner` in the CLI.
 
@@ -324,7 +363,7 @@ A provider instance is bound to one model and carries that model's capabilities 
 
 ## UI layer
 
-`pluto-cli/src/ui/` is a reducer-style TUI built on the `pluto-tui` framework, which is itself built directly on `crossterm` (terminal control, key events) — **not** `rustyline`. `UiState::reduce(UiEvent) -> UiEffect` is the single dispatcher; `Screen` composes private owners for the transcript, composer/palette, selection, modals, turn clocks, tokens, statusline, and refresh provenance. Component behaviors (`InputBehavior`, `PaletteBehavior` in `components/`) mutate those owners through local APIs or named cross-owner transitions and return `UiEffect`s that `runtime/effects.rs` executes against the runner, database, theme, or process. Rendering is a `Frame` of region-tagged `RenderLine`s (`Cement` / `Live` / `Palette` / `InputChrome` / `InputContent` / `Status`), composed in `pluto-cli/src/ui/view/layout.rs` and turned into terminal bytes by `pluto-tui`'s `render.rs`/`frame.rs`/`backend.rs`. Assistant markdown is rendered by `pluto-tui/src/markdown.rs` (behind the crate's default-off `markdown` feature, which pluto-cli enables), which walks a `pulldown-cmark` pull parser into rows of `Span`s carrying a semantic `Style` that the encoder turns into SGR bytes. `termimad` is **not** used and is not a dependency of any crate in the workspace. `Span::RawAnsi` survives for pre-styled fragments but is no longer how markdown arrives; `pluto-tui/src/markdown.rs` records why that changed. See `pluto-cli/src/ui/ARCHITECTURE.md` for the full rendering pipeline; this document does not restate it.
+`pluto-cli/src/ui/` is a reducer-style TUI built on the `pluto-tui` framework, which is itself built directly on `crossterm` (terminal control, key events) — **not** `rustyline`. `UiState::reduce(UiEvent) -> UiEffect` is the single dispatcher; `Screen` composes private owners for the transcript, composer/palette, selection, modals, turn clocks, token and context accounting, statusline, and refresh provenance. The engine's provider-neutral `ContextSnapshot` is the sole source for `/context` and the active-demand status segment; auxiliary summarization usage updates cumulative spend without overwriting main-request occupancy. The live “Summarizing context…” indicator is transient, while success and fallback outcomes are cemented transcript records, including generic markers restored for persisted checkpoints. Component behaviors (`InputBehavior`, `PaletteBehavior` in `components/`) mutate those owners through local APIs or named cross-owner transitions and return `UiEffect`s that `runtime/effects.rs` executes against the runner, database, theme, or process. Rendering is a `Frame` of region-tagged `RenderLine`s (`Cement` / `Live` / `Palette` / `InputChrome` / `InputContent` / `Status`), composed in `pluto-cli/src/ui/view/layout.rs` and turned into terminal bytes by `pluto-tui`'s `render.rs`/`frame.rs`/`backend.rs`. Assistant markdown is rendered by `pluto-tui/src/markdown.rs` (behind the crate's default-off `markdown` feature, which pluto-cli enables), which walks a `pulldown-cmark` pull parser into rows of `Span`s carrying a semantic `Style` that the encoder turns into SGR bytes. `termimad` is **not** used and is not a dependency of any crate in the workspace. `Span::RawAnsi` survives for pre-styled fragments but is no longer how markdown arrives; `pluto-tui/src/markdown.rs` records why that changed. See `pluto-cli/src/ui/ARCHITECTURE.md` for the full rendering pipeline; this document does not restate it.
 
 ## Configuration
 

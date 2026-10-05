@@ -2445,10 +2445,17 @@ tools = "maybe"
         let loop_handle = tokio::spawn(async move { runner_clone.run_loop(&sid, input_rx).await });
 
         runner.prompt("hi".into()).await.unwrap();
-        let event = tokio::time::timeout(std::time::Duration::from_millis(500), event_rx.recv())
-            .await
-            .expect("partial response did not arrive")
-            .expect("event channel closed");
+        let event = tokio::time::timeout(std::time::Duration::from_millis(500), async {
+            loop {
+                match event_rx.recv().await.expect("event channel closed") {
+                    AgentEvent::ContextSnapshot(_) => continue,
+                    event @ AgentEvent::TextChunk(_) => break event,
+                    other => panic!("unexpected event before partial response: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("partial response did not arrive");
         assert!(matches!(event, AgentEvent::TextChunk(_)));
 
         runner.shutdown().await.unwrap();

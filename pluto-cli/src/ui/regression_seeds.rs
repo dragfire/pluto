@@ -388,7 +388,7 @@ fn cancelling_file_argument_assembly_clears_the_preparation_receipt() {
 fn palette_group_headers_do_not_shift_reducer_selection() {
     let mut state = UiState::new(test_registry());
     state.screen_mut().set_input("/");
-    for _ in 0..13 {
+    for _ in 0..14 {
         state.reduce(UiEvent::Key(Key::Down));
     }
 
@@ -479,7 +479,7 @@ fn refused_palette_rows_do_not_advertise_a_second_stage() {
         "refused row advertised an affordance: {resume:?}"
     );
     assert!(
-        rows.iter().any(|row| row.starts_with("› diff")),
+        rows.iter().any(|row| row.starts_with("› context")),
         "busy palette did not select the first available row: {rows:?}"
     );
 }

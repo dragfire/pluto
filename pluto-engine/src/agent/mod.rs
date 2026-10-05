@@ -15,6 +15,7 @@ use crate::tools::ToolError;
 
 mod budget;
 mod catalog;
+mod compaction;
 mod fsm;
 mod markdown;
 mod protocol;
@@ -30,10 +31,16 @@ pub use catalog::{
     AgentCatalog, AgentCatalogBuilder, AgentCatalogError, AgentDefinition, AgentLoadFailure,
     AgentSource,
 };
+pub use compaction::{
+    COMPACTION_THRESHOLD_PERCENT, CompactionOutcome, CompactionRequest, KEEP_RECENT_ENTRIES,
+    ModelCompactor, SUMMARY_MAX_OUTPUT_TOKENS, SUMMARY_SYSTEM_PROMPT, SummaryRejection,
+    compaction_threshold_bytes, min_reclaim_bytes,
+};
 pub use fsm::transition;
 pub use protocol::{
     AgentCapabilitySnapshot, AgentEvent, AgentInput, AgentState, AgentTransition, ApprovalCall,
-    ApprovalDecision, LlmPhase, MAX_PENDING_STEER_BYTES, MAX_PENDING_STEERS, SteerId,
+    ApprovalDecision, CompactionBudgetDecision, CompactionFailure, ContextBudgetSource,
+    ContextSnapshot, LlmPhase, MAX_PENDING_STEER_BYTES, MAX_PENDING_STEERS, SteerId,
     SteerRejection, SteerRequest, ToolBatchCall, ToolStatus, WORKSPACE_GRANT_TTL,
 };
 pub use resolve::resolve_agent;

@@ -362,6 +362,7 @@ pub(super) struct PromptTurnBudgetTracker {
     tool_calls: usize,
     reported_input_tokens: u64,
     reported_output_tokens: u64,
+    reserved_tokens: u64,
     cached_input_tokens: u64,
     cache_write_tokens: u64,
     /// Active time already banked from completed active intervals.
@@ -482,6 +483,7 @@ impl PromptTurnBudgetTracker {
             tool_calls: 0,
             reported_input_tokens: 0,
             reported_output_tokens: 0,
+            reserved_tokens: 0,
             cached_input_tokens: 0,
             cache_write_tokens: 0,
             accumulated_active: Duration::ZERO,
@@ -511,6 +513,54 @@ impl PromptTurnBudgetTracker {
         self.model_requests = self.model_requests.saturating_add(1);
         self.model_requests_without_progress =
             self.model_requests_without_progress.saturating_add(1);
+    }
+
+    /// Undo the primary request reservation when an auxiliary request exhausts
+    /// the token cap before that primary request reaches the provider.
+    pub(super) fn cancel_pending_model_request(&mut self) {
+        self.model_requests = self.model_requests.saturating_sub(1);
+        self.model_requests_without_progress =
+            self.model_requests_without_progress.saturating_sub(1);
+    }
+
+    pub(super) fn active_time_exhausted(&self, now: Instant) -> bool {
+        self.active_elapsed(now) >= self.budget.max_active_duration()
+    }
+
+    /// Reserve a bounded auxiliary request before dispatch.
+    ///
+    /// Counted against `max_model_requests` because it is a real request the
+    /// user pays for, and deliberately **not** against
+    /// [`BudgetKind::NoProgress`]: that dimension measures a model asking for
+    /// the same work over and over, and a summarization is neither the model's
+    /// idea nor a repeat. Folding it in would let the mechanism that keeps a
+    /// long run alive trip the limit that exists to kill a stuck one.
+    pub(super) fn reserve_auxiliary_request(&mut self, tokens: u64) -> Option<BudgetKind> {
+        if !self.has_model_request_available() {
+            return Some(BudgetKind::ModelRequests);
+        }
+        if self.budget.max_total_tokens.is_some_and(|cap| {
+            self.reported_input_tokens
+                .saturating_add(self.reported_output_tokens)
+                .saturating_add(self.reserved_tokens)
+                .saturating_add(tokens)
+                >= cap.get()
+        }) {
+            return Some(BudgetKind::TotalTokens);
+        }
+        self.model_requests = self.model_requests.saturating_add(1);
+        self.reserved_tokens = self.reserved_tokens.saturating_add(tokens);
+        None
+    }
+
+    /// Release a reservation and account actual provider usage separately.
+    pub(super) fn record_auxiliary_usage(
+        &mut self,
+        reservation: u64,
+        usage: Option<&TokenUsage>,
+    ) -> Option<BudgetWarning> {
+        self.reserved_tokens = self.reserved_tokens.saturating_sub(reservation);
+        self.record_usage(usage)
     }
 
     /// Note a dispatched batch, remembering what each call asked for so its
@@ -738,6 +788,78 @@ mod tests {
             parsed.budget.max_total_tokens.map(NonZeroU64::get),
             Some(1_000_000)
         );
+    }
+
+    #[test]
+    fn auxiliary_reservation_cannot_reach_the_token_cap() {
+        let mut tracker = PromptTurnBudgetTracker::new(PromptTurnBudget {
+            max_total_tokens: NonZeroU64::new(100),
+            ..PromptTurnBudget::default()
+        });
+        tracker.record_usage(Some(&TokenUsage {
+            input_tokens: 60,
+            ..TokenUsage::default()
+        }));
+        tracker.record_model_request();
+
+        assert_eq!(
+            tracker.reserve_auxiliary_request(40),
+            Some(BudgetKind::TotalTokens),
+            "an auxiliary request that reserves the last token must be declined"
+        );
+        assert_eq!(tracker.usage(Instant::now()).model_requests, 1);
+    }
+
+    #[test]
+    fn auxiliary_usage_counts_spend_and_cache_without_counting_as_no_progress() {
+        let mut tracker = PromptTurnBudgetTracker::new(PromptTurnBudget {
+            max_total_tokens: NonZeroU64::new(40),
+            max_no_progress_model_requests: NonZeroUsize::new(2),
+            ..PromptTurnBudget::default()
+        });
+        tracker.record_model_request();
+        assert_eq!(tracker.reserve_auxiliary_request(39), None);
+        assert_eq!(tracker.model_requests_without_progress, 1);
+        assert_eq!(tracker.model_requests, 2);
+
+        let usage = TokenUsage {
+            input_tokens: 25,
+            output_tokens: 15,
+            cached_input_tokens: 7,
+            cache_write_tokens: 3,
+        };
+        tracker.record_auxiliary_usage(39, Some(&usage));
+
+        assert!(tracker.tokens_exhausted());
+        assert_eq!(tracker.reserved_tokens, 0);
+        assert_eq!(tracker.model_requests_without_progress, 1);
+        assert_eq!(
+            tracker.usage(Instant::now()),
+            BudgetUsage {
+                model_requests: 2,
+                reported_input_tokens: 25,
+                reported_output_tokens: 15,
+                cached_input_tokens: 7,
+                cache_write_tokens: 3,
+                ..BudgetUsage::default()
+            }
+        );
+    }
+
+    #[test]
+    fn missing_auxiliary_usage_remains_missing_and_releases_reservation() {
+        let mut tracker = PromptTurnBudgetTracker::new(PromptTurnBudget {
+            max_total_tokens: NonZeroU64::new(100),
+            ..PromptTurnBudget::default()
+        });
+        assert_eq!(tracker.reserve_auxiliary_request(30), None);
+        assert_eq!(
+            tracker.record_auxiliary_usage(30, None),
+            Some(BudgetWarning::TokenUsageUnavailable)
+        );
+        assert_eq!(tracker.reserved_tokens, 0);
+        assert_eq!(tracker.reported_input_tokens, 0);
+        assert_eq!(tracker.reported_output_tokens, 0);
     }
 
     #[test]

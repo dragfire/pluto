@@ -189,7 +189,7 @@ pub enum StreamEvent {
     Error(ProviderError),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopReason {
     EndTurn,
     MaxTokens,
@@ -197,7 +197,7 @@ pub enum StopReason {
     Error,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TokenUsage {
     /// Every input token the request was billed for, cached ones included.
     /// Cache reads are a discount on these, not a separate pool, so summing
@@ -222,6 +222,16 @@ pub struct TokenUsage {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LlmRequestOptions {
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// Hard ceiling on the completion, in tokens, or `None` to leave it to the
+    /// provider.
+    ///
+    /// Deliberately `None` for a turn request. Pluto's history budget reserves
+    /// window space for the completion but declares no limit, and starting to
+    /// declare one on user-facing turns would truncate long edits for every
+    /// endpoint at once. The engine's own summarization prompt is the one
+    /// caller that sets it: there the reservation is real, the output is prose
+    /// of a known shape, and an unbounded summary defeats the purpose.
+    pub max_output_tokens: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -299,6 +309,15 @@ pub trait SseStreamParser: Send + 'static {
 
 #[async_trait]
 pub trait LlmProvider: Named + Send + Sync + std::fmt::Debug {
+    /// Lowest reasoning effort to use for an engine-owned summary request.
+    ///
+    /// Providers return an effort only when their model supports a reasoning
+    /// parameter. The default keeps custom and non-reasoning providers out of
+    /// that request shape.
+    fn summary_reasoning_effort(&self) -> Option<ReasoningEffort> {
+        None
+    }
+
     // Returns a token stream
     async fn stream(
         &self,
@@ -742,6 +761,7 @@ pub fn openai_compatible_for_model(
     )
     .with_reasoning_key(descriptor.reasoning_key.clone())
     .with_reasoning_style(descriptor.reasoning_style)
+    .with_summary_reasoning_effort(&descriptor.support_efforts)
     .with_tool_support(descriptor.is_agent_eligible())
 }
 

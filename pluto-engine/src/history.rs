@@ -13,8 +13,9 @@ use std::time::SystemTime;
 
 pub use crate::agent::AgentTransition;
 pub use crate::store::{
-    GrantId, HistoryEntry, HistoryError, InterruptionCause, Message, Role, SessionSummary,
-    StoredGrant, ToolOutcome, WorkspaceKey,
+    Checkpoint, CompactedHistory, GrantId, HistoryEntry, HistoryError, IdentifiedHistoryEntry,
+    InterruptionCause, Message, MessageId, Role, SessionSummary, StoredGrant, ToolOutcome,
+    WorkspaceKey,
 };
 
 pub type Result<T> = std::result::Result<T, HistoryError>;
@@ -221,6 +222,50 @@ fn latest_in<'a>(
 impl crate::store::HistoryStore for History {
     async fn load_entries(&self, session_id: &str) -> Result<Vec<HistoryEntry>> {
         self.store.load_entries(session_id).await
+    }
+
+    async fn load_entries_span(
+        &self,
+        session_id: &str,
+        after: Option<MessageId>,
+        through: MessageId,
+    ) -> Result<Vec<IdentifiedHistoryEntry>> {
+        self.store
+            .load_entries_span(session_id, after, through)
+            .await
+    }
+
+    async fn load_compacted(&self, session_id: &str) -> Result<CompactedHistory> {
+        self.store.load_compacted(session_id).await
+    }
+
+    async fn save_checkpoint(
+        &self,
+        session_id: &str,
+        covers_through_id: MessageId,
+        content: &str,
+    ) -> Result<()> {
+        self.store
+            .save_checkpoint(session_id, covers_through_id, content)
+            .await
+    }
+
+    async fn checkpoint_boundary(
+        &self,
+        session_id: &str,
+        keep_recent: usize,
+    ) -> Result<Option<MessageId>> {
+        self.store
+            .checkpoint_boundary(session_id, keep_recent)
+            .await
+    }
+
+    async fn covered_tool_call_ids(
+        &self,
+        session_id: &str,
+        boundary: MessageId,
+    ) -> Result<Vec<String>> {
+        self.store.covered_tool_call_ids(session_id, boundary).await
     }
 
     async fn save_message(&self, session_id: &str, message: Message) -> Result<()> {

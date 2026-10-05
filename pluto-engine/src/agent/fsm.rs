@@ -27,7 +27,9 @@ pub fn transition(state: AgentState, input: &AgentInput) -> AgentState {
             | AgentInput::LlmCancelled
             | AgentInput::ToolCompleted { .. }
             | AgentInput::ToolFailed { .. }
-            | AgentInput::ToolTaskFailed { .. } => AgentState::Idle,
+            | AgentInput::ToolTaskFailed { .. }
+            | AgentInput::CompactionStarted { .. }
+            | AgentInput::CompactionFinished { .. } => AgentState::Idle,
         },
         AgentState::AwaitingLlm { phase } => match input {
             AgentInput::StreamingStarted => AgentState::AwaitingLlm {
@@ -42,6 +44,10 @@ pub fn transition(state: AgentState, input: &AgentInput) -> AgentState {
             },
             AgentInput::LlmFailed(error) => AgentState::Faulted(error.to_string()),
             AgentInput::LlmCancelled => AgentState::Idle,
+            // The compaction pair is where it is actually sent from, and it is
+            // deliberately state-preserving: a summarization happens *inside*
+            // the wait for this turn's model request, so the phase the UI shows
+            // must not move. They carry budget accounting, not control flow.
             AgentInput::Prompt(_)
             | AgentInput::CancelRequested
             | AgentInput::ShutdownRequested
@@ -51,7 +57,9 @@ pub fn transition(state: AgentState, input: &AgentInput) -> AgentState {
             | AgentInput::Steer(_)
             | AgentInput::ToolCompleted { .. }
             | AgentInput::ToolFailed { .. }
-            | AgentInput::ToolTaskFailed { .. } => AgentState::AwaitingLlm { phase },
+            | AgentInput::ToolTaskFailed { .. }
+            | AgentInput::CompactionStarted { .. }
+            | AgentInput::CompactionFinished { .. } => AgentState::AwaitingLlm { phase },
         },
         AgentState::AwaitingApproval {
             request_id,
@@ -80,7 +88,9 @@ pub fn transition(state: AgentState, input: &AgentInput) -> AgentState {
             | AgentInput::LlmCancelled
             | AgentInput::ToolCompleted { .. }
             | AgentInput::ToolFailed { .. }
-            | AgentInput::ToolTaskFailed { .. } => AgentState::AwaitingApproval {
+            | AgentInput::ToolTaskFailed { .. }
+            | AgentInput::CompactionStarted { .. }
+            | AgentInput::CompactionFinished { .. } => AgentState::AwaitingApproval {
                 request_id,
                 calls,
                 approval_reasons,
@@ -112,6 +122,8 @@ pub fn transition(state: AgentState, input: &AgentInput) -> AgentState {
             AgentInput::ToolCompleted { .. }
             | AgentInput::ToolFailed { .. }
             | AgentInput::ToolTaskFailed { .. }
+            | AgentInput::CompactionStarted { .. }
+            | AgentInput::CompactionFinished { .. }
             | AgentInput::Prompt(_)
             | AgentInput::ShutdownRequested
             | AgentInput::ApprovalResolved { .. }
@@ -143,7 +155,9 @@ pub fn transition(state: AgentState, input: &AgentInput) -> AgentState {
             | AgentInput::LlmCancelled
             | AgentInput::ToolCompleted { .. }
             | AgentInput::ToolFailed { .. }
-            | AgentInput::ToolTaskFailed { .. } => AgentState::Faulted(message),
+            | AgentInput::ToolTaskFailed { .. }
+            | AgentInput::CompactionStarted { .. }
+            | AgentInput::CompactionFinished { .. } => AgentState::Faulted(message),
         },
     }
 }

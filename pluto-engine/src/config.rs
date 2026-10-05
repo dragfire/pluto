@@ -111,12 +111,67 @@ fn default_true() -> bool {
     true
 }
 
+/// How a session keeps its request inside the model's context window.
+///
+/// Three behaviors that were previously two: `Auto` named "apply the
+/// window-derived byte budget", which is trimming, and nothing summarized
+/// anything. `Summarize` is the behavior the name `Auto` implied.
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, Default, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum CompactionMode {
+    /// Summarize older conversation into a checkpoint at the soft threshold,
+    /// falling back to trimming when summarization cannot run.
     #[default]
-    Auto,
+    Summarize,
+    /// Elide tool results and drop old messages to fit the budget. No model
+    /// request, no summary.
+    ///
+    /// `auto` is accepted as an alias so configuration written against the
+    /// previous two-variant enum keeps its meaning rather than silently
+    /// acquiring a model request it never asked for.
+    #[serde(alias = "auto")]
+    Trim,
+    /// Disable future summaries and automatic window-derived bounds. Existing
+    /// checkpoints stay active, and an explicit byte cap still applies.
     Off,
+}
+
+impl CompactionMode {
+    /// Whether a window-derived byte budget applies to the assembled request.
+    pub fn bounds_history(self) -> bool {
+        match self {
+            Self::Summarize | Self::Trim => true,
+            Self::Off => false,
+        }
+    }
+
+    /// Whether this mode may spend a model request on a summary.
+    pub fn summarizes(self) -> bool {
+        match self {
+            Self::Summarize => true,
+            Self::Trim | Self::Off => false,
+        }
+    }
+
+    /// The spelling `/compact` reports and accepts.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Summarize => "summarize",
+            Self::Trim => "trim",
+            Self::Off => "off",
+        }
+    }
+
+    /// Classify a configured or typed name. `auto` is the historical spelling
+    /// of `trim`.
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "summarize" => Some(Self::Summarize),
+            "trim" | "auto" => Some(Self::Trim),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, Default, Eq, PartialEq)]

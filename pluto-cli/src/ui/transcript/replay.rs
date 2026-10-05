@@ -13,6 +13,8 @@ use pluto_engine::history::{HistoryEntry, InterruptionCause, Role};
 use super::content::{ActivityCall, ActivityDetail, ActivityState, LiveContent};
 use super::reports::format_agent_transition;
 
+const COMPACTION_REPLAY_NOTICE: &str = "Context summarized";
+
 /// Notice text for a restored `TurnInterrupted` record. One function for both
 /// the full and compact replay paths: duplicating the match is a second place
 /// to forget a cause.
@@ -68,6 +70,13 @@ pub(crate) fn restore_entries(
             }
             HistoryEntry::AgentTransition { transition } => {
                 blocks.push(LiveContent::Notice(format_agent_transition(transition)));
+                continue;
+            }
+            // Covered messages remain durable for reconstruction and audit.
+            // Replay the fact of compaction at its chronological position,
+            // without exposing summary prose or duplicating that work.
+            HistoryEntry::Summary { .. } => {
+                blocks.push(LiveContent::Notice(COMPACTION_REPLAY_NOTICE.to_string()));
                 continue;
             }
         };
@@ -185,8 +194,67 @@ fn restore_compact_entries(
                 flush(&mut activity, &mut blocks);
                 blocks.push(LiveContent::Notice(format_agent_transition(transition)));
             }
+            HistoryEntry::Summary { .. } => {
+                flush(&mut activity, &mut blocks);
+                blocks.push(LiveContent::Notice(COMPACTION_REPLAY_NOTICE.to_string()));
+            }
         }
     }
     flush(&mut activity, &mut blocks);
     blocks.into_iter().rev().take(limit).rev().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{COMPACTION_REPLAY_NOTICE, restore_entries};
+    use crate::ui::transcript::{ActivityDetail, LiveContent};
+    use pluto_engine::history::{HistoryEntry, Message, MessageId, Role};
+
+    fn user(content: &str) -> HistoryEntry {
+        HistoryEntry::Message(Message {
+            role: Role::User,
+            content: content.to_string(),
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+            reasoning: None,
+            tool_status: None,
+        })
+    }
+
+    #[test]
+    fn compaction_record_survives_full_and_compact_transcript_replay() {
+        let entries = [
+            user("opening task"),
+            HistoryEntry::Summary {
+                covers_through_id: MessageId::from(1),
+                content: "private summary prose must not be replayed".to_string(),
+            },
+            user("follow-up"),
+        ];
+
+        for detail in [ActivityDetail::Verbose, ActivityDetail::Compact] {
+            let blocks = restore_entries(&entries, usize::MAX, detail, None);
+            let marker = blocks
+                .iter()
+                .position(|block| {
+                    matches!(block, LiveContent::Notice(text) if text == COMPACTION_REPLAY_NOTICE)
+                })
+                .expect("the persisted compaction record is visible after restart");
+            assert!(
+                marker > 0 && marker + 1 < blocks.len(),
+                "the record stays between the covered work and the later prompt: {blocks:?}"
+            );
+            assert!(
+                blocks.iter().any(
+                    |block| matches!(block, LiveContent::Echo(text) if text == "opening task")
+                )
+            );
+            assert!(
+                blocks
+                    .iter()
+                    .any(|block| matches!(block, LiveContent::Echo(text) if text == "follow-up"))
+            );
+            assert!(!format!("{blocks:?}").contains("private summary prose"));
+        }
+    }
 }

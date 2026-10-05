@@ -369,7 +369,7 @@ mod tests {
             context_tokens: 8_192,
             reasoning_effort: None,
             auto_approve: false,
-            compaction_mode: CompactionMode::Auto,
+            compaction_mode: CompactionMode::default(),
             provider_failures: Vec::new(),
             readiness: ProviderReadiness::Ready,
         })

@@ -50,6 +50,19 @@ impl TokenMeter {
         self.output_tokens = self.output_tokens.saturating_add(output_tokens);
     }
 
+    /// Fold a supporting model call into session spend without changing the
+    /// occupancy of the main request whose prompt is shown in the meter.
+    pub(crate) fn record_auxiliary_usage(&mut self, input_tokens: u64, output_tokens: u64) {
+        self.input_tokens = self.input_tokens.saturating_add(input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(output_tokens);
+    }
+
+    /// A model switch makes the last request's occupancy incomparable to the
+    /// newly selected model. Spend remains session-wide.
+    pub(crate) fn reset_context(&mut self) {
+        self.context_tokens = 0;
+    }
+
     pub(crate) fn set_input_tokens(&mut self, tokens: u64) {
         self.input_tokens = tokens;
     }
@@ -72,5 +85,32 @@ impl TokenMeter {
     #[cfg(test)]
     pub(crate) fn set_context_tokens(&mut self, tokens: u64) {
         self.context_tokens = tokens;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TokenMeter;
+
+    #[test]
+    fn auxiliary_usage_counts_as_spend_without_replacing_main_request_occupancy() {
+        let mut meter = TokenMeter::new();
+        meter.record_usage(12_345, 678);
+        meter.record_auxiliary_usage(1_234, 56);
+
+        assert_eq!(meter.context_tokens(), 12_345);
+        assert_eq!(meter.input_tokens(), 13_579);
+        assert_eq!(meter.output_tokens(), 734);
+    }
+
+    #[test]
+    fn resetting_model_occupancy_keeps_session_spend() {
+        let mut meter = TokenMeter::new();
+        meter.record_usage(12_345, 678);
+        meter.reset_context();
+
+        assert_eq!(meter.context_tokens(), 0);
+        assert_eq!(meter.input_tokens(), 12_345);
+        assert_eq!(meter.output_tokens(), 678);
     }
 }
