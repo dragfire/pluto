@@ -3,6 +3,7 @@
 // uses almost none of the session side, and vice versa.
 #![allow(dead_code)]
 
+use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Arc;
@@ -299,6 +300,26 @@ pub struct TmuxAppState {
     pub geometry: (u16, u16),
 }
 
+#[derive(Debug)]
+enum CaptureStateError {
+    Fatal(String),
+    TransientInconsistency(String),
+}
+
+impl CaptureStateError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Fatal(message) | Self::TransientInconsistency(message) => message,
+        }
+    }
+}
+
+impl From<String> for CaptureStateError {
+    fn from(message: String) -> Self {
+        Self::Fatal(message)
+    }
+}
+
 impl TmuxAppState {
     pub fn transcript_text(&self) -> String {
         self.history
@@ -307,6 +328,56 @@ impl TmuxAppState {
             .map(|row| row.trim_end())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+}
+
+fn capture_stable_state<T>(
+    timeout: Duration,
+    poll_interval: Duration,
+    mut capture: impl FnMut() -> Result<T, CaptureStateError>,
+    ready: impl Fn(&T) -> bool,
+) -> Result<T, String>
+where
+    T: Debug + PartialEq,
+{
+    const STABLE_POLLS: usize = 4;
+    let deadline = Instant::now() + timeout;
+    let mut last: Option<T> = None;
+    let mut repeats = 0usize;
+    loop {
+        let state = match capture() {
+            Ok(state) => state,
+            Err(CaptureStateError::Fatal(message)) => return Err(message),
+            Err(CaptureStateError::TransientInconsistency(message)) => {
+                last = None;
+                repeats = 0;
+                if Instant::now() >= deadline {
+                    return Err(format!(
+                        "pane state never settled within {timeout:?} \
+                         (latest capture inconsistent, identical captures={repeats}):\n{message}"
+                    ));
+                }
+                std::thread::sleep(poll_interval);
+                continue;
+            }
+        };
+        let is_ready = ready(&state);
+        if is_ready && last.as_ref() == Some(&state) {
+            repeats += 1;
+            if repeats >= STABLE_POLLS {
+                return Ok(state);
+            }
+        } else {
+            repeats = 0;
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "pane state never settled within {timeout:?} \
+                 (ready={is_ready}, identical captures={repeats}):\n{state:?}"
+            ));
+        }
+        last = Some(state);
+        std::thread::sleep(poll_interval);
     }
 }
 
@@ -483,13 +554,18 @@ impl TmuxSession {
     /// Capture native scrollback and the visible grid separately, along with
     /// the placement state needed for open/close restoration assertions.
     pub fn capture_state(&self) -> Result<TmuxAppState, String> {
+        self.capture_state_inner()
+            .map_err(CaptureStateError::into_message)
+    }
+
+    fn capture_state_inner(&self) -> Result<TmuxAppState, CaptureStateError> {
         let format = "#{history_size}|#{history_limit}|#{pane_width}|#{pane_height}|#{cursor_x}|#{cursor_y}|#{cursor_flag}";
         let output = self.run_checked(&["display-message", "-p", "-t", &self.pane, format])?;
         let output = String::from_utf8(output.stdout)
             .map_err(|error| format!("tmux pane metadata was not UTF-8: {error}"))?;
         let fields = output.trim_end().split('|').collect::<Vec<_>>();
         if fields.len() != 7 {
-            return Err(format!("unexpected tmux pane metadata {output:?}"));
+            return Err(format!("unexpected tmux pane metadata {output:?}").into());
         }
         let parse = |index: usize, name: &str| {
             fields[index]
@@ -507,7 +583,7 @@ impl TmuxSession {
         let cursor_visible = match fields[6] {
             "0" => false,
             "1" => true,
-            value => return Err(format!("invalid tmux cursor flag {value:?}")),
+            value => return Err(format!("invalid tmux cursor flag {value:?}").into()),
         };
         let history = if history_size == 0 {
             Vec::new()
@@ -515,22 +591,22 @@ impl TmuxSession {
             self.capture_rows(&format!("-{history_size}"), "-1", geometry.0)?
         };
         if history.len() != history_size {
-            return Err(format!(
+            return Err(CaptureStateError::TransientInconsistency(format!(
                 "capture-pane returned {} history rows while history_size is {history_size} at {}x{}",
                 history.len(),
                 geometry.0,
                 geometry.1
-            ));
+            )));
         }
         let screen =
             self.capture_rows("0", &geometry.1.saturating_sub(1).to_string(), geometry.0)?;
         if screen.len() != geometry.1 as usize {
-            return Err(format!(
+            return Err(CaptureStateError::TransientInconsistency(format!(
                 "capture-pane returned {} visible rows for height {} at width {}",
                 screen.len(),
                 geometry.1,
                 geometry.0
-            ));
+            )));
         }
         let captured_text = history
             .iter()
@@ -557,30 +633,7 @@ impl TmuxSession {
         timeout: Duration,
         ready: impl Fn(&TmuxAppState) -> bool,
     ) -> Result<TmuxAppState, String> {
-        const STABLE_POLLS: usize = 4;
-        let deadline = Instant::now() + timeout;
-        let mut last: Option<TmuxAppState> = None;
-        let mut repeats = 0usize;
-        loop {
-            let state = self.capture_state()?;
-            if ready(&state) && last.as_ref() == Some(&state) {
-                repeats += 1;
-                if repeats >= STABLE_POLLS {
-                    return Ok(state);
-                }
-            } else {
-                repeats = 0;
-            }
-            if Instant::now() >= deadline {
-                return Err(format!(
-                    "pane state never settled within {timeout:?} \
-                     (ready={}, identical captures={repeats}):\n{state:?}",
-                    ready(&state)
-                ));
-            }
-            last = Some(state);
-            std::thread::sleep(POLL_INTERVAL);
-        }
+        capture_stable_state(timeout, POLL_INTERVAL, || self.capture_state_inner(), ready)
     }
 
     fn capture_rows(&self, start: &str, end: &str, width: u16) -> Result<Vec<String>, String> {
@@ -1161,4 +1214,90 @@ fn shell_quote(value: &str) -> String {
 }
 fn shell_quote_path(path: &Path) -> String {
     shell_quote(&path.display().to_string())
+}
+
+#[cfg(test)]
+mod stable_capture_tests {
+    use super::{CaptureStateError, capture_stable_state};
+    use std::collections::VecDeque;
+    use std::time::Duration;
+
+    #[test]
+    fn transient_capture_restarts_the_stability_count() {
+        let mut script = VecDeque::from([
+            Ok(7),
+            Ok(7),
+            Ok(7),
+            Ok(7),
+            Err(CaptureStateError::TransientInconsistency(
+                "capture-pane returned 11 history rows while history_size is 17".to_string(),
+            )),
+        ]);
+        let mut captures = 0;
+        let state = capture_stable_state(
+            Duration::from_secs(1),
+            Duration::ZERO,
+            || {
+                captures += 1;
+                script.pop_front().unwrap_or(Ok(7))
+            },
+            |_| true,
+        )
+        .expect("a transient inconsistent capture should be retried");
+
+        assert_eq!(state, 7);
+        assert_eq!(
+            captures, 10,
+            "the post-error state needs four stable repeats"
+        );
+    }
+
+    #[test]
+    fn inconsistent_capture_at_deadline_fails_with_the_row_diagnostic() {
+        let mut captures = 0;
+        let error = capture_stable_state::<usize>(
+            Duration::ZERO,
+            Duration::ZERO,
+            || {
+                captures += 1;
+                if captures == 1 {
+                    Err(CaptureStateError::TransientInconsistency(
+                        "capture-pane returned 11 history rows while history_size is 17 at 56x10"
+                            .to_string(),
+                    ))
+                } else {
+                    Err(CaptureStateError::Fatal(
+                        "capture polling did not honor its deadline".to_string(),
+                    ))
+                }
+            },
+            |_| true,
+        )
+        .expect_err("row-count disagreement at the deadline should fail");
+
+        assert_eq!(captures, 1, "zero timeout permits only the initial capture");
+        assert!(error.contains("latest capture inconsistent"), "{error}");
+        assert!(
+            error.contains("11 history rows while history_size is 17"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn fatal_capture_errors_are_not_retried() {
+        let mut captures = 0;
+        let error = capture_stable_state::<usize>(
+            Duration::from_secs(1),
+            Duration::ZERO,
+            || {
+                captures += 1;
+                Err(CaptureStateError::Fatal("tmux command failed".to_string()))
+            },
+            |_| true,
+        )
+        .expect_err("a fatal tmux command error should propagate");
+
+        assert_eq!(captures, 1);
+        assert_eq!(error, "tmux command failed");
+    }
 }

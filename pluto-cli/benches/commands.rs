@@ -160,9 +160,9 @@ fn context_snapshot() -> ContextSnapshot {
     }
 }
 
-fn context_statusline(c: &mut Criterion) {
+fn context_window_statusline(c: &mut Criterion) {
     let registry = production_registry();
-    c.bench_function("ui/statusline/context_sizing_and_pressure", |bencher| {
+    c.bench_function("ui/statusline/context_window_occupancy", |bencher| {
         bencher.iter_batched(
             || {
                 let mut state = UiState::new(Arc::clone(&registry));
@@ -344,7 +344,7 @@ criterion_group!(
     palette_navigation,
     statusline_reordering,
     statusline_auto_approve,
-    context_statusline,
+    context_window_statusline,
     yolo_command,
     context_command,
     parser,

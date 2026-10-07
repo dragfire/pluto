@@ -1769,7 +1769,7 @@ mod tests {
     }
 
     #[test]
-    fn context_status_uses_the_sizing_limit_and_spends_auxiliary_tokens_separately() {
+    fn context_status_uses_the_full_window_and_spends_auxiliary_tokens_separately() {
         let mut state = UiState::new(test_registry());
         state.reduce(UiEvent::App(PlutoEvent::Agent(
             AgentEvent::ContextSnapshot(sizing_snapshot()),
@@ -1791,7 +1791,7 @@ mod tests {
         )));
 
         let meter = state.screen().tokens();
-        assert_eq!(meter.context_limit(), 974_848);
+        assert_eq!(meter.context_limit(), 1_048_576);
         assert_eq!(meter.context_tokens(), 53_123);
         assert_eq!(meter.input_tokens(), 54_357);
         assert_eq!(meter.output_tokens(), 512);
@@ -1803,8 +1803,8 @@ mod tests {
             .map(|line| line.plain_text())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(status.contains("53.1k/974.8k"), "{status}");
-        assert!(status.contains("demand 1.2MB/2.92MB"), "{status}");
+        assert!(status.contains("53.1k/1.05M"), "{status}");
+        assert!(!status.contains("demand"), "{status}");
 
         let mut abandoned = sizing_snapshot();
         abandoned.summarization_abandoned = true;
@@ -1839,8 +1839,9 @@ mod tests {
     #[test]
     fn context_status_does_not_invent_a_limit_when_the_snapshot_has_none() {
         let mut state = UiState::new(test_registry());
+        state.set_context_limit(128_000);
         let mut snapshot = sizing_snapshot();
-        snapshot.context_limit_tokens = None;
+        snapshot.context_window_tokens = None;
         state.reduce(UiEvent::App(PlutoEvent::Agent(
             AgentEvent::ContextSnapshot(snapshot),
         )));
@@ -1861,6 +1862,9 @@ mod tests {
             .join("\n");
         assert!(status.contains("53.1k/?"), "{status}");
         assert!(!status.contains("53.1k/200k"), "{status}");
+        assert!(!status.contains("53.1k/128k"), "{status}");
+        assert!(!status.contains("53.1k/974.8k"), "{status}");
+        assert!(!status.contains("demand"), "{status}");
     }
 
     #[test]
@@ -2067,6 +2071,40 @@ mod tests {
         assert_eq!(state.screen().tokens().context_limit(), 128_000);
         assert_eq!(state.screen().tokens().input_tokens(), 53_123);
         assert!(state.screen().context_state().snapshot().is_none());
+
+        let status = state
+            .render_frame(&Theme::dark(), 140, 40)
+            .lines
+            .iter()
+            .filter(|line| line.region == pluto_tui::render::Region::Status)
+            .map(|line| line.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(status.contains("0/128k"), "{status}");
+
+        let mut next_snapshot = sizing_snapshot();
+        next_snapshot.context_window_tokens = Some(256_000);
+        next_snapshot.context_limit_tokens = Some(192_000);
+        state.reduce(UiEvent::App(PlutoEvent::Agent(
+            AgentEvent::ContextSnapshot(next_snapshot),
+        )));
+        state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::StreamUsage {
+            input_tokens: 9_876,
+            output_tokens: 123,
+            cached_input_tokens: 0,
+            cache_write_tokens: 0,
+        })));
+        assert_eq!(state.screen().tokens().context_limit(), 256_000);
+        let status = state
+            .render_frame(&Theme::dark(), 140, 40)
+            .lines
+            .iter()
+            .filter(|line| line.region == pluto_tui::render::Region::Status)
+            .map(|line| line.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(status.contains("9.8k/256k"), "{status}");
+        assert!(!status.contains("9.8k/192k"), "{status}");
     }
 
     #[test]

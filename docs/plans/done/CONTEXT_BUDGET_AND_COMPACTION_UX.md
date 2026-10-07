@@ -14,9 +14,14 @@
   covered history. Coverage boundaries, complete tool-call groups, pinned
   prompts, auxiliary budget accounting, cancellation, silence timeouts, retry
   suppression, and trim fallback are implemented.
-- `cargo xtask deep` passed (exit 0, 401.2 seconds), including workspace and
+- The shipped context status meter shows latest main-request input tokens
+  against the full context window. Byte demand and the reservation-adjusted
+  budget remain in `/context`; the earlier design below proposed showing demand
+  in the meter and is historical.
+- `cargo xtask deep` passed (exit 0, 376.0 seconds), including workspace and
   CLI tests, ACP, Clippy, formatting, terminal tests, build targets, and the
-  1,024-case repaint sweep.
+  1,024-case repaint sweep. This final run also validates the full-window
+  status preference and transient tmux capture harness correction.
 - Background compaction remains deferred. No live-provider validation is
   claimed.
 

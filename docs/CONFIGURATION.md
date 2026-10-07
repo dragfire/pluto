@@ -77,15 +77,16 @@ picker rather than offered as a choice every switch would reject.
 
 ## Context and compaction
 
-The status line reports the most recent provider request's input-token usage
-against its effective input limit. For an automatically sized model, that
-limit is the context window minus the output and safety reservations; the
-request numerator includes the system prompt, tool schemas, and plan text. A
-configured `[ui] context_limit` supplies the model-window override used during
-request sizing. `/context` shows the exact sizing inputs and active-history
-demand from the latest request. Before a request has been assembled for the
-current model, it says that no snapshot is available; switching models clears
-the previous model's occupancy and snapshot.
+The context status-line segment reports the latest provider-reported main
+request input tokens against the full context window, for example `53.1k/1.05M`.
+It uses the resolved startup or model-switch window until a request snapshot is
+available; if that snapshot explicitly has no context window, it shows `?`.
+The meter does not show byte demand or the reservation-adjusted occupancy cap.
+A configured `[ui] context_limit` supplies the full model-window override used
+during request sizing. `/context` shows the exact sizing inputs and active
+history demand from the latest request. Before a request has been assembled for
+the current model, it says that no snapshot is available; switching models
+clears the previous model's occupancy and snapshot.
 
 Conversation compaction is global and defaults to summarization:
 
@@ -122,10 +123,11 @@ text as request overhead. `/context` reports the engine's actual budget and
 pre-trim active demand, total retained original durable-history bytes
 (including the active tail), and any active summary checkpoint. Its
 bytes-per-token figure is the fixed conservative estimator; adaptive
-calibration is deferred. The `context`
-status-line segment shows main-request occupancy and active demand against its
-byte cap where one exists. `/context` is a transcript command and can be used
-while a turn is running without releasing the busy state.
+calibration is deferred. The `context` status-line segment shows main-request
+token occupancy against the full context window. `/context` separately shows
+pre-trim byte demand, effective budget, overhead, and the compaction threshold.
+It is a transcript command and can be used while a turn is running without
+releasing the busy state.
 
 ## Top-level keys
 

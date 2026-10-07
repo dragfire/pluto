@@ -1,6 +1,6 @@
 //! `TokenMeter` — the session's token accounting: how full the model's
-//! context window is, the cumulative spend, and the configured ceiling the
-//! status line divides by.
+//! context window is, cumulative spend, and the resolved full window used as
+//! the status-line denominator until a request snapshot reports its window.
 
 /// Default context window (tokens) used when no configured limit is supplied.
 pub const DEFAULT_CONTEXT_LIMIT: u32 = 200_000;
@@ -67,10 +67,9 @@ impl TokenMeter {
         self.input_tokens = tokens;
     }
 
-    /// Set the meter's denominator, resolved at bootstrap from config or from
-    /// what the provider reports. A bootstrap-time write like `apply_config`,
-    /// never a reducer transition. Zero is ignored: a meter divided by nothing
-    /// reports every session as full.
+    /// Set the full context window resolved at bootstrap, model switch, or from
+    /// a request snapshot. Zero is ignored: a meter divided by nothing reports
+    /// every session as full.
     pub(crate) fn set_context_limit(&mut self, tokens: u32) {
         if tokens > 0 {
             self.context_limit = tokens;

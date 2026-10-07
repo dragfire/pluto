@@ -86,8 +86,8 @@ impl Screen {
                 }
             }
             AgentEvent::ContextSnapshot(snapshot) => {
-                if let Some(context_limit) = snapshot.context_limit_tokens {
-                    self.tokens.set_context_limit(context_limit);
+                if let Some(context_window) = snapshot.context_window_tokens {
+                    self.tokens.set_context_limit(context_window);
                 }
                 self.context.update(snapshot);
             }

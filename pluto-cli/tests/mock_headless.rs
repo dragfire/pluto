@@ -1180,13 +1180,21 @@ fn failed_compaction_trim_preserves_checkpoint_pins_and_complete_tool_groups() {
 
 #[test]
 fn unusable_summary_responses_never_become_checkpoints() {
+    const SUMMARY_SILENCE_TIMEOUT_SECS: u64 = 5;
+    const SUMMARY_DISCONNECT_HOLD_MS: u64 = 10_000;
+
     let invalid_summaries = [
-        ("empty", Turn::summary("")),
+        ("empty", Turn::summary(""), None),
         (
             "truncated",
             Turn::summary(compaction_briefing("TRUNCATED")).finishing("length"),
+            None,
         ),
-        ("provider error", Turn::summary("unused").http_error(500)),
+        (
+            "provider error",
+            Turn::summary("unused").http_error(500),
+            None,
+        ),
         (
             "tool call",
             Turn::summary(compaction_briefing("TOOL-CALL-SUMMARY")).calling(
@@ -1194,18 +1202,23 @@ fn unusable_summary_responses_never_become_checkpoints() {
                 "summary-tool",
                 json!({"absolute_path": "never.txt"}),
             ),
+            None,
         ),
         (
             "eof",
             Turn::summary(compaction_briefing("EOF-SUMMARY")).eof(),
+            None,
         ),
         (
             "silence timeout",
-            Turn::summary(compaction_briefing("SLOW-SUMMARY")).delay_ms(1_500),
+            Turn::summary(compaction_briefing("SLOW-SUMMARY"))
+                // The mock serves requests sequentially, so release this request when the client times out.
+                .wait_for_disconnect(SUMMARY_DISCONNECT_HOLD_MS),
+            Some(SUMMARY_SILENCE_TIMEOUT_SECS),
         ),
     ];
 
-    for (label, invalid) in invalid_summaries {
+    for (label, invalid, silence_timeout_secs) in invalid_summaries {
         let mut turns = vec![invalid];
         for index in 0..12 {
             let call = format!("read-{index}");
@@ -1221,7 +1234,6 @@ fn unusable_summary_responses_never_become_checkpoints() {
         let mock = MockLlm::serving_in_order(&turns);
         let mut headless = Headless::new(&mock)
             .context_limit(45_000)
-            .max_model_silence_secs(1)
             .max_output_bytes(64 * 1024)
             .max_model_requests(20)
             .compaction_mode("summarize")
@@ -1229,6 +1241,9 @@ fn unusable_summary_responses_never_become_checkpoints() {
                 "f0.txt",
                 &format!("BIG-TRIGGER-SENTINEL\n{}", "x\n".repeat(80_000)),
             );
+        if let Some(timeout_secs) = silence_timeout_secs {
+            headless = headless.max_model_silence_secs(timeout_secs);
+        }
         for index in 1..12 {
             headless = headless.with_file(
                 &format!("f{index}.txt"),
@@ -1257,6 +1272,21 @@ fn unusable_summary_responses_never_become_checkpoints() {
             "{label} did not reach the summary provider:\n{}",
             run.summary()
         );
+        if let Some(timeout_secs) = silence_timeout_secs {
+            let expected = format!("did not start responding within {timeout_secs} seconds");
+            let failure = run
+                .events
+                .iter()
+                .find(|event| event["kind"] == "context_compaction_failed")
+                .expect("the delayed summary must emit a compaction failure");
+            assert!(
+                failure["reason"]["provider"]
+                    .as_str()
+                    .is_some_and(|reason| reason.contains(&expected)),
+                "the timeout must come from the delayed summary provider request: {failure:#?}\n{}",
+                run.summary()
+            );
+        }
     }
 }
 
