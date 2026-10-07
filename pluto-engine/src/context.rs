@@ -284,13 +284,12 @@ pub(crate) fn message_bytes(message: &Message) -> usize {
         // Replayed on every request, and on a thinking model routinely larger
         // than the content it accompanies — a trim that ignored it would size
         // the window against a fraction of what actually goes on the wire.
-        .saturating_add(
-            message
-                .tool_calls
-                .iter()
-                .map(|call| call.name.len() + call.args.len() + call.id.as_str().len())
-                .sum::<usize>(),
-        )
+        .saturating_add(message.tool_calls.iter().fold(0usize, |bytes, call| {
+            bytes
+                .saturating_add(call.name.len())
+                .saturating_add(call.args.wire().len())
+                .saturating_add(call.id.as_str().len())
+        }))
 }
 
 pub(crate) fn plain_message_bytes(content: &str) -> usize {
@@ -850,7 +849,7 @@ mod tests {
                 tool_calls: vec![ToolCall {
                     id: ToolCallId::new(id.to_string()),
                     name: "read_file".to_string(),
-                    args: "{}".to_string(),
+                    args: "{}".into(),
                 }],
                 reasoning: None,
                 tool_status: None,
@@ -1241,7 +1240,8 @@ mod tests {
             for index in 0..16 {
                 let mut assistant = call(&format!("c{index}"));
                 assistant.reasoning = Some("r".repeat(31_000));
-                assistant.tool_calls[0].args = "a".repeat(16_000);
+                assistant.tool_calls[0].args =
+                    crate::providers::ToolCallArgs::Object("a".repeat(16_000));
                 history.push(assistant);
                 history.push(result(&format!("c{index}"), &"x".repeat(10_000)));
             }
@@ -1291,7 +1291,8 @@ mod tests {
             let mut history = vec![message(Role::User, "task")];
             for index in 0..40 {
                 let mut reading = call(&format!("c{index}"));
-                reading.tool_calls[0].args = format!(r#"{{"absolute_path":"src/file{index}.rs"}}"#);
+                reading.tool_calls[0].args =
+                    format!(r#"{{"absolute_path":"src/file{index}.rs"}}"#).into();
                 history.push(reading);
                 history.push(result(&format!("c{index}"), &"x".repeat(4096)));
             }
@@ -1317,7 +1318,7 @@ mod tests {
             for index in 0..40 {
                 let mut running = call(&format!("c{index}"));
                 running.tool_calls[0].name = "bash".to_string();
-                running.tool_calls[0].args = r#"{"command":"ls"}"#.to_string();
+                running.tool_calls[0].args = r#"{"command":"ls"}"#.into();
                 history.push(running);
                 history.push(result(&format!("c{index}"), &"x".repeat(4096)));
             }
@@ -1607,10 +1608,21 @@ mod tests {
             assert!(ResolvedHistoryBudget::automatic_bytes(3_500, Some(1_000), 0, 0).is_some());
         }
 
+        /// The estimate sizes what goes on the wire. A truncated call is sent
+        /// as `{}`, so counting the fragment would trim history against bytes
+        /// that are never transmitted.
+        #[test]
+        fn message_bytes_counts_a_malformed_call_as_what_is_actually_sent() {
+            let mut cut = call("c0");
+            cut.tool_calls[0].args = "z".repeat(1000).into();
+            assert!(cut.tool_calls[0].args.is_malformed());
+            assert_eq!(message_bytes(&cut), message_bytes(&call("c0")));
+        }
+
         #[test]
         fn message_bytes_counts_tool_call_payloads() {
             let mut heavy = call("c0");
-            heavy.tool_calls[0].args = "z".repeat(1000);
+            heavy.tool_calls[0].args = format!(r#"{{"content":"{}"}}"#, "z".repeat(1000)).into();
             assert!(message_bytes(&heavy) > 1000);
         }
     }

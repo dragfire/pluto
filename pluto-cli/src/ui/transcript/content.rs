@@ -375,6 +375,14 @@ pub struct ReasoningState {
     headline: Option<String>,
     scan_position: usize,
     candidate_start: usize,
+    visibility: ReasoningVisibility,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ReasoningVisibility {
+    #[default]
+    Expanded,
+    Folded,
 }
 
 impl ReasoningState {
@@ -384,6 +392,7 @@ impl ReasoningState {
             headline: None,
             scan_position: 0,
             candidate_start: 0,
+            visibility: ReasoningVisibility::Expanded,
         };
         state.push_str(&chunk);
         state
@@ -395,6 +404,17 @@ impl ReasoningState {
 
     pub(crate) fn headline(&self) -> Option<&str> {
         self.headline.as_deref()
+    }
+
+    pub(crate) fn is_folded(&self) -> bool {
+        self.visibility == ReasoningVisibility::Folded
+    }
+
+    pub(crate) fn toggle_visibility(&mut self) {
+        self.visibility = match self.visibility {
+            ReasoningVisibility::Expanded => ReasoningVisibility::Folded,
+            ReasoningVisibility::Folded => ReasoningVisibility::Expanded,
+        };
     }
 
     pub(crate) fn push_str(&mut self, chunk: &str) {

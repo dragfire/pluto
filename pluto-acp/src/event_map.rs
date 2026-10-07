@@ -466,7 +466,7 @@ fn history_tool_call(call: &ToolCall) -> SessionUpdate {
     SessionUpdate::ToolCall(
         AcpToolCall::new(AcpToolCallId::new(call.id.as_str()), call.name.clone())
             .status(ToolCallStatus::Pending)
-            .raw_input(parse_tool_args(&call.args)),
+            .raw_input(parse_tool_args(call.args.raw())),
     )
 }
 

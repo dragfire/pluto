@@ -56,6 +56,15 @@ pub enum AgentError {
     Configuration(String),
     #[error("provider failed: {0}")]
     Provider(#[source] ProviderError),
+    /// A provider failure with compaction off, where the user is also told why
+    /// the history was not trimmed. Kept typed rather than flattened into
+    /// [`Self::Failure`], which would leave its log fields nothing safe to
+    /// derive. The message is byte-for-byte what `Failure` carried, because it
+    /// reaches the transcript and the persisted fault state.
+    #[error(
+        "{error}. Automatic context bounds are disabled; use `/compact summarize` to enable summarization and a history budget"
+    )]
+    ProviderWithRetainedHistory { error: ProviderError },
     #[error("history persistence failed: {0}")]
     Persistence(#[source] HistoryError),
     #[error("tool failed: {0}")]
@@ -70,6 +79,44 @@ pub enum AgentError {
     // boundary; adding another label here would change persisted fault text.
     #[error("{0}")]
     Failure(String),
+}
+
+impl AgentError {
+    /// A stable slug for logs. A provider failure reports its own kind, so a
+    /// fault reads the same whether or not compaction wrapped it.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Provider(error) | Self::ProviderWithRetainedHistory { error } => error.kind(),
+            Self::Configuration(_) => "configuration",
+            Self::Persistence(_) => "persistence",
+            Self::Tool(_) => "tool",
+            Self::WorkspaceDiff(_) => "workspace_diff",
+            Self::InputChannelClosed => "input_channel_closed",
+            Self::EventChannelClosed => "event_channel_closed",
+            Self::Failure(_) => "failure",
+        }
+    }
+
+    /// Metadata that may go in a default log line; see
+    /// [`ProviderError::safe_detail`]. Empty for everything that is not a
+    /// provider failure: those variants wrap free text (a configuration
+    /// message, a database error, a generic failure string) and are described
+    /// by [`Self::kind`] alone. The text is available through `Display`, behind
+    /// `payload_logging_enabled`.
+    pub fn safe_detail(&self) -> String {
+        match self {
+            Self::Provider(error) | Self::ProviderWithRetainedHistory { error } => {
+                error.safe_detail()
+            }
+            Self::Configuration(_)
+            | Self::Persistence(_)
+            | Self::Tool(_)
+            | Self::WorkspaceDiff(_)
+            | Self::InputChannelClosed
+            | Self::EventChannelClosed
+            | Self::Failure(_) => String::new(),
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, AgentError>;

@@ -742,6 +742,14 @@ impl Transcript {
         false
     }
 
+    pub(super) fn toggle_live_reasoning_visibility(&mut self) -> bool {
+        let LiveContent::Reasoning(reasoning) = &mut self.live else {
+            return false;
+        };
+        reasoning.toggle_visibility();
+        true
+    }
+
     /// Open a batch whenever it dispatched more than one call. Holding results
     /// preserves dispatch ordering and lets cemented turn rails be decided once
     /// the complete roster is known.

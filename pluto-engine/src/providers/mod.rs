@@ -117,8 +117,160 @@ pub enum ProviderError {
     Protocol { provider: String, message: String },
     #[error("provider configuration for {provider:?} is invalid: {message}")]
     Configuration { provider: String, message: String },
+    /// A `[providers.<name>.extra_body]` that names fields Pluto computes.
+    /// Reported per provider: the section beside it still builds. The field is
+    /// `reason`, not `source`, because the message already carries the cause and
+    /// a chain walker would print it twice.
+    #[error("provider configuration for {provider:?} is invalid: {reason}")]
+    ExtraBody {
+        provider: String,
+        reason: openai::ExtraBodyError,
+    },
     #[error("provider {provider:?} does not support this request: {message}")]
     Unsupported { provider: String, message: String },
+}
+
+impl ProviderError {
+    /// Whether sending the same request again can plausibly succeed.
+    ///
+    /// Matched exhaustively, with no catch-all: a new variant must say which
+    /// side of this line it is on. The line is "fixable mistake" against
+    /// "transient fault". Retrying a missing credential or a bad request shape
+    /// only delays the message the user needs to act on.
+    ///
+    /// Only meaningful before any of the response has been used; the runner
+    /// owns that condition.
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            // A missing key stays missing.
+            Self::Authentication { .. } => false,
+            // Connection resets, DNS and TLS failures come and go. A request
+            // that could not even be built (bad URL, invalid header) is local
+            // and permanent.
+            Self::Transport { source, .. } => !source.is_builder(),
+            // Includes a stream that closed before the model finished.
+            Self::TransportMessage { .. } => true,
+            // Waiting for a first byte is a retry worth making: the upstream
+            // may have been stuck. A stream that opened and then went silent is
+            // indistinguishable from a model still reasoning, and a retry would
+            // just repeat the whole wait.
+            Self::TimedOut { phase, .. } => match phase {
+                ProviderTimeoutPhase::InitialResponse => true,
+                ProviderTimeoutPhase::StreamInactivity => false,
+            },
+            Self::Http { status, .. } | Self::Rejected { status, .. } => {
+                is_retryable_status(*status)
+            }
+            Self::RateLimited { .. } => true,
+            // An upstream error frame mid-stream (a routed provider's own 500,
+            // arriving inside a 200). Coarse: this variant also carries a
+            // wrong-content-type response, which a retry will not fix and
+            // which costs one backoff before it is reported.
+            Self::Protocol { .. } => true,
+            Self::Configuration { .. } | Self::Unsupported { .. } | Self::ExtraBody { .. } => false,
+        }
+    }
+}
+
+/// Server faults, a request timeout and a rate limit are transient; every
+/// other status says the request itself is wrong.
+fn is_retryable_status(status: u16) -> bool {
+    status == 408 || status == 429 || (500..600).contains(&status)
+}
+
+impl ProviderError {
+    /// A stable slug for the variant, safe to log and to aggregate on.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Authentication { .. } => "authentication",
+            Self::Transport { .. } => "transport",
+            Self::TransportMessage { .. } => "transport_message",
+            Self::TimedOut { .. } => "timed_out",
+            Self::Http { .. } => "http",
+            Self::Rejected { .. } => "rejected",
+            Self::RateLimited { .. } => "rate_limited",
+            Self::Protocol { .. } => "protocol",
+            Self::Configuration { .. } => "configuration",
+            Self::Unsupported { .. } => "unsupported",
+            Self::ExtraBody { .. } => "extra_body",
+        }
+    }
+
+    /// What may go in a default log line about this error: lifecycle
+    /// metadata only (provider, status, phase, durations, byte counts).
+    ///
+    /// Never a free-text field, and never `Display` of a wrapped error. A
+    /// rejection's message is read from the response body and a protocol
+    /// message is the provider's error frame, so both are provider-controlled
+    /// text; `reqwest`'s own `Display` ends with the request URL, which can
+    /// carry a credential. The full text belongs behind
+    /// [`payload_logging_enabled`], via `Display`.
+    pub fn safe_detail(&self) -> String {
+        match self {
+            Self::Authentication {
+                provider,
+                credential,
+            } => format!("provider={provider} credential={credential}"),
+            Self::Transport { provider, source } => {
+                format!("provider={provider} class={}", transport_class(source))
+            }
+            Self::TransportMessage { provider, .. }
+            | Self::RateLimited { provider, .. }
+            | Self::Configuration { provider, .. }
+            | Self::Unsupported { provider, .. }
+            | Self::ExtraBody { provider, .. } => format!("provider={provider}"),
+            Self::TimedOut {
+                provider,
+                phase,
+                timeout,
+            } => format!(
+                "provider={provider} phase={} timeout_secs={}",
+                match phase {
+                    ProviderTimeoutPhase::InitialResponse => "initial_response",
+                    ProviderTimeoutPhase::StreamInactivity => "stream_inactivity",
+                },
+                timeout.as_secs()
+            ),
+            Self::Http {
+                provider,
+                status,
+                body,
+            } => format!(
+                "provider={provider} status={status} body_bytes={}",
+                body.len()
+            ),
+            Self::Rejected {
+                provider,
+                status,
+                message,
+                ..
+            } => format!(
+                "provider={provider} status={status} message_bytes={}",
+                message.len()
+            ),
+            Self::Protocol { provider, message } => {
+                format!("provider={provider} message_bytes={}", message.len())
+            }
+        }
+    }
+}
+
+/// What kind of transport failure this was, from `reqwest`'s predicates rather
+/// than its `Display`, which carries the request URL.
+pub(crate) fn transport_class(error: &reqwest::Error) -> &'static str {
+    if error.is_builder() {
+        "builder"
+    } else if error.is_timeout() {
+        "timeout"
+    } else if error.is_connect() {
+        "connect"
+    } else if error.is_decode() {
+        "decode"
+    } else if error.is_request() {
+        "request"
+    } else {
+        "other"
+    }
 }
 
 pub type Result<T> = std::result::Result<T, ProviderError>;
@@ -126,16 +278,55 @@ pub type Result<T> = std::result::Result<T, ProviderError>;
 /// Whether conversation payloads may be written to the log.
 ///
 /// Off unless `PLUTO_LOG_PAYLOADS` is set. Tool arguments, reasoning, assembled
-/// calls and response chunks are the conversation and the user's source; a
-/// log holding them is a second copy of both, with different access rules from
-/// the workspace and a good chance of being attached to a bug report. What
-/// stays on by default is lifecycle metadata — which provider, which model,
-/// how many bytes, which finish reason.
+/// calls, response chunks and the free text of a provider's error are the
+/// conversation or provider-controlled content; a log holding them is a second
+/// copy with different access rules from the workspace and a good chance of
+/// being attached to a bug report. What stays on by default is lifecycle
+/// metadata — which provider, which model, how many bytes, which finish
+/// reason. For errors that is [`ProviderError::kind`] and
+/// [`ProviderError::safe_detail`].
 ///
 /// Read once: this is consulted per chunk.
 pub fn payload_logging_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = forced_payload_logging::get() {
+        return forced;
+    }
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("PLUTO_LOG_PAYLOADS").is_some())
+}
+
+/// Lets a test choose the answer, since the real one is cached for the process
+/// and a test that sets the variable after the first read proves nothing.
+///
+/// Process-wide, so a caller must hold it only inside
+/// `log_capture::capture`, which serializes captures against each other.
+#[cfg(test)]
+pub(crate) mod forced_payload_logging {
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    static FORCED: AtomicU8 = AtomicU8::new(0);
+
+    pub(super) fn get() -> Option<bool> {
+        match FORCED.load(Ordering::SeqCst) {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
+        }
+    }
+
+    pub(crate) struct Guard;
+
+    pub(crate) fn force(enabled: bool) -> Guard {
+        FORCED.store(if enabled { 2 } else { 1 }, Ordering::SeqCst);
+        Guard
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            FORCED.store(0, Ordering::SeqCst);
+        }
+    }
 }
 
 /// Byte limits at the provider boundary.
@@ -263,7 +454,106 @@ impl From<&str> for ToolCallId {
 pub struct ToolCall {
     pub id: ToolCallId,
     pub name: String,
-    pub args: String,
+    pub args: ToolCallArgs,
+}
+
+/// A tool call's argument string, classified once at the provider boundary.
+///
+/// A model can stop mid-argument and still report `finish_reason:
+/// "tool_calls"`; one session was lost to a `write_file` call cut off at 1766
+/// bytes. The tool layer rejected it correctly, but the string went into
+/// durable history and was replayed on every later request, which the provider
+/// then refused ("tool arguments must be a stringified JSON object") for good.
+/// The type makes that replay unrepresentable: the only way to put arguments
+/// on the wire is [`Self::wire`], and it never returns a malformed string.
+///
+/// Serde keeps the on-disk shape a bare string, so rows written before this
+/// type existed load through the classifying `From<String>` and are repaired
+/// without a migration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolCallArgs {
+    /// Parsed as a JSON object at the provider boundary.
+    Object(String),
+    /// Truncated or not an object. Never executed; encodes as `{}`.
+    Malformed(String),
+}
+
+impl ToolCallArgs {
+    /// The text a request payload carries for these arguments.
+    pub fn wire(&self) -> &str {
+        match self {
+            Self::Object(text) => text,
+            Self::Malformed(_) => "{}",
+        }
+    }
+
+    /// What the model actually sent, for display and diagnostics.
+    ///
+    /// Not for a request payload: use [`Self::wire`]. An empty or
+    /// whitespace-only original is reported as `{}`, since it is classified as
+    /// the empty object.
+    pub fn raw(&self) -> &str {
+        match self {
+            Self::Object(text) | Self::Malformed(text) => text,
+        }
+    }
+
+    pub fn is_malformed(&self) -> bool {
+        match self {
+            Self::Object(_) => false,
+            Self::Malformed(_) => true,
+        }
+    }
+}
+
+impl Default for ToolCallArgs {
+    fn default() -> Self {
+        Self::Object("{}".to_string())
+    }
+}
+
+impl From<String> for ToolCallArgs {
+    fn from(text: String) -> Self {
+        // Providers send `""` for a tool that takes no arguments, and no
+        // registered tool can parse it, so it is the empty object rather than
+        // a malformed call.
+        if text.trim().is_empty() {
+            return Self::Object("{}".to_string());
+        }
+        match serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&text) {
+            Ok(_) => Self::Object(text),
+            Err(_) => Self::Malformed(text),
+        }
+    }
+}
+
+impl From<&str> for ToolCallArgs {
+    fn from(text: &str) -> Self {
+        Self::from(text.to_string())
+    }
+}
+
+impl fmt::Display for ToolCallArgs {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.raw())
+    }
+}
+
+impl Serialize for ToolCallArgs {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.raw())
+    }
+}
+
+impl<'de> Deserialize<'de> for ToolCallArgs {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        String::deserialize(deserializer).map(Self::from)
+    }
 }
 
 /// The provider-neutral, safe-to-display portion of an incrementally decoded
@@ -442,14 +732,11 @@ impl ProviderKind {
     pub(crate) fn build_with_key(
         self,
         client: &reqwest::Client,
-        base_url: Option<&str>,
-        model: String,
-        configured_key: Option<&SecretString>,
-        configured_env: Option<&str>,
+        endpoint: &EndpointConfig,
         credentials: &Credentials,
     ) -> Result<Arc<dyn LlmProvider>> {
         let descriptor = ModelDescriptor {
-            wire_model: model,
+            wire_model: endpoint.model.clone(),
             // A model in a bare provider section is an explicit configured
             // agent target. It has no catalog response to classify, so retain
             // the historical runtime behavior for this path; discovered
@@ -457,40 +744,39 @@ impl ProviderKind {
             tool_support: crate::config::CapabilityEvidence::Supported,
             ..ModelDescriptor::default()
         };
-        self.build_for_model(
-            client,
-            base_url,
-            configured_key,
-            configured_env,
-            &descriptor,
-            credentials,
-        )
+        self.build_for_model(client, Some(endpoint), &descriptor, credentials)
     }
 
+    /// `endpoint` is this kind's `[providers.<kind>]` section, if it has one:
+    /// its base URL, credential and `extra_body` all come from there.
     pub(crate) fn build_for_model(
         self,
         client: &reqwest::Client,
-        base_url: Option<&str>,
-        configured_key: Option<&SecretString>,
-        configured_env: Option<&str>,
+        endpoint: Option<&EndpointConfig>,
         descriptor: &ModelDescriptor,
         credentials: &Credentials,
     ) -> Result<Arc<dyn LlmProvider>> {
-        let key = configured_key.cloned().map(Ok).unwrap_or_else(|| {
-            resolve_credential(
-                self.as_str(),
-                configured_env.unwrap_or_else(|| self.credential_env()),
-                credentials,
-                self.anonymous_fallback(),
-            )
-        })?;
-        let base_url = base_url.unwrap_or_else(|| self.default_base_url());
-        Ok(Arc::new(openai_compatible_for_model(
-            client.clone(),
-            base_url,
-            key,
-            self.as_str(),
-            descriptor,
+        let key = endpoint
+            .and_then(|endpoint| endpoint.api_key.clone())
+            .map(Ok)
+            .unwrap_or_else(|| {
+                resolve_credential(
+                    self.as_str(),
+                    endpoint
+                        .and_then(|endpoint| endpoint.api_key_env.as_deref())
+                        .unwrap_or_else(|| self.credential_env()),
+                    credentials,
+                    self.anonymous_fallback(),
+                )
+            })?;
+        let base_url = endpoint
+            .and_then(|endpoint| endpoint.base_url.as_deref())
+            .unwrap_or_else(|| self.default_base_url());
+        let provider =
+            openai_compatible_for_model(client.clone(), base_url, key, self.as_str(), descriptor);
+        Ok(Arc::new(with_extra_body(
+            provider,
+            validated_extra_body(self.as_str(), endpoint)?.as_ref(),
         )))
     }
 }
@@ -604,6 +890,10 @@ pub struct ConfiguredEndpoint {
     pub model: String,
     pub base_url: String,
     pub api_key_env: String,
+    /// The endpoint's validated `extra_body`. Carried here so headless runs,
+    /// which build their provider from this DTO, send the same request body as
+    /// the interactive runtime.
+    pub extra_body: Option<openai::ExtraBody>,
 }
 
 /// Resolve one model id through the same catalog and endpoint rules used by
@@ -651,6 +941,7 @@ pub fn resolve_configured_endpoint(
                 api_key_env: endpoint
                     .and_then(|config| config.api_key_env.clone())
                     .unwrap_or_else(|| kind.credential_env().to_string()),
+                extra_body: validated_extra_body(kind.as_str(), endpoint)?,
             })
         }
         EndpointKind::Retired(provider) => Err(ProviderError::Unsupported {
@@ -690,6 +981,7 @@ pub fn resolve_configured_endpoint(
                 model: descriptor.wire_model.clone(),
                 base_url,
                 api_key_env: provider_key_env(provider, endpoint),
+                extra_body: validated_extra_body(provider, Some(endpoint))?,
             })
         }
     }
@@ -763,6 +1055,34 @@ pub fn openai_compatible_for_model(
     .with_reasoning_style(descriptor.reasoning_style)
     .with_summary_reasoning_effort(&descriptor.support_efforts)
     .with_tool_support(descriptor.is_agent_eligible())
+}
+
+/// An endpoint's `extra_body`, validated against the fields the adapter
+/// computes. The one place a configured table becomes an [`openai::ExtraBody`],
+/// so no construction path can skip the check.
+fn validated_extra_body(
+    provider: &str,
+    endpoint: Option<&EndpointConfig>,
+) -> Result<Option<openai::ExtraBody>> {
+    endpoint
+        .and_then(|endpoint| endpoint.extra_body.as_ref())
+        .map(|table| {
+            openai::ExtraBody::try_from(table).map_err(|reason| ProviderError::ExtraBody {
+                provider: provider.to_string(),
+                reason,
+            })
+        })
+        .transpose()
+}
+
+fn with_extra_body(
+    provider: openai::OpenAiCompatibleProvider,
+    extra_body: Option<&openai::ExtraBody>,
+) -> openai::OpenAiCompatibleProvider {
+    match extra_body {
+        Some(extra_body) => provider.with_extra_body(extra_body.clone()),
+        None => provider,
+    }
 }
 
 /// The `[providers.<kind>]` section matching a [`ProviderKind`], if the
@@ -954,6 +1274,15 @@ fn register_additional_catalog(
             ));
             continue;
         };
+        // Validated once per endpoint, before any of its models are built: a
+        // bad table makes this endpoint unusable, and only this one.
+        let extra_body = match validated_extra_body(provider_name, Some(provider_config)) {
+            Ok(extra_body) => extra_body,
+            Err(error) => {
+                failures.push(ProviderFailure::new(provider_name, &error));
+                continue;
+            }
+        };
         let entries = models
             .iter()
             .filter(|(_, entry)| entry.provider == *provider_name)
@@ -970,7 +1299,10 @@ fn register_additional_catalog(
                 "openai-compatible",
                 &descriptor,
             );
-            registry.register(provider_name.to_string(), Arc::new(provider));
+            registry.register(
+                provider_name.to_string(),
+                Arc::new(with_extra_body(provider, extra_body.as_ref())),
+            );
             continue;
         }
         for (id, descriptor) in entries {
@@ -988,7 +1320,10 @@ fn register_additional_catalog(
                 "openai-compatible",
                 descriptor,
             );
-            registry.register(id.clone(), Arc::new(provider));
+            registry.register(
+                id.clone(),
+                Arc::new(with_extra_body(provider, extra_body.as_ref())),
+            );
         }
     }
 }
@@ -1058,18 +1393,7 @@ fn register_catalog(
                 continue;
             }
         };
-        let endpoint = endpoint_config(config, kind);
-        let base_url = endpoint.and_then(|cfg| cfg.base_url.as_deref());
-        let configured_key = endpoint.and_then(|cfg| cfg.api_key.as_ref());
-        let configured_env = endpoint.and_then(|cfg| cfg.api_key_env.as_deref());
-        match kind.build_for_model(
-            client,
-            base_url,
-            configured_key,
-            configured_env,
-            entry,
-            credentials,
-        ) {
+        match kind.build_for_model(client, endpoint_config(config, kind), entry, credentials) {
             Ok(provider) => registry.register(id.clone(), provider),
             Err(error) => failures.push(ProviderFailure::new(id, &error)),
         }
@@ -1119,14 +1443,7 @@ pub async fn build_registry(
         if endpoint.model.is_empty() {
             continue;
         }
-        match kind.build_with_key(
-            &client,
-            endpoint.base_url.as_deref(),
-            endpoint.model.clone(),
-            endpoint.api_key.as_ref(),
-            endpoint.api_key_env.as_deref(),
-            credentials,
-        ) {
+        match kind.build_with_key(&client, endpoint, credentials) {
             Ok(provider) => registry.add(provider),
             Err(error) => failures.push(ProviderFailure::new(name, &error)),
         }
@@ -1994,10 +2311,11 @@ mod usable_registry_tests {
         let bare = ProviderKind::Lmstudio
             .build_with_key(
                 &client,
-                Some(server.uri().as_str()),
-                "shared-model".to_string(),
-                None,
-                None,
+                &EndpointConfig {
+                    model: "shared-model".to_string(),
+                    base_url: Some(server.uri()),
+                    ..Default::default()
+                },
                 &Credentials::default(),
             )
             .unwrap();
@@ -2168,5 +2486,727 @@ mod usable_registry_tests {
             credential_environment(&config, &BTreeMap::new()),
             vec!["DRAGFIRE_API_KEY"]
         );
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_fixtures {
+    /// A `write_file` argument string cut off mid-comment at exactly 1766
+    /// bytes: the length, the truncation point and the serde error of the one
+    /// that poisoned a live session. Built rather than copied so no workspace
+    /// content is committed.
+    pub(crate) fn truncated_write_file_args() -> String {
+        const TOTAL: usize = 1766;
+        const HEAD: &str = r#"{"absolute_path": "/workspace/src/engine/Collider.ts", "content": ""#;
+        const TAIL: &str = "// In practice";
+        let filler = "const origin = new THREE.Vector3();\\n"
+            .repeat(TOTAL)
+            .chars()
+            .take(TOTAL - HEAD.len() - TAIL.len())
+            .collect::<String>();
+        format!("{HEAD}{filler}{TAIL}")
+    }
+}
+
+#[cfg(test)]
+mod tool_call_args_tests {
+    use super::test_fixtures::truncated_write_file_args;
+    use super::*;
+
+    #[test]
+    fn the_truncated_fixture_has_the_shape_of_the_recorded_failure() {
+        let args = truncated_write_file_args();
+        assert_eq!(args.len(), 1766);
+        assert!(args.ends_with("// In practice"));
+        let error = serde_json::from_str::<serde_json::Value>(&args).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "EOF while parsing a string at line 1 column 1766"
+        );
+    }
+
+    #[test]
+    fn a_complete_object_is_executable_and_goes_on_the_wire_verbatim() {
+        let args = ToolCallArgs::from(r#"{"path": "a.txt"}"#);
+        assert_eq!(
+            args,
+            ToolCallArgs::Object(r#"{"path": "a.txt"}"#.to_string())
+        );
+        assert_eq!(args.wire(), r#"{"path": "a.txt"}"#);
+        assert_eq!(args.raw(), r#"{"path": "a.txt"}"#);
+        assert!(!args.is_malformed());
+    }
+
+    #[test]
+    fn a_truncated_string_is_malformed_and_encodes_as_an_empty_object() {
+        let raw = truncated_write_file_args();
+        let args = ToolCallArgs::from(raw.clone());
+        assert!(args.is_malformed());
+        assert_eq!(args.wire(), "{}");
+        // The UI and the diagnostics still see what the model sent.
+        assert_eq!(args.raw(), raw);
+        assert_eq!(args.to_string(), raw);
+    }
+
+    #[test]
+    fn valid_json_that_is_not_an_object_is_malformed() {
+        for raw in [
+            "[]", "[1,2]", "\"text\"", "null", "42", "true", "{", "{\"a\":",
+        ] {
+            let args = ToolCallArgs::from(raw);
+            assert!(args.is_malformed(), "{raw:?} must not be executable");
+            assert_eq!(args.wire(), "{}", "{raw:?}");
+            assert_eq!(args.raw(), raw);
+        }
+    }
+
+    /// Providers send `""` for a tool that takes no arguments. Every registered
+    /// tool failed on it with `EOF while parsing a value`, so it is the empty
+    /// object and not a malformed call.
+    #[test]
+    fn empty_and_blank_arguments_are_the_empty_object() {
+        for raw in ["", " ", "\n\t  "] {
+            let args = ToolCallArgs::from(raw);
+            assert_eq!(args, ToolCallArgs::Object("{}".to_string()), "{raw:?}");
+            assert_eq!(args.wire(), "{}");
+        }
+    }
+
+    /// Duplicate keys are a well-formed object: the tool's own deserializer is
+    /// what reports them, and a model told "duplicate field" can fix it.
+    #[test]
+    fn an_object_with_duplicate_keys_stays_executable() {
+        let args = ToolCallArgs::from(r#"{"command":"a","command":"b"}"#);
+        assert!(!args.is_malformed());
+    }
+
+    /// Existing `tool_calls_json` rows are bare strings. They must keep loading,
+    /// and loading is what repairs a poisoned one.
+    #[test]
+    fn a_stored_row_loads_through_the_classifier_and_round_trips_as_a_bare_string() {
+        let truncated = truncated_write_file_args();
+        let row = serde_json::json!([
+            { "id": "call-ok", "name": "write_file", "args": "{\"absolute_path\": \"a\"}" },
+            { "id": "call-cut", "name": "write_file", "args": truncated },
+        ])
+        .to_string();
+
+        let calls: Vec<ToolCall> = serde_json::from_str(&row).unwrap();
+        assert!(!calls[0].args.is_malformed());
+        assert!(calls[1].args.is_malformed());
+        assert_eq!(calls[1].args.wire(), "{}");
+
+        // Written back exactly as read: the stored text is evidence of what the
+        // model sent, and rewriting it to `{}` would destroy that.
+        let reserialized: serde_json::Value = serde_json::to_value(&calls).unwrap();
+        assert_eq!(
+            reserialized,
+            serde_json::from_str::<serde_json::Value>(&row).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_string(&calls[0].args).unwrap(),
+            "\"{\\\"absolute_path\\\": \\\"a\\\"}\""
+        );
+    }
+}
+
+#[cfg(test)]
+mod retryable_tests {
+    use super::*;
+
+    fn provider() -> String {
+        "p".to_string()
+    }
+
+    fn rejected(status: u16) -> ProviderError {
+        ProviderError::Rejected {
+            provider: provider(),
+            status,
+            message: String::new(),
+            hint: String::new(),
+        }
+    }
+
+    /// The runner tests prove retrying happens; this pins the classification
+    /// of every variant in one place, so a new variant is a decision here.
+    #[tokio::test]
+    async fn each_error_is_classified_as_transient_or_fixable() {
+        // A request that cannot even be built is a local mistake.
+        let builder = reqwest::Client::new()
+            .get("http://[not a host")
+            .build()
+            .unwrap_err();
+        assert!(builder.is_builder());
+        // A refused connection is the transient case.
+        let refused = reqwest::Client::new()
+            .get("http://127.0.0.1:1/")
+            .send()
+            .await
+            .unwrap_err();
+        assert!(!refused.is_builder());
+
+        let retryable = [
+            (
+                "a refused connection",
+                ProviderError::Transport {
+                    provider: provider(),
+                    source: refused,
+                },
+            ),
+            (
+                "a stream that closed early",
+                ProviderError::TransportMessage {
+                    provider: provider(),
+                    message: String::new(),
+                },
+            ),
+            (
+                "no first byte",
+                ProviderError::TimedOut {
+                    provider: provider(),
+                    phase: ProviderTimeoutPhase::InitialResponse,
+                    timeout: Duration::from_secs(1),
+                },
+            ),
+            (
+                "a rate limit",
+                ProviderError::RateLimited {
+                    provider: provider(),
+                    retry_after: String::new(),
+                },
+            ),
+            (
+                "an upstream error frame",
+                ProviderError::Protocol {
+                    provider: provider(),
+                    message: String::new(),
+                },
+            ),
+            ("HTTP 408", rejected(408)),
+            ("HTTP 429", rejected(429)),
+            ("HTTP 500", rejected(500)),
+            ("HTTP 599", rejected(599)),
+            (
+                "Http 503",
+                ProviderError::Http {
+                    provider: provider(),
+                    status: 503,
+                    body: String::new(),
+                },
+            ),
+        ];
+        for (what, error) in &retryable {
+            assert!(error.is_retryable(), "{what} should be retried");
+        }
+
+        let final_errors = [
+            (
+                "a missing credential",
+                ProviderError::Authentication {
+                    provider: provider(),
+                    credential: "KEY".to_string(),
+                },
+            ),
+            (
+                "a request that could not be built",
+                ProviderError::Transport {
+                    provider: provider(),
+                    source: builder,
+                },
+            ),
+            (
+                "a silent stream",
+                ProviderError::TimedOut {
+                    provider: provider(),
+                    phase: ProviderTimeoutPhase::StreamInactivity,
+                    timeout: Duration::from_secs(1),
+                },
+            ),
+            ("HTTP 400", rejected(400)),
+            ("HTTP 401", rejected(401)),
+            ("HTTP 403", rejected(403)),
+            ("HTTP 404", rejected(404)),
+            ("HTTP 499", rejected(499)),
+            ("HTTP 600", rejected(600)),
+            (
+                "Http 400",
+                ProviderError::Http {
+                    provider: provider(),
+                    status: 400,
+                    body: String::new(),
+                },
+            ),
+            (
+                "a bad configuration",
+                ProviderError::Configuration {
+                    provider: provider(),
+                    message: String::new(),
+                },
+            ),
+            (
+                "an unsupported request",
+                ProviderError::Unsupported {
+                    provider: provider(),
+                    message: String::new(),
+                },
+            ),
+            (
+                "a reserved extra_body key",
+                ProviderError::ExtraBody {
+                    provider: provider(),
+                    reason: openai::ExtraBodyError::ReservedKeys {
+                        keys: vec!["model".to_string()],
+                    },
+                },
+            ),
+        ];
+        for (what, error) in &final_errors {
+            assert!(!error.is_retryable(), "{what} must not be retried");
+        }
+    }
+}
+
+#[cfg(test)]
+mod log_safety_tests {
+    use super::*;
+
+    const SENTINEL: &str = "FREE_TEXT_SENTINEL_a41f";
+
+    async fn transport_with_url_secret() -> ProviderError {
+        let source = reqwest::Client::new()
+            .get(format!("http://127.0.0.1:1/v1?api_key={SENTINEL}"))
+            .send()
+            .await
+            .unwrap_err();
+        // The precondition that makes this test meaningful: reqwest's own text
+        // carries the URL.
+        assert!(source.to_string().contains(SENTINEL), "{source}");
+        ProviderError::Transport {
+            provider: "p".to_string(),
+            source,
+        }
+    }
+
+    /// Every free-text field of every variant holds the sentinel; neither the
+    /// slug nor the safe detail may carry it, whichever log site asks.
+    #[tokio::test]
+    async fn kind_and_safe_detail_never_contain_provider_controlled_text() {
+        let builder_error = reqwest::Client::new()
+            .get("http://[not a host")
+            .build()
+            .unwrap_err();
+        let errors = [
+            transport_with_url_secret().await,
+            ProviderError::Transport {
+                provider: "p".to_string(),
+                source: builder_error,
+            },
+            ProviderError::TransportMessage {
+                provider: "p".to_string(),
+                message: SENTINEL.to_string(),
+            },
+            ProviderError::Http {
+                provider: "p".to_string(),
+                status: 502,
+                body: SENTINEL.to_string(),
+            },
+            ProviderError::Rejected {
+                provider: "p".to_string(),
+                status: 429,
+                message: SENTINEL.to_string(),
+                hint: format!(" — {SENTINEL}"),
+            },
+            ProviderError::RateLimited {
+                provider: "p".to_string(),
+                retry_after: SENTINEL.to_string(),
+            },
+            ProviderError::Protocol {
+                provider: "p".to_string(),
+                message: SENTINEL.to_string(),
+            },
+            ProviderError::Configuration {
+                provider: "p".to_string(),
+                message: SENTINEL.to_string(),
+            },
+            ProviderError::Unsupported {
+                provider: "p".to_string(),
+                message: SENTINEL.to_string(),
+            },
+            ProviderError::ExtraBody {
+                provider: "p".to_string(),
+                reason: openai::ExtraBodyError::ReservedKeys {
+                    keys: vec![SENTINEL.to_string()],
+                },
+            },
+        ];
+        for error in &errors {
+            for logged in [error.kind().to_string(), error.safe_detail()] {
+                assert!(
+                    !logged.contains(SENTINEL),
+                    "{} leaked provider-controlled text: {logged}",
+                    error.kind()
+                );
+            }
+            // The text is still there for the user and for payload logging.
+            assert!(
+                error.to_string().contains(SENTINEL)
+                    || matches!(error, ProviderError::Transport { source, .. } if source.is_builder()),
+                "{error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_slug_and_the_metadata_have_a_fixed_shape() {
+        let cases = [
+            (
+                ProviderError::Authentication {
+                    provider: "p".to_string(),
+                    credential: "P_API_KEY".to_string(),
+                },
+                "authentication",
+                "provider=p credential=P_API_KEY",
+            ),
+            (
+                transport_with_url_secret().await,
+                "transport",
+                "provider=p class=connect",
+            ),
+            (
+                ProviderError::TransportMessage {
+                    provider: "p".to_string(),
+                    message: "x".to_string(),
+                },
+                "transport_message",
+                "provider=p",
+            ),
+            (
+                ProviderError::TimedOut {
+                    provider: "p".to_string(),
+                    phase: ProviderTimeoutPhase::InitialResponse,
+                    timeout: Duration::from_secs(120),
+                },
+                "timed_out",
+                "provider=p phase=initial_response timeout_secs=120",
+            ),
+            (
+                ProviderError::TimedOut {
+                    provider: "p".to_string(),
+                    phase: ProviderTimeoutPhase::StreamInactivity,
+                    timeout: Duration::from_secs(7),
+                },
+                "timed_out",
+                "provider=p phase=stream_inactivity timeout_secs=7",
+            ),
+            (
+                ProviderError::Http {
+                    provider: "p".to_string(),
+                    status: 502,
+                    body: "12345".to_string(),
+                },
+                "http",
+                "provider=p status=502 body_bytes=5",
+            ),
+            (
+                ProviderError::Rejected {
+                    provider: "p".to_string(),
+                    status: 429,
+                    message: "abcdefg".to_string(),
+                    hint: String::new(),
+                },
+                "rejected",
+                "provider=p status=429 message_bytes=7",
+            ),
+            (
+                ProviderError::RateLimited {
+                    provider: "p".to_string(),
+                    retry_after: String::new(),
+                },
+                "rate_limited",
+                "provider=p",
+            ),
+            (
+                ProviderError::Protocol {
+                    provider: "p".to_string(),
+                    message: "abc".to_string(),
+                },
+                "protocol",
+                "provider=p message_bytes=3",
+            ),
+            (
+                ProviderError::Configuration {
+                    provider: "p".to_string(),
+                    message: String::new(),
+                },
+                "configuration",
+                "provider=p",
+            ),
+            (
+                ProviderError::Unsupported {
+                    provider: "p".to_string(),
+                    message: String::new(),
+                },
+                "unsupported",
+                "provider=p",
+            ),
+            (
+                ProviderError::ExtraBody {
+                    provider: "p".to_string(),
+                    reason: openai::ExtraBodyError::ReservedKeys { keys: vec![] },
+                },
+                "extra_body",
+                "provider=p",
+            ),
+        ];
+        for (error, kind, detail) in cases {
+            assert_eq!(error.kind(), kind);
+            assert_eq!(error.safe_detail(), detail, "{kind}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod extra_body_registry_tests {
+    use futures::StreamExt;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::*;
+    use crate::config::EngineConfig;
+
+    fn parse(toml: &str) -> EngineConfig {
+        toml::from_str(toml).expect("test config parses")
+    }
+
+    async fn drain(provider: &Arc<dyn LlmProvider>) {
+        let mut stream = provider
+            .stream(&[], &[], LlmRequestOptions::default())
+            .await
+            .expect("the request is accepted");
+        while let Some(event) = stream.next().await {
+            event.expect("the stream carries no error");
+        }
+    }
+
+    async fn serving() -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string("data: [DONE]\n\n"),
+            )
+            .mount(&server)
+            .await;
+        server
+    }
+
+    async fn sent_body(server: &MockServer) -> serde_json::Value {
+        let requests = server.received_requests().await.expect("recording is on");
+        requests
+            .last()
+            .expect("a request reached the server")
+            .body_json()
+            .expect("the body is JSON")
+    }
+
+    /// The path a user takes: TOML text, through `build_registry`, to the bytes
+    /// on the wire. The table is the one from the design.
+    #[tokio::test]
+    async fn a_configured_extra_body_reaches_the_wire() {
+        let server = serving().await;
+        let config = parse(&format!(
+            r#"
+            [providers.openrouter]
+            model = "vendor/model"
+            base_url = "{}"
+            api_key = "test-key"
+
+            [providers.openrouter.extra_body]
+            provider = {{ ignore = ["OpenInference"], allow_fallbacks = true }}
+            "#,
+            server.uri()
+        ));
+
+        let build =
+            build_registry(&config.providers, &BTreeMap::new(), &Credentials::default()).await;
+        assert!(build.failures.is_empty(), "{:?}", build.failures);
+        drain(&build.registry.get("openrouter").unwrap()).await;
+
+        let body = sent_body(&server).await;
+        assert_eq!(
+            body["provider"],
+            serde_json::json!({ "ignore": ["OpenInference"], "allow_fallbacks": true })
+        );
+        assert_eq!(body["model"], "vendor/model");
+        assert_eq!(body["stream"], true);
+    }
+
+    /// Every endpoint gets the same escape hatch, not only the one that
+    /// motivated it: a custom OpenAI-compatible section and the catalog path
+    /// are separate constructors.
+    #[tokio::test]
+    async fn custom_and_catalog_endpoints_honor_extra_body_too() {
+        let server = serving().await;
+        let config = parse(&format!(
+            r#"
+            [providers.gateway]
+            model = "gw/model"
+            base_url = "{uri}"
+            api_key = "test-key"
+            [providers.gateway.extra_body]
+            route = "fast"
+
+            [providers.lmstudio]
+            base_url = "{uri}"
+            api_key = "test-key"
+            [providers.lmstudio.extra_body]
+            seed = 7
+            "#,
+            uri = server.uri()
+        ));
+        let mut models = BTreeMap::new();
+        models.insert(
+            "lmstudio/local".to_string(),
+            ModelDescriptor {
+                id: "lmstudio/local".to_string(),
+                provider: "lmstudio".to_string(),
+                wire_model: "local-model".to_string(),
+                tool_support: crate::config::CapabilityEvidence::Supported,
+                ..Default::default()
+            },
+        );
+
+        let build = build_registry(&config.providers, &models, &Credentials::default()).await;
+        assert!(build.failures.is_empty(), "{:?}", build.failures);
+
+        drain(&build.registry.get("gateway").unwrap()).await;
+        assert_eq!(sent_body(&server).await["route"], "fast");
+        drain(&build.registry.get("lmstudio/local").unwrap()).await;
+        assert_eq!(sent_body(&server).await["seed"], 7);
+    }
+
+    /// One unusable table must cost its own endpoint and nothing else, on every
+    /// path that builds a provider: bare section, catalog entry, and custom
+    /// endpoint. Each failure is named and says which key.
+    #[tokio::test]
+    async fn a_bad_extra_body_costs_only_its_own_endpoint() {
+        let config = parse(
+            r#"
+            [providers.lmstudio]
+            model = "bad-bare"
+            api_key = "k"
+            [providers.lmstudio.extra_body]
+            model = "override"
+            max_tokens = 2048
+
+            [providers.opencode]
+            model = "good-bare"
+            api_key = "k"
+
+            [providers.openrouter]
+            api_key = "k"
+            [providers.openrouter.extra_body]
+            tools = []
+
+            [providers.badgateway]
+            model = "bad-custom"
+            base_url = "http://localhost:9/v1"
+            api_key = "k"
+            [providers.badgateway.extra_body]
+            stream = false
+
+            [providers.goodgateway]
+            model = "good-custom"
+            base_url = "http://localhost:9/v1"
+            api_key = "k"
+            "#,
+        );
+        let mut models = BTreeMap::new();
+        models.insert(
+            "openrouter/bad-catalog".to_string(),
+            ModelDescriptor {
+                id: "openrouter/bad-catalog".to_string(),
+                provider: "openrouter".to_string(),
+                wire_model: "vendor/bad".to_string(),
+                tool_support: crate::config::CapabilityEvidence::Supported,
+                ..Default::default()
+            },
+        );
+
+        let build = build_registry(&config.providers, &models, &Credentials::default()).await;
+
+        assert!(build.registry.get("opencode").is_some(), "{build:?}");
+        assert!(build.registry.get("goodgateway").is_some(), "{build:?}");
+        for unusable in ["lmstudio", "openrouter/bad-catalog", "badgateway"] {
+            assert!(build.registry.get(unusable).is_none(), "{unusable}");
+        }
+        let mut reported: Vec<(&str, &str)> = build
+            .failures
+            .iter()
+            .map(|failure| (failure.name.as_str(), failure.reason.as_str()))
+            .collect();
+        reported.sort();
+        assert_eq!(reported.len(), 3, "{reported:?}");
+        let reason_for = |name: &str| {
+            reported
+                .iter()
+                .find(|(failed, _)| *failed == name)
+                .unwrap_or_else(|| panic!("no failure for {name}: {reported:?}"))
+                .1
+        };
+        assert!(reason_for("lmstudio").contains("model"));
+        assert!(reason_for("lmstudio").contains("max_tokens"));
+        assert!(reason_for("openrouter/bad-catalog").contains("tools"));
+        assert!(reason_for("badgateway").contains("stream"));
+        for (_, reason) in &reported {
+            assert!(reason.contains("extra_body"), "{reason}");
+        }
+    }
+
+    /// Headless builds its provider from the resolved endpoint, not the
+    /// registry, so the DTO has to carry the table and refuse a bad one.
+    #[test]
+    fn a_resolved_endpoint_carries_its_extra_body_or_refuses_it() {
+        let mut models = BTreeMap::new();
+        models.insert(
+            "gateway/model".to_string(),
+            ModelDescriptor {
+                id: "gateway/model".to_string(),
+                provider: "gateway".to_string(),
+                wire_model: "gw/model".to_string(),
+                tool_support: crate::config::CapabilityEvidence::Supported,
+                ..Default::default()
+            },
+        );
+        let good = parse(
+            r#"
+            [providers.gateway]
+            base_url = "http://localhost:9/v1"
+            [providers.gateway.extra_body]
+            route = "fast"
+            "#,
+        );
+        let bad = parse(
+            r#"
+            [providers.gateway]
+            base_url = "http://localhost:9/v1"
+            [providers.gateway.extra_body]
+            messages = []
+            "#,
+        );
+
+        let endpoint = resolve_configured_endpoint(&good, &models, "gateway/model").unwrap();
+        let carried = endpoint.extra_body.expect("the table is carried");
+        let payload_has_route = format!("{carried:?}").contains("route");
+        assert!(payload_has_route, "{carried:?}");
+
+        let error = resolve_configured_endpoint(&bad, &models, "gateway/model").unwrap_err();
+        assert!(
+            matches!(error, ProviderError::ExtraBody { .. }),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("messages"), "{error}");
     }
 }

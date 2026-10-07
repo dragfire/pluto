@@ -17,7 +17,7 @@ use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
-use crate::providers::ToolCall;
+use crate::providers::{ToolCall, ToolCallArgs};
 use crate::registry::{Named, Registry};
 
 #[derive(Debug, Error)]
@@ -196,6 +196,44 @@ pub enum ToolError {
     HostApprovalRequired,
     #[error("user denied host execution")]
     HostApprovalDenied,
+}
+
+impl ToolError {
+    /// A stable slug for the variant, safe to log and to aggregate on.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::UnknownTool(_) => "unknown_tool",
+            Self::InvalidArguments(_) => "invalid_arguments",
+            Self::Execution { .. } => "execution",
+            Self::ExecutionWithArtifact { .. } => "execution_with_artifact",
+            Self::HostApprovalRequired => "host_approval_required",
+            Self::HostApprovalDenied => "host_approval_denied",
+        }
+    }
+
+    /// What may go in a default log line about this error.
+    ///
+    /// `InvalidArguments` is serde's text, which quotes the rejected value
+    /// (`unknown variant "…"`), and the model chose that value, so it is
+    /// measured rather than quoted. `Execution*` wrap whatever a tool wrote
+    /// about its failure, which can include file content or command output.
+    /// `UnknownTool` carries its name: a tool name is the same class of
+    /// lifecycle metadata as the provider and model this log line already
+    /// names, and which tool the model asked for is the whole diagnostic
+    /// value of an unknown-tool line. The two approval variants are fixed
+    /// text. The full message still goes to the tool result the model reads
+    /// and, with `payload_logging_enabled`, to the log.
+    pub fn safe_detail(&self) -> String {
+        match self {
+            Self::UnknownTool(name) => format!("name={name}"),
+            Self::InvalidArguments(message)
+            | Self::Execution { message }
+            | Self::ExecutionWithArtifact { message, .. } => {
+                format!("message_bytes={}", message.len())
+            }
+            Self::HostApprovalRequired | Self::HostApprovalDenied => self.to_string(),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -407,7 +445,8 @@ impl ToolRegistry {
     ) -> std::result::Result<ToolOutput, ToolError> {
         match self.get(&call.name) {
             Some(tool) => {
-                let requirement = tool.execution_requirement(&call.args, ctx)?;
+                let args = executable_args(call)?;
+                let requirement = tool.execution_requirement(args, ctx)?;
                 if requirement.approval_reason().is_some() {
                     match &grant.0 {
                         GrantKind::HostApproved => {}
@@ -417,7 +456,7 @@ impl ToolRegistry {
                         }
                     }
                 }
-                tool.execute(&call.args, ctx, grant).await
+                tool.execute(args, ctx, grant).await
             }
             None => Err(ToolError::UnknownTool(call.name.clone())),
         }
@@ -429,7 +468,7 @@ impl ToolRegistry {
         ctx: &ExecutionContext,
     ) -> std::result::Result<ExecutionRequirement, ToolError> {
         match self.get(&call.name) {
-            Some(tool) => tool.execution_requirement(&call.args, ctx),
+            Some(tool) => tool.execution_requirement(executable_args(call)?, ctx),
             None => Err(ToolError::UnknownTool(call.name.clone())),
         }
     }
@@ -442,10 +481,28 @@ impl ToolRegistry {
     /// that matches nothing is the same answer an error would have to be
     /// turned into here.
     pub fn grant_key(&self, call: &ToolCall) -> GrantKey {
-        match self.get(&call.name) {
-            Some(tool) => tool.grant_key(&call.args),
-            None => GrantKey::Opaque,
+        match (self.get(&call.name), &call.args) {
+            (Some(tool), ToolCallArgs::Object(args)) => tool.grant_key(args),
+            // A call that cannot run has nothing to approve, so it has no key.
+            (Some(_), ToolCallArgs::Malformed(_)) | (None, _) => GrantKey::Opaque,
         }
+    }
+}
+
+/// The argument text a tool may be handed, or the error the model reads back.
+///
+/// The single gate between a classified call and tool code: a truncated
+/// argument string must not reach `execution_requirement` or `execute`, where
+/// a tool with lenient parsing could act on a prefix of what the model meant.
+fn executable_args(call: &ToolCall) -> std::result::Result<&str, ToolError> {
+    match &call.args {
+        ToolCallArgs::Object(args) => Ok(args),
+        ToolCallArgs::Malformed(raw) => Err(ToolError::InvalidArguments(format!(
+            "the arguments arrived truncated or malformed ({} bytes, not a complete JSON \
+             object), so the call was not run. Re-issue the call with complete arguments; \
+             if it carries a large file, split the content across smaller calls.",
+            raw.len()
+        ))),
     }
 }
 
@@ -574,7 +631,7 @@ mod tests {
         let call = ToolCall {
             id: "1".into(),
             name: "read_file".to_string(),
-            args: r#"{"path":"a.txt"}"#.to_string(),
+            args: r#"{"path":"a.txt"}"#.into(),
         };
         assert_eq!(registry.grant_key(&call), GrantKey::Opaque);
     }
@@ -588,7 +645,7 @@ mod tests {
         let call = |command: &str| ToolCall {
             id: "1".into(),
             name: "bash".to_string(),
-            args: format!(r#"{{"command":"{command}"}}"#),
+            args: format!(r#"{{"command":"{command}"}}"#).into(),
         };
 
         assert_eq!(
@@ -611,7 +668,7 @@ mod tests {
         let call = ToolCall {
             id: "1".into(),
             name: "no_such_tool".to_string(),
-            args: "{}".to_string(),
+            args: "{}".into(),
         };
         assert_eq!(registry.grant_key(&call), GrantKey::Opaque);
     }
@@ -779,7 +836,7 @@ mod tests {
         let call = crate::providers::ToolCall {
             id: "search-1".into(),
             name: "web_search".to_string(),
-            args: r#"{"query":"rust"}"#.to_string(),
+            args: r#"{"query":"rust"}"#.into(),
         };
 
         assert_eq!(
@@ -896,12 +953,193 @@ mod tests {
         let call = ToolCall {
             id: "host-1".into(),
             name: "bash".to_string(),
-            args: r#"{"command":"printf should-not-run","execution":"host"}"#.to_string(),
+            args: r#"{"command":"printf should-not-run","execution":"host"}"#.into(),
         };
         let error = build_registry()
             .execute_call(&call, &context, ExecutionGrant::sandboxed())
             .await
             .unwrap_err();
         assert!(matches!(error, ToolError::HostApprovalRequired));
+    }
+
+    /// Counts every way a call can reach tool code, so "never executes" is an
+    /// observation rather than an inference from an error being returned.
+    #[derive(Debug, Default)]
+    struct Tripwire {
+        requirement_probes: std::sync::atomic::AtomicUsize,
+        key_probes: std::sync::atomic::AtomicUsize,
+        executions: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Named for Tripwire {
+        fn name(&self) -> &'static str {
+            "tripwire"
+        }
+    }
+
+    #[async_trait]
+    impl Tool for Tripwire {
+        fn description(&self) -> &'static str {
+            "records whether it was reached"
+        }
+        fn schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+        fn execution_requirement(
+            &self,
+            _raw_args: &str,
+            _ctx: &ExecutionContext,
+        ) -> Result<ExecutionRequirement> {
+            self.requirement_probes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(ExecutionRequirement::Sandboxed)
+        }
+        fn grant_key(&self, _raw_args: &str) -> GrantKey {
+            self.key_probes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            GrantKey::Opaque
+        }
+        async fn execute(
+            &self,
+            _raw_args: &str,
+            _ctx: &ExecutionContext,
+            _grant: ExecutionGrant,
+        ) -> Result<ToolOutput> {
+            self.executions
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(ToolOutput::from("ran".to_string()))
+        }
+    }
+
+    fn counted(counter: &std::sync::atomic::AtomicUsize) -> usize {
+        counter.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn call_with(name: &str, args: &str) -> ToolCall {
+        ToolCall {
+            id: "c1".into(),
+            name: name.to_string(),
+            args: args.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_malformed_call_is_refused_before_any_tool_code_runs() {
+        let tripwire = Arc::new(Tripwire::default());
+        let mut registry: ToolRegistry = Registry::new();
+        registry.add(tripwire.clone());
+        let workspace = tempfile::tempdir().unwrap();
+        let context = ExecutionContext::with_test_policy(workspace.path().to_path_buf());
+        let truncated = crate::providers::test_fixtures::truncated_write_file_args();
+        let malformed = call_with("tripwire", &truncated);
+
+        let error = registry
+            .execute_call(&malformed, &context, ExecutionGrant::sandboxed())
+            .await
+            .unwrap_err();
+        let classified = registry.execution_requirement(&malformed, &context);
+        let key = registry.grant_key(&malformed);
+
+        assert!(matches!(error, ToolError::InvalidArguments(_)), "{error:?}");
+        assert!(matches!(classified, Err(ToolError::InvalidArguments(_))));
+        assert_eq!(key, GrantKey::Opaque);
+        assert_eq!(counted(&tripwire.requirement_probes), 0);
+        assert_eq!(counted(&tripwire.key_probes), 0);
+        assert_eq!(counted(&tripwire.executions), 0);
+
+        // Control: the same tool, reached through the same registry, runs when
+        // the arguments are whole — so the zeros above are the gate's doing.
+        let whole = call_with("tripwire", r#"{"anything":true}"#);
+        registry
+            .execute_call(&whole, &context, ExecutionGrant::sandboxed())
+            .await
+            .unwrap();
+        assert_eq!(counted(&tripwire.executions), 1);
+    }
+
+    /// The text becomes the tool result the model reads, so it has to say what
+    /// went wrong and what to do, without echoing the payload.
+    #[tokio::test]
+    async fn the_error_for_a_malformed_call_tells_the_model_to_reissue_it() {
+        let workspace = tempfile::tempdir().unwrap();
+        let context = ExecutionContext::with_test_policy(workspace.path().to_path_buf());
+        let truncated = crate::providers::test_fixtures::truncated_write_file_args();
+
+        let error = build_registry()
+            .execute_call(
+                &call_with("write_file", &truncated),
+                &context,
+                ExecutionGrant::sandboxed(),
+            )
+            .await
+            .unwrap_err();
+
+        let message = error.to_string();
+        assert!(message.contains("truncated or malformed"), "{message}");
+        assert!(message.contains("1766 bytes"), "{message}");
+        assert!(message.contains("was not run"), "{message}");
+        assert!(message.contains("Re-issue"), "{message}");
+        assert!(
+            !message.contains("Collider"),
+            "the model's own payload must not be echoed back: {message}"
+        );
+    }
+
+    /// Drives the real `write_file` and checks the disk. `write_file` rejects a
+    /// fragment on its own, so this does not isolate the registry gate (the
+    /// tripwire test does); it covers a tool that later parses leniently.
+    #[tokio::test]
+    async fn a_truncated_write_file_call_writes_nothing() {
+        let workspace = tempfile::tempdir().unwrap();
+        let context = ExecutionContext::with_test_policy(workspace.path().to_path_buf());
+        let target = workspace.path().join("partial.ts");
+        let truncated = format!(
+            r#"{{"absolute_path": {}, "content": "export const a = 1; // In prac"#,
+            serde_json::to_string(&target).unwrap()
+        );
+        let registry = build_registry();
+
+        let refused = registry
+            .execute_call(
+                &call_with("write_file", &truncated),
+                &context,
+                ExecutionGrant::sandboxed(),
+            )
+            .await;
+        assert!(matches!(refused, Err(ToolError::InvalidArguments(_))));
+        assert!(!target.exists(), "a truncated call must not touch the disk");
+
+        // Control: whole arguments to the same tool and path do write.
+        let whole = format!(
+            r#"{{"absolute_path": {}, "content": "export const a = 1;"}}"#,
+            serde_json::to_string(&target).unwrap()
+        );
+        registry
+            .execute_call(
+                &call_with("write_file", &whole),
+                &context,
+                ExecutionGrant::sandboxed(),
+            )
+            .await
+            .unwrap();
+        assert!(target.exists());
+    }
+
+    /// `""` is what providers send for a tool with no arguments. Before
+    /// classification it reached `list_directory` as `EOF while parsing`.
+    #[tokio::test]
+    async fn a_no_argument_call_sent_as_an_empty_string_runs() {
+        let workspace = tempfile::tempdir().unwrap();
+        let context = ExecutionContext::with_test_policy(workspace.path().to_path_buf());
+
+        let output = build_registry()
+            .execute_call(
+                &call_with("list_directory", ""),
+                &context,
+                ExecutionGrant::sandboxed(),
+            )
+            .await;
+
+        assert!(output.is_ok(), "{output:?}");
     }
 }

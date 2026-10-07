@@ -1,12 +1,12 @@
 //! Transcript block and item rendering.
 
-use crate::ui::contract::{LLM_LIVE_COMPACT_WIDTH, format_whole_seconds};
+use crate::ui::contract::{LLM_LIVE_COMPACT_WIDTH, format_elapsed, format_whole_seconds};
 use crate::ui::screen::statusline::UiLayout;
 use crate::ui::screen::turn::TurnState;
 use crate::ui::screen::{MODEL_UPDATE_QUIET_AFTER, Screen};
 use crate::ui::toolview::{self, tool_view};
 use crate::ui::transcript::policy::{
-    REASONING_WINDOW_ROWS, is_promoted_call, reasoning_body_width, reasoning_rows,
+    REASONING_WINDOW_ROWS, is_promoted_call, reasoning_body_width,
 };
 use crate::ui::transcript::{
     ActivityCall, ActivityDetail, ActivityState, CementedItem, LiveContent, LiveToolRow,
@@ -57,7 +57,7 @@ const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "�
 const SLOW_RESPONSE_AFTER: Duration = Duration::from_secs(5);
 const STILL_WAITING_AFTER: Duration = Duration::from_secs(20);
 
-/// Gutter marker for the reasoning window, animated while the thought streams.
+/// Gutter markers used by the settled reasoning window and compact activity.
 /// The frames rotate the three dots of `∴` rather than swapping in unrelated
 /// glyphs, so the motion reads as one mark turning over — quieter than the tool
 /// spinner, which is what a background activity should be. Frame 0 is the
@@ -193,7 +193,7 @@ pub(crate) fn render_cemented_item(
         // a clipped window earns its `ctrl+o` hint (offered only once thinking
         // is done — the hint would be a moving target mid-stream).
         LiveContent::Reasoning(reasoning) if layout.shows_reasoning() => {
-            render_reasoning(reasoning.text(), width, theme, None, true)
+            render_reasoning(reasoning.text(), width, theme, true)
         }
         // The zen headline is volatile status. Settled reasoning stays hidden
         // unless the user explicitly expands it.
@@ -479,31 +479,14 @@ fn render_expanded_group(
     trim_trailing_blank_rows(lines)
 }
 
-/// Render reasoning as a fixed-height window over the wrapped text: at most
-/// `REASONING_WINDOW_ROWS` rows, holding the *last* ones, so a long thought scrolls
-/// past in place instead of pushing the rest of the transcript around. Every
-/// row is indented two columns, with the `∴` marker in the gutter of the first
-/// shown row — the marker belongs to the window, not to the text, so it stays
-/// visible once the opening rows have scrolled off.
-///
-/// `tick` animates that marker while the thought is still streaming (`None`
-/// once cemented — settled rows must render identically every frame, since
-/// scrollback is written once). `hint` appends the `ctrl+o` affordance when the
-/// window actually clipped something.
-fn render_reasoning(
-    text: &str,
-    width: u16,
-    theme: &Theme,
-    tick: Option<usize>,
-    hint: bool,
-) -> Vec<Row> {
-    let wrapped = reasoning_rows(text, reasoning_body_width(width));
+/// Render the settled reasoning window and expose expansion only when it
+/// clipped earlier rows. The body is parsed from the complete thought so
+/// inline formatting survives when its opening marker has scrolled away.
+fn render_reasoning(text: &str, width: u16, theme: &Theme, hint: bool) -> Vec<Row> {
+    let wrapped = reasoning_markdown_rows(text, reasoning_body_width(width), theme);
     let hidden = wrapped.len().saturating_sub(REASONING_WINDOW_ROWS);
-    let marker = match tick {
-        Some(tick) => REASONING_FRAMES[(tick / REASONING_FRAME_TICKS) % REASONING_FRAMES.len()],
-        None => REASONING_FRAMES[0],
-    };
-    let mut spans: Vec<Span> = wrapped[hidden..]
+    let marker = REASONING_FRAMES[0];
+    let mut rendered: Vec<Row> = wrapped[hidden..]
         .iter()
         .enumerate()
         .map(|(index, row)| {
@@ -512,17 +495,27 @@ fn render_reasoning(
             } else {
                 "  ".to_string()
             };
-            styled(&format!("{gutter}{row}"), theme.reasoning)
+            let mut spans = vec![styled(&gutter, theme.reasoning)];
+            spans.extend_from_slice(row);
+            truncate_middle_spans(&spans, width as usize)
         })
         .collect();
     if hint && hidden > 0 {
-        spans.extend(themed_wrapped(
+        rendered.extend(rows(themed_wrapped(
             &format!("  … +{hidden} lines · ctrl+o to expand"),
             width,
             theme.muted,
-        ));
+        )));
     }
-    rows(spans)
+    rendered
+}
+
+/// Parse the complete thought before any live or settled row window is taken.
+/// That preserves inline formatting whose opening marker scrolled out of view.
+fn reasoning_markdown_rows(text: &str, width: u16, theme: &Theme) -> Vec<Row> {
+    let mut reasoning_theme = theme.clone();
+    reasoning_theme.assistant = theme.reasoning;
+    markdown::render(text, width, &reasoning_theme)
 }
 
 fn render_connecting(elapsed: Duration, width: u16, theme: &Theme, layout: UiLayout) -> Vec<Row> {
@@ -557,34 +550,138 @@ fn render_phased_reasoning(
     reasoning: &ReasoningState,
     width: u16,
     tick: usize,
-    elapsed: Duration,
+    liveness: LiveRenderLiveness,
     theme: &Theme,
 ) -> Vec<Row> {
-    let mut rendered = rows(themed_wrapped(
-        &format!("╭─ thinking · {} · ctrl+r to fold", format_elapsed(elapsed)),
-        width,
+    let elapsed = format_elapsed(liveness.phase_elapsed);
+    let waiting = model_is_quiet(liveness.model_update_age, liveness.phase_elapsed);
+    let marker = if waiting {
+        "·"
+    } else {
+        SPINNER_FRAMES[tick % SPINNER_FRAMES.len()]
+    };
+    let phase = if waiting {
+        "Waiting for model"
+    } else {
+        "Thinking"
+    };
+
+    if reasoning.is_folded() {
+        return render_folded_reasoning(phase, marker, &elapsed, width, theme);
+    }
+
+    let mut rendered = vec![vec![styled(
+        &fit_reasoning_header(phase, marker, &elapsed, waiting, width),
         theme.muted,
-    ));
-    rendered.extend(render_reasoning(
-        reasoning.text(),
-        width,
-        theme,
-        Some(tick),
-        false,
-    ));
-    // Animated on the same cycle as every other in-flight marker: a fixed
-    // glyph here reads as a hung UI during a long thought, which is the thing
-    // the footer exists to deny.
-    rendered.extend(rows(themed_wrapped(
-        &format!(
-            "{} reasoning · {} words · esc cancels",
-            SPINNER_FRAMES[tick % SPINNER_FRAMES.len()],
-            reasoning.text().split_whitespace().count()
-        ),
-        width,
-        theme.muted,
-    )));
+    )]];
+    let body = reasoning_markdown_rows(reasoning.text(), reasoning_body_width(width), theme);
+    let hidden = body.len().saturating_sub(REASONING_WINDOW_ROWS);
+    if hidden > 0 {
+        rendered.push(railed_reasoning_text(
+            "… earlier reasoning",
+            width,
+            theme.muted,
+            theme,
+        ));
+    }
+    rendered.extend(
+        body[hidden..]
+            .iter()
+            .map(|row| railed_reasoning_spans(row, width, theme)),
+    );
+    rendered.extend(render_reasoning_footer(width, theme));
     rendered
+}
+
+fn fit_reasoning_header(
+    phase: &str,
+    marker: &str,
+    elapsed: &str,
+    waiting: bool,
+    width: u16,
+) -> String {
+    let full = format!("╭─ {marker} {phase} · {elapsed}");
+    let shorter = if waiting {
+        format!("╭─ · Waiting · {elapsed}")
+    } else {
+        format!("╭─ {marker} · {elapsed}")
+    };
+    let shortest = format!("╭─ {marker} {elapsed}");
+    [full.as_str(), shorter.as_str(), shortest.as_str(), marker]
+        .into_iter()
+        .find(|candidate| str_width(candidate) <= width)
+        .map(str::to_owned)
+        .unwrap_or_else(|| truncate_plain(&full, width as usize))
+}
+
+fn render_folded_reasoning(
+    phase: &str,
+    marker: &str,
+    elapsed: &str,
+    width: u16,
+    theme: &Theme,
+) -> Vec<Row> {
+    let full = format!("{marker} {phase} · {elapsed} · Ctrl+R show details · Esc stop");
+    let compact = format!("{marker} {phase} · {elapsed} · Ctrl+R show · Esc stop");
+    let concise = format!("{marker} {elapsed} · Ctrl+R show · Esc stop");
+    for candidate in [&full, &compact, &concise] {
+        if str_width(candidate) <= width {
+            return vec![vec![styled(candidate, theme.muted)]];
+        }
+    }
+
+    let chord = format!("{marker} {elapsed} · Ctrl+R show");
+    let short_chord = format!("{marker} {elapsed} · ^R show");
+    let identity = format!("{marker} {elapsed}");
+    let primary = if str_width(&chord) <= width {
+        chord
+    } else if str_width(&short_chord) <= width {
+        short_chord
+    } else {
+        truncate_plain(&identity, width as usize)
+    };
+    let mut rendered = vec![vec![styled(&primary, theme.muted)]];
+    if width >= str_width("  Esc stop") {
+        rendered.push(vec![styled("  Esc stop", theme.muted)]);
+    }
+    rendered
+}
+
+fn render_reasoning_footer(width: u16, theme: &Theme) -> Vec<Row> {
+    const FULL: &str = "╰─ Ctrl+R hide details · Esc stop";
+    const COMPACT: &str = "╰─ Ctrl+R hide · Esc stop";
+    const CONCISE: &str = "╰─ ^R hide · Esc stop";
+    for candidate in [FULL, COMPACT, CONCISE] {
+        if str_width(candidate) <= width {
+            return vec![vec![styled(candidate, theme.muted)]];
+        }
+    }
+
+    let mut rendered = Vec::new();
+    let primary = ["Ctrl+R hide", "^R hide"]
+        .into_iter()
+        .find(|text| str_width(text) + str_width("│ ") <= width);
+    if let Some(primary) = primary {
+        rendered.push(railed_reasoning_text(primary, width, theme.muted, theme));
+    }
+    if str_width("Esc stop") + str_width("│ ") <= width {
+        rendered.push(railed_reasoning_text("Esc stop", width, theme.muted, theme));
+    }
+    rendered.push(vec![styled(
+        &truncate_plain("╰─", width as usize),
+        theme.muted,
+    )]);
+    rendered
+}
+
+fn railed_reasoning_text(text: &str, width: u16, color: Color, theme: &Theme) -> Row {
+    railed_reasoning_spans(&[styled(text, color)], width, theme)
+}
+
+fn railed_reasoning_spans(spans: &[Span], width: u16, theme: &Theme) -> Row {
+    let mut row = vec![styled("│ ", theme.muted)];
+    row.extend_from_slice(spans);
+    truncate_middle_spans(&row, width as usize)
 }
 
 fn render_thought_receipt(elapsed: Duration, width: u16, theme: &Theme) -> Vec<Row> {
@@ -765,33 +862,20 @@ fn render_fault_block(message: &str, width: u16, theme: &Theme, layout: UiLayout
     rendered
 }
 
-fn format_elapsed(elapsed: Duration) -> String {
-    let total_seconds = elapsed.as_secs();
-    if total_seconds >= 60 {
-        return format!("{}:{:02}", total_seconds / 60, total_seconds % 60);
-    }
-
-    // Floor the displayed tenth rather than rounding across a threshold: the
-    // hint changes at the exact second, so 4.999s must not already display as
-    // 5s (and 59.999s must not display as 60s instead of 1:00).
-    let tenths = elapsed.subsec_millis() / 100;
-    if tenths == 0 {
-        format!("{total_seconds}s")
-    } else {
-        format!("{total_seconds}.{tenths}s")
-    }
-}
-
 /// Render a reasoning block the user asked to see in full: the whole thought
 /// from its beginning, under a header that ties it back to the window above.
 fn render_expanded_reasoning(text: &str, width: u16, theme: &Theme) -> Vec<Row> {
-    let mut spans = themed_wrapped("↳ thinking — full text", width, theme.muted);
-    spans.extend(
-        reasoning_rows(text, reasoning_body_width(width))
+    let mut rendered = rows(themed_wrapped("↳ thinking — full text", width, theme.muted));
+    rendered.extend(
+        reasoning_markdown_rows(text, reasoning_body_width(width), theme)
             .iter()
-            .map(|row| styled(&format!("  {row}"), theme.reasoning)),
+            .map(|row| {
+                let mut spans = vec![styled("  ", theme.reasoning)];
+                spans.extend_from_slice(row);
+                truncate_middle_spans(&spans, width as usize)
+            }),
     );
-    rows(spans)
+    rendered
 }
 
 /// Lift single-span lines into rows. Most transcript content is one styled run
@@ -961,7 +1045,7 @@ fn render_item_with_policy_mode(
             })
             .unwrap_or_else(|| rows(themed_wrapped("· Thinking…", width, theme.assistant))),
         LiveContent::Reasoning(reasoning) => {
-            render_phased_reasoning(reasoning, width, tick, liveness.phase_elapsed, theme)
+            render_phased_reasoning(reasoning, width, tick, liveness, theme)
         }
         LiveContent::ThoughtReceipt { .. } if matches!(layout, UiLayout::Zen) => Vec::new(),
         LiveContent::ThoughtReceipt { elapsed, .. } => {
@@ -1802,9 +1886,17 @@ fn render_activity_expanded(activity: &ActivityState, width: u16, theme: &Theme)
             theme.reasoning,
         )));
         rendered.extend(
-            reasoning_rows(activity.reasoning.text(), reasoning_body_width(width))
-                .into_iter()
-                .map(|line| vec![styled(&format!("  {line}"), theme.reasoning)]),
+            reasoning_markdown_rows(
+                activity.reasoning.text(),
+                reasoning_body_width(width),
+                theme,
+            )
+            .into_iter()
+            .map(|row| {
+                let mut spans = vec![styled("  ", theme.reasoning)];
+                spans.extend_from_slice(&row);
+                truncate_middle_spans(&spans, width as usize)
+            }),
         );
     }
     for call in &activity.calls {
@@ -1938,11 +2030,11 @@ fn render_activity_failure(
 mod tests {
     use super::{
         LiveRenderLiveness, format_elapsed, group_headline_spans, pad, render_activity_receipt,
-        render_item, render_item_with_policy,
+        render_cemented_item, render_item, render_item_with_policy,
     };
     use crate::ui::screen::statusline::UiLayout;
     use crate::ui::transcript::{
-        ActivityCall, ActivityState, LiveContent, ReasoningState, SpinnerDetail,
+        ActivityCall, ActivityState, CementedItem, LiveContent, ReasoningState, SpinnerDetail,
     };
     use crossterm::style::Color;
     use pluto_engine::agent::ToolStatus;
@@ -2070,10 +2162,10 @@ mod tests {
     }
 
     #[test]
-    fn elapsed_display_does_not_cross_second_boundaries_early() {
-        assert_eq!(format_elapsed(Duration::from_millis(4_999)), "4.9s");
+    fn elapsed_display_uses_whole_seconds() {
+        assert_eq!(format_elapsed(Duration::from_millis(4_999)), "4s");
         assert_eq!(format_elapsed(Duration::from_secs(5)), "5s");
-        assert_eq!(format_elapsed(Duration::from_millis(59_960)), "59.9s");
+        assert_eq!(format_elapsed(Duration::from_millis(59_960)), "59s");
         assert_eq!(format_elapsed(Duration::from_secs(60)), "1:00");
     }
 
@@ -2094,7 +2186,7 @@ mod tests {
             UiLayout::Transcript,
         );
         assert_eq!(rows.len(), 1);
-        assert_eq!(row_text(&rows[0]), "◇ Working · 1.8s");
+        assert_eq!(row_text(&rows[0]), "◇ Working · 1s");
     }
 
     #[test]
@@ -2116,7 +2208,7 @@ mod tests {
         assert_eq!(rows.len(), 1);
         let text = row_text(&rows[0]);
         assert!(str_width(text.as_str()) <= 40);
-        assert!(text.ends_with("· 1.8s"), "clock was lost: {text}");
+        assert!(text.ends_with("· 1s"), "clock was lost: {text}");
     }
 
     #[test]
@@ -2136,18 +2228,15 @@ mod tests {
     }
 
     #[test]
-    fn phased_reasoning_renders_a_three_row_window_and_footer() {
+    fn phased_reasoning_renders_a_clipped_markdown_preview_inside_a_rail() {
         let reasoning = ReasoningState::new(
-            (1..=5)
-                .map(|n| format!("line{n}"))
-                .collect::<Vec<_>>()
-                .join("\n"),
+            "Earlier line.\nSecond line.\nNow **the big one** uses `inline code`.\n`const GEAR_RATIO_MAX=CAR.RATIO.length-1;`".into(),
         );
         let rows = render_item_with_policy(
             &LiveContent::Reasoning(reasoning),
-            40,
-            0,
-            LiveRenderLiveness::new(Duration::from_secs(14), Some(Duration::ZERO)),
+            80,
+            2,
+            LiveRenderLiveness::new(Duration::from_millis(7_850), Some(Duration::ZERO)),
             &Theme::dark(),
             UiLayout::Transcript,
         );
@@ -2155,26 +2244,205 @@ mod tests {
         assert_eq!(
             text,
             vec![
-                "╭─ thinking · 14s · ctrl+r to fold",
-                "∴ line3",
-                "  line4",
-                "  line5",
-                "⠋ reasoning · 5 words · esc cancels",
+                "╭─ ⠹ Thinking · 7s",
+                "│ … earlier reasoning",
+                "│ Second line.",
+                "│ Now the big one uses inline code.",
+                "│ const GEAR_RATIO_MAX=CAR.RATIO.length-1;",
+                "╰─ Ctrl+R hide details · Esc stop",
             ]
         );
+        let theme = Theme::dark();
+        assert!(rows.iter().flatten().any(|span| matches!(span,
+            Span::Styled { text, style } if text.contains("the big one") && style.attributes.bold
+        )));
+        assert!(rows.iter().flatten().any(|span| matches!(span,
+            Span::Styled { text, style } if text.contains("inline code") && style.foreground == Some(theme.tool_call)
+        )));
+        assert!(
+            rows.iter()
+                .all(|row| { row.iter().map(Span::display_width).sum::<u16>() <= 80 })
+        );
+    }
 
-        // The footer marker moves with the tick: a fixed glyph while a thought
-        // streams reads as a hung UI.
-        let later = render_item_with_policy(
-            &LiveContent::Reasoning(ReasoningState::new("line1".to_string())),
-            40,
-            1,
-            LiveRenderLiveness::new(Duration::from_secs(14), Some(Duration::ZERO)),
-            &Theme::dark(),
+    #[test]
+    fn phased_reasoning_preview_is_bounded_and_only_marks_hidden_text() {
+        let theme = Theme::dark();
+        let render = |text: &str| {
+            render_item_with_policy(
+                &LiveContent::Reasoning(ReasoningState::new(text.into())),
+                40,
+                0,
+                LiveRenderLiveness::new(Duration::from_secs(8), Some(Duration::ZERO)),
+                &theme,
+                UiLayout::Transcript,
+            )
+        };
+
+        let complete = render("one\ntwo\nthree");
+        assert_eq!(complete.len(), 5);
+        assert!(
+            !complete
+                .iter()
+                .any(|row| row_text(row).contains("earlier reasoning"))
+        );
+
+        let clipped = render("one\ntwo\nthree\nfour");
+        let text = clipped.iter().map(|row| row_text(row)).collect::<Vec<_>>();
+        assert_eq!(text.len(), 6);
+        assert_eq!(text[1], "│ … earlier reasoning");
+        assert_eq!(&text[2..5], ["│ two", "│ three", "│ four"]);
+    }
+
+    #[test]
+    fn markdown_formatting_survives_reasoning_window_clipping_and_expansion() {
+        let theme = Theme::dark();
+        let text = "**hidden opening\nhidden second\nhidden third\nvisible text stays bold** with `inline code`";
+        let live = render_item_with_policy(
+            &LiveContent::Reasoning(ReasoningState::new(text.into())),
+            80,
+            0,
+            LiveRenderLiveness::new(Duration::from_secs(8), Some(Duration::ZERO)),
+            &theme,
             UiLayout::Transcript,
         );
-        let footer = row_text(later.last().expect("a footer row"));
-        assert!(footer.starts_with('⠙'), "{footer:?}");
+        let settled = render_cemented_item(
+            &CementedItem::new(1, LiveContent::Reasoning(ReasoningState::new(text.into()))),
+            80,
+            0,
+            &theme,
+            UiLayout::Transcript,
+            None,
+        );
+        let expanded = render_item_with_policy(
+            &LiveContent::ReasoningExpanded(text.into()),
+            80,
+            0,
+            LiveRenderLiveness::new(Duration::ZERO, None),
+            &theme,
+            UiLayout::Transcript,
+        );
+
+        for (surface, rows) in [
+            ("live", &live),
+            ("settled", &settled),
+            ("expanded", &expanded),
+        ] {
+            assert!(rows.iter().flatten().any(|span| matches!(span,
+                Span::Styled { text, style } if text.contains("visible") && style.attributes.bold
+            )), "{surface} lost bold styling after the opening marker was clipped: {rows:?}");
+            assert!(rows.iter().flatten().any(|span| matches!(span,
+                Span::Styled { text, style } if text.contains("inline code") && style.foreground == Some(theme.tool_call)
+            )), "{surface} lost inline-code styling: {rows:?}");
+        }
+        assert!(
+            !live
+                .iter()
+                .flatten()
+                .any(|span| span.text().contains("hidden opening"))
+        );
+    }
+
+    #[test]
+    fn phased_reasoning_waits_statically_and_recovers_on_a_fresh_update() {
+        let reasoning =
+            LiveContent::Reasoning(ReasoningState::new("Inspecting the workspace.".into()));
+        let theme = Theme::dark();
+        let render = |tick, age| {
+            render_item_with_policy(
+                &reasoning,
+                80,
+                tick,
+                LiveRenderLiveness::new(Duration::from_millis(23_999), Some(age)),
+                &theme,
+                UiLayout::Transcript,
+            )
+        };
+
+        let quiet = render(0, crate::ui::screen::MODEL_UPDATE_QUIET_AFTER);
+        let quiet_later = render(7, crate::ui::screen::MODEL_UPDATE_QUIET_AFTER);
+        assert_eq!(quiet, quiet_later);
+        assert_eq!(row_text(&quiet[0]), "╭─ · Waiting for model · 23s");
+
+        let fresh_first = render(0, Duration::ZERO);
+        let fresh_later = render(1, Duration::ZERO);
+        assert!(row_text(&fresh_first[0]).contains("Thinking · 23s"));
+        assert_ne!(fresh_first, fresh_later);
+    }
+
+    #[test]
+    fn folded_reasoning_stays_one_row_and_all_reasoning_rows_fit_narrow_widths() {
+        let theme = Theme::dark();
+        let mut reasoning = ReasoningState::new("an entire thought".into());
+        reasoning.toggle_visibility();
+        let folded = render_item_with_policy(
+            &LiveContent::Reasoning(reasoning.clone()),
+            80,
+            2,
+            LiveRenderLiveness::new(Duration::from_millis(7_850), Some(Duration::ZERO)),
+            &theme,
+            UiLayout::Transcript,
+        );
+        assert_eq!(folded.len(), 1);
+        assert_eq!(
+            row_text(&folded[0]),
+            "⠹ Thinking · 7s · Ctrl+R show details · Esc stop"
+        );
+
+        let assert_complete_hints = |rendered: &[Vec<Span>]| {
+            for row in rendered {
+                let text = row_text(row);
+                if text.contains("Ctrl+R") {
+                    assert!(
+                        text.contains("Ctrl+R show") || text.contains("Ctrl+R hide"),
+                        "partial Ctrl+R hint: {text:?}"
+                    );
+                }
+                if text.contains("^R") {
+                    assert!(
+                        text.contains("^R show") || text.contains("^R hide"),
+                        "partial ^R hint: {text:?}"
+                    );
+                }
+                if text.contains("Esc") {
+                    assert!(text.contains("Esc stop"), "partial Esc hint: {text:?}");
+                }
+            }
+        };
+
+        for width in 0..=48 {
+            let rows = render_item_with_policy(
+                &LiveContent::Reasoning(reasoning.clone()),
+                width,
+                2,
+                LiveRenderLiveness::new(Duration::from_secs(8), Some(Duration::ZERO)),
+                &theme,
+                UiLayout::Transcript,
+            );
+            assert!(
+                rows.iter()
+                    .all(|row| { row.iter().map(Span::display_width).sum::<u16>() <= width }),
+                "folded rows overflow at width {width}: {rows:?}"
+            );
+            assert_complete_hints(&rows);
+        }
+
+        for width in 0..=48 {
+            let rows = render_item_with_policy(
+                &LiveContent::Reasoning(ReasoningState::new("first\nsecond\nthird\nfourth".into())),
+                width,
+                2,
+                LiveRenderLiveness::new(Duration::from_secs(8), Some(Duration::ZERO)),
+                &theme,
+                UiLayout::Transcript,
+            );
+            assert!(
+                rows.iter()
+                    .all(|row| { row.iter().map(Span::display_width).sum::<u16>() <= width }),
+                "expanded rows overflow at width {width}: {rows:?}"
+            );
+            assert_complete_hints(&rows);
+        }
     }
 
     #[test]

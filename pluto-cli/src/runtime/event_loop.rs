@@ -1376,6 +1376,7 @@ mod tests {
             messages,
             opening_prompt: "hello".to_string(),
             workspace: None,
+            last_active_ms: None,
         }
     }
 

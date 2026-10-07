@@ -11,8 +11,19 @@
 #[path = "support/mock_llm.rs"]
 mod mock_llm;
 
-use mock_llm::{Headless, MockLlm, Turn};
+use mock_llm::{Fault, Headless, MockLlm, Turn};
 use serde_json::json;
+
+/// Millisecond backoff, so these scenarios retry for real without waiting out
+/// the production schedule. It is also the only content of `[runtime]` here,
+/// which fails to parse unless `[runtime.retry]` can stand alone — and it
+/// reaches the run through the file, so a policy the runner ignored would show.
+const FAST_RETRY: &str =
+    "[runtime.retry]\nmax_attempts = 3\ninitial_backoff_ms = 1\nmax_backoff_ms = 2\n";
+
+fn with_fast_retry(mock: &MockLlm) -> Headless {
+    Headless::new(mock).with_home_file(".pluto/config.toml", FAST_RETRY)
+}
 
 /// The loop everything else depends on: a scripted call is dispatched, its
 /// result is fed back, and the next turn runs.
@@ -140,6 +151,148 @@ fn a_malformed_tool_call_is_reported_to_the_model_rather_than_faulting_the_turn(
         run.terminal_status(),
         Some("completed"),
         "a malformed tool call ended the turn instead of being reported:\n{}",
+        run.summary()
+    );
+}
+
+/// An upstream that stops mid-argument and still reports `tool_calls` used to
+/// poison the session: the fragment was replayed on the next request, and the
+/// endpoint refused it every time after. The mock enforces the endpoint's rule,
+/// so this passes only if the fragment never reaches the wire.
+#[test]
+fn a_truncated_tool_call_is_reported_and_the_next_request_is_accepted() {
+    let truncated = r#"{"absolute_path": "partial.ts", "content": "export const a = 1; // In prac"#;
+    let mock = MockLlm::serving(&[
+        Turn::text("Writing.").calling_raw("write_file", "w1", truncated),
+        Turn::text("That was cut off; writing less."),
+    ]);
+    let run = Headless::new(&mock).run("write partial.ts");
+
+    let result = run.tool_result("write_file").unwrap_or_else(|| {
+        panic!(
+            "the truncated call never produced a result:\n{}",
+            run.summary()
+        )
+    });
+    assert_eq!(result.status, "error", "{}", run.summary());
+    assert!(
+        result.output.contains("truncated or malformed") && result.output.contains("Re-issue"),
+        "the model was not told to re-issue the call:\n{}",
+        run.summary()
+    );
+    assert!(
+        !run.workspace().join("partial.ts").exists(),
+        "a truncated write_file call touched the disk"
+    );
+    assert!(
+        run.assistant_text().contains("writing less"),
+        "the request after the truncated call was refused:\n{}",
+        run.summary()
+    );
+    assert_eq!(
+        run.terminal_status(),
+        Some("completed"),
+        "{}",
+        run.summary()
+    );
+}
+
+/// The fault that killed two live sessions: an upstream's own 500, delivered
+/// inside a 200 stream before any content. Real HTTP and real SSE parsing, so
+/// the classification of the error frame is part of what is tested. The fault
+/// applies to the first request only; a completed run therefore means the
+/// request was sent again.
+#[test]
+fn an_upstream_500_inside_the_stream_is_retried_and_the_reply_is_not_duplicated() {
+    let mock = MockLlm::serving(&[Turn::text("Recovered.").failing(Fault::UpstreamErrorFrame, 1)]);
+    let run = with_fast_retry(&mock).run("hello");
+
+    assert_eq!(
+        run.terminal_status(),
+        Some("completed"),
+        "{}",
+        run.summary()
+    );
+    assert_eq!(run.assistant_text(), "Recovered.", "{}", run.summary());
+    assert_eq!(run.retry_notices().len(), 1, "{}", run.summary());
+    assert!(!run.has_kind("error"), "{}", run.summary());
+}
+
+/// 503 and 429 are transient; they reach the runner as different error types
+/// (`Rejected` and `RateLimited`) and both must be retried.
+#[test]
+fn a_503_and_a_429_are_retried() {
+    for code in [503, 429] {
+        let mock = MockLlm::serving(&[Turn::text("Through.").failing(Fault::Status { code }, 1)]);
+        let run = with_fast_retry(&mock).run("hello");
+
+        assert_eq!(
+            run.terminal_status(),
+            Some("completed"),
+            "HTTP {code}:\n{}",
+            run.summary()
+        );
+        assert_eq!(run.assistant_text(), "Through.", "HTTP {code}");
+        assert_eq!(run.retry_notices().len(), 1, "HTTP {code}");
+    }
+}
+
+/// The request is wrong, and sending it again says nothing new. The fault is
+/// first-request-only, so a wrongly granted retry would complete the run.
+#[test]
+fn a_400_is_reported_at_once_and_not_retried() {
+    let mock =
+        MockLlm::serving(&[Turn::text("never reached").failing(Fault::Status { code: 400 }, 1)]);
+    let run = with_fast_retry(&mock).run("hello");
+
+    assert_eq!(run.terminal_status(), Some("faulted"), "{}", run.summary());
+    assert!(run.retry_notices().is_empty(), "{}", run.summary());
+    assert_eq!(run.assistant_text(), "", "{}", run.summary());
+}
+
+/// Once text has reached the transcript an error is final: a second request
+/// would print the answer twice. Exactly the behavior before retrying existed.
+#[test]
+fn an_error_after_streamed_text_is_final_and_the_text_is_not_repeated() {
+    let mock =
+        MockLlm::serving(&[Turn::text("partial answer").failing(Fault::TextThenErrorFrame, 1)]);
+    let run = with_fast_retry(&mock).run("hello");
+
+    assert_eq!(run.terminal_status(), Some("faulted"), "{}", run.summary());
+    assert_eq!(run.assistant_text(), "partial answer", "{}", run.summary());
+    assert!(run.retry_notices().is_empty(), "{}", run.summary());
+}
+
+/// `max_attempts` from the config file bounds the real run: two failures
+/// outlast two attempts, though the default three would have succeeded.
+#[test]
+fn the_configured_attempt_count_is_what_the_run_uses() {
+    let mock = MockLlm::serving(&[Turn::text("late").failing(Fault::UpstreamErrorFrame, 2)]);
+    let run = Headless::new(&mock)
+        .with_home_file(
+            ".pluto/config.toml",
+            "[runtime.retry]\nmax_attempts = 2\ninitial_backoff_ms = 1\nmax_backoff_ms = 2\n",
+        )
+        .run("hello");
+
+    assert_eq!(run.terminal_status(), Some("faulted"), "{}", run.summary());
+    assert_eq!(run.retry_notices().len(), 1, "{}", run.summary());
+}
+
+/// An unusable `[runtime.retry]` is refused with the reason, not with the
+/// loader's generic "a value has the wrong type".
+#[test]
+fn an_invalid_retry_table_is_refused_with_its_reason() {
+    let mock = MockLlm::serving(&[Turn::text("unused")]);
+    let run = Headless::new(&mock)
+        .with_home_file(".pluto/config.toml", "[runtime.retry]\nmax_attempts = 0\n")
+        .run("hello");
+
+    assert_ne!(run.exit_code, 0, "{}", run.summary());
+    assert!(
+        run.stderr.contains("[runtime.retry] is invalid")
+            && run.stderr.contains("max_attempts = 0"),
+        "{}",
         run.summary()
     );
 }
@@ -965,7 +1118,7 @@ fn repeated_compaction_reconstructs_a_bounded_checkpoint_and_preserves_the_archi
                 + message
                     .tool_calls
                     .iter()
-                    .map(|call| call.name.len() + call.args.len() + call.id.as_str().len())
+                    .map(|call| call.name.len() + call.args.wire().len() + call.id.as_str().len())
                     .sum::<usize>()
         })
         .sum();

@@ -51,12 +51,34 @@ pub struct Turn {
     wait_for_disconnect_ms: u64,
     http_status: Option<u16>,
     eof: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fault: Option<FaultSpec>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
 struct ScriptedUsage {
     prompt_tokens: u64,
     completion_tokens: u64,
+}
+
+/// How a request for a turn fails. Mirrors `mock-llm`'s `Fault`.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Fault {
+    /// A 200 stream whose only frame is an upstream error: an OpenRouter
+    /// provider failing after the response had begun.
+    UpstreamErrorFrame,
+    /// The turn's text, then an upstream error frame instead of the finish.
+    TextThenErrorFrame,
+    /// A plain HTTP failure.
+    Status { code: u16 },
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct FaultSpec {
+    #[serde(flatten)]
+    fault: Fault,
+    times: usize,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -82,6 +104,7 @@ impl Turn {
             wait_for_disconnect_ms: 0,
             http_status: None,
             eof: false,
+            fault: None,
         }
     }
 
@@ -154,6 +177,14 @@ impl Turn {
     /// Hold an in-flight response until Pluto cancels its provider request.
     pub fn wait_for_disconnect(mut self, timeout_ms: u64) -> Self {
         self.wait_for_disconnect_ms = timeout_ms;
+        self
+    }
+
+    /// Fail the first `times` requests for this turn with `fault`; later ones
+    /// are served normally. A retry therefore shows up as a completed turn,
+    /// and a wrongly withheld one as a failed run.
+    pub fn failing(mut self, fault: Fault, times: usize) -> Self {
+        self.fault = Some(FaultSpec { fault, times });
         self
     }
 
@@ -657,6 +688,23 @@ impl RunOutcome {
             .iter()
             .filter(|event| event["kind"] == "assistant_delta")
             .filter_map(|event| event["content"].as_str())
+            .collect()
+    }
+
+    /// Every `progress` message, in order. Retry notices are among them.
+    pub fn progress_messages(&self) -> Vec<&str> {
+        self.events
+            .iter()
+            .filter(|event| event["kind"] == "progress")
+            .filter_map(|event| event["message"].as_str())
+            .collect()
+    }
+
+    /// The retry notices alone: one per retry that happened.
+    pub fn retry_notices(&self) -> Vec<&str> {
+        self.progress_messages()
+            .into_iter()
+            .filter(|message| message.contains("Retrying"))
             .collect()
     }
 

@@ -81,7 +81,7 @@ pub(crate) fn restore_entries(
             }
         };
         for call in &message.tool_calls {
-            dispatched.insert(call.id.as_str(), (&call.name, &call.args));
+            dispatched.insert(call.id.as_str(), (&call.name, call.args.raw()));
         }
         if matches!(message.role, Role::Assistant)
             && let Some(reasoning) = message.reasoning.as_deref()
@@ -140,7 +140,7 @@ fn restore_compact_entries(
         match entry {
             HistoryEntry::Message(message) => {
                 for call in &message.tool_calls {
-                    dispatched.insert(call.id.as_str(), (&call.name, &call.args));
+                    dispatched.insert(call.id.as_str(), (&call.name, call.args.raw()));
                 }
                 if message.role == Role::Assistant {
                     if let Some(reasoning) = message.reasoning.as_deref() {

@@ -4,5 +4,5 @@ expression: "text.join(\"\\n\")"
 ---
 ❯ summarize the change
 
-◈ Working · 1.7s
+◈ Working · 1s
 ❯

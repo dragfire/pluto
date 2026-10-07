@@ -176,9 +176,15 @@ agreed with it the whole time.
 - Run `cargo test --workspace` before merging. The per-crate gates are
   necessary but do not build what ships.
 
-`pluto-tui`'s `theme::tests::studio_role_lists_cover_every_shipped_role` is a
-standing example: it passes under `-p pluto-tui` and fails under `--workspace`,
-for exactly this reason.
+The hazard is live, and a test can be written to sit on the wrong side of it.
+`every_reserved_key_is_reported_at_once_and_in_a_stable_order`
+(`pluto-engine/src/providers/openai.rs`) guards a `sort()` over the keys of a
+`serde_json::Map`. With the `sort()` removed, the test still passes under
+`cargo test -p pluto-engine` — the map is a `BTreeMap` there and sorts for free
+— and fails only under `--workspace`, where it keeps insertion order. A
+mutation check run per crate would have called that line dead.
+(`pluto-tui`'s `studio_role_lists_cover_every_shipped_role` was the earlier
+example; it has since been fixed to sort explicitly, and passes under both.)
 
 ## Adding to this file
 A new rule needs three things: it is non-obvious, it has come up more than once, and it is specific enough to act on. Document traps, not architecture — the architecture lives in `docs/ARCHITECTURE.md` and can drift out from under a rules file.

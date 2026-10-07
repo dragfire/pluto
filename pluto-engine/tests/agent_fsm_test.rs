@@ -476,7 +476,7 @@ mod transition_awaiting_approval {
             calls: vec![ToolCall {
                 id: "host-1".into(),
                 name: "bash".to_string(),
-                args: r#"{"command":"open .","execution":"host"}"#.to_string(),
+                args: r#"{"command":"open .","execution":"host"}"#.into(),
             }],
             approval_reasons: HashMap::from([(
                 ToolCallId::from("host-1"),
@@ -753,7 +753,7 @@ mod run_loop_integration {
                 yield Ok(StreamEvent::ToolCalls(vec![ToolCall {
                     id: format!("call-{number}").into(),
                     name: "repeat".to_string(),
-                    args: "{}".to_string(),
+                    args: "{}".into(),
                 }]));
                 yield Ok(StreamEvent::Done {
                     stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -1119,7 +1119,7 @@ mod run_loop_integration {
                 StreamEvent::ToolCalls(vec![ToolCall {
                     id: "sandbox-1".into(),
                     name: "bash".to_string(),
-                    args: r#"{"command":"printf retained"}"#.to_string(),
+                    args: r#"{"command":"printf retained"}"#.into(),
                 }]),
                 StreamEvent::Done {
                     stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -1186,7 +1186,7 @@ mod run_loop_integration {
                 StreamEvent::ToolCalls(vec![ToolCall {
                     id: "sandbox-allow".into(),
                     name: "bash".to_string(),
-                    args: r#"{"command":"printf x >> retained.txt"}"#.to_string(),
+                    args: r#"{"command":"printf x >> retained.txt"}"#.into(),
                 }]),
                 StreamEvent::Done {
                     stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -1259,7 +1259,7 @@ mod run_loop_integration {
                 StreamEvent::ToolCalls(vec![ToolCall {
                     id: "auto-approve".into(),
                     name: "bash".to_string(),
-                    args: r#"{"command":"printf automatic"}"#.to_string(),
+                    args: r#"{"command":"printf automatic"}"#.into(),
                 }]),
                 StreamEvent::Done {
                     stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -1315,7 +1315,7 @@ mod run_loop_integration {
                 StreamEvent::ToolCalls(vec![ToolCall {
                     id: id.into(),
                     name: "bash".to_string(),
-                    args: format!(r#"{{"command":"{command}"}}"#),
+                    args: format!(r#"{{"command":"{command}"}}"#).into(),
                 }]),
                 StreamEvent::Done {
                     stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -1438,7 +1438,7 @@ mod run_loop_integration {
                 StreamEvent::ToolCalls(vec![ToolCall {
                     id: "sandbox-deny".into(),
                     name: "bash".to_string(),
-                    args: r#"{"command":"printf x > denied.txt"}"#.to_string(),
+                    args: r#"{"command":"printf x > denied.txt"}"#.into(),
                 }]),
                 StreamEvent::Done {
                     stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -1516,12 +1516,12 @@ mod run_loop_integration {
                     ToolCall {
                         id: "allow-call".into(),
                         name: "bash".to_string(),
-                        args: r#"{"command":"printf allowed > allowed.txt"}"#.to_string(),
+                        args: r#"{"command":"printf allowed > allowed.txt"}"#.into(),
                     },
                     ToolCall {
                         id: "deny-call".into(),
                         name: "bash".to_string(),
-                        args: r#"{"command":"printf denied > denied.txt"}"#.to_string(),
+                        args: r#"{"command":"printf denied > denied.txt"}"#.into(),
                     },
                 ]),
                 StreamEvent::Done {
@@ -1632,7 +1632,7 @@ mod run_loop_integration {
                 StreamEvent::ToolCalls(vec![ToolCall {
                     id: "sandbox-configured".into(),
                     name: "bash".to_string(),
-                    args: r#"{"command":"printf retained"}"#.to_string(),
+                    args: r#"{"command":"printf retained"}"#.into(),
                 }]),
                 StreamEvent::Done {
                     stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -2193,7 +2193,7 @@ tools = "maybe"
                     StreamEvent::ToolCalls(vec![ToolCall {
                         id: "call-1".into(),
                         name: "probe".to_string(),
-                        args: "{}".to_string(),
+                        args: "{}".into(),
                     }]),
                     StreamEvent::Done {
                         stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -2292,7 +2292,7 @@ tools = "maybe"
                     StreamEvent::ToolCalls(vec![ToolCall {
                         id: "call-1".into(),
                         name: "probe".to_string(),
-                        args: "{}".to_string(),
+                        args: "{}".into(),
                     }]),
                     StreamEvent::Done {
                         stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -2344,7 +2344,7 @@ tools = "maybe"
                     StreamEvent::ToolCalls(vec![ToolCall {
                         id: "call-1".into(),
                         name: "probe".to_string(),
-                        args: "{}".to_string(),
+                        args: "{}".into(),
                     }]),
                     StreamEvent::Done {
                         stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -2565,11 +2565,15 @@ tools = "maybe"
     /// Faulted recovery: a Prompt after Faulted returns to AwaitingLlm.
     #[tokio::test]
     async fn faulted_recovery() {
+        // A 400 is not retryable, so the turn faults at once. A transport
+        // error would be retried first and not reach `Faulted` in time.
         let provider = MockProvider::new(
             "mock",
-            vec![StreamEvent::Error(ProviderError::TransportMessage {
+            vec![StreamEvent::Error(ProviderError::Rejected {
                 provider: "mock".to_string(),
-                message: "network blip".to_string(),
+                status: 400,
+                message: "bad request".to_string(),
+                hint: String::new(),
             })],
         );
         let (runner, input_tx, input_rx, _event_rx) = build_mock_runner(provider, vec![]).await;
@@ -2791,7 +2795,7 @@ tools = "maybe"
                     yield Ok(StreamEvent::ToolCalls(vec![ToolCall {
                         id: format!("call-{number}").into(),
                         name: "repeat".to_string(),
-                        args: "{}".to_string(),
+                        args: "{}".into(),
                     }]));
                     yield Ok(StreamEvent::Done {
                         stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -2843,7 +2847,7 @@ tools = "maybe"
                 StreamEvent::ToolCalls(vec![ToolCall {
                     id: "session-first".into(),
                     name: "bash".to_string(),
-                    args: format!(r#"{{"command":"{first_command}"}}"#),
+                    args: format!(r#"{{"command":"{first_command}"}}"#).into(),
                 }]),
                 StreamEvent::Done {
                     stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -2854,7 +2858,7 @@ tools = "maybe"
                 StreamEvent::ToolCalls(vec![ToolCall {
                     id: "session-second".into(),
                     name: "bash".to_string(),
-                    args: format!(r#"{{"command":"{second_command}"}}"#),
+                    args: format!(r#"{{"command":"{second_command}"}}"#).into(),
                 }]),
                 StreamEvent::Done {
                     stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -2974,7 +2978,7 @@ tools = "maybe"
             StreamEvent::ToolCalls(vec![ToolCall {
                 id: "only".into(),
                 name: "bash".to_string(),
-                args: format!(r#"{{"command":"{command}"}}"#),
+                args: format!(r#"{{"command":"{command}"}}"#).into(),
             }]),
             StreamEvent::Done {
                 stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -3060,7 +3064,7 @@ tools = "maybe"
             StreamEvent::ToolCalls(vec![ToolCall {
                 id: "after-restart".into(),
                 name: "bash".to_string(),
-                args: r#"{"command":"printf durable"}"#.to_string(),
+                args: r#"{"command":"printf durable"}"#.into(),
             }]),
             StreamEvent::Done {
                 stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -3387,12 +3391,12 @@ tools = "maybe"
                     ToolCall {
                         id: "a".into(),
                         name: "slow-a".to_string(),
-                        args: "{}".to_string(),
+                        args: "{}".into(),
                     },
                     ToolCall {
                         id: "b".into(),
                         name: "slow-b".to_string(),
-                        args: "{}".to_string(),
+                        args: "{}".into(),
                     },
                 ]),
                 StreamEvent::Done {
@@ -3471,7 +3475,7 @@ tools = "maybe"
                 StreamEvent::ToolCalls(vec![ToolCall {
                     id: "read".into(),
                     name: "slow-read".to_string(),
-                    args: "{}".to_string(),
+                    args: "{}".into(),
                 }]),
                 StreamEvent::Done {
                     stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -3625,7 +3629,7 @@ tools = "maybe"
                 StreamEvent::ToolCalls(vec![ToolCall {
                     id: "slow".into(),
                     name: "slow".to_string(),
-                    args: "{}".to_string(),
+                    args: "{}".into(),
                 }]),
                 StreamEvent::Done {
                     stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -3695,7 +3699,7 @@ tools = "maybe"
                 StreamEvent::ToolCalls(vec![ToolCall {
                     id: "bash-tree".into(),
                     name: "bash".to_string(),
-                    args: r#"{"command":"sleep 600 & echo $! > descendant.pid; wait","execution":"host"}"#.to_string(),
+                    args: r#"{"command":"sleep 600 & echo $! > descendant.pid; wait","execution":"host"}"#.into(),
                 }]),
                 StreamEvent::Done {
                     stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -3823,7 +3827,7 @@ tools = "maybe"
                 StreamEvent::ToolCalls(vec![ToolCall {
                     id: "forbidden".into(),
                     name: "bash".to_string(),
-                    args: "{}".to_string(),
+                    args: "{}".into(),
                 }]),
                 StreamEvent::Done {
                     stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -3873,6 +3877,100 @@ tools = "maybe"
             runner.state("disallowed").await.unwrap(),
             AgentState::Faulted(message) if message.contains("cannot use tool 'bash'")
         ));
+        loop_handle.abort();
+    }
+
+    /// A call whose arguments were cut off is a recoverable model mistake, not
+    /// a fault: the tool layer reports it, the model re-issues the call, and
+    /// what is replayed to the provider on that second request is `{}`, never
+    /// the fragment. Drives the real runner and reads what the provider was
+    /// actually handed.
+    #[tokio::test]
+    async fn a_truncated_call_is_reported_to_the_model_and_never_replayed_or_executed() {
+        const TRUNCATED: &str =
+            r#"{"absolute_path":"/workspace/a.ts","content":"export const a = 1; // In prac"#;
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::ToolCalls(vec![ToolCall {
+                    id: "w1".into(),
+                    name: "write_file".to_string(),
+                    args: TRUNCATED.into(),
+                }]),
+                StreamEvent::Done {
+                    stop_reason: pluto_engine::providers::StopReason::ToolCalls,
+                    usage: None,
+                },
+            ],
+            text_turn("retrying with less"),
+        ]));
+        let tool = Arc::new(MockTool::success("write_file", "written"));
+        let (runner, input_tx, input_rx, mut event_rx) = build_runner_with_context(
+            "scripted",
+            provider.clone(),
+            vec![tool.clone()],
+            ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
+        )
+        .await;
+        let loop_runner = Arc::clone(&runner);
+        let loop_handle =
+            tokio::spawn(async move { loop_runner.run_loop("truncated", input_rx).await });
+        input_tx
+            .send(AgentInput::Prompt("write it".into()))
+            .await
+            .unwrap();
+
+        let events = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut seen = Vec::new();
+            loop {
+                let event = event_rx.recv().await.expect("actor event");
+                let done = matches!(
+                    event,
+                    AgentEvent::PromptTurnComplete { .. } | AgentEvent::Error(_)
+                );
+                seen.push(event);
+                if done {
+                    break seen;
+                }
+            }
+        })
+        .await
+        .expect("the turn must finish");
+
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Error(_))),
+            "a truncated call faulted the turn: {events:?}"
+        );
+        // What the user is shown is what the model sent.
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AgentEvent::ToolStarted { args, .. } if args == TRUNCATED
+        )));
+        let result = events
+            .iter()
+            .find_map(|event| match event {
+                AgentEvent::ToolResult { output, status, .. } => Some((output, *status)),
+                _ => None,
+            })
+            .expect("a tool result");
+        assert_eq!(result.1, pluto_engine::agent::ToolStatus::Err);
+        assert!(result.0.contains("truncated or malformed"), "{}", result.0);
+        assert!(result.0.contains("Re-issue"), "{}", result.0);
+        assert!(
+            tool.result.lock().unwrap().is_some(),
+            "the tool must not have been executed"
+        );
+
+        let histories = provider.histories();
+        assert_eq!(histories.len(), 2);
+        let replayed = histories[1]
+            .iter()
+            .flat_map(|message| &message.tool_calls)
+            .find(|call| call.id.as_str() == "w1")
+            .expect("the call is replayed on the second request");
+        assert!(replayed.args.is_malformed());
+        assert_eq!(replayed.args.wire(), "{}");
         loop_handle.abort();
     }
 
@@ -4416,15 +4514,20 @@ tools = "maybe"
                 budget,
                 max_history_bytes: None,
             });
-            let runner = Arc::new(AgentRunner::new(
-                Arc::clone(&store),
-                providers,
-                tool_reg,
-                context,
-                event_tx,
-                input_tx.clone(),
-                spec,
-            ));
+            // Default attempts, millisecond backoff: a stalled provider is still
+            // retried, without a test waiting out the production schedule.
+            let runner = Arc::new(
+                AgentRunner::new(
+                    Arc::clone(&store),
+                    providers,
+                    tool_reg,
+                    context,
+                    event_tx,
+                    input_tx.clone(),
+                    spec,
+                )
+                .with_retry_policy(pluto_engine::config::RetryConfig::new(3, 1, 2).unwrap()),
+            );
             let loop_runner = Arc::clone(&runner);
             let handle =
                 tokio::spawn(async move { loop_runner.run_loop("budgeted", input_rx).await });
@@ -4465,14 +4568,17 @@ tools = "maybe"
                 .await
                 .unwrap();
 
-            let error = tokio::time::timeout(Duration::from_secs(5), async {
+            // Three attempts, each waiting out the one-second watchdog.
+            let (error, retries) = tokio::time::timeout(Duration::from_secs(15), async {
+                let mut retries = 0;
                 loop {
                     match event_rx.recv().await.expect("actor event") {
-                        AgentEvent::Error(message) => break message,
+                        AgentEvent::Error(message) => break (message, retries),
                         AgentEvent::PromptTurnComplete { .. }
                         | AgentEvent::BudgetExhausted { .. } => {
                             panic!("a stalled request must report a provider error")
                         }
+                        AgentEvent::Progress(text) if text.contains("Retrying") => retries += 1,
                         _ => {}
                     }
                 }
@@ -4484,6 +4590,9 @@ tools = "maybe"
                 error.contains("stalled-start") && error.contains("start responding within 1"),
                 "timeout must name both the provider and the recovery-relevant phase: {error}"
             );
+            // A first-byte timeout is transient, so it is retried before it is
+            // reported.
+            assert_eq!(retries, 2);
             assert!(matches!(
                 runner.state("budgeted").await.unwrap(),
                 AgentState::Faulted(_)
@@ -4623,7 +4732,7 @@ tools = "maybe"
                         StreamEvent::ToolCalls(vec![ToolCall {
                             id: "needs-approval".into(),
                             name: "bash".to_string(),
-                            args: r#"{"command":"printf done"}"#.to_string(),
+                            args: r#"{"command":"printf done"}"#.into(),
                         }]),
                         StreamEvent::Done {
                             stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -4762,7 +4871,7 @@ tools = "maybe"
                 StreamEvent::ToolCalls(vec![ToolCall {
                     id: id.into(),
                     name: "repeat".to_string(),
-                    args: "{}".to_string(),
+                    args: "{}".into(),
                 }]),
                 StreamEvent::Done {
                     stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -4879,7 +4988,7 @@ tools = "maybe"
                         StreamEvent::ToolCalls(vec![ToolCall {
                             id: "first".into(),
                             name: "repeat".to_string(),
-                            args: "{}".to_string(),
+                            args: "{}".into(),
                         }]),
                         StreamEvent::Done {
                             stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -4890,7 +4999,7 @@ tools = "maybe"
                         StreamEvent::ToolCalls(vec![ToolCall {
                             id: "second".into(),
                             name: "repeat".to_string(),
-                            args: "{}".to_string(),
+                            args: "{}".into(),
                         }]),
                         StreamEvent::Done {
                             stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -4979,7 +5088,8 @@ tools = "maybe"
                         args: serde_json::json!({
                             "absolute_path": target, "content": bulk, "mode": "create"
                         })
-                        .to_string(),
+                        .to_string()
+                        .into(),
                     }]),
                     StreamEvent::Done {
                         stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -5093,7 +5203,8 @@ tools = "maybe"
                     "content": noise.clone(),
                     "mode": "create"
                 })
-                .to_string(),
+                .to_string()
+                .into(),
             })
             .collect::<Vec<_>>();
 
@@ -5108,7 +5219,8 @@ tools = "maybe"
                             "absolute_path": target,
                             "edits": [{ "old_text": "anchor", "new_text": "changed" }]
                         })
-                        .to_string(),
+                        .to_string()
+                        .into(),
                     }]),
                     StreamEvent::Done {
                         stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -5260,7 +5372,7 @@ tools = "maybe"
                 StreamEvent::ToolCalls(vec![ToolCall {
                     id: "unsaveable".into(),
                     name: "mock".to_string(),
-                    args: "{}".to_string(),
+                    args: "{}".into(),
                 }]),
                 StreamEvent::Done {
                     stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -5384,7 +5496,7 @@ tools = "maybe"
                 StreamEvent::ToolCalls(vec![ToolCall {
                     id: "stranded".into(),
                     name: "mock".to_string(),
-                    args: "{}".to_string(),
+                    args: "{}".into(),
                 }]),
                 StreamEvent::Done {
                     stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -5468,6 +5580,577 @@ tools = "maybe"
             }),
             "resume must close the call the fault could not: {:#?}",
             resumed.entries
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Retrying a provider failure that precedes any use of the response
+// ---------------------------------------------------------------------------
+
+/// Drives the real runner against a provider that scripts what each request
+/// does. Every behavior asserted here is one the user sees: what reaches the
+/// transcript, what the provider was asked, whether the turn ends.
+mod provider_retry {
+    use super::*;
+    use pluto_engine::config::RetryConfig;
+    use pluto_engine::providers::{LlmProviderRegistry, StopReason};
+    use pluto_engine::registry::Registry;
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    const SESSION: &str = "retry";
+
+    /// What one provider request does, in the order requests arrive.
+    #[derive(Debug)]
+    enum Request {
+        /// `stream()` itself fails: no stream ever exists.
+        Refuse(ProviderError),
+        /// A stream that yields these items and then ends.
+        Stream(Vec<std::result::Result<StreamEvent, ProviderError>>),
+    }
+
+    #[derive(Debug)]
+    struct FlakyProvider {
+        script: Mutex<VecDeque<Request>>,
+        requests: AtomicUsize,
+    }
+
+    impl FlakyProvider {
+        fn new(script: Vec<Request>) -> Arc<Self> {
+            Arc::new(Self {
+                script: Mutex::new(script.into()),
+                requests: AtomicUsize::new(0),
+            })
+        }
+
+        fn requests(&self) -> usize {
+            self.requests.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Named for FlakyProvider {
+        fn name(&self) -> &'static str {
+            "flaky"
+        }
+    }
+
+    #[async_trait]
+    impl LlmProvider for FlakyProvider {
+        async fn stream(
+            &self,
+            _history: &[Message],
+            _tools: &[serde_json::Value],
+            _options: LlmRequestOptions,
+        ) -> std::result::Result<TokenStream, ProviderError> {
+            self.requests.fetch_add(1, Ordering::SeqCst);
+            // Past the end of the script is a non-retryable error, so an
+            // unexpected extra request fails the test instead of hanging it.
+            let next = self.script.lock().unwrap().pop_front().unwrap_or_else(|| {
+                Request::Refuse(ProviderError::Configuration {
+                    provider: "flaky".to_string(),
+                    message: "the script has no request left".to_string(),
+                })
+            });
+            match next {
+                Request::Refuse(error) => Err(error),
+                Request::Stream(items) => Ok(Box::pin(stream! {
+                    for item in items {
+                        yield item;
+                    }
+                })),
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct NoopTool;
+
+    impl Named for NoopTool {
+        fn name(&self) -> &'static str {
+            "repeat"
+        }
+    }
+
+    #[async_trait]
+    impl Tool for NoopTool {
+        fn description(&self) -> &'static str {
+            "does nothing, repeatedly"
+        }
+        fn schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+        async fn execute(
+            &self,
+            _raw_args: &str,
+            _ctx: &ExecutionContext,
+            _grant: pluto_engine::tools::ExecutionGrant,
+        ) -> std::result::Result<ToolOutput, ToolError> {
+            Ok("ok".to_string().into())
+        }
+    }
+
+    struct Session {
+        runner: Arc<AgentRunner>,
+        input_tx: mpsc::Sender<AgentInput>,
+        event_rx: mpsc::Receiver<AgentEvent>,
+        _loop: tokio::task::JoinHandle<std::result::Result<(), pluto_engine::agent::AgentError>>,
+    }
+
+    /// Short enough to keep the suite fast, long enough to be a real wait.
+    fn fast() -> RetryConfig {
+        RetryConfig::new(3, 1, 2).unwrap()
+    }
+
+    async fn start(
+        provider: Arc<FlakyProvider>,
+        budget: PromptTurnBudget,
+        retry: RetryConfig,
+    ) -> Session {
+        let mut providers: LlmProviderRegistry = Registry::new();
+        providers.register("flaky", provider);
+        let mut tools: ToolRegistry = Registry::new();
+        tools.add(Arc::new(NoopTool));
+        let (event_tx, event_rx) = mpsc::channel::<AgentEvent>(256);
+        let (input_tx, input_rx) = mpsc::channel::<AgentInput>(256);
+        let spec: Arc<dyn Agent> = Arc::new(AgentSpec {
+            name: "retrying".to_string(),
+            provider: "flaky".to_string(),
+            system_prompt: "You are a test agent.".to_string(),
+            tools: ToolFilter::All,
+            budget,
+            max_history_bytes: None,
+        });
+        let runner = Arc::new(
+            AgentRunner::new(
+                Arc::new(History::in_memory().await.unwrap()),
+                providers,
+                tools,
+                ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
+                event_tx,
+                input_tx.clone(),
+                spec,
+            )
+            .with_retry_policy(retry),
+        );
+        let loop_runner = Arc::clone(&runner);
+        let handle = tokio::spawn(async move { loop_runner.run_loop(SESSION, input_rx).await });
+        input_tx
+            .send(AgentInput::Prompt("go".to_string()))
+            .await
+            .unwrap();
+        Session {
+            runner,
+            input_tx,
+            event_rx,
+            _loop: handle,
+        }
+    }
+
+    impl Session {
+        /// Events up to and including the first one `stop` accepts.
+        async fn until(&mut self, stop: impl Fn(&AgentEvent) -> bool) -> Vec<AgentEvent> {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let mut seen = Vec::new();
+                loop {
+                    let event = self.event_rx.recv().await.expect("actor event");
+                    let done = stop(&event);
+                    seen.push(event);
+                    if done {
+                        break seen;
+                    }
+                }
+            })
+            .await
+            .expect("the turn did not reach the awaited event")
+        }
+
+        async fn until_terminal(&mut self) -> Vec<AgentEvent> {
+            self.until(|event| {
+                matches!(
+                    event,
+                    AgentEvent::PromptTurnComplete { .. }
+                        | AgentEvent::Error(_)
+                        | AgentEvent::BudgetExhausted { .. }
+                        | AgentEvent::PromptTurnCancelled
+                )
+            })
+            .await
+        }
+    }
+
+    /// The failure that took down the live sessions: an upstream's own 500,
+    /// reported inside a 200 stream.
+    fn upstream_500() -> ProviderError {
+        ProviderError::Protocol {
+            provider: "flaky".to_string(),
+            message: "the provider reported an error mid-stream: Upstream error from \
+                      OpenInference: Internal server error"
+                .to_string(),
+        }
+    }
+
+    fn text_reply(text: &str) -> Request {
+        Request::Stream(vec![
+            Ok(StreamEvent::TextChunk(text.to_string())),
+            Ok(StreamEvent::Done {
+                stop_reason: StopReason::EndTurn,
+                usage: None,
+            }),
+        ])
+    }
+
+    fn text_chunks(events: &[AgentEvent]) -> Vec<&str> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::TextChunk(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn retry_notices(events: &[AgentEvent]) -> Vec<&str> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::Progress(text) if text.contains("Retrying") => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn errors(events: &[AgentEvent]) -> Vec<&str> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::Error(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_transient_error_before_any_output_is_retried_without_duplicating_the_reply() {
+        let provider = FlakyProvider::new(vec![
+            Request::Stream(vec![Err(upstream_500())]),
+            text_reply("hello"),
+        ]);
+        // One model request: a retry charged to the budget would stop the turn.
+        let mut session = start(provider.clone(), model_request_budget(1), fast()).await;
+
+        let events = session.until_terminal().await;
+
+        assert_eq!(provider.requests(), 2);
+        assert!(matches!(
+            events.last(),
+            Some(AgentEvent::PromptTurnComplete { response }) if response == "hello"
+        ));
+        assert_eq!(text_chunks(&events), ["hello"], "{events:?}");
+        assert!(errors(&events).is_empty(), "{events:?}");
+        assert_eq!(retry_notices(&events).len(), 1, "{events:?}");
+        let assistant: Vec<_> = session
+            .runner
+            .history(SESSION)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|message| message.role == Role::Assistant)
+            .collect();
+        assert_eq!(assistant.len(), 1, "{assistant:?}");
+        assert_eq!(assistant[0].content, "hello");
+    }
+
+    /// The retry happens inside one budget tick. Three requests reach the
+    /// provider but only two are charged, so a budget of two is exhausted by
+    /// the third *model* request and reports exactly two.
+    #[tokio::test]
+    async fn a_retry_is_not_charged_to_the_model_request_budget() {
+        let calls_a_tool = |id: &str| {
+            Request::Stream(vec![
+                Ok(StreamEvent::ToolCalls(vec![ToolCall {
+                    id: id.into(),
+                    name: "repeat".to_string(),
+                    args: "{}".into(),
+                }])),
+                Ok(StreamEvent::Done {
+                    stop_reason: StopReason::ToolCalls,
+                    usage: None,
+                }),
+            ])
+        };
+        let provider = FlakyProvider::new(vec![
+            Request::Stream(vec![Err(upstream_500())]),
+            calls_a_tool("c1"),
+            calls_a_tool("c2"),
+        ]);
+        let mut session = start(provider.clone(), model_request_budget(2), fast()).await;
+
+        let events = session.until_terminal().await;
+
+        let Some(AgentEvent::BudgetExhausted { kind, usage, .. }) = events.last() else {
+            panic!("expected the budget to be exhausted: {events:?}");
+        };
+        assert_eq!(*kind, BudgetKind::ModelRequests);
+        assert_eq!(usage.model_requests, 2, "the retry was charged: {usage:?}");
+        assert_eq!(provider.requests(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_failure_reported_as_a_stream_event_is_retried_too() {
+        let provider = FlakyProvider::new(vec![
+            Request::Stream(vec![Ok(StreamEvent::Error(upstream_500()))]),
+            text_reply("recovered"),
+        ]);
+        let mut session = start(provider.clone(), model_request_budget(1), fast()).await;
+
+        let events = session.until_terminal().await;
+
+        assert_eq!(provider.requests(), 2);
+        assert_eq!(text_chunks(&events), ["recovered"]);
+    }
+
+    /// A rate limit arrives before any stream exists.
+    #[tokio::test]
+    async fn a_request_refused_before_streaming_is_retried() {
+        let provider = FlakyProvider::new(vec![
+            Request::Refuse(ProviderError::RateLimited {
+                provider: "flaky".to_string(),
+                retry_after: String::new(),
+            }),
+            text_reply("through"),
+        ]);
+        let mut session = start(provider.clone(), model_request_budget(1), fast()).await;
+
+        let events = session.until_terminal().await;
+
+        assert_eq!(provider.requests(), 2);
+        assert_eq!(text_chunks(&events), ["through"]);
+        assert_eq!(retry_notices(&events).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn every_attempt_failing_ends_the_turn_after_exactly_max_attempts() {
+        let provider = FlakyProvider::new(vec![
+            Request::Stream(vec![Err(upstream_500())]),
+            Request::Stream(vec![Err(upstream_500())]),
+            Request::Stream(vec![Err(upstream_500())]),
+            text_reply("one request too many"),
+        ]);
+        let mut session = start(provider.clone(), model_request_budget(1), fast()).await;
+
+        let events = session.until_terminal().await;
+
+        assert_eq!(provider.requests(), 3);
+        assert_eq!(retry_notices(&events).len(), 2, "{events:?}");
+        let errors = errors(&events);
+        assert_eq!(errors.len(), 1, "{events:?}");
+        assert!(errors[0].contains("Upstream error from OpenInference"));
+        assert!(matches!(
+            session.runner.state(SESSION).await.unwrap(),
+            AgentState::Faulted(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn one_attempt_turns_retrying_off() {
+        let provider = FlakyProvider::new(vec![
+            Request::Stream(vec![Err(upstream_500())]),
+            text_reply("never requested"),
+        ]);
+        let mut session = start(
+            provider.clone(),
+            model_request_budget(1),
+            RetryConfig::new(1, 1, 1).unwrap(),
+        )
+        .await;
+
+        let events = session.until_terminal().await;
+
+        assert_eq!(provider.requests(), 1);
+        assert!(retry_notices(&events).is_empty());
+        assert_eq!(errors(&events).len(), 1);
+    }
+
+    /// Once any part of the response has been used, an error is final and the
+    /// partial turn is kept — the behavior before retrying existed. Each case
+    /// sends a different kind of "something already left the task"; the
+    /// second request is scripted to succeed so a wrongly granted retry shows
+    /// as a completed turn instead of an error.
+    async fn assert_final_after(
+        first: Vec<std::result::Result<StreamEvent, ProviderError>>,
+    ) -> (Session, Vec<AgentEvent>) {
+        let provider = FlakyProvider::new(vec![
+            Request::Stream(first),
+            text_reply("SHOULD NOT BE REQUESTED"),
+        ]);
+        let mut session = start(provider.clone(), model_request_budget(1), fast()).await;
+
+        let events = session.until_terminal().await;
+
+        assert_eq!(provider.requests(), 1, "{events:?}");
+        assert!(retry_notices(&events).is_empty(), "{events:?}");
+        assert_eq!(errors(&events).len(), 1, "{events:?}");
+        assert!(matches!(
+            session.runner.state(SESSION).await.unwrap(),
+            AgentState::Faulted(_)
+        ));
+        (session, events)
+    }
+
+    #[tokio::test]
+    async fn an_error_after_text_is_final_and_the_partial_turn_is_saved() {
+        let (session, events) = assert_final_after(vec![
+            Ok(StreamEvent::TextChunk("partial".to_string())),
+            Err(upstream_500()),
+        ])
+        .await;
+
+        assert_eq!(text_chunks(&events), ["partial"]);
+        let history = session.runner.history(SESSION).await.unwrap();
+        assert!(
+            history
+                .iter()
+                .any(|message| message.role == Role::Assistant && message.content == "partial"),
+            "{history:?}"
+        );
+    }
+
+    /// `assistant_text` is still empty while a tool call is being drafted, so
+    /// a check on it alone would retry here and show the user a second,
+    /// different draft.
+    #[tokio::test]
+    async fn an_error_after_a_tool_call_draft_is_final() {
+        assert_final_after(vec![
+            Ok(StreamEvent::ToolCallDraft(ToolCallDraft {
+                index: 0,
+                name: "write_file".to_string(),
+                args_bytes: 10,
+            })),
+            Err(upstream_500()),
+        ])
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_error_after_reasoning_is_final() {
+        assert_final_after(vec![
+            Ok(StreamEvent::ReasoningChunk("weighing it".to_string())),
+            Err(upstream_500()),
+        ])
+        .await;
+    }
+
+    /// Nothing is sent for an assembled call, yet a retry would discard it.
+    #[tokio::test]
+    async fn an_error_after_an_assembled_tool_call_is_final() {
+        assert_final_after(vec![
+            Ok(StreamEvent::ToolCalls(vec![ToolCall {
+                id: "c1".into(),
+                name: "repeat".to_string(),
+                args: "{}".into(),
+            }])),
+            Err(upstream_500()),
+        ])
+        .await;
+    }
+
+    /// Statuses through the real runner, not only the predicate: 4xx other than
+    /// 408 and 429 mean the request itself is wrong.
+    #[tokio::test]
+    async fn only_transient_http_statuses_are_retried() {
+        for (status, retried) in [
+            (400, false),
+            (401, false),
+            (404, false),
+            (408, true),
+            (429, true),
+            (500, true),
+            (503, true),
+        ] {
+            let provider = FlakyProvider::new(vec![
+                Request::Refuse(ProviderError::Rejected {
+                    provider: "flaky".to_string(),
+                    status,
+                    message: "rejected".to_string(),
+                    hint: String::new(),
+                }),
+                text_reply("second request"),
+            ]);
+            let mut session = start(provider.clone(), model_request_budget(1), fast()).await;
+
+            let events = session.until_terminal().await;
+
+            assert_eq!(
+                provider.requests(),
+                if retried { 2 } else { 1 },
+                "HTTP {status}: {events:?}"
+            );
+            assert_eq!(
+                errors(&events).is_empty(),
+                retried,
+                "HTTP {status}: {events:?}"
+            );
+        }
+    }
+
+    /// A misconfiguration cannot be retried into working, so it is reported at
+    /// once rather than after a backoff.
+    #[tokio::test]
+    async fn a_configuration_error_is_not_retried() {
+        let provider = FlakyProvider::new(vec![
+            Request::Refuse(ProviderError::Configuration {
+                provider: "flaky".to_string(),
+                message: "missing base_url".to_string(),
+            }),
+            text_reply("never requested"),
+        ]);
+        let mut session = start(provider.clone(), model_request_budget(1), fast()).await;
+
+        let events = session.until_terminal().await;
+
+        assert_eq!(provider.requests(), 1);
+        assert_eq!(errors(&events).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn cancelling_during_the_backoff_is_prompt_and_makes_no_further_request() {
+        let provider = FlakyProvider::new(vec![
+            Request::Stream(vec![Err(upstream_500())]),
+            text_reply("must not be requested"),
+        ]);
+        // 5 to 10 seconds of backoff: far longer than the assertion allows.
+        let mut session = start(
+            provider.clone(),
+            model_request_budget(1),
+            RetryConfig::new(3, 10_000, 10_000).unwrap(),
+        )
+        .await;
+        session
+            .until(|event| matches!(event, AgentEvent::Progress(text) if text.contains("Retrying")))
+            .await;
+
+        let cancelled_at = Instant::now();
+        session
+            .input_tx
+            .send(AgentInput::CancelRequested)
+            .await
+            .unwrap();
+        let events = session
+            .until(|event| matches!(event, AgentEvent::PromptTurnCancelled))
+            .await;
+
+        assert!(
+            cancelled_at.elapsed() < Duration::from_secs(1),
+            "cancellation waited out the backoff: {:?}",
+            cancelled_at.elapsed()
+        );
+        assert!(errors(&events).is_empty(), "{events:?}");
+        assert_eq!(provider.requests(), 1);
+        assert_eq!(
+            session.runner.state(SESSION).await.unwrap(),
+            AgentState::Idle
         );
     }
 }

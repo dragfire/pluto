@@ -2575,6 +2575,71 @@ fn compact_reasoning_closes_before_tool_activity_begins() {
     );
 }
 
+/// The displayed Ctrl+R affordance must route through the reducer and hide
+/// the current verbose thought without ending the turn.
+#[test]
+fn ctrl_r_seed_catches_an_unhandled_reasoning_fold_key() {
+    let mut state = UiState::new(test_registry());
+    state
+        .screen_mut()
+        .set_model("anthropic/claude-opus-5".into());
+    state.screen_mut().set_input("inspect reasoning controls");
+    state.reduce(UiEvent::Key(Key::Enter));
+    state.reduce(UiEvent::App(crate::ui::contract::PlutoEvent::Agent(
+        AgentEvent::ReasoningChunk("This thought has visible details.".into()),
+    )));
+
+    let expanded = view::layout(state.screen(), 80, 24, &Theme::dark())
+        .lines
+        .iter()
+        .map(|line| line.plain_text())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        expanded.contains("This thought has visible details."),
+        "{expanded}"
+    );
+    assert!(expanded.contains("Ctrl+R hide details"), "{expanded}");
+
+    state.reduce(UiEvent::Key(Key::Ctrl('r')));
+    let folded = view::layout(state.screen(), 80, 24, &Theme::dark())
+        .lines
+        .iter()
+        .map(|line| line.plain_text())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !folded.contains("This thought has visible details."),
+        "{folded}"
+    );
+    assert!(folded.contains("Ctrl+R show details"), "{folded}");
+    assert!(state.screen().turn().is_busy());
+}
+
+/// Markdown block spacing contributes rendered rows beyond the source line
+/// count; clipped heading thoughts must still have a working Ctrl+O path.
+#[test]
+fn markdown_reasoning_geometry_seed_keeps_clipped_headings_expandable() {
+    let mut state = UiState::new(test_registry());
+    state
+        .screen_mut()
+        .set_model("anthropic/claude-opus-5".into());
+    state.screen_mut().set_input("inspect markdown reasoning");
+    state.reduce(UiEvent::Key(Key::Enter));
+    let thought = "# a\n# b\n# c";
+    state.reduce(UiEvent::App(crate::ui::contract::PlutoEvent::Agent(
+        AgentEvent::ReasoningChunk(thought.into()),
+    )));
+    state.reduce(UiEvent::App(crate::ui::contract::PlutoEvent::Agent(
+        AgentEvent::TextChunk("The answer follows.".into()),
+    )));
+
+    state.reduce(UiEvent::Key(Key::Ctrl('o')));
+    assert!(state.screen().transcript().cemented().iter().any(
+        |item| matches!(&item.content, LiveContent::ReasoningExpanded(text) if text == thought)
+    ));
+}
+
 /// A budget stop must not leave a tool row rendering as running.
 ///
 /// The obvious way to render a stop as a block — a handler that cements it
@@ -2820,7 +2885,7 @@ fn verbose_reasoning_owns_its_live_status_without_a_second_state_band() {
         .map(|line| line.plain_text())
         .collect::<Vec<_>>();
     assert!(
-        live.iter().any(|line| line.contains("thinking · 0s")),
+        live.iter().any(|line| line.contains("Thinking · 0s")),
         "verbose reasoning heading disappeared: {live:#?}"
     );
     assert!(
@@ -3196,9 +3261,7 @@ fn state_band_calls_the_post_tool_gap_working() {
         .map(|line| line.plain_text())
         .collect::<Vec<_>>();
     assert!(
-        state_band
-            .iter()
-            .any(|line| line.contains("Working · 1.4s")),
+        state_band.iter().any(|line| line.contains("Working · 1s")),
         "post-tool activity did not name the active turn: {state_band:#?}"
     );
     assert!(

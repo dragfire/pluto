@@ -1983,6 +1983,117 @@ async fn double_ctrl_c_exits_cleanly() {
     assert_eq!(session.wait_for_exit(TIMEOUT).unwrap(), 0);
 }
 
+#[test]
+fn ctrl_r_folds_and_restores_live_reasoning_in_the_terminal() {
+    if !require_tmux("tmux reasoning fold key regression") {
+        return;
+    }
+
+    let fixture_dir = tempfile::tempdir().expect("create reasoning-fold fixture directory");
+    let fixture = fixture_dir.path().join("reasoning-fold.jsonl");
+    std::fs::write(
+        &fixture,
+        concat!(
+            r#"{"at_ms":0,"kind":"prompt","text":"inspect the live reasoning"}"#,
+            "\n",
+            r#"{"at_ms":100,"kind":"reasoning_chunk","text":"Visible implementation details stay available."}"#,
+            "\n",
+            r#"{"at_ms":60000,"kind":"turn_complete"}"#,
+            "\n"
+        ),
+    )
+    .expect("write reasoning-fold fixture");
+    let home = IsolatedHome::mock_playback();
+    let config_path = home.path().join(".pluto/config.toml");
+    let mut config = std::fs::read_to_string(&config_path).expect("seeded mock config");
+    config.push_str("\n[ui]\nactivity_detail = \"verbose\"\n");
+    std::fs::write(config_path, config).expect("enable verbose reasoning in mock config");
+    let session = TmuxSession::start(
+        home,
+        LaunchSpec {
+            binary: Path::new(env!("CARGO_BIN_EXE_pluto")),
+            args: vec!["--mock-playback".into(), fixture.display().to_string()],
+            workspace: workspace(),
+            width: 100,
+            height: 30,
+            linger_after_exit: false,
+        },
+    )
+    .expect("launch Pluto for reasoning fold key test");
+
+    let expanded = session
+        .capture_state_until(TIMEOUT, |state| {
+            let screen = state.screen.join("\n");
+            screen.contains("Visible implementation details stay available.")
+                && screen.contains("Ctrl+R hide details")
+        })
+        .expect("expanded reasoning block appears in the terminal");
+    let expanded_text = expanded.screen.join("\n");
+    assert!(
+        expanded_text.contains("Thinking") || expanded_text.contains("Waiting for model"),
+        "expanded reasoning lost its busy status:\n{expanded_text}"
+    );
+    assert!(
+        expanded_text.contains("Esc stop"),
+        "expanded reasoning lost its stop control:\n{expanded_text}"
+    );
+    let native_history = expanded.history.clone();
+
+    session.send_key("C-r").unwrap();
+    let folded = session
+        .capture_state_until(TIMEOUT, |state| {
+            state.screen.join("\n").contains("Ctrl+R show details")
+        })
+        .expect("folded reasoning control appears in the terminal");
+    let folded_text = folded.screen.join("\n");
+    assert!(
+        !folded_text.contains("Visible implementation details stay available."),
+        "C-r did not hide the reasoning body:\n{folded_text}"
+    );
+    assert!(
+        folded_text.contains("Thinking") || folded_text.contains("Waiting for model"),
+        "folded reasoning lost its busy status:\n{folded_text}"
+    );
+    assert!(
+        folded_text.contains("Esc stop"),
+        "folded reasoning lost its stop control:\n{folded_text}"
+    );
+    assert_eq!(
+        folded.history, native_history,
+        "folding changed native history"
+    );
+
+    session.send_key("C-r").unwrap();
+    let restored = session
+        .capture_state_until(TIMEOUT, |state| {
+            let screen = state.screen.join("\n");
+            screen.contains("Visible implementation details stay available.")
+                && screen.contains("Ctrl+R hide details")
+        })
+        .expect("restored reasoning block appears in the terminal");
+    let restored_text = restored.screen.join("\n");
+    assert!(
+        restored_text.contains("Visible implementation details stay available."),
+        "second C-r did not restore the reasoning body:\n{restored_text}"
+    );
+    assert!(
+        restored_text.contains("Thinking") || restored_text.contains("Waiting for model"),
+        "restored reasoning lost its busy status:\n{restored_text}"
+    );
+    assert!(
+        restored_text.contains("Esc stop"),
+        "restored reasoning lost its stop control:\n{restored_text}"
+    );
+    assert_eq!(
+        restored.history, native_history,
+        "showing changed native history"
+    );
+    session.send_ctrl_c().unwrap();
+    session.capture_until(TIMEOUT, |pane| pane.contains("Press Ctrl+C again to exit"));
+    session.send_ctrl_c().unwrap();
+    assert_eq!(session.wait_for_exit(TIMEOUT).unwrap(), 0);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn double_ctrl_c_during_active_turn_persists_process_ended_for_resume() {
     if !require_tmux("tmux active-turn shutdown resume regression") {

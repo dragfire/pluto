@@ -73,6 +73,14 @@ active_provider = ""
 # base_url = "https://openrouter.ai/api/v1"
 # api_key_env = "OPENROUTER_API_KEY"   # read the key from this env var
 # model = ""                           # optional fallback model id
+#
+# Extra fields merged into every request sent to an endpoint — any endpoint,
+# not only OpenRouter. This example keeps OpenRouter off one upstream:
+# [providers.openrouter.extra_body]    # example
+# provider = { ignore = ["OpenInference"], allow_fallbacks = true }
+# The keys Pluto computes itself (model, messages, stream, stream_options,
+# tools, tool_choice, parallel_tool_calls, reasoning, reasoning_effort) are
+# rejected here: that endpoint is reported unusable, the others still load.
 [providers]
 
 # Hand-written model overrides. Discovery writes the machine-owned catalog at
@@ -133,6 +141,16 @@ enabled = true
 # context_limit = 200000         # example; unset = the model's catalog window.
 #                                # Set only for providers that don't report one.
 # experiments = []               # opt-in UI experiments, by label
+
+# Retrying a failed model request, in the TUI and in `pluto run`. A request that
+# fails before any of its response was used — an upstream 5xx, a rate limit, a
+# dropped connection — is sent again after a doubling, jittered wait. Once text
+# or a tool call has appeared, a failure is final.
+# [runtime.retry]
+# max_attempts = 3               # total attempts, first included; 1 = no retry
+#                                # (at most 10)
+# initial_backoff_ms = 500       # the first wait; doubles on each retry
+# max_backoff_ms = 8000          # no single wait is longer than this
 
 # Advanced sections, documented in docs/CONFIGURATION.md:
 #   [runtime]   — per-turn budgets (max_model_requests, timeouts, token caps)
@@ -582,6 +600,10 @@ mod tests {
             "provider =",
             "timeout_secs",
             "default_max_results",
+            "[runtime.retry]",
+            "max_attempts",
+            "initial_backoff_ms",
+            "max_backoff_ms",
         ];
         let mut in_example_block = false;
         let uncommented: String = super::DEFAULT_CONFIG
@@ -637,6 +659,12 @@ mod tests {
             engine_defaults.tools.command_timeout_secs
         );
         assert_eq!(engine.context, engine_defaults.context);
+        // Present only because the template's retry keys were uncommented, so
+        // this fails if they stop agreeing with the code's defaults.
+        assert_eq!(
+            engine.runtime.as_ref().map(|runtime| runtime.retry),
+            Some(pluto_engine::config::RetryConfig::default())
+        );
 
         let cli =
             CliConfig::load(uncommented_path.to_str().unwrap()).expect("cli uncommented parses");
@@ -658,6 +686,58 @@ mod tests {
             .map(|status| status.label().to_string())
             .collect();
         assert_eq!(statusline, all);
+    }
+
+    /// The `extra_body` example appears in the template and in the reference.
+    /// Both are extracted, parsed and run through the real validator, so a
+    /// reserved-key change or a typo in either fails here rather than in a
+    /// user's file.
+    #[test]
+    fn the_documented_extra_body_example_is_accepted_by_the_validator() {
+        use pluto_engine::config::EngineConfig;
+        use pluto_engine::providers::openai::ExtraBody;
+
+        fn validate(label: &str, toml_text: &str) {
+            let config: EngineConfig = toml::from_str(toml_text)
+                .unwrap_or_else(|error| panic!("{label} does not parse: {error}\n{toml_text}"));
+            let table = config
+                .providers
+                .get("openrouter")
+                .and_then(|endpoint| endpoint.extra_body.as_ref())
+                .unwrap_or_else(|| panic!("{label} configures no extra_body:\n{toml_text}"));
+            ExtraBody::try_from(table)
+                .unwrap_or_else(|error| panic!("{label} is rejected by the validator: {error}"));
+        }
+
+        // Template: the commented lines from the example header to its value.
+        let from_template: String = super::DEFAULT_CONFIG
+            .lines()
+            .skip_while(|line| !line.starts_with("# [providers.openrouter.extra_body]"))
+            .take(2)
+            .map(|line| {
+                line.trim_start_matches("# ")
+                    .split("# example")
+                    .next()
+                    .unwrap_or_default()
+                    .trim_end()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(from_template.contains("ignore"), "{from_template}");
+        validate("the config template", &from_template);
+
+        // Reference: the fenced block that opens with the same table header.
+        let reference = fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/CONFIGURATION.md"),
+        )
+        .expect("read docs/CONFIGURATION.md");
+        let from_reference = reference
+            .split("```toml\n")
+            .skip(1)
+            .filter_map(|block| block.split("```").next())
+            .find(|block| block.starts_with("[providers.openrouter.extra_body]"))
+            .expect("CONFIGURATION.md documents the extra_body example");
+        validate("docs/CONFIGURATION.md", from_reference);
     }
 
     /// The config file is user-facing documentation as much as configuration:

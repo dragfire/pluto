@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem::discriminant;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 
@@ -25,7 +25,7 @@ use super::protocol::{
 };
 use super::spec::{Agent, ToolFilter};
 use super::{AgentError, Result};
-use crate::config::{CompactionMode, ReasoningEffort};
+use crate::config::{CompactionMode, ReasoningEffort, RetryConfig};
 use crate::context::{
     BYTES_PER_TOKEN, ContextAssembler, ResolvedHistoryBudget, explicit_context_limit_tokens,
     message_bytes, plain_message_bytes, system_message,
@@ -262,6 +262,11 @@ type ToolTasks = HashMap<ToolCallId, AbortOnDropHandle<Result<()>>>;
 struct LlmTask {
     cancel: CancellationToken,
     handle: AbortOnDropHandle<Result<()>>,
+    /// Provider requests the task has made, written by the task and read by
+    /// the actor when it reports a failure. Shared rather than carried on
+    /// `AgentInput::LlmFailed` so the protocol, and the persisted fault text,
+    /// stay as they were.
+    attempts: Arc<AtomicU32>,
 }
 
 /// Actor-owned state. Only `ExecutingTools` owns tool tasks; persisted pending
@@ -462,6 +467,10 @@ pub struct AgentRunner {
     /// attempt: reporting the failure when it happens would say what went wrong
     /// without saying what it cost.
     pending_compaction_failure: Mutex<Option<CompactionFailure>>,
+    /// How a model request that fails before any of its response was used is
+    /// retried. Fixed for the runner's life: it is set once from configuration
+    /// and nothing in a session changes it.
+    retry: RetryConfig,
 }
 
 /// Hand-written because `resolver` is a boxed closure, which has no `Debug`
@@ -488,6 +497,7 @@ impl std::fmt::Debug for AgentRunner {
             .field("trim_reported", &self.trim_reported)
             .field("compaction_mode", &self.compaction_mode)
             .field("compaction_retry", &self.compaction_retry)
+            .field("retry", &self.retry)
             .finish_non_exhaustive()
     }
 }
@@ -528,7 +538,15 @@ impl AgentRunner {
             compaction_mode: RwLock::new(CompactionMode::default()),
             compaction_retry: Mutex::new(CompactionRetry::default()),
             pending_compaction_failure: Mutex::new(None),
+            retry: RetryConfig::default(),
         }
+    }
+
+    /// Set the policy for retrying a failed model request. The default retries
+    /// twice; `RetryConfig::new(1, ..)` turns retrying off.
+    pub fn with_retry_policy(mut self, retry: RetryConfig) -> Self {
+        self.retry = retry;
+        self
     }
 
     /// Enable live agent and model switching: give the runner a resolver that
@@ -680,6 +698,18 @@ impl AgentRunner {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .spec
             .clone()
+    }
+
+    /// The provider and model a request is going to, for log fields: the
+    /// adapter's own name (`openrouter`, or `openai-compatible` for a custom
+    /// endpoint) and the selected model id.
+    fn request_identity(&self) -> (String, String) {
+        let spec = self.spec();
+        let provider = self.provider_for(spec.provider_id()).map_or_else(
+            || spec.provider_id().to_string(),
+            |provider| provider.name().to_string(),
+        );
+        (provider, self.selection().model)
     }
 
     /// The live agent/model pair.
@@ -999,26 +1029,40 @@ impl AgentRunner {
 
     /// Emit an event to the frontend, recording it for diagnostics.
     ///
-    /// Three variants log their payload; everything else logs only its kind.
-    /// That asymmetry is the point. `TextChunk` and `ReasoningChunk` are ~96%
-    /// of all events, and their payload is the model's output — spraying it
-    /// into a file on disk is exactly what a debug log should not do. But a
-    /// `Notice`/`Error` recorded as a bare `event_kind="notice"` cannot be told
-    /// apart from any other notice afterwards, which left "the model request
-    /// ended without a reply" uncountable across a 199 MB log; and `usage` is
-    /// what distinguishes a provider that returned nothing from a model that
-    /// spent its whole output budget in the reasoning channel and had the
-    /// truncation reported as `stop`.
+    /// Three variants log more than their kind; everything else logs only its
+    /// kind. That asymmetry is the point. `TextChunk` and `ReasoningChunk` are
+    /// ~96% of all events, and their payload is the model's output — spraying
+    /// it into a file on disk is exactly what a debug log should not do. But a
+    /// `Notice` recorded as a bare `event_kind="notice"` cannot be told apart
+    /// from any other notice afterwards, which left "the model request ended
+    /// without a reply" uncountable across a 199 MB log; and `usage` is what
+    /// distinguishes a provider that returned nothing from a model that spent
+    /// its whole output budget in the reasoning channel and had the truncation
+    /// reported as `stop`.
+    ///
+    /// `Error` and `Progress` text can be provider-controlled (an error body, a
+    /// retry notice quoting one, a URL), so it follows `payload_logging_enabled`
+    /// like every other payload; without it only the length is logged. `Notice`
+    /// texts are fixed strings and stay.
     pub async fn emit(&self, event: AgentEvent) -> Result<()> {
         let event_kind: &'static str = (&event).into();
         match &event {
             // `detail`, not `message`: tracing reserves `message` for the
             // event's own text, so recording it under that name replaces
             // "emitting agent event" instead of adding a greppable field.
-            AgentEvent::Notice(detail)
-            | AgentEvent::Progress(detail)
-            | AgentEvent::Error(detail) => {
+            AgentEvent::Notice(detail) => {
                 tracing::debug!(event_kind, detail = %detail, "emitting agent event");
+            }
+            AgentEvent::Progress(detail) | AgentEvent::Error(detail) => {
+                if crate::providers::payload_logging_enabled() {
+                    tracing::debug!(event_kind, detail = %detail, "emitting agent event");
+                } else {
+                    tracing::debug!(
+                        event_kind,
+                        detail_bytes = detail.len(),
+                        "emitting agent event"
+                    );
+                }
             }
             AgentEvent::StreamUsage {
                 input_tokens,
@@ -1441,6 +1485,39 @@ impl AgentRunner {
                 .await?;
         }
         if let AgentInput::LlmFailed(message) = &input {
+            // The durable trace of a fault: `emit` records `Error` at debug,
+            // below the default filter, and the fault state is overwritten by
+            // the next prompt. Default lines carry `kind` and `safe_detail`
+            // only; the error's text can be provider-controlled, so it is
+            // added behind `payload_logging_enabled`. `detail`, not `message`,
+            // which tracing reserves for the event.
+            let (provider, model) = self.request_identity();
+            let attempts = turn
+                .llm_task
+                .as_ref()
+                .map_or(0, |task| task.attempts.load(Ordering::Relaxed));
+            if crate::providers::payload_logging_enabled() {
+                tracing::error!(
+                    session_id = %session_id,
+                    provider = %provider,
+                    model = %model,
+                    attempts,
+                    kind = %message.kind(),
+                    safe_detail = %message.safe_detail(),
+                    detail = %message,
+                    "model request failed"
+                );
+            } else {
+                tracing::error!(
+                    session_id = %session_id,
+                    provider = %provider,
+                    model = %model,
+                    attempts,
+                    kind = %message.kind(),
+                    safe_detail = %message.safe_detail(),
+                    "model request failed"
+                );
+            }
             self.emit(AgentEvent::Error(message.to_string())).await?;
         }
 
@@ -1890,13 +1967,30 @@ impl AgentRunner {
                 {
                     Ok(requirement) => requirement,
                     Err(error) => {
-                        tracing::warn!(
-                            call_id = %call.id.as_str(),
-                            tool = %call.name,
-                            %error,
-                            "tool call could not be classified for approval; \
-                             dispatching sandboxed so the failure reaches the model"
-                        );
+                        // The error quotes the model's rejected argument, so
+                        // its text follows `payload_logging_enabled`. The
+                        // model still receives the full message from
+                        // `execute_call`.
+                        if crate::providers::payload_logging_enabled() {
+                            tracing::warn!(
+                                call_id = %call.id.as_str(),
+                                tool = %call.name,
+                                kind = %error.kind(),
+                                safe_detail = %error.safe_detail(),
+                                %error,
+                                "tool call could not be classified for approval; \
+                                 dispatching sandboxed so the failure reaches the model"
+                            );
+                        } else {
+                            tracing::warn!(
+                                call_id = %call.id.as_str(),
+                                tool = %call.name,
+                                kind = %error.kind(),
+                                safe_detail = %error.safe_detail(),
+                                "tool call could not be classified for approval; \
+                                 dispatching sandboxed so the failure reaches the model"
+                            );
+                        }
                         continue;
                     }
                 };
@@ -2037,15 +2131,18 @@ impl AgentRunner {
                             "model request started without a prompt-turn budget".to_string(),
                         )
                     })?;
+                let attempts = Arc::new(AtomicU32::new(0));
                 let handle = AbortOnDropHandle::new(self.spawn_llm_task(
                     session_id,
                     self.input_tx(),
                     token.clone(),
                     model_silence_timeout,
+                    Arc::clone(&attempts),
                 ));
                 turn.llm_task = Some(LlmTask {
                     cancel: token,
                     handle,
+                    attempts,
                 });
             }
             (
@@ -2112,7 +2209,7 @@ impl AgentRunner {
                             Some(GrantResolution::NeedsAsk(reason)) => Some(ApprovalCall {
                                 id: call.id.as_str().to_string(),
                                 name: call.name.clone(),
-                                args: call.args.clone(),
+                                args: call.args.raw().to_string(),
                                 reason: *reason,
                             }),
                             Some(GrantResolution::AutoApproved(_)) | None => None,
@@ -2974,11 +3071,26 @@ impl AgentRunner {
         failure: CompactionFailure,
     ) -> CompactionAttempt {
         let mut failure = failure;
-        tracing::warn!(
-            session_id,
-            reason = %failure.message(),
-            "context summarization did not produce an effective request; trimming instead"
-        );
+        let failure_kind = match &failure {
+            CompactionFailure::Provider(_) => "provider",
+            CompactionFailure::Unusable(_) => "unusable_summary",
+            CompactionFailure::Ineffective { .. } => "ineffective",
+            CompactionFailure::Abandoned => "abandoned",
+        };
+        if crate::providers::payload_logging_enabled() {
+            tracing::warn!(
+                session_id,
+                failure_kind,
+                reason = %failure.message(),
+                "context summarization did not produce an effective request; trimming instead"
+            );
+        } else {
+            tracing::warn!(
+                session_id,
+                failure_kind,
+                "context summarization did not produce an effective request; trimming instead"
+            );
+        }
         let mut retry = self
             .compaction_retry
             .lock()
@@ -3026,6 +3138,7 @@ impl AgentRunner {
         input_tx: mpsc::Sender<AgentInput>,
         cancel_token: tokio_util::sync::CancellationToken,
         model_silence_timeout: Duration,
+        attempts: Arc<AtomicU32>,
     ) -> tokio::task::JoinHandle<Result<()>> {
         let this = Arc::clone(self);
         let session_id = session_id.to_string();
@@ -3260,51 +3373,49 @@ impl AgentRunner {
                         .await?;
                 }
                 let history = prepared.messages;
-                let mut assistant_text = String::new();
-                let mut reasoning_text = String::new();
-                let mut calls = Vec::new();
-                let mut tool_call_drafts: HashMap<u32, (String, Instant)> = HashMap::new();
-                let mut phase = LlmPhase::Connecting;
-                let mut stream = tokio::select! {
-                    biased;
-                    _ = cancel_token.cancelled() => {
-                        input_tx.send(AgentInput::LlmCancelled).await?;
-                        return Ok::<(), AgentError>(());
-                    }
-                    result = tokio::time::timeout(
-                        model_silence_timeout,
-                        provider.stream(&history, &schemas, this.request_options()),
-                    ) => {
-                        match result {
-                            Ok(stream) => stream.map_err(|error| this.provider_error(error))?,
-                            Err(_) => return Err(this.provider_error(ProviderError::TimedOut {
-                                provider: provider.name().to_string(),
-                                phase: ProviderTimeoutPhase::InitialResponse,
-                                timeout: model_silence_timeout,
-                            })),
-                        }
-                    },
-                };
-
+                let retry = this.retry;
+                let mut output = LlmOutput::new(&this, &input_tx);
+                let mut attempt: u32 = 0;
                 loop {
-                    tokio::select! {
-                        biased;
-                        _ = cancel_token.cancelled() => {
-                            save_assistant_turn(
-                                this.history_store.as_ref(),
-                                &session_id,
-                                assistant_text,
-                                reasoning_text,
-                                Vec::new(),
-                            )
-                            .await?;
-                            input_tx.send(AgentInput::LlmCancelled).await?;
-                            return Ok::<(), AgentError>(());
-                        }
-                        next = tokio::time::timeout(model_silence_timeout, stream.next()) => {
-                            let event = match next {
-                                Ok(event) => event,
-                                Err(_) => {
+                    attempt += 1;
+                    attempts.store(attempt, Ordering::Relaxed);
+                    let mut assistant_text = String::new();
+                    let mut reasoning_text = String::new();
+                    let mut calls = Vec::new();
+                    let mut tool_call_drafts: HashMap<u32, (String, Instant)> = HashMap::new();
+                    let mut phase = LlmPhase::Connecting;
+                    // Every way this attempt can fail with a provider error
+                    // leaves through here, so whether to retry is decided in
+                    // one place. Everything else (cancellation, a stalled
+                    // stream, a persistence error, success) still returns.
+                    let failure: ProviderError = 'run: {
+                        let established = tokio::select! {
+                            biased;
+                            _ = cancel_token.cancelled() => {
+                                output.input(AgentInput::LlmCancelled).await?;
+                                return Ok::<(), AgentError>(());
+                            }
+                            result = tokio::time::timeout(
+                                model_silence_timeout,
+                                provider.stream(&history, &schemas, this.request_options()),
+                            ) => match result {
+                                Ok(established) => established,
+                                Err(_) => Err(ProviderError::TimedOut {
+                                    provider: provider.name().to_string(),
+                                    phase: ProviderTimeoutPhase::InitialResponse,
+                                    timeout: model_silence_timeout,
+                                }),
+                            },
+                        };
+                        let mut stream = match established {
+                            Ok(stream) => stream,
+                            Err(error) => break 'run error,
+                        };
+
+                        loop {
+                            tokio::select! {
+                                biased;
+                                _ = cancel_token.cancelled() => {
                                     save_assistant_turn(
                                         this.history_store.as_ref(),
                                         &session_id,
@@ -3313,171 +3424,231 @@ impl AgentRunner {
                                         Vec::new(),
                                     )
                                     .await?;
-                                    return Err(this.provider_error(ProviderError::TimedOut {
-                                        provider: provider.name().to_string(),
-                                        phase: ProviderTimeoutPhase::StreamInactivity,
-                                        timeout: model_silence_timeout,
-                                    }));
+                                    output.input(AgentInput::LlmCancelled).await?;
+                                    return Ok::<(), AgentError>(());
                                 }
-                            };
-                            let Some(event) = event else {
-                                tracing::info!(
-                                    session_id,
-                                    assembled_request_bytes,
-                                    prompt_tokens = Option::<u64>::None,
-                                    output_tokens = Option::<u64>::None,
-                                    "context request usage observation"
-                                );
-                                if let Err(error) = this.validate_model_tool_calls(&calls) {
-                                    save_assistant_turn(
-                                        this.history_store.as_ref(),
-                                        &session_id,
-                                        assistant_text,
-                                        reasoning_text,
-                                        Vec::new(),
-                                    )
-                                    .await?;
-                                    return Err(error);
-                                }
-                                // Computed before the move: `assistant_text`
-                                // is consumed by the save below.
-                                let produced_text = !assistant_text.is_empty();
-                                let response = assistant_text.clone();
-                                save_assistant_turn(
-                                    this.history_store.as_ref(),
-                                    &session_id,
-                                    assistant_text,
-                                    reasoning_text,
-                                    calls.clone(),
-                                )
-                                .await?;
-                                input_tx.send(AgentInput::LlmCompleted {
-                                    calls,
-                                    response,
-                                    // The stream closed without ever saying
-                                    // why (no `Done` event).
-                                    stop_reason: None,
-                                    produced_text,
-                                    // Usage rides on `Done`, which never
-                                    // arrived. This request contributes
-                                    // nothing to the token budget — the
-                                    // alternative, refusing to continue, would
-                                    // turn a provider quirk into a failure.
-                                    usage: None,
-                                })
-                                .await?;
-                                return Ok(());
-                            };
-                            let event = match event {
-                                Ok(event) => event,
-                                Err(error) => {
-                                    save_assistant_turn(
-                                        this.history_store.as_ref(),
-                                        &session_id,
-                                        assistant_text,
-                                        reasoning_text,
-                                        Vec::new(),
-                                    )
-                                    .await?;
-                                    return Err(this.provider_error(error));
-                                }
-                            };
-                            match event {
-                                StreamEvent::TextChunk(chunk) => {
-                                    if phase != LlmPhase::Streaming {
-                                        input_tx.send(AgentInput::StreamingStarted).await?;
-                                        phase = LlmPhase::Streaming;
-                                    }
-                                    assistant_text.push_str(&chunk);
-                                    this.emit(AgentEvent::TextChunk(chunk)).await?;
-                                }
-                                StreamEvent::ReasoningChunk(chunk) => {
-                                    if phase != LlmPhase::Reasoning {
-                                        input_tx.send(AgentInput::ReasoningStarted).await?;
-                                        phase = LlmPhase::Reasoning;
-                                    }
-                                    reasoning_text.push_str(&chunk);
-                                    this.emit(AgentEvent::ReasoningChunk(chunk)).await?;
-                                }
-                                StreamEvent::ToolCallDraft(draft) => {
-                                    let now = Instant::now();
-                                    let should_emit = tool_call_drafts
-                                        .get(&draft.index)
-                                        .is_none_or(|(previous_name, emitted_at)| {
-                                            previous_name != &draft.name
-                                                || now.saturating_duration_since(*emitted_at)
-                                                    >= TOOL_CALL_DRAFT_HEARTBEAT
-                                        });
-                                    if should_emit {
-                                        this.emit(AgentEvent::ToolCallPreparing {
-                                            name: draft.name.clone(),
-                                            args_bytes: draft.args_bytes,
-                                        })
-                                        .await?;
-                                        tool_call_drafts.insert(draft.index, (draft.name, now));
-                                    }
-                                }
-                                StreamEvent::ToolCalls(mut stream_calls) => calls.append(&mut stream_calls),
-                                StreamEvent::Done { stop_reason, usage } => {
-                                    tracing::info!(
-                                        session_id,
-                                        assembled_request_bytes,
-                                        prompt_tokens = usage.as_ref().map(|usage| usage.input_tokens),
-                                        output_tokens = usage.as_ref().map(|usage| usage.output_tokens),
-                                        "context request usage observation"
-                                    );
-                                    if let Some(usage) = &usage {
-                                        this.emit(AgentEvent::StreamUsage {
-                                            input_tokens: usage.input_tokens,
-                                            output_tokens: usage.output_tokens,
-                                            cached_input_tokens: usage.cached_input_tokens,
-                                            cache_write_tokens: usage.cache_write_tokens,
-                                        }).await?;
-                                    }
-                                    if let Err(error) = this.validate_model_tool_calls(&calls) {
+                                next = tokio::time::timeout(model_silence_timeout, stream.next()) => {
+                                    let event = match next {
+                                        Ok(event) => event,
+                                        Err(_) => {
+                                            save_assistant_turn(
+                                                this.history_store.as_ref(),
+                                                &session_id,
+                                                assistant_text,
+                                                reasoning_text,
+                                                Vec::new(),
+                                            )
+                                            .await?;
+                                            return Err(this.provider_error(ProviderError::TimedOut {
+                                                provider: provider.name().to_string(),
+                                                phase: ProviderTimeoutPhase::StreamInactivity,
+                                                timeout: model_silence_timeout,
+                                            }));
+                                        }
+                                    };
+                                    let Some(event) = event else {
+                                        tracing::info!(
+                                            session_id,
+                                            assembled_request_bytes,
+                                            prompt_tokens = Option::<u64>::None,
+                                            output_tokens = Option::<u64>::None,
+                                            "context request usage observation"
+                                        );
+                                        if let Err(error) = this.validate_model_tool_calls(&calls) {
+                                            save_assistant_turn(
+                                                this.history_store.as_ref(),
+                                                &session_id,
+                                                assistant_text,
+                                                reasoning_text,
+                                                Vec::new(),
+                                            )
+                                            .await?;
+                                            return Err(error);
+                                        }
+                                        let produced_text = !assistant_text.is_empty();
+                                        let response = assistant_text.clone();
                                         save_assistant_turn(
                                             this.history_store.as_ref(),
                                             &session_id,
                                             assistant_text,
                                             reasoning_text,
-                                            Vec::new(),
+                                            calls.clone(),
                                         )
                                         .await?;
-                                        return Err(error);
+                                        output.input(AgentInput::LlmCompleted {
+                                            calls,
+                                            response,
+                                            stop_reason: None,
+                                            produced_text,
+                                            usage: None,
+                                        })
+                                        .await?;
+                                        return Ok(());
+                                    };
+                                    let event = match event {
+                                        Ok(event) => event,
+                                        Err(error) => break 'run error,
+                                    };
+                                    match event {
+                                        StreamEvent::TextChunk(chunk) => {
+                                            if phase != LlmPhase::Streaming {
+                                                output.input(AgentInput::StreamingStarted).await?;
+                                                phase = LlmPhase::Streaming;
+                                            }
+                                            assistant_text.push_str(&chunk);
+                                            output.emit(AgentEvent::TextChunk(chunk)).await?;
+                                        }
+                                        StreamEvent::ReasoningChunk(chunk) => {
+                                            if phase != LlmPhase::Reasoning {
+                                                output.input(AgentInput::ReasoningStarted).await?;
+                                                phase = LlmPhase::Reasoning;
+                                            }
+                                            reasoning_text.push_str(&chunk);
+                                            output.emit(AgentEvent::ReasoningChunk(chunk)).await?;
+                                        }
+                                        StreamEvent::ToolCallDraft(draft) => {
+                                            let now = Instant::now();
+                                            let should_emit = tool_call_drafts
+                                                .get(&draft.index)
+                                                .is_none_or(|(previous_name, emitted_at)| {
+                                                    previous_name != &draft.name
+                                                        || now.saturating_duration_since(*emitted_at)
+                                                            >= TOOL_CALL_DRAFT_HEARTBEAT
+                                                });
+                                            if should_emit {
+                                                output.emit(AgentEvent::ToolCallPreparing {
+                                                    name: draft.name.clone(),
+                                                    args_bytes: draft.args_bytes,
+                                                })
+                                                .await?;
+                                                tool_call_drafts.insert(draft.index, (draft.name, now));
+                                            }
+                                        }
+                                        StreamEvent::ToolCalls(mut stream_calls) => {
+                                            // Calls are attempt-local but already affect the next model turn.
+                                            output.commit();
+                                            calls.append(&mut stream_calls);
+                                        }
+                                        StreamEvent::Done { stop_reason, usage } => {
+                                            tracing::info!(
+                                                session_id,
+                                                assembled_request_bytes,
+                                                prompt_tokens = usage.as_ref().map(|usage| usage.input_tokens),
+                                                output_tokens = usage.as_ref().map(|usage| usage.output_tokens),
+                                                "context request usage observation"
+                                            );
+                                            if let Some(usage) = &usage {
+                                                output.emit(AgentEvent::StreamUsage {
+                                                    input_tokens: usage.input_tokens,
+                                                    output_tokens: usage.output_tokens,
+                                                    cached_input_tokens: usage.cached_input_tokens,
+                                                    cache_write_tokens: usage.cache_write_tokens,
+                                                }).await?;
+                                            }
+                                            if let Err(error) = this.validate_model_tool_calls(&calls) {
+                                                save_assistant_turn(
+                                                    this.history_store.as_ref(),
+                                                    &session_id,
+                                                    assistant_text,
+                                                    reasoning_text,
+                                                    Vec::new(),
+                                                )
+                                                .await?;
+                                                return Err(error);
+                                            }
+                                            let produced_text = !assistant_text.is_empty();
+                                            let response = assistant_text.clone();
+                                            save_assistant_turn(
+                                                this.history_store.as_ref(),
+                                                &session_id,
+                                                assistant_text,
+                                                reasoning_text,
+                                                calls.clone(),
+                                            )
+                                            .await?;
+                                            output.input(AgentInput::LlmCompleted {
+                                                calls,
+                                                response,
+                                                stop_reason: Some(stop_reason),
+                                                produced_text,
+                                                usage,
+                                            })
+                                            .await?;
+                                            return Ok(());
+                                        }
+                                        StreamEvent::Error(error) => break 'run error,
                                     }
-                                    let produced_text = !assistant_text.is_empty();
-                                    let response = assistant_text.clone();
-                                    save_assistant_turn(
-                                        this.history_store.as_ref(),
-                                        &session_id,
-                                        assistant_text,
-                                        reasoning_text,
-                                        calls.clone(),
-                                    )
-                                    .await?;
-                                    input_tx.send(AgentInput::LlmCompleted {
-                                        calls,
-                                        response,
-                                        stop_reason: Some(stop_reason),
-                                        produced_text,
-                                        usage,
-                                    })
-                                    .await?;
-                                    return Ok(());
-                                }
-                                StreamEvent::Error(error) => {
-                                    save_assistant_turn(
-                                        this.history_store.as_ref(),
-                                        &session_id,
-                                        assistant_text,
-                                        reasoning_text,
-                                        Vec::new(),
-                                    )
-                                    .await?;
-                                    return Err(this.provider_error(error));
                                 }
                             }
                         }
+                    };
+
+                    // A retry is invisible only while nothing of the response
+                    // has left this task: text, a phase change, a tool-call
+                    // draft or an accumulated call would all be duplicated by
+                    // a second request. `committed` is the type's fact, not an
+                    // inference from `assistant_text`, which is empty while a
+                    // tool call is being drafted.
+                    let delay = (!output.committed()
+                        && failure.is_retryable()
+                        && attempt < retry.max_attempts())
+                    .then(|| retry.backoff(attempt, rand::random_range(0.0..=1.0)));
+                    let Some(delay) = delay else {
+                        save_assistant_turn(
+                            this.history_store.as_ref(),
+                            &session_id,
+                            assistant_text,
+                            reasoning_text,
+                            Vec::new(),
+                        )
+                        .await?;
+                        return Err(this.provider_error(failure));
+                    };
+
+                    let (provider_name, model) = this.request_identity();
+                    let delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+                    if crate::providers::payload_logging_enabled() {
+                        tracing::warn!(
+                            session_id = %session_id,
+                            provider = %provider_name,
+                            model = %model,
+                            attempt,
+                            max_attempts = retry.max_attempts(),
+                            delay_ms,
+                            kind = %failure.kind(),
+                            safe_detail = %failure.safe_detail(),
+                            detail = %failure,
+                            "model request failed; retrying"
+                        );
+                    } else {
+                        tracing::warn!(
+                            session_id = %session_id,
+                            provider = %provider_name,
+                            model = %model,
+                            attempt,
+                            max_attempts = retry.max_attempts(),
+                            delay_ms,
+                            kind = %failure.kind(),
+                            safe_detail = %failure.safe_detail(),
+                            "model request failed; retrying"
+                        );
+                    }
+                    output
+                        .progress(format!(
+                            "model request failed: {failure}. Retrying in {:.1}s (attempt {} of {})",
+                            delay.as_secs_f64(),
+                            attempt + 1,
+                            retry.max_attempts()
+                        ))
+                        .await?;
+                    // Cancellable: the user must not wait out a backoff to stop.
+                    tokio::select! {
+                        biased;
+                        _ = cancel_token.cancelled() => {
+                            output.input(AgentInput::LlmCancelled).await?;
+                            return Ok(());
+                        }
+                        _ = tokio::time::sleep(delay) => {}
                     }
                 }
             }
@@ -3496,9 +3667,7 @@ impl AgentRunner {
         if self.compaction_mode() == CompactionMode::Off
             && !matches!(&error, ProviderError::TimedOut { .. })
         {
-            AgentError::Failure(format!(
-                "{error}. Automatic context bounds are disabled; use `/compact summarize` to enable summarization and a history budget"
-            ))
+            AgentError::ProviderWithRetainedHistory { error }
         } else {
             AgentError::from(error)
         }
@@ -3535,7 +3704,7 @@ impl AgentRunner {
                 this.emit(AgentEvent::ToolStarted {
                     id: id.as_str().to_string(),
                     name: name.clone(),
-                    args: call.args.clone(),
+                    args: call.args.raw().to_string(),
                 })
                 .await?;
 
@@ -3754,6 +3923,60 @@ async fn halt_background_work(
     }
 }
 
+/// Everything the LLM task lets out of itself.
+///
+/// Whether a failed request may be retried depends on whether any of its
+/// response has already been used, and "anything has left the task" is a fact
+/// about the sends, not something to re-derive from the accumulators. Routing
+/// every event and input through here means a new send site cannot forget to
+/// record it. A model request that fails while this is still uncommitted has
+/// had no effect, and repeating it duplicates nothing.
+struct LlmOutput<'a> {
+    runner: &'a AgentRunner,
+    input_tx: &'a mpsc::Sender<AgentInput>,
+    committed: bool,
+}
+
+impl<'a> LlmOutput<'a> {
+    fn new(runner: &'a AgentRunner, input_tx: &'a mpsc::Sender<AgentInput>) -> Self {
+        Self {
+            runner,
+            input_tx,
+            committed: false,
+        }
+    }
+
+    fn committed(&self) -> bool {
+        self.committed
+    }
+
+    /// Record that the response now exists somewhere other than the request's
+    /// own retry loop, for a case with no send to hang the flag on.
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+
+    /// Send an event to the frontend. Marked committed before the send, so a
+    /// send that fails part-way still counts.
+    async fn emit(&mut self, event: AgentEvent) -> Result<()> {
+        self.committed = true;
+        self.runner.emit(event).await
+    }
+
+    async fn input(&mut self, input: AgentInput) -> Result<()> {
+        self.committed = true;
+        self.input_tx.send(input).await?;
+        Ok(())
+    }
+
+    /// A notice about the request itself, not about its response. Deliberately
+    /// not a commit: a retry that announced itself and thereby forbade its own
+    /// next attempt would be a retry that could never happen.
+    async fn progress(&self, detail: String) -> Result<()> {
+        self.runner.emit(AgentEvent::Progress(detail)).await
+    }
+}
+
 async fn save_assistant_turn(
     history_store: &History,
     session_id: &str,
@@ -3799,6 +4022,7 @@ mod tests {
         CompactionHistorySnapshot, SystemTime, VecDeque, await_compaction_continuation,
         drain_prompt_turn_inputs, preempts_budget, resolve_grant, selected_user_prompts_are_pinned,
     };
+    use crate::providers::ProviderError;
     use crate::providers::ToolCallId;
     use crate::store::HistoryStore;
     use crate::tools::{
@@ -3820,7 +4044,10 @@ mod tests {
     #[derive(Debug, Default)]
     struct CompactionProbe {
         requests: std::sync::Mutex<Vec<ProbeRequest>>,
+        summary_failure: Option<&'static str>,
     }
+
+    const COMPACTION_PROVIDER_SENTINEL: &str = "COMPACTION_PROVIDER_DETAIL_SENTINEL";
 
     impl crate::registry::Named for CompactionProbe {
         fn name(&self) -> &'static str {
@@ -3844,6 +4071,12 @@ mod tests {
                 history: history.to_vec(),
                 options,
             });
+            if is_summary && let Some(message) = self.summary_failure {
+                return Err(crate::providers::ProviderError::Protocol {
+                    provider: "compaction-probe".to_string(),
+                    message: message.to_string(),
+                });
+            }
             let response = if is_summary {
                 format!(
                     "## Task and constraints\n{}",
@@ -4229,6 +4462,184 @@ mod tests {
         assert!(runner.compaction_retry.lock().unwrap().may_attempt(500_000));
     }
 
+    fn capture_runner_compaction_failure(payload_logging: bool) -> (String, String) {
+        let mut failure_detail = None;
+        let captured = crate::log_capture::capture(|| {
+            let _setting = crate::providers::forced_payload_logging::force(payload_logging);
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let session_id = "compaction-log";
+                    let store = Arc::new(crate::history::History::in_memory().await.unwrap());
+                    store
+                        .save_message(
+                            session_id,
+                            probe_message(crate::history::Role::User, "opening task"),
+                        )
+                        .await
+                        .unwrap();
+                    store
+                        .save_message(
+                            session_id,
+                            probe_message(
+                                crate::history::Role::Assistant,
+                                "covered work ".repeat(4_500),
+                            ),
+                        )
+                        .await
+                        .unwrap();
+                    let covered_through = store
+                        .checkpoint_boundary(session_id, 0)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    store
+                        .save_checkpoint(
+                            session_id,
+                            covered_through,
+                            "Earlier decisions remain active.",
+                        )
+                        .await
+                        .unwrap();
+                    store
+                        .save_message(
+                            session_id,
+                            probe_message(crate::history::Role::User, "opening task"),
+                        )
+                        .await
+                        .unwrap();
+                    store
+                        .save_message(
+                            session_id,
+                            probe_message(crate::history::Role::User, "newer tail task"),
+                        )
+                        .await
+                        .unwrap();
+                    for _ in 0..10 {
+                        store
+                            .save_message(
+                                session_id,
+                                probe_message(
+                                    crate::history::Role::Assistant,
+                                    "recent work ".repeat(4_500),
+                                ),
+                            )
+                            .await
+                            .unwrap();
+                    }
+
+                    let provider = Arc::new(CompactionProbe {
+                        summary_failure: Some(COMPACTION_PROVIDER_SENTINEL),
+                        ..Default::default()
+                    });
+                    let mut providers: crate::providers::LlmProviderRegistry =
+                        crate::registry::Registry::new();
+                    providers.register("compaction-probe", provider);
+                    let (event_tx, mut event_rx) = mpsc::channel(256);
+                    let (input_tx, input_rx) = mpsc::channel(256);
+                    let runner = Arc::new(super::AgentRunner::new(
+                        store,
+                        providers,
+                        crate::registry::Registry::new(),
+                        crate::tools::ExecutionContext::with_test_policy(
+                            std::env::current_dir().unwrap(),
+                        ),
+                        event_tx,
+                        input_tx.clone(),
+                        Arc::new(crate::agent::AgentSpec {
+                            name: "test".to_string(),
+                            provider: "compaction-probe".to_string(),
+                            system_prompt: "You are a test agent.".to_string(),
+                            tools: crate::agent::ToolFilter::All,
+                            budget: crate::agent::PromptTurnBudget::default(),
+                            max_history_bytes: None,
+                        }),
+                    ));
+                    let running = Arc::clone(&runner);
+                    let loop_task =
+                        tokio::spawn(async move { running.run_loop(session_id, input_rx).await });
+                    input_tx
+                        .send(AgentInput::Prompt("continue".to_string()))
+                        .await
+                        .unwrap();
+                    failure_detail = Some(
+                        tokio::time::timeout(Duration::from_secs(10), async {
+                            loop {
+                                match event_rx.recv().await {
+                                    Some(AgentEvent::ContextCompactionFailed {
+                                        reason, ..
+                                    }) => {
+                                        break reason.message();
+                                    }
+                                    Some(AgentEvent::PromptTurnComplete { .. }) => {
+                                        panic!("prompt completed without a compaction failure")
+                                    }
+                                    Some(AgentEvent::Error(error)) => {
+                                        panic!(
+                                            "runner errored before reporting compaction: {error}"
+                                        )
+                                    }
+                                    Some(_) => {}
+                                    None => panic!("runner event channel closed before completion"),
+                                }
+                            }
+                        })
+                        .await
+                        .expect("the runner should fail summary generation"),
+                    );
+                    runner.shutdown().await.unwrap();
+                    loop_task.await.unwrap().unwrap();
+                });
+        });
+        (
+            captured,
+            failure_detail.expect("the runner emitted compaction detail"),
+        )
+    }
+
+    #[test]
+    fn compaction_provider_fault_details_stay_out_of_default_logs() {
+        let (default_log, failure_detail) = capture_runner_compaction_failure(false);
+        let default_warnings: Vec<&str> = default_log
+            .lines()
+            .filter(|line| {
+                line.contains("context summarization did not produce an effective request")
+            })
+            .collect();
+        assert_eq!(default_warnings.len(), 1, "{default_log}");
+        assert!(
+            default_warnings[0].contains("failure_kind=\"provider\""),
+            "{}",
+            default_warnings[0]
+        );
+        assert!(
+            !default_warnings[0].contains(COMPACTION_PROVIDER_SENTINEL),
+            "provider detail leaked into the default warning: {}",
+            default_warnings[0]
+        );
+        assert!(
+            failure_detail.contains(COMPACTION_PROVIDER_SENTINEL),
+            "the emitted ContextCompactionFailed detail lost the provider message: {failure_detail}"
+        );
+
+        let (payload_log, payload_failure_detail) = capture_runner_compaction_failure(true);
+        let payload_warnings: Vec<&str> = payload_log
+            .lines()
+            .filter(|line| {
+                line.contains("context summarization did not produce an effective request")
+            })
+            .collect();
+        assert_eq!(payload_warnings.len(), 1, "{payload_log}");
+        assert!(
+            payload_warnings[0].contains(COMPACTION_PROVIDER_SENTINEL),
+            "explicit payload logging omitted provider detail: {}",
+            payload_warnings[0]
+        );
+        assert_eq!(payload_failure_detail, failure_detail);
+    }
+
     #[tokio::test]
     async fn cancelling_a_summary_request_sends_no_followup_provider_request() {
         let store = Arc::new(crate::history::History::in_memory().await.unwrap());
@@ -4381,6 +4792,7 @@ mod tests {
             input_tx,
             cancel.clone(),
             Duration::from_secs(5),
+            Arc::new(std::sync::atomic::AtomicU32::new(0)),
         );
 
         match tokio::time::timeout(Duration::from_secs(5), input_rx.recv())
@@ -4532,6 +4944,694 @@ mod tests {
         // because a provider was retired while its request was still live.
         assert!(!before.contains("prior-secret"), "{before}");
         assert!(!after.contains("prior-secret"), "{after}");
+    }
+
+    /// A provider that fails the same transient way on every request.
+    #[derive(Debug)]
+    struct AlwaysUpstream500;
+
+    impl crate::registry::Named for AlwaysUpstream500 {
+        fn name(&self) -> &'static str {
+            "openrouter"
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::providers::LlmProvider for AlwaysUpstream500 {
+        async fn stream(
+            &self,
+            _history: &[crate::history::Message],
+            _tools: &[serde_json::Value],
+            _options: crate::providers::LlmRequestOptions,
+        ) -> crate::providers::Result<crate::providers::TokenStream> {
+            Err(ProviderError::Protocol {
+                provider: "openrouter".to_string(),
+                message: "the provider reported an error mid-stream: Upstream error from \
+                          OpenInference: Internal server error"
+                    .to_string(),
+            })
+        }
+    }
+
+    /// The fault that left no trace: `emit` logs `Error` at debug and the
+    /// default filter is `pluto=info`, so a session that faulted repeatedly
+    /// had nothing in its logs. Driven through the real runner and read from
+    /// what a subscriber actually received.
+    #[test]
+    fn a_model_request_fault_and_its_retries_reach_the_default_log_without_the_conversation() {
+        const PROMPT: &str = "PROMPT_SENTINEL_f81c0e";
+        const SESSION: &str = "log-session-7";
+
+        let captured = crate::log_capture::capture(|| {
+            // Hermetic: the answer must not depend on the test environment.
+            let _off = crate::providers::forced_payload_logging::force(false);
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let mut providers: crate::providers::LlmProviderRegistry =
+                        crate::registry::Registry::new();
+                    providers.register("or/model", std::sync::Arc::new(AlwaysUpstream500));
+                    let (event_tx, mut event_rx) = mpsc::channel(64);
+                    let (input_tx, input_rx) = mpsc::channel(64);
+                    let runner = std::sync::Arc::new(
+                        super::AgentRunner::new(
+                            std::sync::Arc::new(
+                                crate::history::History::in_memory().await.unwrap(),
+                            ),
+                            providers,
+                            crate::registry::Registry::new(),
+                            crate::tools::ExecutionContext::with_test_policy(
+                                std::env::current_dir().unwrap(),
+                            ),
+                            event_tx,
+                            input_tx.clone(),
+                            std::sync::Arc::new(crate::agent::AgentSpec {
+                                name: "test".to_string(),
+                                provider: "or/model".to_string(),
+                                system_prompt: "test".to_string(),
+                                tools: crate::agent::ToolFilter::All,
+                                budget: crate::agent::PromptTurnBudget::default(),
+                                max_history_bytes: None,
+                            }),
+                        )
+                        .with_retry_policy(crate::config::RetryConfig::new(3, 1, 2).unwrap()),
+                    );
+                    let looping = std::sync::Arc::clone(&runner);
+                    let handle =
+                        tokio::spawn(async move { looping.run_loop(SESSION, input_rx).await });
+                    input_tx
+                        .send(AgentInput::Prompt(PROMPT.to_string()))
+                        .await
+                        .unwrap();
+                    loop {
+                        if matches!(event_rx.recv().await, Some(AgentEvent::Error(_)) | None) {
+                            break;
+                        }
+                    }
+                    handle.abort();
+                });
+        });
+
+        // After the message, so the span's own `session_id` cannot satisfy it.
+        let fields_after = |message: &str| -> Vec<&str> {
+            captured
+                .lines()
+                .filter_map(|line| line.split_once(message))
+                .map(|(before, after)| {
+                    assert!(
+                        before.contains("pluto_engine::agent::runner"),
+                        "unexpected target: {before}"
+                    );
+                    after
+                })
+                .collect()
+        };
+
+        let final_fault = fields_after("model request failed session_id");
+        assert_eq!(final_fault.len(), 1, "{captured}");
+        for expected in [
+            "=log-session-7",
+            "provider=openrouter",
+            "model=or/model",
+            "attempts=3",
+            "kind=protocol",
+            "safe_detail=provider=openrouter message_bytes=",
+        ] {
+            assert!(final_fault[0].contains(expected), "{expected}: {captured}");
+        }
+        let level = captured
+            .lines()
+            .find(|line| line.contains("model request failed session_id"))
+            .unwrap();
+        assert!(level.contains("ERROR"), "{level}");
+
+        let retries = fields_after("model request failed; retrying session_id");
+        assert_eq!(retries.len(), 2, "{captured}");
+        for (index, line) in retries.iter().enumerate() {
+            for expected in [
+                "provider=openrouter".to_string(),
+                "model=or/model".to_string(),
+                format!("attempt={}", index + 1),
+                "max_attempts=3".to_string(),
+                "delay_ms=".to_string(),
+                "kind=protocol".to_string(),
+            ] {
+                assert!(line.contains(&expected), "{expected}: {captured}");
+            }
+        }
+        assert!(
+            captured
+                .lines()
+                .filter(|line| line.contains("model request failed; retrying"))
+                .all(|line| line.contains("WARN")),
+            "{captured}"
+        );
+
+        // Metadata only: neither the conversation nor the provider's text.
+        assert!(
+            !captured.contains(PROMPT),
+            "the conversation reached the log: {captured}"
+        );
+        assert!(
+            !default_filter_lines(&captured).contains("Upstream error from OpenInference"),
+            "provider text reached the default log: {captured}"
+        );
+    }
+
+    /// What `pluto=info` would write: WARN and ERROR lines. The capture records
+    /// every level, and `emit` logs event text at debug, which the default
+    /// filter drops — so assertions about the default log read only these.
+    fn default_filter_lines(captured: &str) -> String {
+        captured
+            .lines()
+            .filter(|line| line.contains(" WARN ") || line.contains(" ERROR "))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    const BODY_SENTINEL: &str = "BODY_SENTINEL_5d2a91";
+    const URL_SENTINEL: &str = "URL_SENTINEL_77c0be";
+
+    #[derive(Debug, Clone, Copy)]
+    enum Fault {
+        /// A rejection whose message was read from the response body.
+        RejectedBody,
+        /// A transport failure whose `reqwest` text ends with the request URL.
+        TransportUrl,
+    }
+
+    #[derive(Debug)]
+    struct FaultingProvider(Fault);
+
+    impl crate::registry::Named for FaultingProvider {
+        fn name(&self) -> &'static str {
+            "openrouter"
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::providers::LlmProvider for FaultingProvider {
+        async fn stream(
+            &self,
+            _history: &[crate::history::Message],
+            _tools: &[serde_json::Value],
+            _options: crate::providers::LlmRequestOptions,
+        ) -> crate::providers::Result<crate::providers::TokenStream> {
+            Err(match self.0 {
+                Fault::RejectedBody => ProviderError::Rejected {
+                    provider: "openrouter".to_string(),
+                    status: 503,
+                    message: format!("upstream said: {BODY_SENTINEL}"),
+                    hint: String::new(),
+                },
+                Fault::TransportUrl => ProviderError::Transport {
+                    provider: "openrouter".to_string(),
+                    // A real connection failure, so the text is reqwest's own.
+                    source: reqwest::Client::new()
+                        .get(format!("http://127.0.0.1:1/v1?api_key={URL_SENTINEL}"))
+                        .send()
+                        .await
+                        .expect_err("nothing listens on port 1"),
+                },
+            })
+        }
+    }
+
+    struct Observed {
+        /// WARN and ERROR lines: what the default filter writes.
+        default_log: String,
+        /// Every level, TRACE included: what `log_level = "pluto=trace"`
+        /// would write. The sentinel checks use this one, because a leak that
+        /// only appears at debug is still a leak into a retained file.
+        full_log: String,
+        error_event: String,
+        faulted_state: String,
+    }
+
+    /// Run a turn that fails on every attempt, so there are two retry `warn!`s
+    /// and one final `error!`, and report what each channel received.
+    fn observe(fault: Fault, payload_logging: bool, compaction_off: bool) -> Observed {
+        let mut observed = None;
+        let captured = crate::log_capture::capture(|| {
+            let _forced = crate::providers::forced_payload_logging::force(payload_logging);
+            observed = Some(
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(async {
+                        let mut providers: crate::providers::LlmProviderRegistry =
+                            crate::registry::Registry::new();
+                        providers
+                            .register("or/model", std::sync::Arc::new(FaultingProvider(fault)));
+                        let (event_tx, mut event_rx) = mpsc::channel(64);
+                        let (input_tx, input_rx) = mpsc::channel(64);
+                        let runner = std::sync::Arc::new(
+                            super::AgentRunner::new(
+                                std::sync::Arc::new(
+                                    crate::history::History::in_memory().await.unwrap(),
+                                ),
+                                providers,
+                                crate::registry::Registry::new(),
+                                crate::tools::ExecutionContext::with_test_policy(
+                                    std::env::current_dir().unwrap(),
+                                ),
+                                event_tx,
+                                input_tx.clone(),
+                                std::sync::Arc::new(crate::agent::AgentSpec {
+                                    name: "test".to_string(),
+                                    provider: "or/model".to_string(),
+                                    system_prompt: "test".to_string(),
+                                    tools: crate::agent::ToolFilter::All,
+                                    budget: crate::agent::PromptTurnBudget::default(),
+                                    max_history_bytes: None,
+                                }),
+                            )
+                            .with_retry_policy(crate::config::RetryConfig::new(3, 1, 2).unwrap()),
+                        );
+                        if compaction_off {
+                            runner.set_compaction_mode(crate::config::CompactionMode::Off);
+                        }
+                        let looping = std::sync::Arc::clone(&runner);
+                        let handle = tokio::spawn(async move {
+                            looping.run_loop("redaction-session", input_rx).await
+                        });
+                        input_tx
+                            .send(AgentInput::Prompt("go".to_string()))
+                            .await
+                            .unwrap();
+                        let error_event = loop {
+                            match event_rx.recv().await {
+                                Some(AgentEvent::Error(text)) => break text,
+                                Some(_) => {}
+                                None => panic!("the turn ended without an error event"),
+                            }
+                        };
+                        let faulted_state = match runner.state("redaction-session").await.unwrap() {
+                            crate::agent::AgentState::Faulted(text) => text,
+                            other => panic!("expected a faulted session, got {other:?}"),
+                        };
+                        handle.abort();
+                        (error_event, faulted_state)
+                    }),
+            );
+        });
+        let (error_event, faulted_state) = observed.expect("the turn ran");
+        Observed {
+            default_log: default_filter_lines(&captured),
+            full_log: captured,
+            error_event,
+            faulted_state,
+        }
+    }
+
+    fn model_failure_lines(default_log: &str) -> Vec<&str> {
+        default_log
+            .lines()
+            .filter(|line| line.contains("model request failed"))
+            .collect()
+    }
+
+    fn sentinel(fault: Fault) -> &'static str {
+        match fault {
+            Fault::RejectedBody => BODY_SENTINEL,
+            Fault::TransportUrl => URL_SENTINEL,
+        }
+    }
+
+    /// Provider-controlled text and the request URL stay out of the default
+    /// log at both sites — each retry `warn!` and the final `error!` — while
+    /// the user's own message and the persisted fault keep the full text.
+    #[test]
+    fn default_logs_carry_metadata_but_not_provider_text_or_the_request_url() {
+        for fault in [Fault::RejectedBody, Fault::TransportUrl] {
+            let observed = observe(fault, false, false);
+            let lines = model_failure_lines(&observed.default_log);
+
+            // Two retries and the final failure, so both sites are covered.
+            assert_eq!(lines.len(), 3, "{fault:?}: {}", observed.default_log);
+            for line in &lines {
+                assert!(
+                    !line.contains(sentinel(fault)),
+                    "{fault:?} leaked into the default log: {line}"
+                );
+                assert!(line.contains("kind="), "{fault:?}: {line}");
+                assert!(line.contains("safe_detail=provider=openrouter"), "{line}");
+            }
+            assert!(
+                !observed.default_log.contains("api_key"),
+                "{fault:?}: the URL's query reached the log: {}",
+                observed.default_log
+            );
+            // Every level, not only the default filter: `emit` records event
+            // text at debug, and the request start is logged there too.
+            assert!(
+                !observed.full_log.contains(sentinel(fault)),
+                "{fault:?} leaked at debug or trace: {:?}",
+                debug_lines_mentioning(&observed.full_log, sentinel(fault))
+            );
+            assert!(!observed.full_log.contains("api_key"), "{fault:?}");
+            // Still countable: the event kinds are logged, with a length.
+            for kind in ["error", "progress"] {
+                assert!(
+                    observed.full_log.lines().any(|line| {
+                        line.contains("emitting agent event")
+                            && line.contains(&format!("event_kind=\"{kind}\""))
+                            && line.contains("detail_bytes=")
+                            && !line.contains("detail=")
+                    }),
+                    "{fault:?}: no length-only {kind} event line"
+                );
+            }
+            match fault {
+                Fault::RejectedBody => assert!(
+                    lines.iter().all(|line| line.contains("kind=rejected")
+                        && line.contains("status=503")
+                        && line.contains("message_bytes=")),
+                    "{lines:?}"
+                ),
+                Fault::TransportUrl => {
+                    assert!(
+                        lines.iter().all(|line| line.contains("kind=transport")
+                            && line.contains("class=connect")),
+                        "{lines:?}"
+                    )
+                }
+            }
+
+            // The user is not degraded: the same text still reaches the
+            // transcript event and the persisted fault.
+            assert!(observed.error_event.contains(sentinel(fault)), "{fault:?}");
+            assert!(
+                observed.faulted_state.contains(sentinel(fault)),
+                "{fault:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn with_payload_logging_on_the_text_is_added_at_both_sites() {
+        for fault in [Fault::RejectedBody, Fault::TransportUrl] {
+            let observed = observe(fault, true, false);
+            let lines = model_failure_lines(&observed.default_log);
+
+            assert_eq!(lines.len(), 3, "{fault:?}: {}", observed.default_log);
+            for line in &lines {
+                assert!(
+                    line.contains(sentinel(fault)) && line.contains("detail="),
+                    "{fault:?}: payload logging is on but the text is missing: {line}"
+                );
+                // Still carries the metadata beside the text.
+                assert!(line.contains("kind="), "{line}");
+            }
+            // Debug event lines carry the text too, once the flag is on.
+            for kind in ["error", "progress"] {
+                assert!(
+                    observed.full_log.lines().any(|line| {
+                        line.contains("emitting agent event")
+                            && line.contains(&format!("event_kind=\"{kind}\""))
+                            && line.contains(sentinel(fault))
+                    }),
+                    "{fault:?}: the {kind} event text is missing from the debug log"
+                );
+            }
+            assert!(observed.error_event.contains(sentinel(fault)), "{fault:?}");
+            assert!(
+                observed.faulted_state.contains(sentinel(fault)),
+                "{fault:?}"
+            );
+        }
+    }
+
+    fn debug_lines_mentioning<'a>(log: &'a str, needle: &str) -> Vec<&'a str> {
+        log.lines().filter(|line| line.contains(needle)).collect()
+    }
+
+    const ARGUMENT_SENTINEL: &str = "ARGUMENT_SENTINEL_9b04d7";
+
+    /// First request: a `bash` call whose `execution` is the sentinel, which
+    /// serde rejects by quoting it. Second request: a plain answer.
+    #[derive(Debug, Default)]
+    struct BadBashCallThenAnswer(std::sync::atomic::AtomicUsize);
+
+    impl crate::registry::Named for BadBashCallThenAnswer {
+        fn name(&self) -> &'static str {
+            "scripted"
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::providers::LlmProvider for BadBashCallThenAnswer {
+        async fn stream(
+            &self,
+            _history: &[crate::history::Message],
+            _tools: &[serde_json::Value],
+            _options: crate::providers::LlmRequestOptions,
+        ) -> crate::providers::Result<crate::providers::TokenStream> {
+            use crate::providers::{StopReason, StreamEvent, ToolCall};
+            let first = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+            let events = if first {
+                vec![
+                    Ok(StreamEvent::ToolCalls(vec![ToolCall {
+                        id: "bad-bash".into(),
+                        name: "bash".to_string(),
+                        args: serde_json::json!({
+                            "command": "echo hi",
+                            "execution": ARGUMENT_SENTINEL
+                        })
+                        .to_string()
+                        .into(),
+                    }])),
+                    Ok(StreamEvent::Done {
+                        stop_reason: StopReason::ToolCalls,
+                        usage: None,
+                    }),
+                ]
+            } else {
+                vec![
+                    Ok(StreamEvent::TextChunk("understood".to_string())),
+                    Ok(StreamEvent::Done {
+                        stop_reason: StopReason::EndTurn,
+                        usage: None,
+                    }),
+                ]
+            };
+            Ok(Box::pin(futures::stream::iter(events)))
+        }
+    }
+
+    struct BadCall {
+        full_log: String,
+        tool_result: String,
+        persisted_tool_message: String,
+    }
+
+    fn observe_bad_tool_call(payload_logging: bool) -> BadCall {
+        let mut observed = None;
+        let captured = crate::log_capture::capture(|| {
+            let _forced = crate::providers::forced_payload_logging::force(payload_logging);
+            observed = Some(
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(async {
+                        let mut providers: crate::providers::LlmProviderRegistry =
+                            crate::registry::Registry::new();
+                        providers.register(
+                            "scripted",
+                            std::sync::Arc::new(BadBashCallThenAnswer::default()),
+                        );
+                        let (event_tx, mut event_rx) = mpsc::channel(64);
+                        let (input_tx, input_rx) = mpsc::channel(64);
+                        let runner = std::sync::Arc::new(super::AgentRunner::new(
+                            std::sync::Arc::new(
+                                crate::history::History::in_memory().await.unwrap(),
+                            ),
+                            providers,
+                            crate::tools::build_registry(),
+                            crate::tools::ExecutionContext::with_test_policy(
+                                std::env::current_dir().unwrap(),
+                            ),
+                            event_tx,
+                            input_tx.clone(),
+                            std::sync::Arc::new(crate::agent::AgentSpec {
+                                name: "test".to_string(),
+                                provider: "scripted".to_string(),
+                                system_prompt: "test".to_string(),
+                                tools: crate::agent::ToolFilter::All,
+                                budget: crate::agent::PromptTurnBudget::default(),
+                                max_history_bytes: None,
+                            }),
+                        ));
+                        let looping = std::sync::Arc::clone(&runner);
+                        let handle = tokio::spawn(async move {
+                            looping.run_loop("bad-call-session", input_rx).await
+                        });
+                        input_tx
+                            .send(AgentInput::Prompt("go".to_string()))
+                            .await
+                            .unwrap();
+                        let mut tool_result = String::new();
+                        loop {
+                            match event_rx.recv().await {
+                                Some(AgentEvent::ToolResult { output, .. }) => tool_result = output,
+                                Some(AgentEvent::PromptTurnComplete { .. }) => break,
+                                Some(AgentEvent::Error(text)) => {
+                                    panic!("the turn faulted instead of recovering: {text}")
+                                }
+                                Some(_) => {}
+                                None => panic!("the turn ended without completing"),
+                            }
+                        }
+                        let history = runner.history("bad-call-session").await.unwrap();
+                        let persisted_tool_message = history
+                            .iter()
+                            .filter(|message| message.role == crate::history::Role::Tool)
+                            .map(|message| message.content.clone())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        handle.abort();
+                        (tool_result, persisted_tool_message)
+                    }),
+            );
+        });
+        let (tool_result, persisted_tool_message) = observed.expect("the turn ran");
+        BadCall {
+            full_log: captured,
+            tool_result,
+            persisted_tool_message,
+        }
+    }
+
+    /// A tool call whose arguments cannot be classified is a warning, and the
+    /// error quotes the model's rejected value. At every log level it stays out
+    /// of the log unless payload logging is on; the model still reads the full
+    /// message, live and from history.
+    #[test]
+    fn an_unclassifiable_tool_call_logs_without_its_rejected_argument() {
+        let off = observe_bad_tool_call(false);
+        let on = observe_bad_tool_call(true);
+
+        assert!(
+            !off.full_log.contains(ARGUMENT_SENTINEL),
+            "the rejected argument reached the log: {:?}",
+            debug_lines_mentioning(&off.full_log, ARGUMENT_SENTINEL)
+        );
+        let warning = off
+            .full_log
+            .lines()
+            .find(|line| line.contains("could not be classified for approval"))
+            .unwrap_or_else(|| panic!("no classification warning: {}", off.full_log));
+        assert!(warning.contains(" WARN "), "{warning}");
+        assert!(
+            warning.contains("tool=bash")
+                && warning.contains("kind=invalid_arguments")
+                && warning.contains("safe_detail=message_bytes="),
+            "{warning}"
+        );
+
+        let warning_on = on
+            .full_log
+            .lines()
+            .find(|line| line.contains("could not be classified for approval"))
+            .unwrap_or_else(|| panic!("no classification warning: {}", on.full_log));
+        assert!(
+            warning_on.contains(ARGUMENT_SENTINEL),
+            "payload logging is on but the text is missing: {warning_on}"
+        );
+
+        // Log-only: what the model reads is unchanged in both configurations.
+        for observed in [&off, &on] {
+            assert!(
+                observed.tool_result.contains(ARGUMENT_SENTINEL),
+                "{}",
+                observed.tool_result
+            );
+            assert!(
+                observed.persisted_tool_message.contains(ARGUMENT_SENTINEL),
+                "{}",
+                observed.persisted_tool_message
+            );
+        }
+    }
+
+    #[test]
+    fn tool_error_slugs_and_metadata_never_quote_their_text() {
+        use crate::tools::ToolError;
+        let quoted = [
+            ToolError::InvalidArguments(ARGUMENT_SENTINEL.to_string()),
+            ToolError::Execution {
+                message: ARGUMENT_SENTINEL.to_string(),
+            },
+            ToolError::ExecutionWithArtifact {
+                message: ARGUMENT_SENTINEL.to_string(),
+                artifact_path: "/workspace/a.txt".to_string(),
+            },
+        ];
+        for error in &quoted {
+            for logged in [error.kind().to_string(), error.safe_detail()] {
+                assert!(
+                    !logged.contains(ARGUMENT_SENTINEL),
+                    "{}: {logged}",
+                    error.kind()
+                );
+            }
+            // The text itself is intact for the model and the payload log.
+            assert!(error.to_string().contains(ARGUMENT_SENTINEL));
+        }
+        assert_eq!(
+            ToolError::InvalidArguments("abcd".into()).safe_detail(),
+            "message_bytes=4"
+        );
+        // Deliberately readable, unlike the measured variants above: the
+        // warning that logs this also logs `tool` unconditionally, so
+        // measuring the name here would hide nothing while costing the only
+        // detail that makes an unknown-tool line actionable.
+        assert_eq!(
+            ToolError::UnknownTool("xyz".into()).safe_detail(),
+            "name=xyz"
+        );
+        assert_eq!(
+            ToolError::HostApprovalRequired.safe_detail(),
+            "host execution was not approved"
+        );
+        assert_eq!(ToolError::HostApprovalDenied.kind(), "host_approval_denied");
+    }
+
+    /// With compaction off the provider error is wrapped for the user. The
+    /// wrapper stays typed, so the log still gets a safe kind, and the message
+    /// the user and the persisted state see is unchanged.
+    #[test]
+    fn a_compaction_off_fault_is_redacted_in_the_log_and_whole_for_the_user() {
+        let observed = observe(Fault::RejectedBody, false, true);
+        let lines = model_failure_lines(&observed.default_log);
+
+        assert_eq!(lines.len(), 3, "{}", observed.default_log);
+        assert!(
+            lines.iter().all(|line| !line.contains(BODY_SENTINEL)),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().all(|line| line.contains("kind=rejected")),
+            "{lines:?}"
+        );
+        assert!(
+            !observed.full_log.contains(BODY_SENTINEL),
+            "leaked at debug or trace: {:?}",
+            debug_lines_mentioning(&observed.full_log, BODY_SENTINEL)
+        );
+        for text in [&observed.error_event, &observed.faulted_state] {
+            assert!(text.contains(BODY_SENTINEL), "{text}");
+            assert!(
+                text.ends_with(
+                    "Automatic context bounds are disabled; use `/compact summarize` to enable summarization and a history budget"
+                ),
+                "{text}"
+            );
+        }
     }
 
     #[test]

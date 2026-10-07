@@ -480,12 +480,13 @@ impl HistoryStore for SqliteStore {
     ) -> Result<()> {
         sqlx::query(
             "INSERT INTO messages
-             (session_id, role, content, entry_kind, covers_through_id)
-             VALUES (?, 'system', ?, 'summary', ?)",
+             (session_id, role, content, entry_kind, covers_through_id, created_at_ms)
+             VALUES (?, 'system', ?, 'summary', ?, ?)",
         )
         .bind(session_id)
         .bind(content)
         .bind(covers_through_id.as_i64())
+        .bind(now_unix_millis())
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -568,8 +569,9 @@ impl HistoryStore for SqliteStore {
     async fn save_message(&self, session_id: &str, msg: Message) -> Result<()> {
         sqlx::query(
             "INSERT INTO messages
-             (role, session_id, tool_call_id, content, tool_calls_json, reasoning, tool_status)
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
+             (role, session_id, tool_call_id, content, tool_calls_json, reasoning, tool_status,
+              created_at_ms)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&msg.role)
         .bind(session_id)
@@ -591,18 +593,22 @@ impl HistoryStore for SqliteStore {
             ToolOutcome::Err => "err",
             ToolOutcome::Cancelled => "cancelled",
         }))
+        .bind(now_unix_millis())
         .execute(&self.pool)
         .await?;
         Ok(())
     }
 
     async fn save_messages(&self, session_id: &str, messages: &[Message]) -> Result<()> {
+        // One reading for the batch: its rows are written together.
+        let created_at_ms = now_unix_millis();
         let mut transaction = self.pool.begin().await?;
         for msg in messages {
             sqlx::query(
                 "INSERT INTO messages
-                 (role, session_id, tool_call_id, content, tool_calls_json, reasoning, tool_status)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+                 (role, session_id, tool_call_id, content, tool_calls_json, reasoning, tool_status,
+                  created_at_ms)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(&msg.role)
             .bind(session_id)
@@ -624,6 +630,7 @@ impl HistoryStore for SqliteStore {
                 ToolOutcome::Err => "err",
                 ToolOutcome::Cancelled => "cancelled",
             }))
+            .bind(created_at_ms)
             .execute(&mut *transaction)
             .await?;
         }
@@ -645,11 +652,12 @@ impl HistoryStore for SqliteStore {
             })?;
         sqlx::query(
             "INSERT INTO messages
-             (session_id, role, content, entry_kind, agent_transition_json)
-             VALUES (?, 'system', '', 'agent_transition', ?)",
+             (session_id, role, content, entry_kind, agent_transition_json, created_at_ms)
+             VALUES (?, 'system', '', 'agent_transition', ?, ?)",
         )
         .bind(session_id)
         .bind(json)
+        .bind(now_unix_millis())
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -748,6 +756,9 @@ impl HistoryStore for SqliteStore {
         };
 
         let cause_text = cause.as_db_str();
+        // One reading for the whole interruption, so a fault's cancelled tool
+        // rows and its closing marker carry the same time.
+        let interrupted_at_ms = now_unix_millis();
         let mut cancelled = Vec::new();
         for id in unresolved {
             let has_result: bool = sqlx::query_scalar(
@@ -763,12 +774,14 @@ impl HistoryStore for SqliteStore {
             if !has_result {
                 sqlx::query(
                     "INSERT INTO messages
-                     (session_id, role, content, tool_call_id, entry_kind, interruption_cause)
-                     VALUES (?, 'tool', '', ?, 'tool_cancelled', ?)",
+                     (session_id, role, content, tool_call_id, entry_kind, interruption_cause,
+                      created_at_ms)
+                     VALUES (?, 'tool', '', ?, 'tool_cancelled', ?, ?)",
                 )
                 .bind(session_id)
                 .bind(id.as_str())
                 .bind(cause_text)
+                .bind(interrupted_at_ms)
                 .execute(&mut *tx)
                 .await?;
                 cancelled.push(id.clone());
@@ -776,11 +789,12 @@ impl HistoryStore for SqliteStore {
         }
         sqlx::query(
             "INSERT INTO messages
-             (session_id, role, content, entry_kind, interruption_cause)
-             VALUES (?, 'system', '', 'turn_interrupted', ?)",
+             (session_id, role, content, entry_kind, interruption_cause, created_at_ms)
+             VALUES (?, 'system', '', 'turn_interrupted', ?, ?)",
         )
         .bind(session_id)
         .bind(cause_text)
+        .bind(interrupted_at_ms)
         .execute(&mut *tx)
         .await?;
         sqlx::query(
@@ -815,13 +829,14 @@ impl HistoryStore for SqliteStore {
         // The scalar lookup is deliberately nullable: callers may write a
         // transcript before registering its workspace, so the session remains
         // listable without inventing an origin.
-        let rows: Vec<(String, i64, Option<String>, Option<String>)> = sqlx::query_as(
+        let rows: Vec<(String, i64, Option<String>, Option<String>, Option<i64>)> = sqlx::query_as(
             "SELECT m.session_id,
                     COUNT(*),
                     (SELECT content FROM messages
                       WHERE session_id = m.session_id AND role = 'user'
                       ORDER BY id LIMIT 1),
-                    (SELECT workspace FROM sessions WHERE session_id = m.session_id)
+                    (SELECT workspace FROM sessions WHERE session_id = m.session_id),
+                    MAX(m.created_at_ms)
                FROM messages m
               GROUP BY m.session_id
               ORDER BY MAX(m.id) DESC",
@@ -831,12 +846,15 @@ impl HistoryStore for SqliteStore {
 
         Ok(rows
             .into_iter()
-            .map(|(id, messages, opening_prompt, workspace)| SessionSummary {
-                id,
-                messages: usize::try_from(messages.max(0)).unwrap_or(usize::MAX),
-                opening_prompt: opening_prompt.unwrap_or_default(),
-                workspace: workspace.map(WorkspaceKey::from),
-            })
+            .map(
+                |(id, messages, opening_prompt, workspace, last_active_ms)| SessionSummary {
+                    id,
+                    messages: usize::try_from(messages.max(0)).unwrap_or(usize::MAX),
+                    opening_prompt: opening_prompt.unwrap_or_default(),
+                    workspace: workspace.map(WorkspaceKey::from),
+                    last_active_ms,
+                },
+            )
             .collect())
     }
 
@@ -951,6 +969,18 @@ fn unix_seconds(time: SystemTime) -> i64 {
         .unwrap_or(0)
 }
 
+/// Now, as `messages.created_at_ms`.
+///
+/// `None` when the clock is before the epoch or past `i64` milliseconds: the
+/// column is nullable precisely so that an unknown time is stored as unknown
+/// rather than as a number that asserts one.
+fn now_unix_millis() -> Option<i64> {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok())
+}
+
 fn from_unix_seconds(seconds: i64) -> SystemTime {
     SystemTime::UNIX_EPOCH + Duration::from_secs(seconds.max(0) as u64)
 }
@@ -1040,9 +1070,15 @@ impl GrantKeyDto {
 
 #[cfg(test)]
 mod tests {
-    use super::{ApprovalReasonDto, GrantKeyDto, SqliteStore};
+    use super::{
+        ApprovalReasonDto, GrantKeyDto, Migrator, SqliteConnectOptions, SqlitePoolOptions,
+        SqliteStore,
+    };
     use crate::agent::AgentState;
-    use crate::store::{HistoryError, HistoryStore, WorkspaceKey};
+    use crate::store::{
+        HistoryEntry, HistoryError, HistoryStore, InterruptionCause, Message, MessageId, Role,
+        WorkspaceKey,
+    };
     use crate::tools::{ApprovalReason, GrantKey, GrantScope, PermissionRule};
     use std::time::{Duration, SystemTime};
 
@@ -1400,7 +1436,7 @@ mod tests {
                 .fetch_all(&store.pool)
                 .await
                 .unwrap();
-        assert_eq!(versions, vec![1, 2, 3]);
+        assert_eq!(versions, vec![1, 2, 3, 4]);
 
         let messages_table: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'messages'",
@@ -1416,7 +1452,7 @@ mod tests {
             .fetch_one(&store.pool)
             .await
             .unwrap();
-        assert_eq!(applied_count, 3);
+        assert_eq!(applied_count, 4);
     }
 
     #[tokio::test]
@@ -1483,6 +1519,386 @@ mod tests {
         .unwrap();
         assert_eq!(old_message_count, 1);
         assert_eq!(sqlx_table_count, 0);
+    }
+
+    fn plain_message(content: &str) -> Message {
+        Message {
+            role: Role::User,
+            content: content.to_string(),
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+            reasoning: None,
+            tool_status: None,
+        }
+    }
+
+    /// A clock reading that does not go through the code under test: a window
+    /// built from `now_unix_millis` would move with it, and a unit mistake in
+    /// that function would shift both sides of the comparison together.
+    fn independent_clock_ms() -> i64 {
+        i64::try_from(
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap()
+    }
+
+    /// Drives every public writer rather than the SQL, so a new insert path that
+    /// forgets the column fails here. Bounded by readings taken around the
+    /// writes, which also catches seconds written where milliseconds belong.
+    #[tokio::test]
+    async fn every_write_path_stamps_its_row_with_unix_milliseconds() {
+        use crate::agent::{AgentCapabilitySnapshot, AgentTransition};
+        use crate::providers::ToolCallId;
+
+        let store = SqliteStore::connect(":memory:").await.unwrap();
+        let before = independent_clock_ms();
+
+        store.save_message("s", plain_message("one")).await.unwrap();
+        store
+            .save_messages("s", &[plain_message("two"), plain_message("three")])
+            .await
+            .unwrap();
+        store
+            .save_agent_transition(
+                "s",
+                AgentTransition::new(
+                    AgentCapabilitySnapshot::new("build", vec!["bash".to_string()]),
+                    AgentCapabilitySnapshot::new("plan", vec!["read_file".to_string()]),
+                ),
+            )
+            .await
+            .unwrap();
+        // The fault path: an unanswered tool call and the closing marker.
+        store
+            .finalize_interruption(
+                "s",
+                &[ToolCallId::new("pending".into())],
+                InterruptionCause::AgentFault,
+            )
+            .await
+            .unwrap();
+        store
+            .save_message("s", plain_message("summary boundary"))
+            .await
+            .unwrap();
+        let boundary_id: i64 = sqlx::query_scalar(
+            "SELECT id FROM messages WHERE session_id = 's' AND content = 'summary boundary'",
+        )
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        store
+            .save_checkpoint("s", crate::store::MessageId::from(boundary_id), "summary")
+            .await
+            .unwrap();
+
+        let after = independent_clock_ms();
+        let rows: Vec<(String, Option<i64>)> =
+            sqlx::query_as("SELECT entry_kind, created_at_ms FROM messages ORDER BY id")
+                .fetch_all(&store.pool)
+                .await
+                .unwrap();
+        let kinds: Vec<&str> = rows.iter().map(|(kind, _)| kind.as_str()).collect();
+        assert_eq!(
+            kinds,
+            [
+                "message",
+                "message",
+                "message",
+                "agent_transition",
+                "tool_cancelled",
+                "turn_interrupted",
+                "message",
+                "summary"
+            ]
+        );
+        for (kind, stamped) in rows {
+            let stamped = stamped.unwrap_or_else(|| panic!("{kind} row has no time"));
+            assert!(
+                (before..=after).contains(&stamped),
+                "{kind} row stamped {stamped}, outside {before}..={after}"
+            );
+        }
+    }
+
+    /// An upgrade must not invent a time for rows that have none. Builds a real
+    /// version-2 database with the committed migrations, then opens it the way
+    /// a launch does.
+    #[tokio::test]
+    async fn rows_written_before_the_column_stay_unknown_after_the_upgrade() {
+        let directory = tempfile::tempdir().unwrap();
+        let old_migrations = directory.path().join("migrations");
+        std::fs::create_dir(&old_migrations).unwrap();
+        for name in [
+            "00000000000001_initial.sql",
+            "00000000000002_permission_grants.sql",
+        ] {
+            std::fs::copy(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("migrations")
+                    .join(name),
+                old_migrations.join(name),
+            )
+            .unwrap();
+        }
+        let database = directory.path().join("pluto.db");
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(&database)
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        Migrator::new(old_migrations.as_path())
+            .await
+            .unwrap()
+            .run(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO messages (session_id, role, content) VALUES ('before', 'user', 'old')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let store = SqliteStore::connect(database.to_str().unwrap())
+            .await
+            .unwrap();
+        store
+            .save_message("after", plain_message("new"))
+            .await
+            .unwrap();
+
+        let stamped: Vec<(String, Option<i64>)> =
+            sqlx::query_as("SELECT session_id, created_at_ms FROM messages ORDER BY id")
+                .fetch_all(&store.pool)
+                .await
+                .unwrap();
+        assert_eq!(stamped[0], ("before".to_string(), None));
+        assert!(stamped[1].1.is_some());
+
+        let summaries = store.list_sessions().await.unwrap();
+        let activity = |id: &str| {
+            summaries
+                .iter()
+                .find(|summary| summary.id == id)
+                .unwrap_or_else(|| panic!("no summary for {id}"))
+                .last_active_ms
+        };
+        assert_eq!(activity("before"), None);
+        assert_eq!(activity("after"), stamped[1].1);
+    }
+
+    /// The merged migration follows master's v3 checkpoint schema and adds the
+    /// timestamp column without changing checkpoint or transcript rows.
+    #[tokio::test]
+    async fn a_master_v3_database_keeps_its_checkpoint_through_the_timestamp_upgrade() {
+        let directory = tempfile::tempdir().unwrap();
+        let old_migrations = directory.path().join("migrations");
+        std::fs::create_dir(&old_migrations).unwrap();
+        for name in [
+            "00000000000001_initial.sql",
+            "00000000000002_permission_grants.sql",
+            "00000000000003_context_checkpoints.sql",
+        ] {
+            std::fs::copy(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("migrations")
+                    .join(name),
+                old_migrations.join(name),
+            )
+            .unwrap();
+        }
+
+        let database = directory.path().join("pluto.db");
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(&database)
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        Migrator::new(old_migrations.as_path())
+            .await
+            .unwrap()
+            .run(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO messages (session_id, role, content, entry_kind)
+             VALUES ('master-v3', 'user', 'opening task', 'message')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO messages (session_id, role, content, entry_kind)
+             VALUES ('master-v3', 'assistant', 'covered response', 'message')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let covers_through_id: i64 = sqlx::query_scalar(
+            "SELECT id FROM messages
+             WHERE session_id = 'master-v3' AND content = 'covered response'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO messages
+             (session_id, role, content, entry_kind, covers_through_id)
+             VALUES ('master-v3', 'system', 'durable checkpoint summary', 'summary', ?)",
+        )
+        .bind(covers_through_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO messages (session_id, role, content, entry_kind)
+             VALUES ('master-v3', 'user', 'latest instruction', 'message')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let old_versions: Vec<i64> =
+            sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(old_versions, vec![1, 2, 3]);
+        pool.close().await;
+
+        let store = SqliteStore::connect(database.to_str().unwrap())
+            .await
+            .unwrap();
+        let versions: Vec<i64> =
+            sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+                .fetch_all(&store.pool)
+                .await
+                .unwrap();
+        assert_eq!(versions, vec![1, 2, 3, 4]);
+
+        let compacted = store.load_compacted("master-v3").await.unwrap();
+        let checkpoint = compacted.checkpoint.as_ref().unwrap();
+        assert_eq!(
+            checkpoint.covers_through_id,
+            MessageId::from(covers_through_id)
+        );
+        assert_eq!(checkpoint.content, "durable checkpoint summary");
+        let messages = compacted.into_messages();
+        assert_eq!(
+            messages
+                .iter()
+                .map(|message| message.content.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "opening task",
+                "durable checkpoint summary",
+                "latest instruction"
+            ]
+        );
+
+        store
+            .save_message("master-v3", plain_message("written after upgrade"))
+            .await
+            .unwrap();
+        let new_timestamp: Option<i64> = sqlx::query_scalar(
+            "SELECT created_at_ms FROM messages
+             WHERE session_id = 'master-v3' AND content = 'written after upgrade'",
+        )
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert!(new_timestamp.is_some());
+        drop(store);
+
+        let reopened = SqliteStore::connect(database.to_str().unwrap())
+            .await
+            .unwrap();
+        let reopened = reopened.load_compacted("master-v3").await.unwrap();
+        assert_eq!(
+            reopened
+                .checkpoint
+                .as_ref()
+                .map(|checkpoint| checkpoint.content.as_str()),
+            Some("durable checkpoint summary")
+        );
+        assert!(reopened.tail.iter().any(
+            |entry| matches!(entry, HistoryEntry::Message(message) if message.content == "written after upgrade")
+        ));
+    }
+
+    /// A session's activity is its newest stamped row, not its first.
+    #[tokio::test]
+    async fn a_sessions_last_activity_is_its_newest_stamped_row() {
+        let store = SqliteStore::connect(":memory:").await.unwrap();
+        for (content, at) in [("a", 1_000_i64), ("b", 3_000), ("c", 2_000)] {
+            sqlx::query(
+                "INSERT INTO messages (session_id, role, content, created_at_ms)
+                 VALUES ('s', 'user', ?, ?)",
+            )
+            .bind(content)
+            .bind(at)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        }
+
+        let summaries = store.list_sessions().await.unwrap();
+
+        assert_eq!(summaries[0].last_active_ms, Some(3_000));
+    }
+
+    /// A row written before arguments were classified, with a truncated call
+    /// in it, is repaired by loading it: no migration, and the stored text is
+    /// left as the evidence of what the model sent.
+    #[tokio::test]
+    async fn a_stored_truncated_call_loads_as_malformed() {
+        use crate::store::HistoryEntry;
+
+        let store = SqliteStore::connect(":memory:").await.unwrap();
+        let truncated = crate::providers::test_fixtures::truncated_write_file_args();
+        let stored = serde_json::json!([
+            { "id": "call-ok", "name": "write_file", "args": r#"{"absolute_path": "a.ts"}"# },
+            { "id": "call-cut", "name": "write_file", "args": truncated },
+        ])
+        .to_string();
+        sqlx::query(
+            "INSERT INTO messages (session_id, role, content, tool_calls_json)
+             VALUES ('poisoned', 'assistant', '', ?)",
+        )
+        .bind(&stored)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+
+        let entries = store.load_entries("poisoned").await.unwrap();
+
+        let [HistoryEntry::Message(message)] = entries.as_slice() else {
+            panic!("expected one message, got {entries:?}");
+        };
+        assert!(!message.tool_calls[0].args.is_malformed());
+        assert!(message.tool_calls[1].args.is_malformed());
+        assert_eq!(message.tool_calls[1].args.wire(), "{}");
+        assert_eq!(message.tool_calls[1].args.raw(), truncated);
+        let untouched: String = sqlx::query_scalar(
+            "SELECT tool_calls_json FROM messages WHERE session_id = 'poisoned'",
+        )
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(untouched, stored);
     }
 
     #[tokio::test]
@@ -1599,7 +2015,7 @@ mod tests {
             tool_calls: vec![ToolCall {
                 id: ToolCallId::new("call_1".to_string()),
                 name: "read".to_string(),
-                args: "{}".to_string(),
+                args: "{}".into(),
             }],
             reasoning: None,
             tool_status: None,
@@ -1934,7 +2350,7 @@ mod tests {
                 tool_calls: vec![ToolCall {
                     id: ToolCallId::from(id),
                     name: name.to_string(),
-                    args: "{}".to_string(),
+                    args: crate::providers::ToolCallArgs::Object("{}".to_string()),
                 }],
                 reasoning: None,
                 tool_status: None,

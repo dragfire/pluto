@@ -4,7 +4,7 @@ use eventsource_stream::Eventsource;
 use futures::StreamExt;
 
 use crate::providers::{
-    ProviderError, SseStreamParser, StreamEvent, TokenStream, ToolCall, ToolCallId,
+    ProviderError, SseStreamParser, StreamEvent, TokenStream, ToolCall, ToolCallArgs, ToolCallId,
 };
 
 /// Stop a byte stream once it has produced more than `limit` bytes.
@@ -186,9 +186,19 @@ fn partial_tag_suffix(text: &str, tag: &str) -> usize {
         .unwrap_or(0)
 }
 
+/// One call while its fragments are still arriving. Arguments stay a plain
+/// `String` until [`ToolCallAssembler::assemble`], the single point where they
+/// are classified into a [`ToolCallArgs`].
+#[derive(Debug, Default)]
+struct PartialToolCall {
+    id: ToolCallId,
+    name: String,
+    args: String,
+}
+
 #[derive(Debug)]
 pub struct ToolCallAssembler {
-    calls: BTreeMap<u32, ToolCall>,
+    calls: BTreeMap<u32, PartialToolCall>,
 }
 
 impl Default for ToolCallAssembler {
@@ -259,7 +269,14 @@ impl ToolCallAssembler {
     }
 
     pub fn assemble(&mut self) -> Vec<ToolCall> {
-        std::mem::take(&mut self.calls).into_values().collect()
+        std::mem::take(&mut self.calls)
+            .into_values()
+            .map(|call| ToolCall {
+                id: call.id,
+                name: call.name,
+                args: ToolCallArgs::from(call.args),
+            })
+            .collect()
     }
 }
 
@@ -415,6 +432,33 @@ mod tests {
 
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "read_file");
-        assert_eq!(calls[0].args, r#"{"path":"/app/input.txt"}"#);
+        assert_eq!(calls[0].args.raw(), r#"{"path":"/app/input.txt"}"#);
+    }
+
+    #[test]
+    fn a_call_that_never_streams_arguments_is_the_empty_object() {
+        let mut assembler = ToolCallAssembler::new();
+        assembler.push_id(0, "call-1".to_string());
+        assembler.push_name(0, "list_directory".to_string());
+
+        let calls = assembler.assemble();
+
+        assert!(!calls[0].args.is_malformed());
+        assert_eq!(calls[0].args.wire(), "{}");
+    }
+
+    #[test]
+    fn a_call_whose_arguments_stop_early_is_malformed() {
+        let mut assembler = ToolCallAssembler::new();
+        assembler.push_id(0, "call-1".to_string());
+        assembler.push_name(0, "write_file".to_string());
+        assembler
+            .push_args(0, r#"{"content":"cut o"#.to_string())
+            .unwrap();
+
+        let calls = assembler.assemble();
+
+        assert!(calls[0].args.is_malformed());
+        assert_eq!(calls[0].args.raw(), r#"{"content":"cut o"#);
     }
 }

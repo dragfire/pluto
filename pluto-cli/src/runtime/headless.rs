@@ -94,6 +94,9 @@ struct ResolvedRuntime {
     /// what the provider answers to, and looking the descriptor up by it finds
     /// nothing, which is how a run silently falls back to the default window.
     catalog_id: Option<String>,
+    /// Validated `[providers.*.extra_body]` of the endpoint `model` resolved
+    /// through, if any.
+    extra_body: Option<pluto_engine::providers::openai::ExtraBody>,
     base_url: String,
     api_key_env: String,
     budget: PromptTurnBudget,
@@ -330,6 +333,14 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
         runtime.max_file_bytes,
     )
     .with_approval(approval)
+    .with_extra_body(runtime.extra_body.clone())
+    .with_retry_policy(
+        config
+            .runtime
+            .as_ref()
+            .map(|runtime| runtime.retry)
+            .unwrap_or_default(),
+    )
     // `[ui] context_limit` is interactive-frontend configuration that headless
     // does not load, so `--context-limit` is the explicit equivalent and the
     // catalog is the fallback.
@@ -750,7 +761,10 @@ fn resolve_runtime(
         || args.base_url.is_some()
         || args.provider_id.is_some()
         || args.api_key_env.is_some();
-    let (provider_id, model, base_url, api_key_env, catalog_id) = if !direct_runtime {
+    // `extra_body` exists only for an endpoint resolved from the shared
+    // configuration. A direct `--base-url` run names an arbitrary endpoint with
+    // no `[providers.*]` section to carry one.
+    let (provider_id, model, base_url, api_key_env, catalog_id, extra_body) = if !direct_runtime {
         if let Some(model_id) = configured_model(config, models) {
             let endpoint = providers::resolve_configured_endpoint(config, models, &model_id)?;
             (
@@ -759,6 +773,7 @@ fn resolve_runtime(
                 endpoint.base_url,
                 endpoint.api_key_env,
                 Some(model_id),
+                endpoint.extra_body,
             )
         } else {
             (
@@ -772,6 +787,7 @@ fn resolve_runtime(
                 args.api_key_env
                     .clone()
                     .unwrap_or(runtime_config.api_key_env.clone()),
+                None,
                 None,
             )
         }
@@ -788,12 +804,14 @@ fn resolve_runtime(
                 .clone()
                 .unwrap_or(runtime_config.api_key_env.clone()),
             None,
+            None,
         )
     };
     let resolved = ResolvedRuntime {
         provider_id,
         model,
         catalog_id,
+        extra_body,
         base_url,
         api_key_env,
         budget: PromptTurnBudget {
@@ -1184,6 +1202,7 @@ mod tests {
                 provider_id: "openai-compatible".to_string(),
                 model: "provider/model".to_string(),
                 catalog_id: None,
+                extra_body: None,
                 base_url: "https://example.test/v1".to_string(),
                 api_key_env: "OPENAI_API_KEY".to_string(),
                 budget: PromptTurnBudget::default(),
@@ -1381,6 +1400,7 @@ mod tests {
                     max_total_tokens: NonZeroU64::new(5_000),
                     max_no_progress_model_requests: NonZeroUsize::new(12),
                 },
+                retry: pluto_engine::config::RetryConfig::default(),
                 command_timeout_secs: 60,
                 max_output_bytes: 8_192,
                 max_file_bytes: 1024 * 1024,

@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 
 use crate::{
-    config::{ReasoningEffort, ReasoningStyle},
+    config::{ExtraBodyTable, ReasoningEffort, ReasoningStyle},
     credentials::SecretString,
     history::{Message, Role},
     providers::{
@@ -12,6 +12,89 @@ use crate::{
     },
     registry::Named,
 };
+
+/// Top-level request fields controlled by this adapter.
+///
+/// The conditional ones are reserved too: `tools` is only sent when the model
+/// accepts them and `reasoning` only when an effort is selected, but a user
+/// who wrote either into `extra_body` would be overriding a decision made per
+/// request, not adding a field.
+const COMPUTED_REQUEST_FIELDS: [&str; 10] = [
+    "model",
+    "messages",
+    "stream",
+    "stream_options",
+    "tools",
+    "tool_choice",
+    "parallel_tool_calls",
+    "reasoning",
+    "reasoning_effort",
+    "max_tokens",
+];
+
+/// An `extra_body` that names fields Pluto controls. Typed, and reported with
+/// every offending key at once, so one edit fixes the file.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ExtraBodyError {
+    #[error(
+        "extra_body may not set {}: Pluto controls these fields (reserved: {})",
+        .keys.join(", "),
+        COMPUTED_REQUEST_FIELDS.join(", ")
+    )]
+    ReservedKeys { keys: Vec<String> },
+}
+
+/// Extra request fields, validated against [`COMPUTED_REQUEST_FIELDS`].
+///
+/// Constructible only through `TryFrom`, so a table that overrides a computed
+/// field cannot reach [`OpenAiCompatibleProvider`].
+///
+/// `Debug` prints keys only, for the reason given on [`ExtraBodyTable`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct ExtraBody(serde_json::Map<String, serde_json::Value>);
+
+impl TryFrom<&ExtraBodyTable> for ExtraBody {
+    type Error = ExtraBodyError;
+
+    fn try_from(table: &ExtraBodyTable) -> std::result::Result<Self, Self::Error> {
+        // Sorted: map iteration order depends on which `serde_json` features
+        // the build unified, and an error message should not.
+        let mut reserved: Vec<String> = table
+            .as_map()
+            .keys()
+            .filter(|key| COMPUTED_REQUEST_FIELDS.contains(&key.as_str()))
+            .cloned()
+            .collect();
+        reserved.sort();
+        if reserved.is_empty() {
+            Ok(Self(table.as_map().clone()))
+        } else {
+            Err(ExtraBodyError::ReservedKeys { keys: reserved })
+        }
+    }
+}
+
+impl std::fmt::Debug for ExtraBody {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ExtraBody")
+            .field("keys", &self.0.keys().collect::<Vec<_>>())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ExtraBody {
+    /// Add these fields to `payload`. A field the payload already carries is
+    /// kept: validation makes a collision impossible, and if it ever were not,
+    /// what Pluto computed must win over what the config says.
+    fn merge_into(&self, payload: &mut serde_json::Value) {
+        if let Some(object) = payload.as_object_mut() {
+            for (key, value) in &self.0 {
+                object.entry(key.clone()).or_insert_with(|| value.clone());
+            }
+        }
+    }
+}
 
 #[derive(Debug)]
 pub struct OpenAiCompatibleProvider {
@@ -33,6 +116,7 @@ pub struct OpenAiCompatibleProvider {
     summary_effort_levels: Option<Vec<ReasoningEffort>>,
     summary_reasoning_effort: Option<ReasoningEffort>,
     supports_tools: bool,
+    extra_body: Option<ExtraBody>,
 }
 
 impl OpenAiCompatibleProvider {
@@ -54,7 +138,14 @@ impl OpenAiCompatibleProvider {
             summary_effort_levels: None,
             summary_reasoning_effort: None,
             supports_tools: true,
+            extra_body: None,
         }
+    }
+
+    /// Merge `extra_body` into every request this provider sends.
+    pub fn with_extra_body(mut self, extra_body: ExtraBody) -> Self {
+        self.extra_body = Some(extra_body);
+        self
     }
 
     pub fn with_reasoning_key(mut self, reasoning_key: Option<String>) -> Self {
@@ -110,6 +201,48 @@ impl OpenAiCompatibleProvider {
     /// The chat-completions URL this provider posts to.
     pub fn endpoint(&self) -> &str {
         &self.endpoint
+    }
+
+    /// The JSON body of one chat-completions request.
+    ///
+    /// `extra_body` is merged last and never overrides: see
+    /// [`ExtraBody::merge_into`].
+    fn request_payload(
+        &self,
+        history: &[Message],
+        tools: &[serde_json::Value],
+        options: LlmRequestOptions,
+    ) -> serde_json::Value {
+        let mut payload = serde_json::json!({
+            "model": self.model,
+            "messages": encode_messages(history),
+            "stream": true,
+            "stream_options": {
+                "include_usage": true
+            }
+        });
+
+        apply_reasoning_options(&mut payload, self.reasoning_style, options);
+
+        if let Some(limit) = options.max_output_tokens {
+            payload["max_tokens"] = serde_json::json!(limit);
+        }
+
+        if !tools.is_empty() && self.supports_tools {
+            payload["tools"] = serde_json::json!(tools);
+            payload["tool_choice"] = serde_json::json!("auto");
+            // Sent explicitly rather than left to the default. OpenAI's own
+            // default is true, but "OpenAI-compatible" is a wide family — local
+            // servers and proxies commonly default it to false, and a false
+            // here serializes the whole session one call per turn, which is the
+            // cost the batching machinery exists to avoid.
+            payload["parallel_tool_calls"] = serde_json::json!(true);
+        }
+
+        if let Some(extra_body) = &self.extra_body {
+            extra_body.merge_into(&mut payload);
+        }
+        payload
     }
 }
 
@@ -439,7 +572,7 @@ fn encode_messages(history: &[Message]) -> Vec<serde_json::Value> {
                                 "type": "function",
                                 "function": {
                                     "name": call.name,
-                                    "arguments": call.args,
+                                    "arguments": call.args.wire(),
                                 }
                             })
                         })
@@ -463,35 +596,14 @@ impl LlmProvider for OpenAiCompatibleProvider {
         tools: &[serde_json::Value],
         options: LlmRequestOptions,
     ) -> Result<TokenStream> {
-        let messages = encode_messages(history);
+        let payload = self.request_payload(history, tools, options);
 
-        let mut payload = serde_json::json!({
-            "model": self.model,
-            "messages": messages,
-            "stream": true,
-            "stream_options": {
-                "include_usage": true
-            }
-        });
-
-        apply_reasoning_options(&mut payload, self.reasoning_style, options);
-
-        if let Some(limit) = options.max_output_tokens {
-            payload["max_tokens"] = serde_json::json!(limit);
-        }
-
-        if !tools.is_empty() && self.supports_tools {
-            payload["tools"] = serde_json::json!(tools);
-            payload["tool_choice"] = serde_json::json!("auto");
-            // Sent explicitly rather than left to the default. OpenAI's own
-            // default is true, but "OpenAI-compatible" is a wide family — local
-            // servers and proxies commonly default it to false, and a false
-            // here serializes the whole session one call per turn, which is the
-            // cost the batching machinery exists to avoid.
-            payload["parallel_tool_calls"] = serde_json::json!(true);
-        }
-
-        tracing::debug!(url = %self.endpoint, model = %self.model, provider = %self.name, "Sending stream request");
+        tracing::debug!(
+            endpoint = %loggable_origin(&self.endpoint),
+            model = %self.model,
+            provider = %self.name,
+            "Sending stream request"
+        );
 
         let response = self
             .client
@@ -573,6 +685,22 @@ impl LlmProvider for OpenAiCompatibleProvider {
             OpenAiParser::new().with_reasoning_key(self.reasoning_key.clone()),
         ))
     }
+}
+
+/// An endpoint reduced to `scheme://host[:port]`, safe to log.
+///
+/// A configured `base_url` is user-supplied and can carry a credential in its
+/// userinfo, its path or its query; any of those would land in a retained log.
+/// The origin says which server was dialed, which is all a report needs. An
+/// unparseable endpoint is named as such rather than echoed.
+fn loggable_origin(endpoint: &str) -> String {
+    reqwest::Url::parse(endpoint)
+        .ok()
+        .filter(|url| url.has_host())
+        .map_or_else(
+            || "<unparseable endpoint>".to_string(),
+            |url| url.origin().ascii_serialization(),
+        )
 }
 
 /// Read at most `limit` bytes of a response body as text.
@@ -744,10 +872,12 @@ pub(crate) fn models_url(base_url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        Message, OpenAiCompatibleProvider, OpenAiParser, Role, SseStreamParser, StreamEvent,
-        apply_reasoning_options, encode_messages, models_url, rejection,
+        ExtraBody, ExtraBodyError, Message, OpenAiCompatibleProvider, OpenAiParser, Role,
+        SseStreamParser, StreamEvent, apply_reasoning_options, encode_messages, models_url,
+        rejection,
     };
-    use crate::config::{ModelDescriptor, ReasoningEffort, ReasoningStyle};
+    use crate::config::{ExtraBodyTable, ModelDescriptor, ReasoningEffort, ReasoningStyle};
+    use crate::credentials::SecretString;
     use crate::providers::{LlmProvider, LlmRequestOptions, ToolCallDraft};
 
     #[test]
@@ -913,6 +1043,236 @@ mod tests {
             requests[3].body_json().expect("summary request is JSON");
         assert_eq!(fallback_payload["reasoning_effort"], "low");
     }
+    fn provider() -> OpenAiCompatibleProvider {
+        OpenAiCompatibleProvider::new(
+            reqwest::Client::new(),
+            "http://localhost:1/v1/chat/completions".to_string(),
+            "vendor/model".to_string(),
+            SecretString::from("key"),
+            "test",
+        )
+    }
+
+    #[test]
+    fn a_loggable_endpoint_is_only_scheme_host_and_port() {
+        for (endpoint, expected) in [
+            (
+                "https://openrouter.ai/api/v1/chat/completions",
+                "https://openrouter.ai",
+            ),
+            ("http://localhost:1234/v1", "http://localhost:1234"),
+            // The scheme's default port is not part of the origin.
+            ("https://example.test:443/v1", "https://example.test"),
+            ("http://[::1]:8080/x", "http://[::1]:8080"),
+            (
+                "https://user:PASS@gw.example.test:8443/v1/KEYINPATH/chat?api_key=KEYINQUERY#FRAG",
+                "https://gw.example.test:8443",
+            ),
+            // Nothing that is not a dialable origin is echoed back.
+            ("not a url", "<unparseable endpoint>"),
+            ("data:text/plain,SECRET", "<unparseable endpoint>"),
+            ("file:///etc/SECRET", "<unparseable endpoint>"),
+            ("", "<unparseable endpoint>"),
+        ] {
+            assert_eq!(super::loggable_origin(endpoint), expected, "{endpoint}");
+        }
+    }
+
+    /// The request start is logged at debug, and `base_url` is user-supplied
+    /// and may carry a credential anywhere in it. Driven through the real
+    /// `stream()` and read from what a subscriber received at every level.
+    #[test]
+    fn the_request_start_log_does_not_carry_credentials_from_the_endpoint() {
+        use crate::providers::LlmProvider;
+        const SECRETS: [&str; 4] = [
+            "USERINFO_SECRET_a1",
+            "PATH_SECRET_b2",
+            "QUERY_SECRET_c3",
+            "FRAGMENT_SECRET_d4",
+        ];
+        let provider = OpenAiCompatibleProvider::new(
+            reqwest::Client::new(),
+            format!(
+                "http://user:{}@127.0.0.1:1/v1/{}/chat/completions?api_key={}#{}",
+                SECRETS[0], SECRETS[1], SECRETS[2], SECRETS[3]
+            ),
+            "vendor/model".to_string(),
+            SecretString::from("key"),
+            "test",
+        );
+
+        let captured = crate::log_capture::capture(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    // Nothing listens on port 1: the call ends in a transport
+                    // error, which `stream` returns rather than logs.
+                    let _ = provider
+                        .stream(&[], &[], LlmRequestOptions::default())
+                        .await;
+                });
+        });
+
+        assert!(
+            captured.contains("Sending stream request")
+                && captured.contains("endpoint=http://127.0.0.1:1"),
+            "the request start was not logged with its origin: {captured}"
+        );
+        for secret in SECRETS {
+            assert!(
+                !captured.contains(secret),
+                "{secret} reached the log: {:?}",
+                captured
+                    .lines()
+                    .filter(|line| line.contains(secret))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    fn table(value: serde_json::Value) -> ExtraBodyTable {
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn payload_keys(payload: &serde_json::Value) -> std::collections::BTreeSet<String> {
+        payload.as_object().unwrap().keys().cloned().collect()
+    }
+
+    /// The reserved list is written by hand beside the payload builder, so
+    /// nothing but this test notices a field added to the payload and not to
+    /// the list. Built from the payload actually produced, in both reasoning
+    /// spellings and with tools on, then fed back through validation.
+    #[test]
+    fn every_field_the_payload_computes_is_rejected_in_extra_body() {
+        let tools = [serde_json::json!({"type": "function"})];
+        for style in [ReasoningStyle::Nested, ReasoningStyle::Flat] {
+            for max_output_tokens in [None, Some(2_048)] {
+                let payload = provider().with_reasoning_style(style).request_payload(
+                    &[message(Role::User, "hi", None)],
+                    &tools,
+                    LlmRequestOptions {
+                        reasoning_effort: Some(ReasoningEffort::High),
+                        max_output_tokens,
+                    },
+                );
+                for key in payload_keys(&payload) {
+                    let mut offending = serde_json::Map::new();
+                    offending.insert(key.clone(), serde_json::json!(true));
+                    let error = ExtraBody::try_from(&table(offending.into())).unwrap_err();
+                    assert_eq!(
+                        error,
+                        ExtraBodyError::ReservedKeys {
+                            keys: vec![key.clone()]
+                        },
+                        "{key:?} is computed by the payload builder but not reserved"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn extra_body_fields_reach_the_payload_beside_the_computed_ones() {
+        let extra = ExtraBody::try_from(&table(serde_json::json!({
+            "provider": { "ignore": ["OpenInference"], "allow_fallbacks": true },
+            "user": "pluto"
+        })))
+        .unwrap();
+
+        let payload = provider().with_extra_body(extra).request_payload(
+            &[message(Role::User, "hi", None)],
+            &[],
+            LlmRequestOptions::default(),
+        );
+
+        assert_eq!(
+            payload["provider"],
+            serde_json::json!({ "ignore": ["OpenInference"], "allow_fallbacks": true })
+        );
+        assert_eq!(payload["user"], "pluto");
+        assert_eq!(payload["model"], "vendor/model");
+        assert_eq!(payload["stream"], true);
+    }
+
+    /// No `extra_body` is the default for every endpoint, and it must leave the
+    /// request exactly as it was.
+    #[test]
+    fn an_endpoint_without_extra_body_sends_only_what_it_always_sent() {
+        let payload = provider().request_payload(
+            &[message(Role::User, "hi", None)],
+            &[],
+            LlmRequestOptions::default(),
+        );
+        assert_eq!(
+            payload_keys(&payload),
+            ["messages", "model", "stream", "stream_options"]
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        );
+    }
+
+    /// Validation makes a collision unreachable, so this reaches past it: with
+    /// a table that bypasses `try_from`, what Pluto computed still wins.
+    #[test]
+    fn a_computed_field_wins_over_extra_body_even_if_validation_were_bypassed() {
+        let mut bypass = serde_json::Map::new();
+        bypass.insert("model".to_string(), serde_json::json!("attacker/model"));
+        bypass.insert("extra".to_string(), serde_json::json!(1));
+
+        let payload = provider()
+            .with_extra_body(ExtraBody(bypass))
+            .request_payload(
+                &[message(Role::User, "hi", None)],
+                &[],
+                LlmRequestOptions::default(),
+            );
+
+        assert_eq!(payload["model"], "vendor/model");
+        assert_eq!(payload["extra"], 1);
+    }
+
+    #[test]
+    fn every_reserved_key_is_reported_at_once_and_in_a_stable_order() {
+        let error = ExtraBody::try_from(&table(serde_json::json!({
+            "tools": [], "provider": {}, "model": "x", "reasoning": {}
+        })))
+        .unwrap_err();
+
+        assert_eq!(
+            error,
+            ExtraBodyError::ReservedKeys {
+                keys: vec![
+                    "model".to_string(),
+                    "reasoning".to_string(),
+                    "tools".to_string()
+                ]
+            }
+        );
+        let message = error.to_string();
+        assert!(message.contains("model, reasoning, tools"), "{message}");
+        assert!(message.contains("reserved:"), "{message}");
+    }
+
+    /// The table is free-form and can carry a credential a gateway wants in the
+    /// body. Neither the config type nor the validated type may print values.
+    #[test]
+    fn extra_body_debug_output_names_keys_and_withholds_values() {
+        let table = table(serde_json::json!({ "gateway_token": "SENTINEL_SECRET_VALUE" }));
+        let validated = ExtraBody::try_from(&table).unwrap();
+        let provider = provider().with_extra_body(validated.clone());
+
+        for rendered in [
+            format!("{table:?}"),
+            format!("{validated:?}"),
+            format!("{provider:?}"),
+        ] {
+            assert!(rendered.contains("gateway_token"), "{rendered}");
+            assert!(!rendered.contains("SENTINEL_SECRET_VALUE"), "{rendered}");
+        }
+    }
 
     fn message(role: Role, content: &str, reasoning: Option<&str>) -> Message {
         Message {
@@ -922,6 +1282,45 @@ mod tests {
             tool_calls: Vec::new(),
             reasoning: reasoning.map(str::to_string),
             tool_status: None,
+        }
+    }
+
+    /// The poisoned-session shape: four `write_file` calls in one assistant
+    /// row, the fourth cut off mid-comment. Every later request replayed that
+    /// string and the provider refused it ("tool arguments must be a stringified
+    /// JSON object"). Loaded through serde exactly as a stored row is.
+    #[test]
+    fn a_truncated_call_in_stored_history_is_replayed_as_an_empty_object() {
+        let truncated = crate::providers::test_fixtures::truncated_write_file_args();
+        let row = serde_json::json!([
+            { "id": "c0", "name": "write_file", "args": r#"{"absolute_path": "a.ts", "content": "x"}"# },
+            { "id": "c1", "name": "write_file", "args": r#"{"absolute_path": "b.ts", "content": "y"}"# },
+            { "id": "c2", "name": "write_file", "args": r#"{"absolute_path": "c.ts", "content": "z"}"# },
+            { "id": "c3", "name": "write_file", "args": truncated },
+        ])
+        .to_string();
+        let mut assistant = message(Role::Assistant, "", None);
+        assistant.tool_calls = serde_json::from_str(&row).unwrap();
+
+        let encoded = encode_messages(&[message(Role::User, "write them", None), assistant]);
+
+        let sent = encoded[1]["tool_calls"].as_array().unwrap();
+        assert_eq!(sent.len(), 4);
+        assert_eq!(sent[3]["id"], "c3");
+        assert_eq!(sent[3]["function"]["arguments"], "{}");
+        // The intact calls beside it are untouched.
+        assert_eq!(
+            sent[0]["function"]["arguments"],
+            r#"{"absolute_path": "a.ts", "content": "x"}"#
+        );
+        // The provider's own rule, applied to every call that would be sent.
+        for call in sent {
+            let arguments = call["function"]["arguments"].as_str().unwrap();
+            assert!(
+                serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(arguments)
+                    .is_ok(),
+                "{arguments:?} is not a stringified JSON object"
+            );
         }
     }
 
@@ -1057,8 +1456,35 @@ mod tests {
             [StreamEvent::ToolCalls(calls)]
                 if calls.len() == 1
                     && calls[0].name == "write_file"
-                    && calls[0].args.contains("generated file")
+                    && calls[0].args.raw().contains("generated file")
         ));
+    }
+
+    /// An upstream that stops mid-argument can still report
+    /// `finish_reason: "tool_calls"`. The parser must hand the call on rather
+    /// than fail the stream, classified so nothing downstream can execute or
+    /// replay the fragment.
+    #[test]
+    fn a_call_cut_off_before_finish_reason_is_assembled_as_malformed() {
+        let mut parser = OpenAiParser::new();
+        parser
+            .parse_event(event(
+                r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"write_file","arguments":"{\"absolute_path\":\"a.ts\",\"content\":\"// In prac"}}]}}]}"#,
+            ))
+            .unwrap();
+
+        let completed = parser
+            .parse_event(event(
+                r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+            ))
+            .unwrap();
+
+        let [StreamEvent::ToolCalls(calls)] = completed.as_slice() else {
+            panic!("expected one ToolCalls event, got {completed:?}");
+        };
+        assert!(calls[0].args.is_malformed());
+        assert_eq!(calls[0].args.wire(), "{}");
+        assert!(calls[0].args.raw().ends_with("// In prac"));
     }
 
     /// The usage chunk arrives AFTER the one carrying `finish_reason`, in a

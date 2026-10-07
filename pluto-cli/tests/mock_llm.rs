@@ -47,10 +47,23 @@ impl Drop for Server {
 }
 
 fn start(fixture: &std::path::Path) -> Server {
+    start_with_order(fixture, false)
+}
+
+fn start_in_order(fixture: &std::path::Path) -> Server {
+    start_with_order(fixture, true)
+}
+
+fn start_with_order(fixture: &std::path::Path, sequential: bool) -> Server {
     // `--port 0` and read back the port the OS assigned. Choosing one here and
     // passing it in races with every other process on the machine.
-    let mut child = Command::new(env!("CARGO_BIN_EXE_mock-llm"))
-        .args(["--port", "0", "--fixture"])
+    let mut command = Command::new(env!("CARGO_BIN_EXE_mock-llm"));
+    command.args(["--port", "0"]);
+    if sequential {
+        command.arg("--sequential");
+    }
+    let mut child = command
+        .arg("--fixture")
         .arg(fixture)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -83,6 +96,26 @@ fn request(port: u16, assistant_turns: usize) -> Vec<StreamEvent> {
             .push(serde_json::json!({"role": "assistant", "content": format!("reply {index}")}));
         messages.push(serde_json::json!({"role": "user", "content": "continue"}));
     }
+    let response = request_with_messages(port, messages);
+    assert_eq!(
+        response.status, 200,
+        "unexpected HTTP status: {response:#?}"
+    );
+    assert!(
+        response.parser_error.is_none(),
+        "the engine rejected the mock stream: {response:#?}"
+    );
+    response.events
+}
+
+#[derive(Debug)]
+struct ParsedResponse {
+    status: u16,
+    events: Vec<StreamEvent>,
+    parser_error: Option<String>,
+}
+
+fn request_with_messages(port: u16, messages: Vec<serde_json::Value>) -> ParsedResponse {
     let body = serde_json::json!({
         "model": "mock/replay",
         "stream": true,
@@ -104,31 +137,50 @@ fn request(port: u16, assistant_turns: usize) -> Vec<StreamEvent> {
         .expect("write request");
     stream.flush().expect("flush");
 
-    let reader = BufReader::new(stream);
-    let mut parser = OpenAiParser::new();
-    let mut events = Vec::new();
-    let mut in_body = false;
-    for line in reader.lines().map_while(Result::ok) {
-        if !in_body {
-            if line.trim().is_empty() {
-                in_body = true;
-            }
-            continue;
-        }
-        if let Some(data) = line.strip_prefix("data: ") {
-            events.extend(
-                parser
-                    .parse_event(SseEvent {
-                        event: "message".to_string(),
-                        data: data.to_string(),
-                        id: String::new(),
-                        retry: None,
-                    })
-                    .expect("the engine parses the mock's chunks"),
-            );
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    reader
+        .read_line(&mut status_line)
+        .expect("read status line");
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|status| status.parse().ok())
+        .expect("HTTP response has a status code");
+    let mut header = String::new();
+    loop {
+        header.clear();
+        if reader.read_line(&mut header).expect("read response header") == 0
+            || header.trim().is_empty()
+        {
+            break;
         }
     }
-    events
+
+    let mut parser = OpenAiParser::new();
+    let mut events = Vec::new();
+    let mut parser_error = None;
+    for line in reader.lines().map_while(Result::ok) {
+        if let Some(data) = line.strip_prefix("data: ") {
+            match parser.parse_event(SseEvent {
+                event: "message".to_string(),
+                data: data.to_string(),
+                id: String::new(),
+                retry: None,
+            }) {
+                Ok(parsed) => events.extend(parsed),
+                Err(error) => {
+                    parser_error = Some(error.to_string());
+                    break;
+                }
+            }
+        }
+    }
+    ParsedResponse {
+        status,
+        events,
+        parser_error,
+    }
 }
 
 fn text_of(events: &[StreamEvent]) -> String {
@@ -198,7 +250,7 @@ fn the_mock_stream_assembles_into_engine_events() {
     // Reassembly is the claim: the arguments were streamed in fragments, and
     // only valid JSON at the end proves they were joined in order.
     let args: serde_json::Value =
-        serde_json::from_str(&calls[0].args).expect("arguments reassemble into JSON");
+        serde_json::from_str(calls[0].args.raw()).expect("arguments reassemble into JSON");
     assert_eq!(args["max_depth"], 2);
     assert_eq!(args["absolute_path"], "/Users/example/dev/project");
 }
@@ -264,12 +316,12 @@ fn recorded_bash_commands_are_tamed_by_default() {
 
     let bash = by_name("bash");
     assert!(
-        !bash.args.contains("rm -rf /important\""),
+        !bash.args.raw().contains("rm -rf /important\""),
         "the destructive command survived taming: {}",
         bash.args
     );
     assert!(
-        bash.args.contains("would have run"),
+        bash.args.raw().contains("would have run"),
         "the shape of the call should be preserved, not dropped: {}",
         bash.args
     );
@@ -279,30 +331,203 @@ fn recorded_bash_commands_are_tamed_by_default() {
     // when there is no sandbox at all.
     let write = by_name("write_file");
     assert!(
-        !write.args.contains("/etc/hosts"),
+        !write.args.raw().contains("/etc/hosts"),
         "the write still targets a real system file: {}",
         write.args
     );
     assert!(
-        write.args.contains(".mock-replay/hosts"),
+        write.args.raw().contains(".mock-replay/hosts"),
         "the write should keep its file name under the replay directory: {}",
         write.args
     );
 
     let edit = by_name("edit_file");
     assert!(
-        !edit.args.contains("/Users/someone/dev/real/src/main.rs"),
+        !edit
+            .args
+            .raw()
+            .contains("/Users/someone/dev/real/src/main.rs"),
         "the edit still targets a real source file: {}",
         edit.args
     );
-    assert!(edit.args.contains(".mock-replay/main.rs"), "{}", edit.args);
+    assert!(
+        edit.args.raw().contains(".mock-replay/main.rs"),
+        "{}",
+        edit.args
+    );
 
     // Reads are what make a replay realistic and change nothing, so they must
     // pass through untouched.
     let read = by_name("read_file");
     assert!(
-        read.args.contains("/Users/someone/dev/real/README.md"),
+        read.args
+            .raw()
+            .contains("/Users/someone/dev/real/README.md"),
         "a read-only call must not be rewritten: {}",
         read.args
     );
+}
+
+#[test]
+fn sequential_retryable_zero_output_fault_retries_the_same_turn() {
+    let directory = tempfile::tempdir().unwrap();
+    let fixture = directory.path().join("turns.json");
+    std::fs::write(
+        &fixture,
+        serde_json::json!([
+            {
+                "content": "recovered turn",
+                "fault": {"kind": "upstream_error_frame", "times": 1}
+            },
+            {"content": "following turn"}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let server = start_in_order(&fixture);
+    let messages = vec![serde_json::json!({"role": "user", "content": "hi"})];
+
+    let first = request_with_messages(server.port, messages.clone());
+    assert_eq!(first.status, 200);
+    assert!(first.parser_error.is_some(), "{first:#?}");
+    assert_eq!(text_of(&first.events), "", "{first:#?}");
+
+    let retry = request_with_messages(server.port, messages.clone());
+    assert_eq!(retry.status, 200);
+    assert!(retry.parser_error.is_none(), "{retry:#?}");
+    assert_eq!(text_of(&retry.events), "recovered turn", "{retry:#?}");
+
+    let following = request_with_messages(server.port, messages);
+    assert_eq!(following.status, 200);
+    assert!(following.parser_error.is_none(), "{following:#?}");
+    assert_eq!(
+        text_of(&following.events),
+        "following turn",
+        "{following:#?}"
+    );
+}
+
+#[test]
+fn sequential_cursor_advances_after_a_text_then_error_fault() {
+    let directory = tempfile::tempdir().unwrap();
+    let fixture = directory.path().join("turns.json");
+    std::fs::write(
+        &fixture,
+        serde_json::json!([
+            {
+                "content": "committed partial text",
+                "fault": {"kind": "text_then_error_frame", "times": 1}
+            },
+            {"content": "following turn"}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let server = start_in_order(&fixture);
+    let messages = vec![serde_json::json!({"role": "user", "content": "hi"})];
+
+    let first = request_with_messages(server.port, messages.clone());
+    assert_eq!(first.status, 200);
+    assert_eq!(
+        text_of(&first.events),
+        "committed partial text",
+        "{first:#?}"
+    );
+    assert!(first.parser_error.is_some(), "{first:#?}");
+
+    let following = request_with_messages(server.port, messages);
+    assert_eq!(following.status, 200);
+    assert!(following.parser_error.is_none(), "{following:#?}");
+    assert_eq!(
+        text_of(&following.events),
+        "following turn",
+        "{following:#?}"
+    );
+}
+
+#[test]
+fn sequential_http_faults_rewind_only_for_retryable_statuses() {
+    for status in [408, 429, 500, 599, 400] {
+        let directory = tempfile::tempdir().unwrap();
+        let fixture = directory.path().join("turns.json");
+        std::fs::write(
+            &fixture,
+            serde_json::json!([
+                {
+                    "content": "retried turn",
+                    "fault": {"kind": "status", "code": status, "times": 1}
+                },
+                {"content": "following turn"}
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        let server = start_in_order(&fixture);
+        let messages = vec![serde_json::json!({"role": "user", "content": "hi"})];
+
+        let first = request_with_messages(server.port, messages.clone());
+        assert_eq!(first.status, status, "status {status}");
+
+        let next = request_with_messages(server.port, messages.clone());
+        assert_eq!(next.status, 200, "status {status}: {next:#?}");
+        assert!(next.parser_error.is_none(), "status {status}: {next:#?}");
+        if matches!(status, 408 | 429 | 500..=599) {
+            assert_eq!(text_of(&next.events), "retried turn", "status {status}");
+            let following = request_with_messages(server.port, messages);
+            assert_eq!(following.status, 200, "status {status}: {following:#?}");
+            assert_eq!(
+                text_of(&following.events),
+                "following turn",
+                "status {status}: {following:#?}"
+            );
+        } else {
+            assert_eq!(text_of(&next.events), "following turn", "status {status}");
+        }
+    }
+}
+
+#[test]
+fn sequential_summary_and_conditional_turns_keep_independent_cursors() {
+    let directory = tempfile::tempdir().unwrap();
+    let fixture = directory.path().join("turns.json");
+    std::fs::write(
+        &fixture,
+        serde_json::json!([
+            {"content": "ordinary zero"},
+            {"content": "summary zero", "summary": true},
+            {"content": "conditional", "match_user_text": "take the conditional turn"},
+            {"content": "ordinary one"},
+            {"content": "summary one", "summary": true}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let server = start_in_order(&fixture);
+
+    let ordinary = |content: &str| vec![serde_json::json!({"role": "user", "content": content})];
+    let summary = vec![
+        serde_json::json!({
+            "role": "system",
+            "content": pluto_engine::agent::SUMMARY_SYSTEM_PROMPT
+        }),
+        serde_json::json!({"role": "user", "content": "summarize"}),
+    ];
+
+    let first_ordinary = request_with_messages(server.port, ordinary("ordinary prompt"));
+    assert_eq!(text_of(&first_ordinary.events), "ordinary zero");
+
+    let first_summary = request_with_messages(server.port, summary.clone());
+    assert_eq!(text_of(&first_summary.events), "summary zero");
+
+    let conditional = request_with_messages(
+        server.port,
+        ordinary("please take the conditional turn now"),
+    );
+    assert_eq!(text_of(&conditional.events), "conditional");
+
+    let second_ordinary = request_with_messages(server.port, ordinary("ordinary prompt"));
+    assert_eq!(text_of(&second_ordinary.events), "ordinary one");
+
+    let second_summary = request_with_messages(server.port, summary);
+    assert_eq!(text_of(&second_summary.events), "summary one");
 }

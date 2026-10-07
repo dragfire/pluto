@@ -947,7 +947,7 @@ fn restoring_keeps_the_stored_outcome_of_each_tool_row() {
     let dispatch = |id: &str, name: &str| ToolCall {
         id: ToolCallId::new(id.into()),
         name: name.into(),
-        args: String::new(),
+        args: String::new().into(),
     };
     let result = |id: &str, content: &str, outcome: ToolOutcome| {
         HistoryEntry::Message(Message {
