@@ -409,6 +409,11 @@ async fn step(
         }
         Op::WriteOverwrite(which) => {
             let content = body(*which);
+            let allowed = match (&model.bytes, &model.ledger) {
+                (None, _) => true,
+                (Some(bytes), Some(recorded)) => *recorded == Model::digest_of(bytes),
+                (Some(_), None) => false,
+            };
             let run = run_tool(
                 &WriteFileTool,
                 serde_json::json!({
@@ -417,11 +422,15 @@ async fn step(
                 ctx,
             )
             .await?;
-            if run.output.is_none() {
-                return Err(TestCaseError::fail("overwrite must succeed"));
+            prop_assert_eq!(
+                run.output.is_some(),
+                allowed,
+                "overwrite acceptance disagreed with current revision evidence"
+            );
+            if allowed {
+                model.bytes = Some(content);
+                establish(ctx, model, call_id, path, &run, &Evidence::Shown)?;
             }
-            model.bytes = Some(content);
-            establish(ctx, model, call_id, path, &run, &Evidence::Shown)?;
         }
         Op::WriteAppend(which) => {
             let content = body(*which);

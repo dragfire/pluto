@@ -1,0 +1,5 @@
+---
+source: pluto-cli/src/ui/view/tests.rs
+expression: status
+---
+2/4 subagents (1 owned, 1 detached) · Alt+j

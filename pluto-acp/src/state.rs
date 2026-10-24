@@ -5,12 +5,22 @@ use std::sync::Arc;
 use agent_client_protocol::schema::v1::ClientCapabilities;
 use agent_client_protocol::{ConnectionTo, Error as AcpError};
 use futures::future::join_all;
-use pluto_engine::history::{HistoryEntry, SessionSelector, WorkspaceKey};
+pub(crate) use pluto_engine::history::SubagentPageEntry as SubagentReplayEntry;
+use pluto_engine::history::{
+    IdentifiedHistoryEntry, MAX_SUBAGENT_PAGE_SIZE, SessionSelector, WorkspaceKey,
+};
 use pluto_engine::runtime::{self, RuntimeOptions};
+use pluto_engine::tools::subagent::{DelegationCapability, DelegationSupport, DetachedSupport};
 use tokio_util::sync::CancellationToken;
 
 use crate::AcpServeOptions;
 use crate::session::SessionRuntime;
+
+#[derive(Debug)]
+pub(crate) struct SessionReplay {
+    pub(crate) entries: Vec<IdentifiedHistoryEntry>,
+    pub(crate) subagents: Vec<SubagentReplayEntry>,
+}
 
 /// A session id is reserved before any asynchronous history or runtime work
 /// begins. Keeping the reservation in the same map as ready sessions makes
@@ -122,12 +132,12 @@ impl AcpState {
         Ok(session)
     }
 
-    pub async fn load_session(
+    pub(crate) async fn load_session(
         &self,
         session_id: String,
         cwd: PathBuf,
         connection: ConnectionTo<agent_client_protocol::Client>,
-    ) -> Result<(Arc<SessionRuntime>, Vec<HistoryEntry>), AcpError> {
+    ) -> Result<(Arc<SessionRuntime>, SessionReplay), AcpError> {
         // Reserve first. `History::resume` reconciles stale active state, so
         // performing it before this check lets a rejected duplicate load write
         // cancellation records into the live session it was trying to load.
@@ -142,6 +152,41 @@ impl AcpState {
             return Err(
                 AcpError::internal_error().data("history returned an unexpected session id")
             );
+        }
+        let entries = self
+            .options
+            .history
+            .load_identified_entries(&session_id)
+            .await
+            .map_err(internal_error)?;
+        let mut subagents = Vec::new();
+        let mut after_ordinal = None;
+        let mut high_water_ordinal = None;
+        loop {
+            let page = self
+                .options
+                .history
+                .list_subagents_page(
+                    &session_id,
+                    after_ordinal,
+                    high_water_ordinal,
+                    MAX_SUBAGENT_PAGE_SIZE,
+                )
+                .await
+                .map_err(internal_error)?;
+            high_water_ordinal.get_or_insert(page.high_water_ordinal);
+            let has_entries = !page.entries.is_empty();
+            for entry in page.entries {
+                after_ordinal = Some(entry.ordinal());
+                subagents.push(entry);
+            }
+            if !page.has_more {
+                break;
+            }
+            if !has_entries {
+                return Err(AcpError::internal_error()
+                    .data("history returned an empty subagent page with more rows"));
+            }
         }
 
         // Building and starting a runtime does not hold the session-map lock:
@@ -162,7 +207,7 @@ impl AcpState {
             session.shutdown().await;
             return Err(error);
         }
-        Ok((session, resumed.entries))
+        Ok((session, SessionReplay { entries, subagents }))
     }
 
     pub async fn shutdown(&self) {
@@ -271,7 +316,11 @@ impl AcpState {
         .with_context_limit(self.options.context_limit)
         .with_auto_approve(self.options.auto_approve)
         .with_models(self.options.models.clone())
-        .with_credentials(self.options.credentials.clone());
+        .with_credentials(self.options.credentials.clone())
+        .with_delegation_capability(DelegationCapability {
+            approvals: DelegationSupport::Full,
+            detached: DetachedSupport::Unsupported,
+        });
 
         runtime::build(&self.options.config, options)
             .await
@@ -293,4 +342,46 @@ fn internal_error(error: impl std::fmt::Display) -> AcpError {
 
 fn duplicate_session_error(session_id: &str) -> AcpError {
     AcpError::invalid_params().data(format!("session {session_id:?} is already loaded"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn runtime_enables_full_approval_mediation_but_omits_detached_mode() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let state = AcpState::new(AcpServeOptions {
+            config: pluto_engine::config::EngineConfig::default(),
+            catalog: Arc::new(
+                pluto_engine::agent::AgentCatalog::builder()
+                    .with_builtins()
+                    .build(),
+            ),
+            history: Arc::new(
+                pluto_engine::history::History::in_memory()
+                    .await
+                    .expect("history"),
+            ),
+            active_agent: "build".to_string(),
+            active_model: String::new(),
+            context_limit: Some(32_000),
+            auto_approve: false,
+            models: std::collections::BTreeMap::new(),
+            credentials: pluto_engine::credentials::Credentials::default(),
+        });
+
+        let runtime = state
+            .build_runtime(workspace.path().to_path_buf())
+            .await
+            .expect("ACP runtime");
+        assert_eq!(
+            runtime.delegation_capability,
+            DelegationCapability {
+                approvals: DelegationSupport::Full,
+                detached: DetachedSupport::Unsupported,
+            }
+        );
+        assert!(runtime.subagents.is_some());
+    }
 }

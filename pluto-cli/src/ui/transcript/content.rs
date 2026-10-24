@@ -7,8 +7,12 @@
 use std::time::Duration;
 
 use crate::ui::contract::TICK_INTERVAL;
+use crate::ui::toolview::subagent::ChildIndex;
 use crate::ui::toolview::{self, is_truncated};
 use pluto_engine::agent::{BudgetKind, BudgetUsage, ToolStatus};
+use pluto_engine::history::MessageId;
+use pluto_engine::identity::SubagentId;
+use pluto_engine::providers::ToolCallId;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LiveContent {
@@ -17,6 +21,10 @@ pub enum LiveContent {
         label: String,
         detail: Option<SpinnerDetail>,
     },
+    /// The root answer is visible while the operation waits for owned child
+    /// outcomes before another model request can start. Volatile like a
+    /// spinner: this lifecycle state must never become transcript history.
+    WaitingChildren,
     /// A provider has named a file-mutation tool but has not yet completed its
     /// arguments, so it cannot be approved or executed. Volatile only: this
     /// must never become transcript history.
@@ -87,6 +95,17 @@ pub enum LiveContent {
     ToolGroupExpanded {
         name: String,
         members: Vec<ToolGroupMember>,
+    },
+    /// A child view attached to the exact root delegate call that created it.
+    /// The provider call id and issuing row remain identity metadata only and
+    /// are not printed in the transcript.
+    ChildAttachment {
+        id: SubagentId,
+        ordinal: u16,
+        agent: String,
+        title: String,
+        issuing_message_id: MessageId,
+        call_id: ToolCallId,
     },
     Error(String),
     /// The result of rejecting a tool call, kept live until the agent emits
@@ -540,6 +559,185 @@ fn is_work_headline(candidate: &str) -> bool {
 }
 
 impl LiveContent {
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::WaitingChildren => 0,
+            Self::Spinner { label, detail } => {
+                label.len()
+                    + detail
+                        .as_ref()
+                        .map_or(0, |detail| detail.provider.len() + detail.model.len())
+            }
+            Self::ToolCallPreparation(preparing) => preparing.tool.len(),
+            Self::Markdown(text)
+            | Self::ReasoningExpanded(text)
+            | Self::Error(text)
+            | Self::Notice(text)
+            | Self::Echo(text)
+            | Self::SessionUpdate(text) => text.len(),
+            Self::Reasoning(reasoning) => reasoning.text.len(),
+            Self::ThoughtReceipt { thought, .. } => thought.len(),
+            Self::Activity(activity)
+            | Self::ActivityReceipt(activity)
+            | Self::ActivityExpanded(activity) => activity.estimated_bytes(),
+            Self::ToolComplete {
+                name, args, output, ..
+            }
+            | Self::ToolExpanded { name, args, output } => name.len() + args.len() + output.len(),
+            Self::ToolGroup { name, members } | Self::ToolGroupExpanded { name, members } => {
+                name.len()
+                    + members
+                        .iter()
+                        .map(|member| member.args.len() + member.output.len())
+                        .sum::<usize>()
+            }
+            Self::ChildAttachment {
+                id,
+                agent,
+                title,
+                call_id,
+                ..
+            } => id.to_string().len() + agent.len() + title.len() + call_id.as_str().len(),
+            Self::ApprovalRejected { name, args } => name.len() + args.len(),
+            Self::BudgetExhausted { .. } => 0,
+            Self::SessionHeader(header) => header.tip.text().len() + header.workspace.len(),
+        }
+    }
+
+    pub(crate) fn truncate_child_text(&mut self, max_bytes: usize) -> bool {
+        match self {
+            Self::Markdown(text)
+            | Self::ReasoningExpanded(text)
+            | Self::Error(text)
+            | Self::Notice(text)
+            | Self::Echo(text)
+            | Self::SessionUpdate(text) => truncate_tail(text, max_bytes),
+            Self::Reasoning(reasoning) => {
+                let (text, truncated) = tail_text(&reasoning.text, max_bytes);
+                if truncated {
+                    *reasoning = ReasoningState::new(text);
+                }
+                truncated
+            }
+            Self::ThoughtReceipt { thought, .. } => truncate_tail(thought, max_bytes),
+            Self::Activity(activity)
+            | Self::ActivityReceipt(activity)
+            | Self::ActivityExpanded(activity) => activity.truncate_child_text(max_bytes),
+            Self::ToolComplete { args, output, .. } | Self::ToolExpanded { args, output, .. } => {
+                let args_truncated = truncate_tail(args, max_bytes / 4);
+                let output_truncated = truncate_tail(output, max_bytes.saturating_sub(args.len()));
+                args_truncated || output_truncated
+            }
+            Self::ToolGroup { members, .. } | Self::ToolGroupExpanded { members, .. } => {
+                let mut truncated = false;
+                for member in members {
+                    truncated |= truncate_tail(&mut member.args, max_bytes / 4);
+                    truncated |= truncate_tail(&mut member.output, max_bytes / 2);
+                }
+                truncated
+            }
+            Self::ApprovalRejected { args, .. } => truncate_tail(args, max_bytes),
+            Self::Empty
+            | Self::Spinner { .. }
+            | Self::WaitingChildren
+            | Self::ToolCallPreparation(_)
+            | Self::BudgetExhausted { .. }
+            | Self::ChildAttachment { .. }
+            | Self::SessionHeader(_) => false,
+        }
+    }
+}
+
+impl ActivityState {
+    fn estimated_bytes(&self) -> usize {
+        self.reasoning.text.len()
+            + self
+                .calls
+                .iter()
+                .map(|call| call.id.len() + call.name.len() + call.args.len() + call.output.len())
+                .sum::<usize>()
+    }
+
+    fn truncate_child_text(&mut self, max_bytes: usize) -> bool {
+        let mut truncated = false;
+        let (reasoning, reasoning_truncated) = tail_text(self.reasoning.text(), max_bytes / 2);
+        if reasoning_truncated {
+            self.reasoning = ReasoningState::new(reasoning);
+            truncated = true;
+        }
+        let mut remaining = max_bytes.saturating_sub(self.reasoning.text.len());
+        while self.calls.len() > 16 || self.estimated_bytes() > max_bytes {
+            if self.calls.len() <= 1 {
+                break;
+            }
+            self.calls.remove(0);
+            truncated = true;
+        }
+        for call in self.calls.iter_mut().rev() {
+            let allowed = remaining.min(max_bytes / 4);
+            truncated |= truncate_tail(&mut call.args, allowed / 4);
+            truncated |= truncate_tail(&mut call.output, allowed);
+            remaining = remaining.saturating_sub(call.args.len() + call.output.len());
+        }
+        truncated
+    }
+}
+
+fn truncate_tail(value: &mut String, max_bytes: usize) -> bool {
+    let (tail, truncated) = tail_text(value, max_bytes);
+    if truncated {
+        *value = tail;
+    }
+    truncated
+}
+
+fn tail_text(value: &str, max_bytes: usize) -> (String, bool) {
+    const MARKER: &str = "… earlier child output omitted …\n";
+    if value.len() <= max_bytes {
+        return (value.to_string(), false);
+    }
+    let marker = if max_bytes >= MARKER.len() {
+        MARKER
+    } else {
+        ""
+    };
+    let tail_budget = max_bytes.saturating_sub(marker.len());
+    let mut start = value.len().saturating_sub(tail_budget);
+    while !value.is_char_boundary(start) {
+        start += 1;
+    }
+    (format!("{marker}{}", &value[start..]), true)
+}
+
+impl LiveContent {
+    /// The children this block's rows name by id, and so must be joined to
+    /// child facts before it cements.
+    ///
+    /// Asked of the content rather than listed at each cement site, so a block
+    /// kind that starts naming children is joined everywhere at once. An
+    /// activity receipt holds many calls and answers for all of them.
+    pub(crate) fn named_children(&self) -> Vec<String> {
+        let of_call = toolview::named_children;
+        match self {
+            LiveContent::ToolComplete {
+                name, args, output, ..
+            }
+            | LiveContent::ToolExpanded { name, args, output } => of_call(name, args, output),
+            LiveContent::Activity(activity)
+            | LiveContent::ActivityReceipt(activity)
+            | LiveContent::ActivityExpanded(activity) => activity
+                .calls
+                .iter()
+                .flat_map(|call| of_call(&call.name, &call.args, &call.output))
+                .collect(),
+            // A group only ever folds `CallClass::Explore` calls, which a
+            // subagent call is not; every other block names no child by id.
+            // `ChildAttachment` carries the ordinal and agent it renders.
+            _ => Vec::new(),
+        }
+    }
+
     /// Whether this block shows less than it holds, and so carries a `#n`
     /// ordinal and an expand hint. The single definition used by `/expand`
     /// selection, ordinal numbering, and the renderer.
@@ -550,13 +748,17 @@ impl LiveContent {
     /// of every call it folded. A group needs no predicate — it is never smaller
     /// than `toolview::GROUP_MIN`, so it always hides at least three outputs.
     ///
+    /// `children` is the facts the block renders with, because a joined target
+    /// and a shortened id are different widths. A cemented block asks through
+    /// [`CementedItem::is_expandable_tool`], which supplies its own frozen set.
+    ///
     /// Both tool routes are width-free, which is the invariant that keeps
     /// `/expand <n>` numbering stable across a resize.
-    pub(crate) fn is_expandable_tool(&self) -> bool {
+    pub(crate) fn is_expandable_tool(&self, children: &ChildIndex) -> bool {
         match self {
             LiveContent::ToolComplete {
                 name, args, output, ..
-            } => is_truncated(name, args, output),
+            } => is_truncated(name, args, output, children),
             LiveContent::ToolGroup { .. } => true,
             LiveContent::ActivityReceipt(_) => true,
             _ => false,
@@ -639,6 +841,14 @@ pub(crate) struct CementedItem {
     pub(crate) content: LiveContent,
     /// Set only by `flush_batch`; see [`Rail`].
     pub(crate) rail: Option<Rail>,
+    /// The child facts the subagent rows in this block need, frozen when the
+    /// block cemented.
+    ///
+    /// Empty for every block that names no child — which is almost all of
+    /// them. It lives on the item rather than inside the content variants
+    /// because the content is also the live region's, where the facts are read
+    /// fresh; only a *cemented* row has to stop changing.
+    pub(crate) children: ChildIndex,
 }
 
 impl CementedItem {
@@ -648,6 +858,7 @@ impl CementedItem {
             id,
             content,
             rail: None,
+            children: ChildIndex::default(),
         }
     }
 
@@ -655,6 +866,17 @@ impl CementedItem {
     /// must not be pushed away from it by the usual one-row block separator.
     pub(crate) fn continues_rail(&self) -> bool {
         matches!(self.rail, Some(Rail::Inside | Rail::Closing))
+    }
+
+    /// [`LiveContent::is_expandable_tool`] for this block, answered with the
+    /// facts it cemented with.
+    ///
+    /// Every caller holds the item, and the index changes the answer: a joined
+    /// `#2 reviewer` and a shortened id are different widths, so asking
+    /// without it would number `/expand` from a row the renderer did not
+    /// produce.
+    pub(crate) fn is_expandable_tool(&self) -> bool {
+        self.content.is_expandable_tool(&self.children)
     }
 }
 

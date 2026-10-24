@@ -1,13 +1,15 @@
 use std::sync::Arc;
 
 use super::AgentRunner;
+use super::grants::SharedApprovalGrants;
 use crate::agent::protocol::{AgentCapabilitySnapshot, AgentEvent, AgentInput, AgentTransition};
 use crate::agent::spec::Agent;
 use crate::agent::{AgentError, Result};
+use crate::config::RetryConfig;
 use crate::config::{CompactionMode, ReasoningEffort};
 use crate::providers::{LlmProvider, LlmProviderRegistry, LlmRequestOptions};
 use crate::tools::ApprovalPolicy;
-
+use crate::tools::ToolRegistry;
 /// The live behavior identity: which agent definition, running on which model.
 ///
 /// One type rather than two fields so the pair cannot drift. Resolving an agent
@@ -28,7 +30,6 @@ impl AgentSelection {
         }
     }
 }
-
 /// Re-derives an `Arc<dyn Agent>` for a complete selection, enabling live agent
 /// and model switching. The CLI builds it from its agent catalog and model
 /// catalog; engine tests leave it unset to disable switching.
@@ -47,6 +48,7 @@ pub(super) struct Active {
 
 /// Registry and resolver share a generation. Readers retain the snapshot while
 /// resolving, without holding a lock across an application-supplied callback.
+#[derive(Clone)]
 pub(super) struct ProviderSnapshot {
     pub(super) registry: LlmProviderRegistry,
     pub(super) resolver: Option<SpecResolver>,
@@ -138,22 +140,7 @@ impl AgentRunner {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let resolver = snapshot.resolver.as_ref().ok_or(AgentError::Configuration(
-            "agent switching disabled".to_string(),
-        ))?;
-        let spec = resolver(selection)?;
-        let provider = snapshot.registry.get(spec.provider_id()).ok_or_else(|| {
-            AgentError::Configuration(format!(
-                "unknown provider for model '{}': {}",
-                selection.model,
-                spec.provider_id()
-            ))
-        })?;
-        Ok(Active {
-            selection: selection.clone(),
-            spec,
-            provider: Some(provider),
-        })
+        self.resolve_with_snapshot(selection, &snapshot)
     }
 
     /// Hot-swap the live selection, taking effect on the next LLM call.
@@ -323,5 +310,45 @@ impl AgentRunner {
             })
             .await?;
         Ok(())
+    }
+}
+
+/// One coherent view of the root runtime used while constructing a child.
+/// The selected spec and its provider registry come from the same publication
+/// generation, while mutable per-run services are copied after resolution.
+#[derive(Debug, Clone)]
+pub(crate) struct ChildRuntimeSnapshot {
+    pub(crate) spec: Arc<dyn Agent>,
+    pub(crate) selection: AgentSelection,
+    pub(crate) providers: LlmProviderRegistry,
+    pub(crate) reasoning_effort: Option<ReasoningEffort>,
+    pub(crate) compaction_mode: CompactionMode,
+    pub(crate) tools: ToolRegistry,
+    pub(crate) grants: SharedApprovalGrants,
+    pub(crate) retry: RetryConfig,
+}
+
+impl AgentRunner {
+    pub(super) fn resolve_with_snapshot(
+        &self,
+        selection: &AgentSelection,
+        snapshot: &ProviderSnapshot,
+    ) -> Result<Active> {
+        let resolver = snapshot.resolver.as_ref().ok_or(AgentError::Configuration(
+            "agent switching disabled".to_string(),
+        ))?;
+        let spec = resolver(selection)?;
+        let provider = snapshot.registry.get(spec.provider_id()).ok_or_else(|| {
+            AgentError::Configuration(format!(
+                "unknown provider for model '{}': {}",
+                selection.model,
+                spec.provider_id()
+            ))
+        })?;
+        Ok(Active {
+            selection: selection.clone(),
+            spec,
+            provider: Some(provider),
+        })
     }
 }

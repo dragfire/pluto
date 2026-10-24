@@ -10,7 +10,7 @@ use pluto_cli::ui::bench::{
 use pluto_cli::ui::screen::statusline::UiLayout;
 use pluto_tui::geometry::Size;
 
-const CASES: [(Workload, &str); 32] = [
+const CASES: [(Workload, &str); 34] = [
     (Workload::Keystroke, "keystroke"),
     (Workload::PaletteSearch, "palette-search"),
     (Workload::BracketedPaste, "bracketed-paste"),
@@ -27,6 +27,8 @@ const CASES: [(Workload, &str); 32] = [
         "compact-activity-quiet-model",
     ),
     (Workload::ToolOutput, "tool"),
+    (Workload::SubagentReport, "subagent-report"),
+    (Workload::SubagentOccupancy, "subagent-occupancy"),
     (Workload::LargeToolCancellation, "large-tool-cancellation"),
     (Workload::BudgetExhausted, "budget-exhausted"),
     (Workload::Overflow, "overflow"),

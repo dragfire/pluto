@@ -1,16 +1,17 @@
 //! Transcript block and item rendering.
 
 use crate::ui::contract::{LLM_LIVE_COMPACT_WIDTH, format_elapsed, format_whole_seconds};
+use crate::ui::screen::MODEL_UPDATE_QUIET_AFTER;
 use crate::ui::screen::statusline::UiLayout;
 use crate::ui::screen::turn::TurnState;
-use crate::ui::screen::{MODEL_UPDATE_QUIET_AFTER, Screen};
+use crate::ui::toolview::subagent::ChildIndex;
 use crate::ui::toolview::{self, tool_view};
 use crate::ui::transcript::policy::{
     REASONING_WINDOW_ROWS, is_promoted_call, reasoning_body_width,
 };
 use crate::ui::transcript::{
     ActivityCall, ActivityDetail, ActivityState, CementedItem, LiveContent, LiveToolRow,
-    PreparingCall, Rail, ReasoningState, ToolCallPreparation, ToolGroupMember,
+    PreparingCall, Rail, ReasoningState, ToolCallPreparation, ToolGroupMember, Transcript,
 };
 use crossterm::style::Color;
 use pluto_engine::agent::{BudgetKind, BudgetUsage, ToolStatus};
@@ -87,7 +88,7 @@ const MAX_LIVE_ACTIVITY_ROWS: usize = 8;
 
 /// One spinner row per in-flight tool call, in dispatch order — except where a
 /// batch dispatched three or more calls to the same groupable tool, which
-/// collapse to a single `⠹ Reading 5 files…` row. `Screen::live_tool_rows`
+/// collapse to a single `⠹ Reading 5 files…` row. `Transcript::live_tool_rows`
 /// owns that decision, including counting calls that have already settled but
 /// not yet cemented, so the row does not tick down as results land.
 ///
@@ -97,18 +98,24 @@ const MAX_LIVE_ACTIVITY_ROWS: usize = 8;
 /// thing on screen at the exact moment the work started. A long call — a
 /// `write_file` of a large file, a `bash` that builds — would then be
 /// indistinguishable from a hung UI.
-pub(crate) fn render_running(screen: &Screen, width: u16, tick: usize, theme: &Theme) -> Vec<Row> {
-    if screen.transcript().activity_detail() == ActivityDetail::Compact {
+pub(crate) fn render_running(
+    transcript: &Transcript,
+    width: u16,
+    tick: usize,
+    theme: &Theme,
+) -> Vec<Row> {
+    if transcript.activity_detail() == ActivityDetail::Compact {
         return Vec::new();
     }
     let frame = SPINNER_FRAMES[tick % SPINNER_FRAMES.len()];
-    screen
-        .transcript()
+    transcript
         .live_tool_rows()
         .iter()
         .flat_map(|row| {
             let text = match row {
-                LiveToolRow::Individual { name, args } => toolview::call_label(name, args),
+                LiveToolRow::Individual { name, args } => {
+                    toolview::call_label(name, args, transcript.children())
+                }
                 LiveToolRow::Group { name, count } => toolview::group_headline(name, *count, true),
             };
             rows(themed_wrapped(
@@ -179,7 +186,7 @@ pub(crate) fn render_cemented_item(
             render_tool(item, output, width, theme, layout, truncated_ordinal)
         }
         LiveContent::ToolExpanded { name, args, output } => {
-            render_expanded_tool(name, args, output, width, theme)
+            render_expanded_tool(name, args, output, width, theme, &item.children)
         }
         LiveContent::ToolGroup { name, members } => {
             render_group(name, members, width, theme, truncated_ordinal)
@@ -187,8 +194,19 @@ pub(crate) fn render_cemented_item(
         LiveContent::ToolGroupExpanded { name, members } => {
             render_expanded_group(name, members, width, theme)
         }
-        LiveContent::ActivityReceipt(activity) => render_activity_receipt(activity, width, theme),
-        LiveContent::ActivityExpanded(activity) => render_activity_expanded(activity, width, theme),
+        LiveContent::ChildAttachment {
+            id,
+            ordinal,
+            agent,
+            title,
+            ..
+        } => render_child_attachment(id, *ordinal, agent, title, width, theme),
+        LiveContent::ActivityReceipt(activity) => {
+            render_activity_receipt(activity, width, theme, &item.children)
+        }
+        LiveContent::ActivityExpanded(activity) => {
+            render_activity_expanded(activity, width, theme, &item.children)
+        }
         // Cemented reasoning is settled text: the marker stops animating, and
         // a clipped window earns its `ctrl+o` hint (offered only once thinking
         // is done — the hint would be a moving target mid-stream).
@@ -209,6 +227,7 @@ pub(crate) fn render_cemented_item(
             LiveRenderLiveness::new(TurnState::elapsed_for_tick(tick), None),
             theme,
             layout,
+            &item.children,
         ),
     }
 }
@@ -253,7 +272,7 @@ pub(crate) fn render_tool(
         ToolStatus::Err => (theme.error, "✗"),
         ToolStatus::Cancelled => (theme.muted, "⊘"),
     };
-    let view = tool_view(name, args, output);
+    let view = tool_view(name, args, output, &item.children);
     let truncated = view.is_truncated();
 
     let mut headline = tool_headline_spans(&view, name, marker, color, theme);
@@ -263,7 +282,7 @@ pub(crate) fn render_tool(
     let mut body: Vec<Row> = Vec::new();
     let mut rows: Vec<Row> = wrap_styled(&headline, width);
     if layout.shows_tool_output() {
-        body.extend(view.rows(view.shown_lines(), body_width(width), theme));
+        body.extend(view.collapsed_rows(body_width(width), theme));
     }
     if truncated {
         // The hint renders in BOTH layouts: zen hides the body but still needs
@@ -394,8 +413,9 @@ fn render_expanded_tool(
     output: &str,
     width: u16,
     theme: &Theme,
+    children: &ChildIndex,
 ) -> Vec<Row> {
-    let view = tool_view(name, args, output);
+    let view = tool_view(name, args, output, children);
     let mut lines = rows(themed_wrapped(
         &format!("↳ {} — full output", view.headline_with_detail()),
         width,
@@ -462,7 +482,8 @@ fn render_expanded_group(
         theme.tool_call,
     ));
     for member in members {
-        let view = tool_view(name, &member.args, &member.output);
+        // No child index: a group only ever folds `CallClass::Explore` calls.
+        let view = tool_view(name, &member.args, &member.output, &ChildIndex::default());
         // Indented, but inked like the cemented row it stands in for: only the
         // marker is green.
         let mut headline = vec![Span::plain("  ")];
@@ -518,7 +539,13 @@ fn reasoning_markdown_rows(text: &str, width: u16, theme: &Theme) -> Vec<Row> {
     markdown::render(text, width, &reasoning_theme)
 }
 
-fn render_connecting(elapsed: Duration, width: u16, theme: &Theme, layout: UiLayout) -> Vec<Row> {
+fn render_connecting(
+    elapsed: Duration,
+    width: u16,
+    theme: &Theme,
+    layout: UiLayout,
+    root_chords: bool,
+) -> Vec<Row> {
     let clock = format_elapsed(elapsed);
     let compact = width < LLM_LIVE_COMPACT_WIDTH;
     let headline = format!("◇ Working · {clock}");
@@ -535,13 +562,18 @@ fn render_connecting(elapsed: Duration, width: u16, theme: &Theme, layout: UiLay
     // useful in the full transcript but breaks its sparse one-line grammar.
     if !compact && !matches!(layout, UiLayout::Zen) {
         let hint = if elapsed >= STILL_WAITING_AFTER {
-            "still waiting · esc cancels"
+            "still waiting"
         } else if elapsed >= SLOW_RESPONSE_AFTER {
-            "slow response · esc cancels"
+            "slow response"
         } else {
-            "no tokens yet · esc cancels"
+            "no tokens yet"
         };
-        rendered.extend(rows(themed_wrapped(hint, width, theme.muted)));
+        let hint = if root_chords {
+            format!("{hint} · esc cancels")
+        } else {
+            hint.to_string()
+        };
+        rendered.extend(rows(themed_wrapped(&hint, width, theme.muted)));
     }
     rendered
 }
@@ -552,6 +584,7 @@ fn render_phased_reasoning(
     tick: usize,
     liveness: LiveRenderLiveness,
     theme: &Theme,
+    root_chords: bool,
 ) -> Vec<Row> {
     let elapsed = format_elapsed(liveness.phase_elapsed);
     let waiting = model_is_quiet(liveness.model_update_age, liveness.phase_elapsed);
@@ -566,6 +599,13 @@ fn render_phased_reasoning(
         "Thinking"
     };
 
+    if reasoning.is_folded() && !root_chords {
+        return rows(themed_wrapped(
+            &format!("{marker} {phase} · {elapsed}"),
+            width,
+            theme.muted,
+        ));
+    }
     if reasoning.is_folded() {
         return render_folded_reasoning(phase, marker, &elapsed, width, theme);
     }
@@ -589,7 +629,14 @@ fn render_phased_reasoning(
             .iter()
             .map(|row| railed_reasoning_spans(row, width, theme)),
     );
-    rendered.extend(render_reasoning_footer(width, theme));
+    if root_chords {
+        rendered.extend(render_reasoning_footer(width, theme));
+    } else {
+        rendered.push(vec![styled(
+            &truncate_plain("╰─", width as usize),
+            theme.muted,
+        )]);
+    }
     rendered
 }
 
@@ -910,6 +957,7 @@ pub(crate) fn render_item(
         ),
         theme,
         layout,
+        &ChildIndex::default(),
     )
 }
 
@@ -924,13 +972,37 @@ pub(crate) fn render_item_with_policy(
     liveness: LiveRenderLiveness,
     theme: &Theme,
     layout: UiLayout,
+    children: &ChildIndex,
 ) -> Vec<Row> {
     render_item_with_policy_mode(
         item,
         width,
         tick,
         theme,
-        LiveRenderOptions::new(liveness, layout, true),
+        LiveRenderOptions::new(liveness, layout, true, children),
+    )
+}
+
+/// Render a child's live block. The root's chords act on the root, so the
+/// child's rows MUST NOT advertise them.
+pub(crate) fn render_child_live_item(
+    item: &LiveContent,
+    width: u16,
+    tick: usize,
+    liveness: LiveRenderLiveness,
+    theme: &Theme,
+    layout: UiLayout,
+    children: &ChildIndex,
+) -> Vec<Row> {
+    render_item_with_policy_mode(
+        item,
+        width,
+        tick,
+        theme,
+        LiveRenderOptions {
+            root_chords: false,
+            ..LiveRenderOptions::new(liveness, layout, true, children)
+        },
     )
 }
 
@@ -945,29 +1017,43 @@ pub(crate) fn render_item_with_policy_for_activity_rail(
     liveness: LiveRenderLiveness,
     theme: &Theme,
     layout: UiLayout,
+    children: &ChildIndex,
 ) -> Vec<Row> {
     render_item_with_policy_mode(
         item,
         width,
         tick,
         theme,
-        LiveRenderOptions::new(liveness, layout, false),
+        LiveRenderOptions::new(liveness, layout, false, children),
     )
 }
 
 #[derive(Debug, Clone, Copy)]
-struct LiveRenderOptions {
+struct LiveRenderOptions<'a> {
     liveness: LiveRenderLiveness,
     layout: UiLayout,
     show_model_wait: bool,
+    /// Whether hints may name the root's `Esc` and `Ctrl+R` chords.
+    root_chords: bool,
+    /// The child facts this block's rows need. A borrow, so these options stay
+    /// `Copy`: a live block reads the session's current index, and a cemented
+    /// one reads the subset frozen onto it.
+    children: &'a ChildIndex,
 }
 
-impl LiveRenderOptions {
-    fn new(liveness: LiveRenderLiveness, layout: UiLayout, show_model_wait: bool) -> Self {
+impl<'a> LiveRenderOptions<'a> {
+    fn new(
+        liveness: LiveRenderLiveness,
+        layout: UiLayout,
+        show_model_wait: bool,
+        children: &'a ChildIndex,
+    ) -> Self {
         Self {
             liveness,
             layout,
             show_model_wait,
+            root_chords: true,
+            children,
         }
     }
 }
@@ -977,18 +1063,25 @@ fn render_item_with_policy_mode(
     width: u16,
     tick: usize,
     theme: &Theme,
-    options: LiveRenderOptions,
+    options: LiveRenderOptions<'_>,
 ) -> Vec<Row> {
     let LiveRenderOptions {
         liveness,
         layout,
         show_model_wait,
+        root_chords,
+        children,
     } = options;
     match item {
         // Session records are cement-only. Keeping them out of the live
         // renderer makes that invariant explicit.
-        LiveContent::SessionHeader { .. } | LiveContent::SessionUpdate { .. } => Vec::new(),
+        LiveContent::SessionHeader { .. }
+        | LiveContent::SessionUpdate { .. }
+        | LiveContent::ChildAttachment { .. } => Vec::new(),
         LiveContent::Empty => Vec::new(),
+        // This is a distinct lifecycle signal, not a model spinner; render it
+        // directly so a quiet request cannot replace it with model-wait copy.
+        LiveContent::WaitingChildren => render_waiting_children(width, theme),
         LiveContent::Spinner { label, .. }
             if show_model_wait
                 && label != "Cancelling"
@@ -997,10 +1090,10 @@ fn render_item_with_policy_mode(
             rows(themed_wrapped(
                 &format!(
                     "· Waiting for model · {}",
-                    model_wait_label(model_wait_age(
-                        liveness.model_update_age,
-                        liveness.phase_elapsed
-                    ))
+                    model_wait_label(
+                        model_wait_age(liveness.model_update_age, liveness.phase_elapsed),
+                        root_chords
+                    )
                 ),
                 width,
                 theme.muted,
@@ -1009,7 +1102,7 @@ fn render_item_with_policy_mode(
         LiveContent::Spinner {
             label: _,
             detail: Some(_),
-        } => render_connecting(liveness.phase_elapsed, width, theme, layout),
+        } => render_connecting(liveness.phase_elapsed, width, theme, layout, root_chords),
         LiveContent::Spinner { label, .. } => {
             // Zen deliberately keeps the wait label still. A tick redraw of a
             // single line is conspicuous in its sparse layout, especially on
@@ -1025,15 +1118,9 @@ fn render_item_with_policy_mode(
                 theme.assistant,
             ))
         }
-        LiveContent::ToolCallPreparation(preparing) => render_tool_call_preparation(
-            preparing,
-            width,
-            tick,
-            liveness,
-            theme,
-            layout,
-            show_model_wait,
-        ),
+        LiveContent::ToolCallPreparation(preparing) => {
+            render_tool_call_preparation(preparing, width, tick, theme, options)
+        }
         // Markdown arrives as semantic rows of styled spans, themed and wrapped
         // in one pass (`ui::markdown`) — not as opaque pre-styled ANSI.
         LiveContent::Markdown(source) => markdown::render(source, width, theme),
@@ -1045,23 +1132,21 @@ fn render_item_with_policy_mode(
             })
             .unwrap_or_else(|| rows(themed_wrapped("· Thinking…", width, theme.assistant))),
         LiveContent::Reasoning(reasoning) => {
-            render_phased_reasoning(reasoning, width, tick, liveness, theme)
+            render_phased_reasoning(reasoning, width, tick, liveness, theme, root_chords)
         }
         LiveContent::ThoughtReceipt { .. } if matches!(layout, UiLayout::Zen) => Vec::new(),
         LiveContent::ThoughtReceipt { elapsed, .. } => {
             render_thought_receipt(*elapsed, width, theme)
         }
-        LiveContent::Activity(activity) => render_activity_live(
-            activity,
-            width,
-            tick,
-            liveness.phase_elapsed,
-            liveness.model_update_age,
-            theme,
-            show_model_wait,
-        ),
-        LiveContent::ActivityReceipt(activity) => render_activity_receipt(activity, width, theme),
-        LiveContent::ActivityExpanded(activity) => render_activity_expanded(activity, width, theme),
+        LiveContent::Activity(activity) => {
+            render_activity_live(activity, width, tick, theme, options)
+        }
+        LiveContent::ActivityReceipt(activity) => {
+            render_activity_receipt(activity, width, theme, children)
+        }
+        LiveContent::ActivityExpanded(activity) => {
+            render_activity_expanded(activity, width, theme, children)
+        }
         // Expanded on request, so it renders in both layouts — same override
         // `ToolExpanded` makes.
         LiveContent::ReasoningExpanded(text) => render_expanded_reasoning(text, width, theme),
@@ -1108,6 +1193,30 @@ fn render_item_with_policy_mode(
     }
 }
 
+fn render_waiting_children(width: u16, theme: &Theme) -> Vec<Row> {
+    let width = width.max(1);
+    let line = ["· Waiting for subagents", "· Waiting", "·"]
+        .into_iter()
+        .find(|line| str_width(line) <= width)
+        .unwrap_or("·");
+    rows(themed_wrapped(line, width, theme.status))
+}
+
+fn render_child_attachment(
+    id: &pluto_engine::identity::SubagentId,
+    ordinal: u16,
+    agent: &str,
+    title: &str,
+    width: u16,
+    theme: &Theme,
+) -> Vec<Row> {
+    rows(themed_wrapped(
+        &format!("↳ child #{ordinal} [{id}] {agent} · {title} · Alt+j/k select · Ctrl+o inspect"),
+        width,
+        theme.muted,
+    ))
+}
+
 /// Columns the echo marker and its hanging indent occupy.
 const ECHO_INDENT: u16 = 2;
 
@@ -1140,8 +1249,8 @@ fn render_echo(text: &str, width: u16, theme: &Theme) -> Vec<Row> {
         .collect()
 }
 
-fn activity_call_label(call: &ActivityCall) -> String {
-    toolview::call_label(&call.name, &call.args)
+fn activity_call_label(call: &ActivityCall, children: &ChildIndex) -> String {
+    toolview::call_label(&call.name, &call.args, children)
 }
 
 /// A rail row's label, split at the ink boundary rather than pre-joined.
@@ -1203,12 +1312,13 @@ fn activity_separator(class: &toolview::CallClass) -> &'static str {
         toolview::CallClass::Explore { .. }
         | toolview::CallClass::Mutate { .. }
         | toolview::CallClass::TaskList { .. }
+        | toolview::CallClass::Subagent { .. }
         | toolview::CallClass::Opaque { .. } => " ",
     }
 }
 
-fn activity_single_label(call: &ActivityCall) -> ActivityLabel {
-    let target = activity_target(call);
+fn activity_single_label(call: &ActivityCall, children: &ChildIndex) -> ActivityLabel {
+    let target = activity_target(call, children);
     let class = toolview::call_class(&call.name);
     let lead = match class {
         toolview::CallClass::Opaque { .. } => call.name.clone(),
@@ -1217,8 +1327,12 @@ fn activity_single_label(call: &ActivityCall) -> ActivityLabel {
     ActivityLabel::joined(lead, activity_separator(&class), target)
 }
 
-fn activity_phase_label(call: &ActivityCall, settled: bool) -> ActivityLabel {
-    let target = activity_target(call);
+fn activity_phase_label(
+    call: &ActivityCall,
+    settled: bool,
+    children: &ChildIndex,
+) -> ActivityLabel {
+    let target = activity_target(call, children);
     let class = toolview::call_class(&call.name);
     let verb = if settled {
         class.past()
@@ -1243,19 +1357,32 @@ fn render_activity_live(
     activity: &ActivityState,
     width: u16,
     tick: usize,
-    elapsed: Duration,
-    model_update_age: Option<Duration>,
     theme: &Theme,
-    show_model_wait: bool,
+    options: LiveRenderOptions<'_>,
 ) -> Vec<Row> {
+    let age = options
+        .liveness
+        .model_update_age
+        .unwrap_or(options.liveness.phase_elapsed);
     render_activity_rail(
         activity,
         width,
         tick,
         theme,
         false,
-        show_model_wait.then_some(model_update_age.unwrap_or(elapsed)),
+        options.show_model_wait.then_some(ModelWait {
+            age,
+            root_chords: options.root_chords,
+        }),
+        options.children,
     )
+}
+
+/// How long the model has been quiet beside a live rail.
+#[derive(Debug, Clone, Copy)]
+struct ModelWait {
+    age: Duration,
+    root_chords: bool,
 }
 
 struct FoldedActivityRow<'a> {
@@ -1306,9 +1433,12 @@ fn can_join_activity_calls(first: &ActivityCall, next: &ActivityCall) -> bool {
         toolview::CallClass::Opaque { .. } => false,
         // A plan update never folds into a neighbour: the row exists so the
         // reader can see the list it left behind, and a fold shows a count.
+        // A subagent call does not fold for the same reason — the ordinal it
+        // names is the user's handle on that child, and a count hides it.
         toolview::CallClass::Mutate { .. }
         | toolview::CallClass::Shell { .. }
-        | toolview::CallClass::TaskList { .. } => false,
+        | toolview::CallClass::TaskList { .. }
+        | toolview::CallClass::Subagent { .. } => false,
     }
 }
 
@@ -1316,7 +1446,7 @@ fn can_join_activity_calls(first: &ActivityCall, next: &ActivityCall) -> bool {
 /// joins calls that already returned `Ok` — so its label is past tense on the
 /// live rail too. Present tense there paired a `✓` marker with a claim that the
 /// work was still happening.
-fn activity_group_label(row: &FoldedActivityRow<'_>) -> ActivityLabel {
+fn activity_group_label(row: &FoldedActivityRow<'_>, children: &ChildIndex) -> ActivityLabel {
     let first = &row.calls[0];
     let count = row.calls.len();
     let label = match toolview::call_class(&first.name) {
@@ -1331,14 +1461,15 @@ fn activity_group_label(row: &FoldedActivityRow<'_>) -> ActivityLabel {
         toolview::CallClass::Opaque { past, .. } => format!("{past} {} × {count}", first.name),
         toolview::CallClass::Mutate { past, .. }
         | toolview::CallClass::Shell { past, .. }
-        | toolview::CallClass::TaskList { past, .. } => {
+        | toolview::CallClass::TaskList { past, .. }
+        | toolview::CallClass::Subagent { past, .. } => {
             format!("{past} {count} calls")
         }
     };
     let targets = row
         .calls
         .iter()
-        .map(activity_target)
+        .map(|call| activity_target(call, children))
         .filter(|target| !target.is_empty())
         .take(3)
         .collect::<Vec<_>>();
@@ -1355,8 +1486,8 @@ fn activity_group_label(row: &FoldedActivityRow<'_>) -> ActivityLabel {
     }
 }
 
-fn activity_target(call: &ActivityCall) -> String {
-    toolview::compact_call_target_with_output(&call.name, &call.args, &call.output)
+fn activity_target(call: &ActivityCall, children: &ChildIndex) -> String {
+    toolview::compact_call_target_with_output(&call.name, &call.args, &call.output, children)
         .activity_text_in(call.workspace_root.as_deref())
 }
 
@@ -1378,8 +1509,9 @@ fn activity_row_spans(
     settled: bool,
     tick: usize,
     theme: &Theme,
+    children: &ChildIndex,
 ) -> Vec<Span> {
-    let (marker, color, label) = activity_row(row, settled, tick, theme);
+    let (marker, color, label) = activity_row(row, settled, tick, theme, children);
     let mut spans = vec![
         styled(&format!("{marker} "), color),
         styled_bold(&label.verb, theme.status),
@@ -1481,20 +1613,25 @@ fn activity_row(
     settled: bool,
     tick: usize,
     theme: &Theme,
+    children: &ChildIndex,
 ) -> (&'static str, Color, ActivityLabel) {
     if row.calls.len() > 1 {
-        return ("✓", theme.tool_result, activity_group_label(row));
+        return ("✓", theme.tool_result, activity_group_label(row, children));
     }
     let call = &row.calls[0];
     match call.status {
-        Some(ToolStatus::Ok) => ("✓", theme.tool_result, activity_single_label(call)),
-        Some(ToolStatus::Err) => ("✗", theme.error, activity_single_label(call)),
-        Some(ToolStatus::Cancelled) => ("⊘", theme.muted, activity_single_label(call)),
-        None if settled => ("•", theme.muted, activity_single_label(call)),
+        Some(ToolStatus::Ok) => (
+            "✓",
+            theme.tool_result,
+            activity_single_label(call, children),
+        ),
+        Some(ToolStatus::Err) => ("✗", theme.error, activity_single_label(call, children)),
+        Some(ToolStatus::Cancelled) => ("⊘", theme.muted, activity_single_label(call, children)),
+        None if settled => ("•", theme.muted, activity_single_label(call, children)),
         None => (
             SPINNER_FRAMES[tick % SPINNER_FRAMES.len()],
             theme.tool_call,
-            activity_phase_label(call, false),
+            activity_phase_label(call, false, children),
         ),
     }
 }
@@ -1520,11 +1657,13 @@ fn activity_now_label(activity: &ActivityState) -> String {
     }
 }
 
-fn model_wait_label(wait_age: Duration) -> String {
-    format!(
-        "no model update for {} · esc cancels",
-        format_elapsed(wait_age)
-    )
+fn model_wait_label(wait_age: Duration, root_chords: bool) -> String {
+    let label = format!("no model update for {}", format_elapsed(wait_age));
+    if root_chords {
+        format!("{label} · esc cancels")
+    } else {
+        label
+    }
 }
 
 /// The only time source a transcript renderer may use to characterize model
@@ -1546,11 +1685,16 @@ fn render_tool_call_preparation(
     preparing: &PreparingCall,
     width: u16,
     tick: usize,
-    liveness: LiveRenderLiveness,
     theme: &Theme,
-    layout: UiLayout,
-    show_model_wait: bool,
+    options: LiveRenderOptions<'_>,
 ) -> Vec<Row> {
+    let LiveRenderOptions {
+        liveness,
+        layout,
+        show_model_wait,
+        root_chords,
+        children: _,
+    } = options;
     let quiet =
         show_model_wait && model_is_quiet(liveness.model_update_age, liveness.phase_elapsed);
     let (marker, text) = if quiet {
@@ -1560,7 +1704,7 @@ fn render_tool_call_preparation(
             format!(
                 "{} · {}",
                 tool_call_preparation_label(preparing),
-                model_wait_label(age)
+                model_wait_label(age, root_chords)
             ),
         )
     } else {
@@ -1629,7 +1773,8 @@ fn render_activity_rail(
     tick: usize,
     theme: &Theme,
     settled: bool,
-    model_update_age: Option<Duration>,
+    model_wait: Option<ModelWait>,
+    children: &ChildIndex,
 ) -> Vec<Row> {
     let visible_call_count = activity
         .calls
@@ -1642,9 +1787,9 @@ fn render_activity_rail(
     // observable thing must be a model event.
     let quiet_wait_label = (!settled && activity.calls.iter().all(|call| call.status.is_some()))
         .then(|| {
-            model_update_age
-                .filter(|age| *age >= MODEL_UPDATE_QUIET_AFTER)
-                .map(model_wait_label)
+            model_wait
+                .filter(|wait| wait.age >= MODEL_UPDATE_QUIET_AFTER)
+                .map(|wait| model_wait_label(wait.age, wait.root_chords))
         })
         .flatten();
     let waiting_for_model = quiet_wait_label.is_some();
@@ -1772,15 +1917,12 @@ fn render_activity_rail(
     }
     for row in rows.iter().skip(hidden_rows) {
         rendered.push(railed_activity_spans(
-            activity_row_spans(row, settled, tick, theme),
+            activity_row_spans(row, settled, tick, theme, children),
             width,
             theme,
         ));
     }
-    if model_update_age.is_some()
-        && !settled
-        && activity.calls.iter().all(|call| call.status.is_some())
-    {
+    if model_wait.is_some() && !settled && activity.calls.iter().all(|call| call.status.is_some()) {
         let (marker, label, color) = if let Some(wait_label) = quiet_wait_label.as_deref() {
             ("·", wait_label.to_owned(), theme.muted)
         } else {
@@ -1822,7 +1964,12 @@ fn tool_count_label(count: usize) -> String {
     format!("{count} {}", if count == 1 { "tool" } else { "tools" })
 }
 
-fn render_activity_receipt(activity: &ActivityState, width: u16, theme: &Theme) -> Vec<Row> {
+fn render_activity_receipt(
+    activity: &ActivityState,
+    width: u16,
+    theme: &Theme,
+    children: &ChildIndex,
+) -> Vec<Row> {
     let promoted: Vec<&ActivityCall> = activity
         .calls
         .iter()
@@ -1840,7 +1987,7 @@ fn render_activity_receipt(activity: &ActivityState, width: u16, theme: &Theme) 
     if lone_call && promoted.is_empty() {
         let folded = fold_activity_calls(&activity.calls);
         if let [row] = folded.as_slice() {
-            let spans = activity_row_spans(row, true, 0, theme);
+            let spans = activity_row_spans(row, true, 0, theme, children);
             return vec![truncate_middle_spans(&spans, width as usize)];
         }
     }
@@ -1849,35 +1996,37 @@ fn render_activity_receipt(activity: &ActivityState, width: u16, theme: &Theme) 
     let mut rendered = if lone_call && promoted.len() == 1 {
         Vec::new()
     } else {
-        render_activity_rail(activity, width, 0, theme, true, None)
+        render_activity_rail(activity, width, 0, theme, true, None, children)
     };
     // In segment order, below the receipt they belong to.
     for call in promoted {
-        rendered.extend(render_promoted_call(call, width, theme));
+        rendered.extend(render_promoted_call(call, width, theme, children));
     }
     rendered
 }
 
 /// One promoted call, rendered in full beneath the receipt it belongs to.
-fn render_promoted_call(call: &ActivityCall, width: u16, theme: &Theme) -> Vec<Row> {
+fn render_promoted_call(
+    call: &ActivityCall,
+    width: u16,
+    theme: &Theme,
+    children: &ChildIndex,
+) -> Vec<Row> {
     match call.status {
         Some(ToolStatus::Ok) => {
             render_activity_edit(&call.name, &call.args, &call.output, width, theme)
         }
-        Some(status) => render_activity_failure(
-            &call.name,
-            &call.args,
-            &call.output,
-            status,
-            call.workspace_root.as_ref(),
-            width,
-            theme,
-        ),
+        Some(status) => render_activity_failure(call, status, width, theme, children),
         None => Vec::new(),
     }
 }
 
-fn render_activity_expanded(activity: &ActivityState, width: u16, theme: &Theme) -> Vec<Row> {
+fn render_activity_expanded(
+    activity: &ActivityState,
+    width: u16,
+    theme: &Theme,
+    children: &ChildIndex,
+) -> Vec<Row> {
     let mut rendered = Vec::new();
     if !activity.reasoning.text().trim().is_empty() {
         rendered.extend(rows(themed_wrapped(
@@ -1920,7 +2069,7 @@ fn render_activity_expanded(activity: &ActivityState, width: u16, theme: &Theme)
                 }
             }
             None => rendered.extend(rows(themed_wrapped(
-                &format!("→ {}", activity_call_label(call)),
+                &format!("→ {}", activity_call_label(call, children)),
                 width,
                 theme.tool_call,
             ))),
@@ -1947,7 +2096,9 @@ fn render_activity_edit(
     width: u16,
     theme: &Theme,
 ) -> Vec<Row> {
-    let view = tool_view(name, args, output);
+    // No child index: only a mutation is promoted on success, and a subagent
+    // call is not one.
+    let view = tool_view(name, args, output, &ChildIndex::default());
     let headline = tool_headline_spans(&view, name, "✓", theme.tool_result, theme);
     let mut rendered = vec![truncate_middle_spans(&headline, width as usize)];
     // Show the diff when it fits the budget `tool_view` already sizes for a
@@ -1974,36 +2125,30 @@ fn render_activity_edit(
     rendered
 }
 
+/// `status` is passed rather than read from `call.status`, which is an
+/// `Option` the caller has already matched to get here.
+///
+/// The headline is the same bounded one the rail uses, not the raw
+/// `name(args)` payload: a denied `git commit` carries its whole message in
+/// argv, and cementing that put ~30 lines of commit body into scrollback — the
+/// exact shape compact activity exists to remove. Full argv stays in the
+/// expansion; what belongs here is which call failed, and why.
 fn render_activity_failure(
-    name: &str,
-    args: &str,
-    output: &str,
+    call: &ActivityCall,
     status: ToolStatus,
-    workspace_root: Option<&std::sync::Arc<std::path::Path>>,
     width: u16,
     theme: &Theme,
+    children: &ChildIndex,
 ) -> Vec<Row> {
+    let output = call.output.as_str();
     let (marker, color) = match status {
         ToolStatus::Err => ("✗", theme.error),
         ToolStatus::Cancelled => ("⊘", theme.muted),
         ToolStatus::Ok => ("✓", theme.tool_result),
     };
-    // The same bounded headline the rail uses, not the raw `name(args)`
-    // payload: a denied `git commit` carries its whole message in argv, and
-    // cementing that put ~30 lines of commit body into scrollback — the exact
-    // shape compact activity exists to remove. Full argv stays in the
-    // expansion; what belongs here is which call failed, and why.
-    let call = ActivityCall {
-        id: String::new(),
-        name: name.to_owned(),
-        args: args.to_owned(),
-        output: output.to_owned(),
-        status: Some(status),
-        workspace_root: workspace_root.cloned(),
-    };
     // Inked like a rail row (see `activity_row_spans`): the marker carries the
     // outcome, the verb stays subdued, the target is the lit part.
-    let label = activity_single_label(&call);
+    let label = activity_single_label(call, children);
     let mut headline = vec![
         styled(&format!("{marker} "), color),
         styled_bold(&label.verb, theme.status),
@@ -2029,8 +2174,8 @@ fn render_activity_failure(
 #[cfg(test)]
 mod tests {
     use super::{
-        LiveRenderLiveness, format_elapsed, group_headline_spans, pad, render_activity_receipt,
-        render_cemented_item, render_item, render_item_with_policy,
+        ChildIndex, LiveRenderLiveness, format_elapsed, group_headline_spans, pad,
+        render_cemented_item, render_item,
     };
     use crate::ui::screen::statusline::UiLayout;
     use crate::ui::transcript::{
@@ -2039,10 +2184,37 @@ mod tests {
     use crossterm::style::Color;
     use pluto_engine::agent::ToolStatus;
     use pluto_tui::geometry::str_width;
+    use pluto_tui::markdown::Row;
     use pluto_tui::render::Span;
     use pluto_tui::text::row_text;
     use pluto_tui::theme::Theme;
     use std::time::Duration;
+
+    // Unjoined forms, for the tests below that render calls naming no child.
+    // Each forwards to the original with an empty index, which is also the
+    // fallback a production row takes when a child's records are unavailable.
+    fn render_activity_receipt(activity: &ActivityState, width: u16, theme: &Theme) -> Vec<Row> {
+        super::render_activity_receipt(activity, width, theme, &ChildIndex::default())
+    }
+
+    fn render_item_with_policy(
+        item: &LiveContent,
+        width: u16,
+        tick: usize,
+        liveness: LiveRenderLiveness,
+        theme: &Theme,
+        layout: UiLayout,
+    ) -> Vec<Row> {
+        super::render_item_with_policy(
+            item,
+            width,
+            tick,
+            liveness,
+            theme,
+            layout,
+            &ChildIndex::default(),
+        )
+    }
 
     /// The verb gets its own accent while the count and target keep the same
     /// compact spacing as an individual tool headline.
@@ -3532,8 +3704,12 @@ mod tests {
             style_of(&render_activity_receipt(&read_activity("/w/src/model.rs"), 120, &theme)[0]);
         let promoted = style_of(&render_activity_receipt(&edit_activity(2), 120, &theme)[0]);
         let cemented = {
-            let view =
-                super::tool_view("read_file", r#"{"absolute_path":"/w/src/model.rs"}"#, "out");
+            let view = super::tool_view(
+                "read_file",
+                r#"{"absolute_path":"/w/src/model.rs"}"#,
+                "out",
+                &ChildIndex::default(),
+            );
             style_of(&super::tool_headline_spans(
                 &view,
                 "read_file",

@@ -62,6 +62,16 @@ fn a_tool_call_round_trips_and_the_conversation_continues() {
         "{}",
         run.summary()
     );
+    let schema: serde_json::Value =
+        serde_json::from_str(include_str!("../../docs/pluto.events.v5.schema.json"))
+            .expect("v5 event schema is valid JSON");
+    let validator = jsonschema::validator_for(&schema).expect("v5 schema compiles");
+    for event in &run.events {
+        validator
+            .validate(event)
+            .unwrap_or_else(|error| panic!("event violates v5 schema: {error}: {event}"));
+        assert_eq!(event["schema_version"], "pluto.events/v5");
+    }
 }
 
 /// A model batches calls; the runner must dispatch all of them.
@@ -83,6 +93,1058 @@ fn several_tool_calls_in_one_turn_all_execute() {
     let combined: String = results.iter().map(|result| result.output).collect();
     assert!(combined.contains("FIRST"), "{}", run.summary());
     assert!(combined.contains("SECOND"), "{}", run.summary());
+}
+
+/// Child records use the same recorder sequence as the root while carrying
+/// their durable session/model scope. The child answer is selected by its
+/// prompt because parent and child requests share this provider endpoint.
+#[test]
+fn awaited_subagent_events_are_scoped_in_the_v5_log() {
+    let mock = MockLlm::serving_in_order(&[
+        Turn::text("I will ask the build agent.").calling(
+            "delegate",
+            "delegate-call",
+            json!({
+                "agent": "build",
+                "prompt": "Inspect note.md and return a concise summary.",
+                "mode": "await",
+                "title": "Inspect note"
+            }),
+        ),
+        Turn::text("I will read the note before reporting.")
+            .calling("read_file", "child-read-note", json!({"absolute_path": "note.md"}))
+            .when_user_contains_once("Inspect note.md"),
+        Turn::text(
+            "## Summary\nRead note.md; it contains hello from the workspace.\n\n## Verification\n- read_file(note.md): succeeded and returned the note contents.\n\n## Unresolved\nNone",
+        )
+        .when_user_contains_once("Inspect note.md"),
+        Turn::text("The build agent found that the note says hello."),
+    ]);
+    let run = Headless::new(&mock)
+        .with_file("note.md", "hello from the workspace")
+        .run("Ask the build agent to inspect the note and summarize it.");
+
+    assert_eq!(
+        run.terminal_status(),
+        Some("completed"),
+        "{}",
+        run.summary()
+    );
+    assert!(
+        run.assistant_text().contains("build agent found"),
+        "{}",
+        run.summary()
+    );
+    let spawned = run
+        .events
+        .iter()
+        .find(|event| event["kind"] == "subagent_spawned")
+        .unwrap_or_else(|| panic!("child spawn event was not recorded:\n{}", run.summary()));
+    let child_id = spawned["subagent_id"]
+        .as_str()
+        .expect("spawn is scoped to its canonical child id");
+    let id = pluto_engine::identity::SubagentId::try_from(child_id)
+        .expect("spawn id is a canonical subagent id");
+    let child_session = spawned["session_id"]
+        .as_str()
+        .expect("spawn records the child session");
+    let child_model = spawned["model_id"]
+        .as_str()
+        .expect("spawn records the selected child model");
+    let root_session = run
+        .events
+        .iter()
+        .find(|event| event["kind"] == "session_started")
+        .expect("root session start is recorded")["session_id"]
+        .as_str()
+        .expect("root session id is present");
+    assert_eq!(spawned["session_id"], spawned["child_session_id"]);
+    assert_eq!(spawned["parent_session_id"], root_session);
+    assert_eq!(spawned["parent_call_id"], "delegate-call");
+    assert_eq!(spawned["mode"], "await");
+
+    let requests = mock.conversation_requests();
+    let root_prompt = requests
+        .first()
+        .and_then(|request| request["messages"].as_array())
+        .and_then(|messages| messages.first())
+        .and_then(|message| message["content"].as_str())
+        .expect("root request has its system prompt");
+    assert!(!root_prompt.contains("When reporting completion, use these three sections:"));
+    let child_request = requests
+        .iter()
+        .find(|request| request_mentions_user(request, "Inspect note.md"))
+        .expect("default child factory sent a provider request");
+    let child_prompt = child_request["messages"]
+        .as_array()
+        .and_then(|messages| messages.first())
+        .and_then(|message| message["content"].as_str())
+        .expect("child request has its system prompt");
+    assert!(
+        child_prompt.contains("When reporting completion, use these three sections:"),
+        "child report instructions were absent from the actual provider request"
+    );
+
+    let child_records: Vec<_> = run
+        .events
+        .iter()
+        .filter(|event| event["subagent_id"] == child_id)
+        .collect();
+    assert!(
+        child_records
+            .iter()
+            .any(|event| event["kind"] == "assistant_delta"),
+        "child output was not emitted inside its scope:\n{}",
+        run.summary()
+    );
+    assert!(
+        child_records.iter().any(|event| {
+            event["kind"] == "tool_result"
+                && event["name"] == "read_file"
+                && event["status"] == "ok"
+        }),
+        "the child did not execute its provider-requested tool:\n{}",
+        run.summary()
+    );
+    assert!(
+        child_records
+            .iter()
+            .any(|event| event["kind"] == "subagent_terminal"),
+        "child terminal state was not recorded:\n{}",
+        run.summary()
+    );
+    let terminal = child_records
+        .iter()
+        .find(|event| event["kind"] == "subagent_terminal")
+        .expect("child terminal is present");
+    for counter in [
+        "round_trips",
+        "active_millis",
+        "tool_calls",
+        "reported_input_tokens",
+        "reported_output_tokens",
+        "cached_input_tokens",
+        "cache_write_tokens",
+    ] {
+        assert!(
+            terminal["usage"][counter].as_u64().is_some(),
+            "terminal usage omitted {counter}: {terminal}"
+        );
+    }
+    for event in child_records {
+        assert_eq!(event["session_id"], child_session, "{}", event);
+        assert_eq!(event["model_id"], child_model, "{}", event);
+        assert_eq!(event["parent_session_id"], spawned["parent_session_id"]);
+    }
+    let sequence: Vec<_> = run
+        .events
+        .iter()
+        .map(|event| event["sequence"].as_u64().expect("sequence is numeric"))
+        .collect();
+    assert!(sequence.windows(2).all(|pair| pair[1] == pair[0] + 1));
+    assert_eq!(
+        run.events.last().expect("run emits a root terminal")["kind"],
+        "terminal"
+    );
+
+    let delegated = run
+        .tool_result("delegate")
+        .unwrap_or_else(|| panic!("root did not receive the child report:\n{}", run.summary()));
+    assert_eq!(delegated.status, "ok", "{}", run.summary());
+    let delegated: serde_json::Value =
+        serde_json::from_str(delegated.output).expect("delegate result is JSON");
+    assert_eq!(delegated["id"], child_id);
+    assert_eq!(delegated["outcome"]["status"], "completed");
+    assert!(
+        delegated["outcome"]["summary"]
+            .as_str()
+            .is_some_and(|summary| {
+                summary.contains("Read note.md; it contains hello from the workspace.")
+            })
+    );
+    assert_eq!(
+        delegated["outcome"]["verification"][0],
+        "read_file(note.md): succeeded and returned the note contents."
+    );
+    assert_eq!(delegated["outcome"]["unresolved"][0], "None");
+
+    let parent_session_id = run.session_id().expect("root session id").to_owned();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build persistence runtime");
+    let history = runtime
+        .block_on(pluto_engine::history::History::connect(run.database_path()))
+        .expect("reopen history after root completion");
+    let stored = runtime
+        .block_on(history.get_subagent(&parent_session_id, &id))
+        .expect("read durable child record")
+        .expect("child record exists");
+    let stored_outcome = stored.outcome.expect("completed report was persisted");
+    assert_eq!(stored_outcome["summary"], delegated["outcome"]["summary"]);
+    assert_eq!(
+        stored_outcome["verification"],
+        delegated["outcome"]["verification"]
+    );
+    assert_eq!(
+        stored_outcome["unresolved"],
+        delegated["outcome"]["unresolved"]
+    );
+}
+
+#[test]
+fn unstructured_child_report_stays_bounded_without_invented_verification() {
+    let child_report = format!(
+        "I inspected the file but ignored the requested report format. {}",
+        "Observed output. ".repeat(400)
+    );
+    let mock = MockLlm::serving_in_order(&[
+        Turn::text("I will ask the build agent.").calling(
+            "delegate",
+            "delegate-unstructured",
+            json!({
+                "agent": "build",
+                "prompt": "Inspect readme.md and return a report.",
+                "mode": "await"
+            }),
+        ),
+        Turn::text(child_report).when_user_contains_once("Inspect readme.md"),
+        Turn::text("The child returned partial notes without verification claims."),
+    ]);
+    let run = Headless::new(&mock)
+        .with_file("readme.md", "hello")
+        .run("Ask the build agent to inspect readme.md.");
+
+    assert_eq!(
+        run.terminal_status(),
+        Some("completed"),
+        "{}",
+        run.summary()
+    );
+    let result = run
+        .tool_result("delegate")
+        .unwrap_or_else(|| panic!("root did not receive the child outcome:\n{}", run.summary()));
+    assert_eq!(result.status, "ok", "{}", run.summary());
+    let result: serde_json::Value = serde_json::from_str(result.output).expect("delegate JSON");
+    let outcome = &result["outcome"];
+    assert_eq!(outcome["status"], "completed");
+    assert_eq!(outcome["truncation"]["summary"], true);
+    assert!(
+        outcome["summary"]
+            .as_str()
+            .unwrap()
+            .ends_with("...[truncated]")
+    );
+    assert!(outcome["verification"].as_array().unwrap().is_empty());
+    assert!(outcome["unresolved"].as_array().unwrap().is_empty());
+}
+
+/// Parallel children are addressed from the actual spawn tool results. One
+/// child completes and one provider request fails.
+#[test]
+fn parallel_subagents_collect_dynamic_ids_and_preserve_mixed_outcomes() {
+    let mock = MockLlm::serving_in_order(&[
+        Turn::text("Starting both workers.")
+            .calling(
+                "delegate",
+                "spawn-first",
+                json!({
+                    "agent": "build",
+                    "prompt": "Inspect first worker",
+                    "mode": "spawn",
+                    "title": "First worker"
+                }),
+            )
+            .calling(
+                "delegate",
+                "spawn-second",
+                json!({
+                    "agent": "build",
+                    "prompt": "Inspect second worker",
+                    "mode": "spawn",
+                    "title": "Second worker"
+                }),
+            ),
+        Turn::text("Collecting both outcomes.").calling_raw(
+            "subagent_result",
+            "collect-both",
+            r#"{"ids":[{{last_subagent_ids}}],"mode":"all"}"#,
+        ),
+        Turn::text("Checking the persisted child statuses.").calling_raw(
+            "subagent_status",
+            "status-both",
+            r#"{"ids":["{{subagent_id:spawn-first}}","{{subagent_id:spawn-second}}"]}"#,
+        ),
+        Turn::text("Both outcomes are accounted for."),
+        Turn::text("I finished without creating another worker.")
+            .when_user_contains_once("Inspect first worker"),
+        Turn::text("The second worker provider failed.")
+            .http_error(503)
+            .when_user_contains_once("Inspect second worker"),
+    ]);
+    let run = Headless::new(&mock).run("start two workers and collect both");
+
+    assert_eq!(
+        run.terminal_status(),
+        Some("completed"),
+        "{}",
+        run.summary()
+    );
+    let spawned: Vec<_> = run
+        .events
+        .iter()
+        .filter(|event| event["kind"] == "subagent_spawned")
+        .collect();
+    assert_eq!(
+        spawned.len(),
+        2,
+        "a child created a grandchild:\n{}",
+        run.summary()
+    );
+    let child_ids: std::collections::HashSet<_> = spawned
+        .iter()
+        .filter_map(|event| event["subagent_id"].as_str())
+        .collect();
+    assert_eq!(child_ids.len(), 2, "{}", run.summary());
+
+    let collected = run
+        .tool_result("subagent_result")
+        .unwrap_or_else(|| panic!("the dynamic result call did not run:\n{}", run.summary()));
+    assert_eq!(collected.status, "ok", "{}", run.summary());
+    let projection: serde_json::Value =
+        serde_json::from_str(collected.output).expect("result projection is JSON");
+    let finished = projection["finished"].as_array().expect("finished list");
+    assert_eq!(finished.len(), 2, "{}", run.summary());
+    let returned_ids: std::collections::HashSet<_> = finished
+        .iter()
+        .filter_map(|entry| entry[0].as_str())
+        .collect();
+    assert_eq!(
+        returned_ids, child_ids,
+        "result IDs did not come from spawn outputs"
+    );
+    let statuses: std::collections::HashSet<_> = finished
+        .iter()
+        .filter_map(|entry| entry[1]["status"].as_str())
+        .collect();
+    assert!(statuses.contains("completed"), "{}", collected.output);
+    assert!(statuses.contains("failed"), "{}", collected.output);
+    let status_result = run
+        .tool_result("subagent_status")
+        .unwrap_or_else(|| panic!("status lookup did not run:\n{}", run.summary()));
+    assert_eq!(status_result.status, "ok", "{}", run.summary());
+    let status_projection: serde_json::Value =
+        serde_json::from_str(status_result.output).expect("status projection is JSON");
+    assert_eq!(
+        status_projection["subagents"]
+            .as_array()
+            .expect("status list")
+            .len(),
+        2,
+        "{}",
+        status_result.output
+    );
+    assert!(
+        status_projection["subagents"]
+            .as_array()
+            .expect("status list")
+            .iter()
+            .all(|entry| entry["status"]["state"] == "finished")
+    );
+
+    let parent_followup = mock
+        .conversation_requests()
+        .into_iter()
+        .find(|request| request_has_tool_call(request, "subagent_result"))
+        .expect("parent made a result request");
+    let result_args = tool_call_arguments(&parent_followup, "subagent_result");
+    let requested_ids: std::collections::HashSet<_> = result_args["ids"]
+        .as_array()
+        .expect("dynamic IDs expanded to an array")
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert_eq!(
+        requested_ids, child_ids,
+        "fixture guessed or lost a child id"
+    );
+}
+
+/// A depth-one child cannot call an unadvertised subagent tool. Its error and
+/// terminal failure keep child scope, while the root receives the outcome and
+/// continues its own turn.
+#[test]
+fn filtered_child_cannot_delegate_and_root_continues_after_child_failure() {
+    let mock = MockLlm::serving_in_order(&[
+        Turn::text("I will ask the build agent.").calling(
+            "delegate",
+            "malicious-child-call",
+            json!({
+                "agent": "build",
+                "prompt": "Attempt nested delegation",
+                "mode": "await",
+                "title": "Depth-one child"
+            }),
+        ),
+        Turn::text("The child failed, and the root can continue."),
+        Turn::text("Trying an unsupported nested delegation.")
+            .calling(
+                "delegate",
+                "grandchild-attempt",
+                json!({
+                    "agent": "build",
+                    "prompt": "This must not run",
+                    "mode": "await"
+                }),
+            )
+            .when_user_contains_once("Attempt nested delegation"),
+    ]);
+    let run = Headless::new(&mock).run("Ask the build agent to delegate to another child.");
+
+    assert_eq!(
+        run.terminal_status(),
+        Some("completed"),
+        "{}",
+        run.summary()
+    );
+    assert!(
+        run.assistant_text().contains("root can continue"),
+        "the root did not make its follow-up request:\n{}",
+        run.summary()
+    );
+    let spawned: Vec<_> = run
+        .events
+        .iter()
+        .filter(|event| event["kind"] == "subagent_spawned")
+        .collect();
+    assert_eq!(
+        spawned.len(),
+        1,
+        "a child created a grandchild:\n{}",
+        run.summary()
+    );
+    let child_id = spawned[0]["subagent_id"]
+        .as_str()
+        .expect("the child spawn records its canonical id");
+    let parent_session_id = spawned[0]["parent_session_id"]
+        .as_str()
+        .expect("the child spawn records its parent session");
+    let child_session_id = spawned[0]["session_id"]
+        .as_str()
+        .expect("the child spawn records its child session");
+
+    let child_errors: Vec<_> = run
+        .events
+        .iter()
+        .filter(|event| event["kind"] == "subagent_error")
+        .collect();
+    assert_eq!(child_errors.len(), 1, "{}", run.summary());
+    let child_error = child_errors[0];
+    assert_eq!(child_error["subagent_id"], child_id);
+    assert_eq!(child_error["session_id"], child_session_id);
+    assert_eq!(child_error["parent_session_id"], parent_session_id);
+    assert_eq!(
+        child_error["message"],
+        "invalid agent configuration: agent 'build' cannot use tool 'delegate'"
+    );
+    let child_terminal = run
+        .events
+        .iter()
+        .find(|event| event["kind"] == "subagent_terminal")
+        .expect("the rejected child has a terminal event");
+    assert_eq!(child_terminal["subagent_id"], child_id);
+    assert_eq!(child_terminal["session_id"], child_session_id);
+    assert_eq!(child_terminal["parent_session_id"], parent_session_id);
+    assert_eq!(child_terminal["status"], "failed");
+    assert!(
+        child_error["sequence"].as_u64().expect("error sequence")
+            < child_terminal["sequence"]
+                .as_u64()
+                .expect("terminal sequence"),
+        "child error followed its terminal event:\n{}",
+        run.summary()
+    );
+
+    let delegated = run
+        .tool_result("delegate")
+        .unwrap_or_else(|| panic!("root did not collect the awaited child:\n{}", run.summary()));
+    assert_eq!(delegated.status, "ok", "{}", run.summary());
+    let outcome: serde_json::Value =
+        serde_json::from_str(delegated.output).expect("awaited outcome is JSON");
+    assert_eq!(outcome["id"], child_id);
+    assert_eq!(outcome["outcome"]["status"], "failed", "{outcome}");
+
+    let child_requests: Vec<_> = mock
+        .conversation_requests()
+        .into_iter()
+        .filter(|request| request_mentions_user(request, "Attempt nested delegation"))
+        .collect();
+    assert_eq!(
+        child_requests.len(),
+        1,
+        "the child continued after a disallowed tool call:\n{}",
+        run.summary()
+    );
+    let schema_names: std::collections::HashSet<_> = child_requests[0]["tools"]
+        .as_array()
+        .expect("tool schema list")
+        .iter()
+        .filter_map(|tool| tool["function"]["name"].as_str())
+        .collect();
+    for forbidden in [
+        "delegate",
+        "subagent_status",
+        "subagent_send",
+        "subagent_result",
+        "subagent_cancel",
+    ] {
+        assert!(
+            !schema_names.contains(forbidden),
+            "child schema exposed {forbidden}"
+        );
+    }
+    assert!(
+        schema_names.contains("read_file"),
+        "child lost its allowed tool"
+    );
+}
+
+/// Mixed result IDs preserve each valid child beside one derived, canonical
+/// unknown ID. Timed-out waits leave held children running until explicit cancel.
+#[test]
+fn result_ready_any_timeout_and_cancel_preserve_mixed_ids() {
+    let mock = MockLlm::serving_in_order(&[
+        Turn::text("Starting three workers and reading the notes.")
+            .calling(
+                "delegate",
+                "spawn-quick",
+                json!({
+                    "agent": "build",
+                    "prompt": "Finish quickly worker one",
+                    "mode": "spawn",
+                    "title": "Quick worker"
+                }),
+            )
+            .calling(
+                "delegate",
+                "spawn-held-two",
+                json!({
+                    "agent": "build",
+                    "prompt": "Hold second worker until explicit cancellation",
+                    "mode": "spawn",
+                    "title": "Second worker"
+                }),
+            )
+            .calling(
+                "delegate",
+                "spawn-held-three",
+                json!({
+                    "agent": "build",
+                    "prompt": "Hold third worker until explicit cancellation",
+                    "mode": "spawn",
+                    "title": "Third worker"
+                }),
+            )
+            .calling(
+                "read_file",
+                "read-alongside-workers",
+                json!({"absolute_path": "notes.md"}),
+        ),
+        Turn::text("Checking immediately available results.")
+            .delay_ms(1_500)
+            .calling_raw(
+                "subagent_result",
+                "ready-mixed",
+                r#"{"ids":["{{unknown_subagent_id}}",{{last_subagent_ids}}],"mode":"ready"}"#,
+            ),
+        Turn::text("Waiting for any worker to finish.").calling_raw(
+            "subagent_result",
+            "any-all-workers",
+            r#"{"ids":["{{subagent_id:spawn-quick}}","{{subagent_id:spawn-held-two}}","{{subagent_id:spawn-held-three}}"],"mode":"any","timeout_secs":5}"#,
+        ),
+        Turn::text("Waiting briefly for either held worker.").calling_raw(
+            "subagent_result",
+            "any-held-workers-timeout",
+            r#"{"ids":["{{subagent_id:spawn-held-two}}","{{subagent_id:spawn-held-three}}"],"mode":"any","timeout_secs":1}"#,
+        ),
+        Turn::text("Checking that timeout left both workers live.").calling_raw(
+            "subagent_status",
+            "status-held-workers",
+            r#"{"ids":["{{subagent_id:spawn-held-two}}","{{subagent_id:spawn-held-three}}"]}"#,
+        ),
+        Turn::text("Cancelling both held workers.").calling_raw(
+            "subagent_cancel",
+            "cancel-held-workers",
+            r#"{"ids":["{{subagent_id:spawn-held-two}}","{{subagent_id:spawn-held-three}}"]}"#,
+        ),
+        Turn::text("Collecting both cancellations.").calling_raw(
+            "subagent_result",
+            "all-cancelled-workers",
+            r#"{"ids":["{{subagent_id:spawn-held-two}}","{{subagent_id:spawn-held-three}}"],"mode":"all"}"#,
+        ),
+        Turn::text("All worker outcomes are accounted for."),
+        Turn::text("The first worker completed.")
+            .when_user_contains_once("Finish quickly worker one"),
+        Turn::text("This second response is cancelled.")
+            .wait_for_disconnect(15_000)
+            .when_user_contains_once("Hold second worker"),
+        Turn::text("This third response is cancelled.")
+            .wait_for_disconnect(15_000)
+            .when_user_contains_once("Hold third worker"),
+    ]);
+    let headless = Headless::new(&mock)
+        .with_file(
+            "notes.md",
+            "root work continues alongside all three children",
+        )
+        .max_model_requests(12);
+    let run_thread = std::thread::spawn(move || {
+        headless.run("start three workers, inspect notes, then collect their outcomes")
+    });
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    while mock.server_log().matches("disconnect_hold_started").count() < 2
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let run = run_thread
+        .join()
+        .expect("headless process thread did not panic");
+
+    assert_eq!(
+        run.terminal_status(),
+        Some("completed"),
+        "{}\n{}",
+        run.summary(),
+        mock.server_log()
+    );
+    assert_eq!(
+        run.tool_result("read_file").map(|result| result.status),
+        Some("ok"),
+        "root read_file work did not run alongside child creation:\n{}",
+        run.summary()
+    );
+    assert!(
+        run.tool_result("read_file")
+            .is_some_and(|result| result.output.contains("root work continues")),
+        "root read result was not returned:\n{}",
+        run.summary()
+    );
+
+    let spawned: std::collections::HashSet<_> = run
+        .events
+        .iter()
+        .filter(|event| event["kind"] == "subagent_spawned")
+        .filter_map(|event| event["subagent_id"].as_str())
+        .collect();
+    assert_eq!(spawned.len(), 3, "{}", run.summary());
+    assert!(
+        mock.server_log().matches("disconnect_hold_started").count() >= 2,
+        "both held children must be live before timeout/cancel:\n{}\n{}",
+        run.summary(),
+        mock.server_log()
+    );
+
+    let result_tools: Vec<_> = run
+        .tool_results()
+        .into_iter()
+        .filter(|result| result.name == "subagent_result")
+        .collect();
+    assert_eq!(result_tools.len(), 4, "{}", run.summary());
+    let ready: serde_json::Value =
+        serde_json::from_str(result_tools[0].output).expect("ready result is JSON");
+    let failures = ready["failed"].as_array().expect("failed results");
+    assert_eq!(failures.len(), 1, "{ready}\n{}", run.summary());
+    assert_eq!(failures[0][1]["code"], "UnknownSubagent", "{ready}");
+    let unknown = failures[0][0]
+        .as_str()
+        .expect("unknown ID is encoded as text");
+    let parsed_unknown = pluto_engine::identity::SubagentId::try_from(unknown)
+        .expect("fixture unknown ID must remain canonical");
+    assert!(!spawned.contains(parsed_unknown.as_str()), "{ready}");
+    let accounted_valid: std::collections::HashSet<_> = ready["finished"]
+        .as_array()
+        .expect("finished list")
+        .iter()
+        .filter_map(|entry| entry[0].as_str())
+        .chain(
+            ready["pending"]
+                .as_array()
+                .expect("pending list")
+                .iter()
+                .filter_map(serde_json::Value::as_str),
+        )
+        .collect();
+    assert_eq!(accounted_valid, spawned, "{ready}");
+
+    let any: serde_json::Value =
+        serde_json::from_str(result_tools[1].output).expect("any result is JSON");
+    assert_eq!(any["timed_out"], false, "{any}");
+    assert_eq!(any["finished"].as_array().map(Vec::len), Some(1), "{any}");
+    assert_eq!(any["pending"].as_array().map(Vec::len), Some(2), "{any}");
+
+    let timed_out: serde_json::Value =
+        serde_json::from_str(result_tools[2].output).expect("timed out result is JSON");
+    assert_eq!(timed_out["timed_out"], true, "{timed_out}");
+    assert_eq!(timed_out["finished"].as_array().map(Vec::len), Some(0));
+    assert_eq!(timed_out["pending"].as_array().map(Vec::len), Some(2));
+
+    let status = run
+        .tool_result("subagent_status")
+        .unwrap_or_else(|| panic!("status lookup did not run:\n{}", run.summary()));
+    let status: serde_json::Value = serde_json::from_str(status.output).expect("status is JSON");
+    assert_eq!(
+        status["subagents"].as_array().expect("status list").len(),
+        2,
+        "{status}"
+    );
+    assert!(
+        status["subagents"]
+            .as_array()
+            .expect("status list")
+            .iter()
+            .all(|entry| entry["status"]["state"] == "working"),
+        "timeout implicitly cancelled a child: {status}"
+    );
+    let cancelled = run
+        .tool_result("subagent_cancel")
+        .unwrap_or_else(|| panic!("explicit cancel did not run:\n{}", run.summary()));
+    assert_eq!(cancelled.status, "ok", "{}", run.summary());
+    let all: serde_json::Value =
+        serde_json::from_str(result_tools[3].output).expect("all result is JSON");
+    assert_eq!(
+        all["finished"].as_array().map(Vec::len),
+        Some(2),
+        "{all}\ncancel output: {}\n{}",
+        cancelled.output,
+        run.summary(),
+    );
+    assert!(
+        all["finished"]
+            .as_array()
+            .expect("finished list")
+            .iter()
+            .all(|entry| entry[1]["status"] == "cancelled"),
+        "explicit cancellation did not finalize both children: {all}"
+    );
+}
+
+/// A live child accepts steering before a later cancel. The mock server serves
+/// the held child stream concurrently so the parent can still issue control
+/// requests over the same HTTP endpoint.
+#[test]
+fn parent_can_send_then_cancel_a_child_while_its_provider_stream_is_held() {
+    let mock = MockLlm::serving_in_order(&[
+        Turn::text("Starting a held worker.").calling(
+            "delegate",
+            "held-spawn",
+            json!({
+                "agent": "build",
+                "prompt": "Hold the child model until cancellation",
+                "mode": "spawn"
+            }),
+        ),
+        Turn::text("Sending a direction.").calling_raw(
+            "subagent_send",
+            "held-send",
+            r#"{"id":"{{subagent_id:held-spawn}}","text":"Check the other file too."}"#,
+        ),
+        Turn::text("Stopping the worker.").calling_raw(
+            "subagent_cancel",
+            "held-cancel",
+            r#"{"ids":["{{subagent_id:held-spawn}}"]}"#,
+        ),
+        Turn::text("Collecting the cancellation.").calling_raw(
+            "subagent_result",
+            "held-result",
+            r#"{"ids":["{{subagent_id:held-spawn}}"],"mode":"all"}"#,
+        ),
+        Turn::text("The worker stopped cleanly."),
+        Turn::text("This response is never sent.")
+            .wait_for_disconnect(15_000)
+            .when_user_contains_once("Hold the child model"),
+    ]);
+    let headless = Headless::new(&mock).max_model_requests(8);
+    let base_prompt = headless;
+    let run_thread =
+        std::thread::spawn(move || base_prompt.run("start a worker, steer it, then cancel it"));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !mock.server_log().contains("disconnect_hold_started")
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let run = run_thread
+        .join()
+        .expect("headless process thread did not panic");
+
+    assert!(
+        mock.server_log().contains("disconnect_hold_started"),
+        "child never held a provider stream:\n{}\n{}",
+        run.summary(),
+        mock.server_log()
+    );
+    assert_eq!(
+        run.terminal_status(),
+        Some("completed"),
+        "{}",
+        run.summary()
+    );
+    assert!(
+        run.events
+            .iter()
+            .any(|event| event["kind"] == "subagent_message"),
+        "steering was not recorded:\n{}",
+        run.summary()
+    );
+    let terminal = run
+        .events
+        .iter()
+        .find(|event| event["kind"] == "subagent_terminal")
+        .unwrap_or_else(|| panic!("cancelled child was not finalized:\n{}", run.summary()));
+    assert_eq!(terminal["status"], "cancelled", "{}", terminal);
+    assert_eq!(
+        mock.conversation_requests()
+            .iter()
+            .filter(|request| request_mentions_user(request, "Hold the child model"))
+            .count(),
+        1,
+        "child provider work restarted after cancellation:\n{}",
+        run.summary()
+    );
+    assert_eq!(
+        run.tool_result("subagent_send").map(|result| result.status),
+        Some("ok"),
+        "{}",
+        run.summary()
+    );
+    assert_eq!(
+        run.tool_result("subagent_cancel")
+            .map(|result| result.status),
+        Some("ok"),
+        "{}",
+        run.summary()
+    );
+}
+
+/// A child the model forgot to collect holds the root open. Its notice reaches
+/// the root, and the root makes one more request before the prompt completes.
+#[test]
+fn forgotten_spawn_is_awaited_and_its_notice_delivered_before_root_completion() {
+    let gates = tempfile::tempdir().expect("gate directory");
+    let release_child = gates.path().join("release-child");
+    let mock = MockLlm::serving_in_order(&[
+        Turn::text("Starting a worker.").calling(
+            "delegate",
+            "forgotten-spawn",
+            json!({
+                "agent": "build",
+                "prompt": "Hold this uncollected worker",
+                "mode": "spawn",
+                "title": "Uncollected worker"
+            }),
+        ),
+        Turn::text("The root task is complete."),
+        Turn::text("The root read the worker notice."),
+        Turn::text("Worker report.")
+            .hold_until_file_or_disconnect(&release_child, 15_000)
+            .when_user_contains_once("Hold this uncollected worker"),
+    ]);
+    let headless = Headless::new(&mock).max_model_requests(4);
+    let events_path = headless.events_path();
+    let run_thread = std::thread::spawn(move || headless.run("start one worker and finish"));
+
+    // Release only after the root waits, so the child finishes strictly after
+    // the root's final answer.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut waiting = false;
+    while !waiting && std::time::Instant::now() < deadline {
+        waiting = std::fs::read_to_string(&events_path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .any(|event| {
+                event["kind"] == "progress"
+                    && event["subagent_id"].is_null()
+                    && event["message"] == "Waiting for subagents"
+            });
+        if !waiting {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+    std::fs::write(&release_child, b"").expect("release the held child");
+    let run = run_thread
+        .join()
+        .expect("headless process thread did not panic");
+
+    assert!(
+        waiting,
+        "the root never waited for its spawned child:\n{}\n{}",
+        run.summary(),
+        mock.server_log()
+    );
+    assert_eq!(
+        run.terminal_status(),
+        Some("completed"),
+        "{}",
+        run.summary()
+    );
+    let spawned = run
+        .events
+        .iter()
+        .find(|event| event["kind"] == "subagent_spawned")
+        .expect("spawn metadata remains in the event log");
+    let id = pluto_engine::identity::SubagentId::try_from(
+        spawned["subagent_id"].as_str().expect("child id"),
+    )
+    .expect("canonical child id");
+    let parent_session_id = run.session_id().expect("root session id").to_owned();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build persistence runtime");
+    let history = runtime
+        .block_on(pluto_engine::history::History::connect(run.database_path()))
+        .expect("reopen history after root completion");
+    let record = runtime
+        .block_on(history.get_subagent(&parent_session_id, &id))
+        .expect("read durable child record")
+        .expect("child record exists");
+    assert_eq!(
+        record.status,
+        pluto_engine::history::SubagentRecordStatus::Terminal(
+            pluto_engine::history::SubagentTerminalStatus::Completed
+        )
+    );
+    assert!(
+        matches!(
+            &record.notice,
+            pluto_engine::history::NoticeState::Delivered {
+                kind: pluto_engine::history::CompletionNoticeKind::Spawn,
+                notice_id,
+                ..
+            } if *notice_id == pluto_engine::history::NoticeId::for_subagent(&id)
+        ),
+        "the spawned notice was not durably delivered: {:?}",
+        record.notice
+    );
+
+    let requests = mock.conversation_requests();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request_mentions_user(request, "Hold this uncollected worker"))
+            .count(),
+        1,
+        "the child provider request restarted:\n{}",
+        run.summary()
+    );
+    let root_requests = requests
+        .iter()
+        .filter(|request| request_mentions_user(request, "start one worker and finish"))
+        .collect::<Vec<_>>();
+    assert_eq!(root_requests.len(), 3, "{}", run.summary());
+    let notice_prefix = format!("Spawned subagent {}", id.as_str());
+    let carries_notice = |request: &serde_json::Value| {
+        json_messages(request).iter().any(|message| {
+            message["role"] == "system"
+                && message["content"]
+                    .as_str()
+                    .is_some_and(|content| content.starts_with(&notice_prefix))
+        })
+    };
+    assert!(
+        !carries_notice(root_requests[1]),
+        "the child finished before the root's final answer"
+    );
+    let continuation = root_requests[2];
+    assert!(
+        carries_notice(continuation),
+        "the continuation request omitted the spawned notice:\n{continuation:#}"
+    );
+    assert!(
+        json_messages(continuation).iter().any(|message| {
+            message["role"] == "assistant" && message["content"] == "The root task is complete."
+        }),
+        "the root's preliminary answer was not kept before the continuation"
+    );
+
+    let progress = run
+        .events
+        .iter()
+        .filter(|event| event["kind"] == "progress" && event["subagent_id"].is_null())
+        .filter_map(|event| event["message"].as_str())
+        .collect::<Vec<_>>();
+    let started = progress
+        .iter()
+        .position(|message| *message == "Waiting for subagents");
+    let ended = progress
+        .iter()
+        .position(|message| *message == "Finished waiting for subagents");
+    assert!(
+        started
+            .zip(ended)
+            .is_some_and(|(started, ended)| started < ended),
+        "the root wait was not bracketed in the event log: {progress:?}"
+    );
+    assert!(
+        !progress
+            .iter()
+            .any(|message| message.starts_with("Stopped ") && message.contains("subagent")),
+        "the awaited child was cancelled at root completion: {progress:?}"
+    );
+}
+
+/// Headless advertises only operation-scoped modes and rejects a detached mode
+/// even when a model ignores the schema and sends it anyway.
+#[test]
+fn headless_advertises_and_rejects_detached_delegation() {
+    let mock = MockLlm::serving(&[
+        Turn::text("Attempting detached work.").calling(
+            "delegate",
+            "detached-attempt",
+            json!({
+                "agent": "build",
+                "prompt": "This must remain unsupported",
+                "mode": "detached"
+            }),
+        ),
+        Turn::text("Detached work was unavailable."),
+    ]);
+    let run = Headless::new(&mock).run("try detached work");
+
+    let first_request = mock.conversation_requests().remove(0);
+    let delegate_schema = first_request["tools"]
+        .as_array()
+        .expect("tool schemas")
+        .iter()
+        .find(|tool| tool["function"]["name"] == "delegate")
+        .expect("delegate schema");
+    assert!(
+        !delegate_schema["function"]["parameters"]["properties"]["mode"]["enum"]
+            .as_array()
+            .expect("mode enum")
+            .iter()
+            .any(|mode| mode == "detached")
+    );
+    let rejected = run
+        .tool_result("delegate")
+        .unwrap_or_else(|| panic!("detached call was not dispatched:\n{}", run.summary()));
+    assert_eq!(rejected.status, "error", "{}", run.summary());
+    assert!(
+        rejected.output.contains("DetachedUnavailable"),
+        "{}",
+        rejected.output
+    );
+    assert!(
+        !run.events
+            .iter()
+            .any(|event| event["kind"] == "subagent_spawned"),
+        "headless created an unsupported detached child:\n{}",
+        run.summary()
+    );
 }
 
 /// A failing tool must not end the session — the model gets the error and
@@ -885,6 +1947,34 @@ fn json_messages(request: &serde_json::Value) -> &[serde_json::Value] {
         .unwrap_or_default()
 }
 
+fn request_mentions_user(request: &serde_json::Value, needle: &str) -> bool {
+    json_messages(request)
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .filter_map(|message| message["content"].as_str())
+        .any(|content| content.contains(needle))
+}
+
+fn request_has_tool_call(request: &serde_json::Value, name: &str) -> bool {
+    json_messages(request).iter().any(|message| {
+        message["role"] == "assistant"
+            && message["tool_calls"]
+                .as_array()
+                .is_some_and(|calls| calls.iter().any(|call| call["function"]["name"] == name))
+    })
+}
+
+fn tool_call_arguments(request: &serde_json::Value, name: &str) -> serde_json::Value {
+    let arguments = json_messages(request)
+        .iter()
+        .filter(|message| message["role"] == "assistant")
+        .flat_map(|message| message["tool_calls"].as_array().into_iter().flatten())
+        .find(|call| call["function"]["name"] == name)
+        .and_then(|call| call["function"]["arguments"].as_str())
+        .expect("tool-call arguments are present");
+    serde_json::from_str(arguments).expect("tool-call arguments are valid JSON")
+}
+
 fn request_text(request: &serde_json::Value) -> String {
     json_messages(request)
         .iter()
@@ -1569,8 +2659,8 @@ fn summary_usage_counts_toward_spend_and_stops_before_the_next_turn_request() {
         .into_iter()
         .enumerate()
         .map(|(index, turn)| match index {
-            0 => turn.with_usage(50_000, 1_000),
-            1 => turn.with_usage(1, 1),
+            0 => turn.with_usage(1, 1),
+            1 => turn.with_usage(50_000, 1_000),
             _ => turn.with_usage(1, 1),
         })
         .collect::<Vec<_>>();
@@ -1596,16 +2686,66 @@ fn summary_usage_counts_toward_spend_and_stops_before_the_next_turn_request() {
         "summary spend did not exhaust the configured token cap:\n{}",
         run.summary()
     );
-    assert_eq!(mock.summary_requests().len(), 1, "{}", run.summary());
-    assert_eq!(
-        mock.conversation_requests().len(),
-        9,
-        "the primary request after the over-budget summary reached the provider"
+    let requests = mock.requests();
+    let summaries = mock.summary_requests();
+    let conversations = mock.conversation_requests();
+    assert_eq!(summaries.len(), 2, "{}", run.summary());
+    assert_eq!(requests.len(), summaries.len() + conversations.len());
+    let summary_positions = requests
+        .iter()
+        .enumerate()
+        .filter_map(|(index, request)| is_summary_request(request).then_some(index))
+        .collect::<Vec<_>>();
+    let first_summary_position = summary_positions[0];
+    let over_budget_summary_position = summary_positions[1];
+    assert!(
+        requests[first_summary_position + 1..over_budget_summary_position]
+            .iter()
+            .any(|request| !is_summary_request(request)),
+        "primary work did not continue after the first completed compaction:\n{}",
+        run.summary()
+    );
+    let last_request = requests
+        .last()
+        .expect("the provider observed the over-budget summary");
+    assert!(
+        is_summary_request(last_request),
+        "a primary request reached the provider after the over-budget summary:\n{}\nrequests: {requests:#?}",
+        run.summary()
+    );
+    assert_eq!(last_request, &summaries[1]);
+
+    let compacting_count = run
+        .events
+        .iter()
+        .filter(|event| event["kind"] == "context_compacting")
+        .count();
+    let compacted_count = run
+        .events
+        .iter()
+        .filter(|event| event["kind"] == "context_compacted")
+        .count();
+    assert_eq!(compacting_count, 2, "{}", run.summary());
+    assert_eq!(compacted_count, 1, "{}", run.summary());
+
+    // The first summary and every primary response cost 1+1; the second summary
+    // costs 50,000+1,000 against a 40,000-token cap.
+    let round_trips = u64::try_from(requests.len()).expect("request count fits in usage");
+    let cheap_request_count = round_trips.saturating_sub(1);
+    assert!(
+        cheap_request_count.saturating_mul(2) < 40_000,
+        "cheap requests exhausted the cap before the costly summary: {cheap_request_count}"
     );
     let usage = &stopped.unwrap()["usage"];
-    assert_eq!(usage["round_trips"].as_u64(), Some(10));
-    assert_eq!(usage["reported_input_tokens"].as_u64(), Some(50_009));
-    assert_eq!(usage["reported_output_tokens"].as_u64(), Some(1_009));
+    assert_eq!(usage["round_trips"].as_u64(), Some(round_trips));
+    assert_eq!(
+        usage["reported_input_tokens"].as_u64(),
+        Some(50_000 + cheap_request_count)
+    );
+    assert_eq!(
+        usage["reported_output_tokens"].as_u64(),
+        Some(1_000 + cheap_request_count)
+    );
 }
 
 #[test]

@@ -27,9 +27,9 @@ pub(crate) struct TurnState {
     /// long time before emitting the first reasoning chunk.
     reasoning_started_tick: Option<usize>,
     busy: BusyState,
-    /// Turn-relative tick of the most recent nonempty provider stream chunk.
-    /// Tool completion never updates it: a quiet model wait must remain visible
-    /// after tool work settles.
+    /// Turn-relative tick of the latest provider chunk or model-request start.
+    /// A request restart after child waiting refreshes this clock; tools and
+    /// child lifecycle events do not, so a quiet model wait remains visible.
     model_updated_tick: Option<usize>,
 }
 
@@ -110,6 +110,10 @@ impl TurnState {
     }
 
     pub(crate) fn note_model_update(&mut self) {
+        self.model_updated_tick = Some(self.tick);
+    }
+
+    pub(crate) fn begin_model_request(&mut self) {
         self.model_updated_tick = Some(self.tick);
     }
 

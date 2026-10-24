@@ -12,23 +12,40 @@ use tokio_util::task::AbortOnDropHandle;
 use super::AgentRunner;
 use super::grants::resolve_grant;
 use super::selection::AgentSelection;
+use super::subagent::ChildrenWaitAction;
+use super::subagent::PendingFinalAnswer;
+use super::tasks::LlmTaskControls;
+use super::turn::preempts_budget;
+use super::turn::record_source_tool_calls;
 use super::turn::{LlmTask, TurnState, Wake, unresolved_calls};
+use crate::agent::budget::SharedTokenCeiling;
 use crate::agent::budget::{BudgetKind, PromptTurnBudgetTracker};
+use crate::agent::child::ChildTerminalCause;
+use crate::agent::child::OperationActivityHandle;
 use crate::agent::fsm::transition;
+use crate::agent::protocol::AgentPhase;
+use crate::agent::protocol::CompactionBudgetDecision;
+use crate::agent::protocol::SubagentSteerAck;
 use crate::agent::protocol::{
     AgentEvent, AgentInput, AgentState, ApprovalCall, ApprovalDecision, LlmPhase, SteerRejection,
     ToolBatchCall, ToolStatus, WORKSPACE_GRANT_TTL,
 };
 use crate::agent::{AgentError, Result};
+use crate::history::MAX_COMPLETION_NOTICE_PAGE_SIZE;
+use crate::history::MessageId;
+use crate::history::ToolCallOccurrence;
 use crate::history::{InterruptionCause, Message, Role};
+use crate::identity::OperationId;
 use crate::providers::{StopReason, ToolCall, ToolCallId};
 use crate::store::HistoryStore as _;
 use crate::tools::{GrantResolution, GrantScope, PermissionRule};
-
-enum ControlDisposition {
+use std::collections::HashSet;
+use std::collections::VecDeque;
+use std::sync::Mutex;
+pub(super) enum ControlDisposition {
     Handled,
     Shutdown,
-    Protocol,
+    Protocol(AgentInput),
 }
 
 struct TransitionPlan {
@@ -69,16 +86,25 @@ impl AgentRunner {
             self.spec().name()
         );
         self.validate_configuration()?;
+        self.bind_root_session(session_id)?;
         // Before the first prompt can be accepted, so a call in the opening
         // turn is measured against grants the user already gave.
-        self.load_workspace_grants().await;
+        if self.one_run.is_none() {
+            self.load_workspace_grants().await;
+        }
 
         // The live FSM state, bootstrapped from the store.
         let persisted_state = self.history_store.get_state(session_id).await?;
         let state = match persisted_state {
             state @ (AgentState::AwaitingLlm { .. }
             | AgentState::AwaitingApproval { .. }
-            | AgentState::ExecutingTools { .. }) => {
+            | AgentState::ExecutingTools { .. }
+            | AgentState::AwaitingChildren) => {
+                if self.one_run.is_some() {
+                    return Err(AgentError::Failure(
+                        "new child session already contains an active prompt turn".to_string(),
+                    ));
+                }
                 let unresolved = unresolved_calls(&state);
                 self.finalize_interrupted_prompt_turn(
                     session_id,
@@ -93,30 +119,109 @@ impl AgentRunner {
         };
         let mut turn = TurnState::new(state);
 
+        if let Some(mode) = &self.one_run {
+            turn.source_usage = Arc::clone(&mode.source_usage);
+            let Some(seed) = mode.take_seed() else {
+                if mode.is_closed() {
+                    mode.terminal_proposal(
+                        ChildTerminalCause::Cancelled,
+                        mode.source_usage_snapshot(),
+                        None,
+                    );
+                    return Ok(());
+                }
+                return Err(AgentError::Failure(
+                    "child seed prompt was already consumed".to_string(),
+                ));
+            };
+            mode.activity
+                .transition(crate::agent::child::ChildActivityState::Working);
+            self.process_protocol(
+                session_id,
+                &mut turn,
+                AgentState::Idle,
+                AgentInput::Prompt(seed),
+            )
+            .await?;
+        }
+
         loop {
+            if self
+                .one_run
+                .as_ref()
+                .is_some_and(|mode| mode.has_terminal_proposal())
+            {
+                break;
+            }
             let state = turn.snapshot();
             let input = match turn.next_wake(&mut input_rx).await {
+                Wake::ChannelClosed if turn.operation_id.is_some() => {
+                    let error = AgentError::InputChannelClosed;
+                    self.unwind_infrastructure_failure(&mut turn, &error).await;
+                    return Err(error);
+                }
                 Wake::ChannelClosed => break,
                 Wake::Deadline => None,
                 Wake::Input(input) => Some(*input),
+                Wake::ChildrenChanged {
+                    operation,
+                    revision,
+                } => Some(AgentInput::SubagentActivityChanged {
+                    operation,
+                    revision,
+                }),
+                Wake::ChildrenWatchClosed { operation } => {
+                    turn.operation_children_changed = None;
+                    Some(AgentInput::SubagentActivityChanged {
+                        operation,
+                        revision: 0,
+                    })
+                }
+                Wake::NoticeRetry { operation } => Some(AgentInput::SubagentActivityChanged {
+                    operation,
+                    revision: u64::MAX,
+                }),
             };
 
             let Some(input) = input else {
-                self.expire_active_time(session_id, &mut turn, &state, &mut input_rx)
-                    .await?;
+                if let Err(error) = self
+                    .expire_budget(
+                        session_id,
+                        &mut turn,
+                        &state,
+                        &mut input_rx,
+                        BudgetKind::ActiveTime,
+                    )
+                    .await
+                {
+                    self.unwind_infrastructure_failure(&mut turn, &error).await;
+                    return Err(error);
+                }
                 continue;
             };
-            match self
-                .handle_control(session_id, &mut turn, &state, &input, &mut input_rx)
-                .await?
-            {
+            let disposition = self
+                .handle_control(session_id, &mut turn, &state, input, &mut input_rx)
+                .await;
+            let disposition = match disposition {
+                Ok(disposition) => disposition,
+                Err(error) => {
+                    self.unwind_infrastructure_failure(&mut turn, &error).await;
+                    return Err(error);
+                }
+            };
+            let input = match disposition {
                 ControlDisposition::Shutdown => break,
                 ControlDisposition::Handled => continue,
-                ControlDisposition::Protocol => {}
-            }
+                ControlDisposition::Protocol(input) => input,
+            };
 
-            self.process_protocol(session_id, &mut turn, state, input)
-                .await?;
+            if let Err(error) = self
+                .process_protocol(session_id, &mut turn, state, input)
+                .await
+            {
+                self.unwind_infrastructure_failure(&mut turn, &error).await;
+                return Err(error);
+            }
         }
 
         turn.abort_all();
@@ -149,6 +254,7 @@ impl AgentRunner {
         if let AgentInput::Prompt(text) = &input
             && matches!(state, AgentState::Idle | AgentState::Faulted(_))
         {
+            turn.reset_operation_children_state();
             // A prompt in Idle (or recovering in Faulted) starts a fresh
             // turn. Recorded through the same `record_prompt` path a
             // frontend without a live loop uses, so every accepted prompt
@@ -164,10 +270,69 @@ impl AgentRunner {
             // The agent's budget is snapshotted now and used for the whole
             // prompt turn; a switch requested mid-prompt turn stays queued
             // until the terminal boundary.
-            turn.begin_prompt_turn(PromptTurnBudgetTracker::new(
-                self.spec().prompt_turn_budget(),
-            ));
+            let budget = PromptTurnBudgetTracker::new(self.spec().prompt_turn_budget());
+            let one_run = self.one_run.as_ref();
+            let operation_id = match one_run {
+                Some(mode) => mode.actor_operation,
+                None => OperationId::generate()?,
+            };
+            let token_ceiling = one_run
+                .and_then(|mode| mode.token_ceiling.clone())
+                .or_else(|| {
+                    budget
+                        .budget()
+                        .max_total_tokens
+                        .map(SharedTokenCeiling::new)
+                });
+            turn.begin_prompt_turn(budget);
+            turn.operation_id = Some(operation_id);
+            turn.token_ceiling = token_ceiling.clone();
+            turn.source_usage = one_run
+                .map(|mode| Arc::clone(&mode.source_usage))
+                .unwrap_or_else(|| Arc::new(Mutex::new(crate::agent::BudgetUsage::default())));
+            turn.issuing_message_id = None;
+            if one_run.is_none() {
+                turn.completion_notice_boundary_remaining =
+                    Some(usize::from(MAX_COMPLETION_NOTICE_PAGE_SIZE));
+                self.deliver_pending_completion_notices(session_id, turn)
+                    .await;
+            }
             self.record_prompt(session_id, text).await?;
+            if one_run.is_none()
+                && let Some(runtime) = self
+                    .subagent_runtime
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+            {
+                let activity = runtime
+                    .open_operation(
+                        operation_id,
+                        token_ceiling,
+                        self.input_tx(),
+                        self.event_tx.clone(),
+                    )
+                    .map_err(|error| AgentError::Failure(error.to_string()))?;
+                activity.set_root_activity(crate::agent::subagent::RootActivityState::Working);
+                turn.activity = Some(activity);
+            }
+        }
+
+        if let (
+            AgentState::AwaitingLlm { .. },
+            AgentInput::LlmCompleted {
+                calls,
+                issuing_message_id,
+                ..
+            },
+        ) = (&state, &input)
+        {
+            if !calls.is_empty() && issuing_message_id.is_none() {
+                return Err(AgentError::Failure(
+                    "tool calls completed without a persisted assistant message id".to_string(),
+                ));
+            }
+            turn.issuing_message_id = *issuing_message_id;
         }
 
         if let AgentInput::LlmCompleted { calls, .. } = &input
@@ -180,8 +345,53 @@ impl AgentRunner {
                 self.spec().name(),
                 call.name
             );
-            self.emit(AgentEvent::Error(message.clone())).await?;
-            input = AgentInput::LlmFailed(AgentError::Failure(message));
+            input = AgentInput::LlmFailed(AgentError::Configuration(message));
+        }
+
+        let mut operation_wait_budget_stop = None;
+        if let (AgentState::AwaitingChildren, AgentInput::SubagentActivityChanged { operation, .. }) =
+            (&previous, &input)
+            && turn.operation_id == Some(*operation)
+        {
+            match self
+                .inspect_children_after_wake(session_id, turn, *operation)
+                .await?
+            {
+                ChildrenWaitAction::Waiting { retry_at } => {
+                    turn.completion_notice_retry_at = retry_at;
+                }
+                ChildrenWaitAction::Continue => {
+                    input = AgentInput::ContinueAfterChildren {
+                        operation: *operation,
+                    };
+                    turn.force_continuation_pending = false;
+                    turn.pending_final_answer = None;
+                }
+                ChildrenWaitAction::Complete => {
+                    input = AgentInput::CompleteAfterChildren {
+                        operation: *operation,
+                    };
+                }
+                ChildrenWaitAction::Stop(kind) => {
+                    operation_wait_budget_stop = Some(kind);
+                }
+            }
+        }
+        if let AgentInput::ContinueAfterChildren { operation } = &input {
+            if turn.operation_id != Some(*operation)
+                || !matches!(previous, AgentState::AwaitingChildren)
+            {
+                return Ok(());
+            }
+            turn.force_continuation_pending = false;
+            turn.pending_final_answer = None;
+        }
+        if let AgentInput::CompleteAfterChildren { operation } = &input
+            && (turn.operation_id != Some(*operation)
+                || !matches!(previous, AgentState::AwaitingChildren)
+                || turn.pending_final_answer.is_none())
+        {
+            return Ok(());
         }
 
         // A summary request is reserved at the actor boundary, not by sending
@@ -193,8 +403,28 @@ impl AgentRunner {
             decision,
         } = &mut input
         {
-            let (stop, decision_result) = turn.reserve_compaction_budget(*reserved_tokens);
-            compaction_budget_stop = stop;
+            let active_time_exhausted = turn.active_time_exhausted();
+            let shared_token_exhausted = turn
+                .token_ceiling
+                .as_ref()
+                .is_some_and(SharedTokenCeiling::is_exhausted);
+            let decision_result = if let Some(budget) = turn.tracker.as_mut() {
+                if active_time_exhausted {
+                    compaction_budget_stop = Some(BudgetKind::ActiveTime);
+                    CompactionBudgetDecision::StopTurn(BudgetKind::ActiveTime)
+                } else if shared_token_exhausted {
+                    compaction_budget_stop = Some(BudgetKind::TotalTokens);
+                    CompactionBudgetDecision::StopTurn(BudgetKind::TotalTokens)
+                } else {
+                    budget.reserve_auxiliary_request(*reserved_tokens).map_or(
+                        CompactionBudgetDecision::Proceed,
+                        CompactionBudgetDecision::Declined,
+                    )
+                }
+            } else {
+                compaction_budget_stop = Some(BudgetKind::ModelRequests);
+                CompactionBudgetDecision::StopTurn(BudgetKind::ModelRequests)
+            };
             if let Some(reply) = decision.take()
                 && reply.send(decision_result).is_err()
             {
@@ -213,6 +443,49 @@ impl AgentRunner {
         if let Some(kind) = compaction_budget_stop {
             budget_stop = Some((kind, Vec::new()));
         }
+        if budget_stop.is_none()
+            && self.one_run.is_none()
+            && matches!(previous, AgentState::AwaitingLlm { .. })
+            && matches!(next, AgentState::Idle)
+            && matches!(&input, AgentInput::LlmCompleted { calls, .. } if calls.is_empty())
+            && let Some(operation) = turn.operation_id
+        {
+            let pending_answer = match &input {
+                AgentInput::LlmCompleted {
+                    response,
+                    produced_text,
+                    stop_reason,
+                    ..
+                } => Some(PendingFinalAnswer {
+                    response: response.clone(),
+                    produced_text: *produced_text,
+                    stop_reason: *stop_reason,
+                }),
+                _ => None,
+            };
+            match self
+                .inspect_children_after_final_answer(session_id, turn, operation)
+                .await?
+            {
+                ChildrenWaitAction::Waiting { retry_at } => {
+                    next = AgentState::AwaitingChildren;
+                    turn.pending_final_answer = pending_answer;
+                    turn.completion_notice_retry_at = retry_at;
+                }
+                ChildrenWaitAction::Continue => {
+                    next = AgentState::AwaitingChildren;
+                    turn.pending_final_answer = pending_answer;
+                    turn.completion_notice_retry_at = Some(Instant::now());
+                }
+                ChildrenWaitAction::Complete => {}
+                ChildrenWaitAction::Stop(kind) => {
+                    budget_stop = Some((kind, Vec::new()));
+                }
+            }
+        }
+        if let Some(kind) = operation_wait_budget_stop {
+            budget_stop = Some((kind, Vec::new()));
+        }
 
         if let AgentInput::CompactionFinished { continue_turn, .. } = &mut input
             && let Some(reply) = continue_turn.take()
@@ -222,6 +495,9 @@ impl AgentRunner {
         }
 
         if let Some((kind, unresolved)) = budget_stop {
+            if matches!(previous, AgentState::AwaitingChildren) {
+                self.emit(AgentEvent::ChildrenWaitEnded).await?;
+            }
             self.reject_pending_steers(turn, SteerRejection::PromptTurnTerminated)
                 .await?;
             // One exit for every dimension: whatever ran out, the prompt turn
@@ -232,9 +508,24 @@ impl AgentRunner {
             {
                 turn.cancel_pending_model_request();
             }
-            if let Some(spent) = turn.take_tracker() {
-                self.terminate_for_budget(session_id, kind, &spent, &unresolved)
-                    .await?;
+            if self.one_run.is_some() {
+                self.finish_one_run(turn, ChildTerminalCause::BudgetExhausted(kind), false);
+                turn.tracker = None;
+            } else {
+                let usage = self
+                    .finalize_owned_operation(turn)
+                    .await?
+                    .map(|usage| usage.aggregate)
+                    .or_else(|| {
+                        turn.tracker
+                            .as_ref()
+                            .map(|tracker| tracker.usage(Instant::now()))
+                    })
+                    .unwrap_or_default();
+                if let Some(spent) = turn.tracker.take() {
+                    self.terminate_for_budget(session_id, kind, &spent, &unresolved, usage)
+                        .await?;
+                }
             }
             // When compaction spends the final permitted tokens, its worker
             // has already received `false` and will issue no primary request.
@@ -252,10 +543,47 @@ impl AgentRunner {
             next = AgentState::Faulted(error.to_string());
         }
 
-        if discriminant(&state) != discriminant(&next) {
+        let terminal_child =
+            self.one_run.is_some() && matches!(&next, AgentState::Idle | AgentState::Faulted(_));
+        if terminal_child {
+            match &input {
+                AgentInput::LlmFailed(error) => {
+                    self.finish_one_run(turn, ChildTerminalCause::Failed(error.to_string()), false)
+                }
+                AgentInput::LlmCancelled => {
+                    self.finish_one_run(turn, ChildTerminalCause::Cancelled, true)
+                }
+                _ => {}
+            }
+        }
+        let terminal_root = self.one_run.is_none()
+            && turn.operation_id.is_some()
+            && matches!(&next, AgentState::Idle | AgentState::Faulted(_));
+        if terminal_root {
+            let normal_completion = matches!(
+                (&input, &next),
+                (AgentInput::LlmCompleted { calls, .. }, AgentState::Idle) if calls.is_empty()
+            ) || matches!(
+                (&input, &next),
+                (AgentInput::CompleteAfterChildren { .. }, AgentState::Idle)
+            );
+            self.finalize_owned_operation_with_notice(turn, normal_completion)
+                .await?;
+        }
+
+        if discriminant(&state) != discriminant(&next) && !terminal_child {
             self.history_store
                 .update_state(session_id, next.clone())
                 .await?;
+        }
+        if !matches!(previous, AgentState::AwaitingChildren)
+            && matches!(next, AgentState::AwaitingChildren)
+        {
+            self.emit(AgentEvent::ChildrenWaitStarted).await?;
+        } else if matches!(previous, AgentState::AwaitingChildren)
+            && !matches!(next, AgentState::AwaitingChildren)
+        {
+            self.emit(AgentEvent::ChildrenWaitEnded).await?;
         }
         if let AgentInput::LlmFailed(message) = &input {
             // The durable trace of a fault: `emit` records `Error` at debug,
@@ -290,10 +618,14 @@ impl AgentRunner {
             }
             self.emit(AgentEvent::Error(message.to_string())).await?;
         }
-
         match &input {
             AgentInput::ToolCompleted { id, .. } | AgentInput::ToolFailed { id, .. } => {
                 turn.remove_tool(id);
+                if let Some(occurrence) = turn.tool_occurrences.remove(id)
+                    && let Some(activity) = &turn.activity
+                {
+                    activity.set_tool_call_active(&occurrence, false);
+                }
             }
             AgentInput::LlmCompleted { .. }
             | AgentInput::LlmFailed(_)
@@ -305,6 +637,12 @@ impl AgentRunner {
             // above and `continue`/`break` out of the body.
             AgentInput::Prompt(_)
             | AgentInput::Steer(_)
+            | AgentInput::SubagentSteer { .. }
+            | AgentInput::ContinueAfterChildren { .. }
+            | AgentInput::CompleteAfterChildren { .. }
+            | AgentInput::SubagentApprovalResolved { .. }
+            | AgentInput::SubagentApprovalWithdrawn { .. }
+            | AgentInput::SubagentActivityChanged { .. }
             | AgentInput::CancelRequested
             | AgentInput::ShutdownRequested
             | AgentInput::ApprovalResolved { .. }
@@ -320,6 +658,35 @@ impl AgentRunner {
         }
 
         turn.set_phase(next.clone());
+        if let Some(activity) = &turn.activity {
+            activity.set_root_activity(match &next {
+                AgentState::AwaitingApproval { .. } => {
+                    crate::agent::subagent::RootActivityState::WaitingApproval
+                }
+                AgentState::AwaitingLlm { .. } | AgentState::ExecutingTools { .. } => {
+                    crate::agent::subagent::RootActivityState::Working
+                }
+                AgentState::AwaitingChildren => {
+                    crate::agent::subagent::RootActivityState::WaitingChildren
+                }
+                AgentState::Idle | AgentState::Faulted(_) => {
+                    crate::agent::subagent::RootActivityState::Inactive
+                }
+            });
+        }
+        if let Some(mode) = &self.one_run {
+            match &next {
+                AgentState::AwaitingApproval { .. } => mode
+                    .activity
+                    .transition(crate::agent::child::ChildActivityState::WaitingApproval),
+                AgentState::AwaitingLlm { .. }
+                | AgentState::AwaitingChildren
+                | AgentState::ExecutingTools { .. } => mode
+                    .activity
+                    .transition(crate::agent::child::ChildActivityState::Working),
+                AgentState::Idle | AgentState::Faulted(_) => {}
+            }
+        }
         let plan = TransitionPlan {
             next,
             approval_reasons,
@@ -409,20 +776,37 @@ impl AgentRunner {
             return Ok(());
         }
 
+        let child_actor = self.one_run.is_some();
+        if child_actor {
+            self.close_child_admission();
+        } else {
+            self.finalize_owned_operation(turn).await?;
+        }
         // Stop every sibling before reconciling the batch, otherwise a late
         // sibling result could make the durable history look partially
         // successful while the frontend has already been told the turn
         // faulted.
         turn.halt("tool task failed").await;
-        // Aborting a tool task says nothing about the blocking worker it
-        // spawned: `spawn_blocking` closures run to completion.
-        self.execution_context.mutations().settle().await;
+        if !child_actor {
+            // Aborting a tool task says nothing about the blocking worker it
+            // spawned: `spawn_blocking` closures run to completion.
+            self.execution_context.mutations().settle().await;
+        }
         self.reject_pending_steers(turn, SteerRejection::PromptTurnTerminated)
             .await?;
         // The results and cancellations those tasks just produced describe a
         // prompt turn that is already over; delivering them would walk the FSM
         // back out of `Faulted`.
-        turn.drain_prompt_turn_inputs(input_rx, "tool task failure");
+        let rejected = turn.drain_prompt_turn_inputs(input_rx, "tool task failure");
+        self.reject_drained_prompt_inputs(rejected, SteerRejection::PromptTurnTerminated)
+            .await?;
+        if child_actor {
+            self.finish_one_run(turn, ChildTerminalCause::Failed(error.to_string()), false);
+            turn.set_phase(AgentState::Idle);
+            turn.tracker = None;
+            turn.clear_approval_decisions();
+            return Ok(());
+        }
         let unresolved = unresolved_calls(state);
         let mut message = format!("tool call {} could not complete: {error}", id.as_str());
         // Reconciliation failing is the same class of fault as the one being
@@ -476,54 +860,118 @@ impl AgentRunner {
         self.apply_pending_agent(session_id, turn).await
     }
 
-    async fn expire_active_time(
+    pub(super) async fn handle_control(
         &self,
         session_id: &str,
         turn: &mut TurnState,
         state: &AgentState,
-        input_rx: &mut mpsc::Receiver<AgentInput>,
-    ) -> Result<()> {
-        // Preempt whatever is running. The LLM task saves its partial
-        // text during the join inside this call, so the history is
-        // already coherent by the time the prompt turn is finalized
-        // below.
-        turn.halt("active-time budget exhausted").await;
-        self.execution_context.mutations().settle().await;
-        // The completion and cancellation events those tasks just
-        // produced describe a prompt turn that is already over.
-        // Delivering them would emit a second terminal event or walk
-        // the FSM back out of `Idle`. External control inputs are a
-        // different matter and are kept: a `ShutdownRequested` that
-        // arrived while this cleanup was running is the host asking to
-        // exit, and dropping it leaves the actor idle forever with its
-        // owner waiting on a join that never completes.
-        turn.drain_prompt_turn_inputs(input_rx, "the active-time deadline");
-        self.reject_pending_steers(turn, SteerRejection::PromptTurnTerminated)
-            .await?;
-        let unresolved = unresolved_calls(state);
-        if let Some(spent) = turn.take_tracker() {
-            self.terminate_for_budget(session_id, BudgetKind::ActiveTime, &spent, &unresolved)
-                .await?;
-        }
-        turn.set_phase(AgentState::Idle);
-        turn.finish_prompt_turn();
-        self.apply_pending_agent(session_id, turn).await?;
-        Ok(())
-    }
-
-    async fn handle_control(
-        &self,
-        session_id: &str,
-        turn: &mut TurnState,
-        state: &AgentState,
-        input: &AgentInput,
+        mut input: AgentInput,
         input_rx: &mut mpsc::Receiver<AgentInput>,
     ) -> Result<ControlDisposition> {
+        if let AgentInput::SubagentActivityChanged {
+            operation,
+            revision,
+        } = &input
+        {
+            if turn.operation_id == Some(*operation) {
+                if let Some(activity) = &turn.activity {
+                    let snapshot = activity.snapshot();
+                    tracing::trace!(
+                        %operation,
+                        revision,
+                        current_revision = snapshot.revision,
+                        "refreshed root operation activity after child transition"
+                    );
+                }
+            } else {
+                tracing::debug!(%operation, revision, "discarded activity wake from an old operation");
+            }
+            // Even an old/coalesced wake invalidates the armed deadline. Read
+            // the current operation authority and apply exhaustion before
+            // yielding to another queued activity wake.
+            let exhausted_budget = if turn.active_time_exhausted() {
+                Some(BudgetKind::ActiveTime)
+            } else if turn
+                .tracker
+                .as_ref()
+                .is_some_and(PromptTurnBudgetTracker::tokens_exhausted)
+                || turn
+                    .token_ceiling
+                    .as_ref()
+                    .is_some_and(SharedTokenCeiling::is_exhausted)
+            {
+                Some(BudgetKind::TotalTokens)
+            } else {
+                None
+            };
+            if let Some(kind) = exhausted_budget {
+                let mut queued = Vec::new();
+                while let Ok(queued_input) = input_rx.try_recv() {
+                    queued.push(queued_input);
+                }
+                let mut prioritized = VecDeque::new();
+                let mut deferred = VecDeque::new();
+                for queued_input in queued {
+                    if preempts_budget(&queued_input)
+                        && !matches!(&queued_input, AgentInput::SubagentActivityChanged { .. })
+                    {
+                        prioritized.push_back(queued_input);
+                    } else if !matches!(&queued_input, AgentInput::SubagentActivityChanged { .. }) {
+                        deferred.push_back(queued_input);
+                    }
+                }
+                if !prioritized.is_empty() {
+                    let mut previously_deferred = std::mem::take(&mut turn.deferred);
+                    while let Some(deferred_input) = previously_deferred.pop_front() {
+                        if preempts_budget(&deferred_input)
+                            && !matches!(
+                                &deferred_input,
+                                AgentInput::SubagentActivityChanged { .. }
+                            )
+                        {
+                            prioritized.push_back(deferred_input);
+                        } else if !matches!(
+                            &deferred_input,
+                            AgentInput::SubagentActivityChanged { .. }
+                        ) {
+                            deferred.push_back(deferred_input);
+                        }
+                    }
+                    prioritized.push_back(AgentInput::SubagentActivityChanged {
+                        operation: *operation,
+                        revision: turn
+                            .activity
+                            .as_ref()
+                            .map(|activity| activity.snapshot().revision)
+                            .unwrap_or(*revision),
+                    });
+                    prioritized.append(&mut deferred);
+                    turn.deferred = prioritized;
+                    return Ok(ControlDisposition::Handled);
+                }
+                deferred.append(&mut turn.deferred);
+                turn.deferred = deferred;
+                self.expire_budget(session_id, turn, state, input_rx, kind)
+                    .await?;
+            }
+            if turn.operation_id == Some(*operation)
+                && matches!(state, AgentState::AwaitingChildren)
+            {
+                return Ok(ControlDisposition::Protocol(input));
+            }
+            return Ok(ControlDisposition::Handled);
+        }
+
+        if self.one_run.is_some() && matches!(input, AgentInput::Prompt(_)) {
+            tracing::warn!("rejected an external prompt sent to a one-run child actor");
+            return Ok(ControlDisposition::Handled);
+        }
+
         // Intercepted ahead of the FSM for the same reason cancellation is:
         // the recovery is a whole sequence of side effects — halt siblings,
         // reconcile history, fault the turn — and the FSM only names the
         // resulting state.
-        if let AgentInput::ToolTaskFailed { id, error } = input {
+        if let AgentInput::ToolTaskFailed { id, error } = &input {
             self.fault_prompt_turn(session_id, turn, state, id, error, input_rx)
                 .await?;
             return Ok(ControlDisposition::Handled);
@@ -531,8 +979,16 @@ impl AgentRunner {
 
         // Intercepted ahead of the FSM: a switch is not a protocol input,
         // it changes no state, and it must not be able to interrupt a turn.
-        if let AgentInput::AgentSwitchRequested { agent } = input {
+        if let AgentInput::AgentSwitchRequested { agent } = &input {
             let agent = agent.clone();
+            if self.one_run.is_some() {
+                self.emit(AgentEvent::AgentSwitchRejected {
+                    agent,
+                    reason: "a one-run child cannot switch agents".to_string(),
+                })
+                .await?;
+                return Ok(ControlDisposition::Handled);
+            }
             let target = AgentSelection::new(agent.clone(), self.selection().model);
             // Resolved now, not at the boundary. A typo'd agent name must
             // fail while the user is still looking at the keystroke that
@@ -559,7 +1015,6 @@ impl AgentRunner {
         }
 
         if let AgentInput::Steer(request) = input {
-            let request = request.clone();
             let active_turn = !matches!(state, AgentState::Idle | AgentState::Faulted(_));
             if let Some(reason) = turn.steer_rejection(active_turn, &request) {
                 self.emit(AgentEvent::SteerRejected {
@@ -568,21 +1023,123 @@ impl AgentRunner {
                 })
                 .await?;
             } else {
+                // The user has said what to do differently, which is
+                // exactly the correction the no-progress limit exists to
+                // prompt. `push_steer` notes that progress.
                 let id = turn.push_steer(request);
                 self.emit(AgentEvent::SteerQueued { id }).await?;
+                if matches!(state, AgentState::AwaitingChildren)
+                    && let Some(operation) = turn.operation_id
+                {
+                    return Ok(ControlDisposition::Protocol(
+                        AgentInput::ContinueAfterChildren { operation },
+                    ));
+                }
             }
             return Ok(ControlDisposition::Handled);
         }
 
-        if matches!(input, AgentInput::ShutdownRequested) {
+        if let AgentInput::SubagentSteer {
+            operation,
+            request,
+            ack,
+        } = input
+        {
+            let active_turn = !matches!(state, AgentState::Idle | AgentState::Faulted(_));
+            let rejection = if self.one_run.as_ref().is_some_and(|mode| mode.is_closed()) {
+                Some(SteerRejection::PromptTurnTerminated)
+            } else if turn.operation_id != Some(operation) {
+                Some(SteerRejection::OperationMismatch)
+            } else {
+                turn.steer_rejection(active_turn, &request)
+            };
+            if let Some(reason) = rejection {
+                if ack.send(SubagentSteerAck::Rejected(reason)).is_err() {
+                    tracing::debug!(%operation, ?reason, "subagent steer acknowledgement receiver ended");
+                }
+            } else {
+                drop(turn.push_steer(request));
+                if ack.send(SubagentSteerAck::Queued).is_err() {
+                    tracing::debug!(%operation, "subagent steer acknowledgement receiver ended after queue admission");
+                }
+                if matches!(state, AgentState::AwaitingChildren) {
+                    return Ok(ControlDisposition::Protocol(
+                        AgentInput::ContinueAfterChildren { operation },
+                    ));
+                }
+            }
+            return Ok(ControlDisposition::Handled);
+        }
+
+        if let AgentInput::SubagentApprovalResolved {
+            operation,
+            request_id,
+            decisions,
+            ack,
+        } = &mut input
+        {
+            let outcome =
+                self.child_approval_decisions(turn, state, *operation, request_id, decisions);
+            let accepted = outcome.as_ref().is_ok_and(|outcome| {
+                *outcome == crate::tools::subagent::ApprovalRouteOutcome::Applied
+            });
+            if let Some(ack) = ack.take()
+                && ack.send(outcome).is_err()
+            {
+                tracing::debug!(%operation, "child approval acknowledgement receiver ended");
+            }
+            return Ok(if accepted {
+                ControlDisposition::Protocol(input)
+            } else {
+                ControlDisposition::Handled
+            });
+        }
+
+        if let AgentInput::SubagentApprovalWithdrawn {
+            operation,
+            request_id,
+            ack,
+        } = &mut input
+        {
+            let outcome = self.child_approval_withdrawal(turn, state, *operation, request_id);
+            let accepted = outcome.as_ref().is_ok_and(|outcome| {
+                *outcome == crate::tools::subagent::ApprovalRouteOutcome::Withdrawn
+            });
+            if let Some(ack) = ack.take()
+                && ack.send(outcome).is_err()
+            {
+                tracing::debug!(%operation, "child approval withdrawal acknowledgement receiver ended");
+            }
+            return Ok(if accepted {
+                ControlDisposition::Protocol(input)
+            } else {
+                ControlDisposition::Handled
+            });
+        }
+
+        if matches!(&input, AgentInput::ShutdownRequested) {
+            if matches!(state, AgentState::AwaitingChildren) {
+                self.emit(AgentEvent::ChildrenWaitEnded).await?;
+            }
+            if self.one_run.is_some() {
+                self.close_child_admission();
+            } else {
+                self.finalize_owned_operation(turn).await?;
+            }
             self.reject_pending_steers(turn, SteerRejection::PromptTurnTerminated)
                 .await?;
             turn.halt("shutting down").await;
-            self.execution_context.mutations().settle().await;
+            if self.one_run.is_none() {
+                self.execution_context.mutations().settle().await;
+            }
+            let rejected = turn.drain_prompt_turn_inputs(input_rx, "shutdown");
+            self.reject_drained_prompt_inputs(rejected, SteerRejection::PromptTurnTerminated)
+                .await?;
             // One more attempt while the process is still alive. Failing again
             // is not fatal: the persisted state is still `ExecutingTools`, so
             // the next `History::resume` reconciles it.
-            if turn.has_unreconciled()
+            if self.one_run.is_none()
+                && !turn.unreconciled.is_empty()
                 && let Err(error) = self.settle_unreconciled(session_id, turn).await
             {
                 tracing::warn!(
@@ -592,9 +1149,17 @@ impl AgentRunner {
                      the next resume will close them"
                 );
             }
+            if self.one_run.is_some() {
+                self.finish_one_run(turn, ChildTerminalCause::Cancelled, true);
+                turn.set_phase(AgentState::Idle);
+                turn.tracker = None;
+                turn.clear_approval_decisions();
+                return Ok(ControlDisposition::Shutdown);
+            }
             if matches!(
                 state,
                 AgentState::AwaitingLlm { .. }
+                    | AgentState::AwaitingChildren
                     | AgentState::AwaitingApproval { .. }
                     | AgentState::ExecutingTools { .. }
             ) {
@@ -610,16 +1175,26 @@ impl AgentRunner {
             return Ok(ControlDisposition::Shutdown);
         }
 
-        if matches!(input, AgentInput::CancelRequested) {
+        if matches!(&input, AgentInput::CancelRequested) {
             if matches!(state, AgentState::Idle | AgentState::Faulted(_)) {
                 return Ok(ControlDisposition::Handled);
+            }
+            if matches!(state, AgentState::AwaitingChildren) {
+                self.emit(AgentEvent::ChildrenWaitEnded).await?;
+            }
+            if self.one_run.is_some() {
+                self.close_child_admission();
+            } else {
+                self.finalize_owned_operation(turn).await?;
             }
             turn.halt("cancelling").await;
             // Aborting a tool task says nothing about the blocking worker it
             // spawned: `spawn_blocking` closures run to completion. Waiting
             // here is what stops the composer coming back while a rename is
             // still to happen.
-            self.execution_context.mutations().settle().await;
+            if self.one_run.is_none() {
+                self.execution_context.mutations().settle().await;
+            }
             self.reject_pending_steers(turn, SteerRejection::PromptTurnCancelled)
                 .await?;
             // Inputs accepted while cancellation was unacknowledged belong
@@ -627,8 +1202,17 @@ impl AgentRunner {
             // behind CancelRequested must not spring to life after the
             // join changes the state to Idle. Shutdown and agent switches
             // are not part of that prompt turn and survive.
-            turn.drain_prompt_turn_inputs(input_rx, "cancellation");
+            let rejected = turn.drain_prompt_turn_inputs(input_rx, "cancellation");
+            self.reject_drained_prompt_inputs(rejected, SteerRejection::PromptTurnCancelled)
+                .await?;
             let unresolved = unresolved_calls(state);
+            if self.one_run.is_some() {
+                self.finish_one_run(turn, ChildTerminalCause::Cancelled, true);
+                turn.set_phase(AgentState::Idle);
+                turn.tracker = None;
+                turn.clear_approval_decisions();
+                return Ok(ControlDisposition::Shutdown);
+            }
             self.finalize_interrupted_prompt_turn(
                 session_id,
                 &unresolved,
@@ -642,7 +1226,7 @@ impl AgentRunner {
             return Ok(ControlDisposition::Handled);
         }
 
-        Ok(ControlDisposition::Protocol)
+        Ok(ControlDisposition::Protocol(input))
     }
 
     fn approval_transition(
@@ -736,18 +1320,27 @@ impl AgentRunner {
                 .values()
                 .any(|resolution| matches!(resolution, GrantResolution::NeedsAsk(_)))
         {
-            let request_id = calls
-                .iter()
-                .find(|call| {
-                    matches!(
-                        approval_reasons.get(&call.id),
-                        Some(GrantResolution::NeedsAsk(_))
+            let request_id = if self.one_run.is_some() {
+                let message_id = turn.issuing_message_id.ok_or_else(|| {
+                    AgentError::Failure(
+                        "child approval batch has no persisted assistant message id".to_string(),
                     )
-                })
-                .map(|call| call.id.clone())
-                .ok_or_else(|| {
-                    AgentError::Failure("approval set lost its originating call".to_string())
                 })?;
+                ToolCallId::from(format!("approval-message-{}", message_id.as_i64()))
+            } else {
+                calls
+                    .iter()
+                    .find(|call| {
+                        matches!(
+                            approval_reasons.get(&call.id),
+                            Some(GrantResolution::NeedsAsk(_))
+                        )
+                    })
+                    .map(|call| call.id.clone())
+                    .ok_or_else(|| {
+                        AgentError::Failure("approval set lost its originating call".to_string())
+                    })?
+            };
             turn.clear_approval_decisions();
             next = AgentState::AwaitingApproval {
                 request_id,
@@ -812,6 +1405,32 @@ impl AgentRunner {
             }
         }
 
+        if let (
+            AgentState::AwaitingApproval {
+                request_id: current_request_id,
+                calls,
+                approval_reasons,
+            },
+            AgentInput::SubagentApprovalResolved {
+                request_id: resolved_request_id,
+                ..
+            }
+            | AgentInput::SubagentApprovalWithdrawn {
+                request_id: resolved_request_id,
+                ..
+            },
+        ) = (state, input)
+            && current_request_id == resolved_request_id
+            && approval_reasons.iter().all(|(call_id, reason)| {
+                !matches!(reason, GrantResolution::NeedsAsk(_))
+                    || turn.approval_decisions.contains_key(call_id)
+            })
+        {
+            next = AgentState::ExecutingTools {
+                pending: calls.iter().map(|call| call.id.clone()).collect(),
+            };
+        }
+
         Ok((next, approval_reasons))
     }
 
@@ -836,9 +1455,18 @@ impl AgentRunner {
                 AgentState::AwaitingLlm { .. },
                 AgentInput::Prompt(_)
                 | AgentInput::LlmCompleted { .. }
+                | AgentInput::ContinueAfterChildren { .. }
                 | AgentInput::ToolCompleted { .. }
                 | AgentInput::ToolFailed { .. },
             ) if starting_llm => {
+                if self.one_run.is_none() {
+                    if !matches!(input, AgentInput::Prompt(_)) {
+                        turn.completion_notice_boundary_remaining =
+                            Some(usize::from(MAX_COMPLETION_NOTICE_PAGE_SIZE));
+                    }
+                    self.deliver_pending_completion_notices(session_id, turn)
+                        .await;
+                }
                 let token = CancellationToken::new();
                 let model_silence_timeout = turn.model_silence_timeout().ok_or_else(|| {
                     AgentError::Failure(
@@ -846,24 +1474,54 @@ impl AgentRunner {
                     )
                 })?;
                 let attempts = Arc::new(AtomicU32::new(0));
-                let handle = AbortOnDropHandle::new(self.spawn_llm_task(
-                    session_id,
-                    self.input_tx(),
-                    token.clone(),
+                let token_ceiling = turn.token_ceiling.clone();
+                let source_usage = Arc::clone(&turn.source_usage);
+                let controls = LlmTaskControls {
                     model_silence_timeout,
-                    Arc::clone(&attempts),
-                ));
-                turn.set_llm_task(LlmTask::new(token, handle, attempts));
+                    attempts: Arc::clone(&attempts),
+                    token_ceiling,
+                    source_usage,
+                };
+                let start = || {
+                    AbortOnDropHandle::new(self.spawn_llm_task(
+                        session_id,
+                        self.input_tx(),
+                        token.clone(),
+                        controls,
+                    ))
+                };
+                let handle = match &self.one_run {
+                    Some(mode) => mode.try_admit(start),
+                    None => Some(start()),
+                };
+                if let Some(handle) = handle {
+                    turn.set_llm_task(LlmTask::new(token, handle, attempts));
+                } else {
+                    self.finish_one_run(turn, ChildTerminalCause::Cancelled, true);
+                }
             }
             (
                 AgentState::AwaitingLlm { .. },
                 AgentState::ExecutingTools { .. },
                 AgentInput::LlmCompleted { calls, .. },
             ) => {
+                let issuing_message_id = turn.issuing_message_id.ok_or_else(|| {
+                    AgentError::Failure(
+                        "tool dispatch has no persisted assistant message id".to_string(),
+                    )
+                })?;
+                let operation_id = turn.operation_id.ok_or_else(|| {
+                    AgentError::Failure("tool dispatch has no active operation id".to_string())
+                })?;
                 // Announce the whole batch before spawning any of it: this
                 // is the only point where the roster is known ahead of the
                 // tasks that would race to report themselves.
                 self.emit(AgentEvent::ToolBatch {
+                    issuing_message_id: turn.issuing_message_id.ok_or_else(|| {
+                        AgentError::Failure(
+                            "tool batch has no persisted assistant message id".to_string(),
+                        )
+                    })?,
                     calls: calls
                         .iter()
                         .map(|call| ToolBatchCall {
@@ -877,27 +1535,54 @@ impl AgentRunner {
                     batch_size = calls.len(),
                     "dispatching tool batch concurrently"
                 );
-                turn.record_dispatched_calls(calls);
-                for call in calls {
-                    let grant = match approval_reasons.get(&call.id) {
-                        Some(GrantResolution::AutoApproved(_)) => {
-                            crate::tools::ExecutionGrant::host_approved()
+                let mut admit_calls = || -> Result<()> {
+                    if let Some(budget) = turn.tracker.as_mut() {
+                        budget.record_dispatched_calls(calls);
+                    }
+                    record_source_tool_calls(turn.source_usage.as_ref(), calls.len());
+                    self.publish_one_run_source_usage();
+                    for call in calls {
+                        let grant = match approval_reasons.get(&call.id) {
+                            Some(GrantResolution::AutoApproved(_)) => {
+                                crate::tools::ExecutionGrant::host_approved()
+                            }
+                            // This arm is unreachable when the state
+                            // transition is correct, but failing closed
+                            // preserves the old host-approval boundary if
+                            // that invariant is ever violated.
+                            Some(GrantResolution::NeedsAsk(_)) | None => {
+                                crate::tools::ExecutionGrant::sandboxed()
+                            }
+                        };
+                        let occurrence = ToolCallOccurrence {
+                            parent_session_id: session_id.to_string(),
+                            issuing_message_id,
+                            call_id: call.id.clone(),
+                        };
+                        if let Some(activity) = &turn.activity {
+                            activity.set_tool_call_active(&occurrence, true);
                         }
-                        // This arm is unreachable when the state
-                        // transition is correct, but failing closed
-                        // preserves the old host-approval boundary if
-                        // that invariant is ever violated.
-                        Some(GrantResolution::NeedsAsk(_)) | None => {
-                            crate::tools::ExecutionGrant::sandboxed()
-                        }
-                    };
-                    let handle = AbortOnDropHandle::new(self.spawn_tool_task(
-                        session_id,
-                        call.clone(),
-                        grant,
-                        self.input_tx(),
-                    ));
-                    turn.insert_tool(call.id.clone(), handle)?;
+                        turn.tool_occurrences
+                            .insert(call.id.clone(), occurrence.clone());
+                        let handle = AbortOnDropHandle::new(self.spawn_tool_task(
+                            session_id,
+                            call.clone(),
+                            occurrence,
+                            operation_id,
+                            grant,
+                            self.input_tx(),
+                        ));
+                        TurnState::tools_mut(&mut turn.phase)?.insert(call.id.clone(), handle);
+                    }
+                    Ok(())
+                };
+                let admitted = match &self.one_run {
+                    Some(mode) => mode.try_admit(admit_calls),
+                    None => Some(admit_calls()),
+                };
+                match admitted {
+                    Some(result) => result?,
+                    None => self.finish_one_run(turn, ChildTerminalCause::Cancelled, true),
                 }
             }
             (
@@ -909,7 +1594,13 @@ impl AgentRunner {
                 },
                 AgentInput::LlmCompleted { .. },
             ) => {
+                let issuing_message_id = turn.issuing_message_id.ok_or_else(|| {
+                    AgentError::Failure(
+                        "approval request has no persisted assistant message id".to_string(),
+                    )
+                })?;
                 self.emit(AgentEvent::ApprovalRequested {
+                    issuing_message_id,
                     request_id: request_id.as_str().to_string(),
                     calls: calls
                         .iter()
@@ -938,8 +1629,32 @@ impl AgentRunner {
                     decision: _,
                 },
             ) if request_id == resolved_id => {
-                self.dispatch_tool_batch(session_id, calls, approval_reasons, turn)
-                    .await?;
+                let issuing_message_id = turn.issuing_message_id.ok_or_else(|| {
+                    AgentError::Failure(
+                        "approved tool dispatch has no persisted assistant message id".to_string(),
+                    )
+                })?;
+                let operation_id = turn.operation_id.ok_or_else(|| {
+                    AgentError::Failure(
+                        "approved tool dispatch has no active operation id".to_string(),
+                    )
+                })?;
+                self.dispatch_tool_batch(
+                    calls,
+                    approval_reasons,
+                    &turn.approval_decisions,
+                    ToolBatchDispatchContext {
+                        session_id,
+                        issuing_message_id,
+                        operation_id,
+                        activity: turn.activity.as_ref(),
+                        source_usage: turn.source_usage.as_ref(),
+                        tool_occurrences: &mut turn.tool_occurrences,
+                        tracker: &mut turn.tracker,
+                        tool_handles: TurnState::tools_mut(&mut turn.phase)?,
+                    },
+                )
+                .await?;
             }
             (
                 AgentState::AwaitingApproval {
@@ -951,16 +1666,49 @@ impl AgentRunner {
                 AgentInput::ApprovalCallResolved {
                     request_id: resolved_id,
                     ..
+                }
+                | AgentInput::SubagentApprovalResolved {
+                    request_id: resolved_id,
+                    ..
+                }
+                | AgentInput::SubagentApprovalWithdrawn {
+                    request_id: resolved_id,
+                    ..
                 },
             ) if request_id == resolved_id => {
-                self.dispatch_tool_batch(session_id, calls, approval_reasons, turn)
-                    .await?;
+                let issuing_message_id = turn.issuing_message_id.ok_or_else(|| {
+                    AgentError::Failure(
+                        "approved tool dispatch has no persisted assistant message id".to_string(),
+                    )
+                })?;
+                let operation_id = turn.operation_id.ok_or_else(|| {
+                    AgentError::Failure(
+                        "approved tool dispatch has no active operation id".to_string(),
+                    )
+                })?;
+                self.dispatch_tool_batch(
+                    calls,
+                    approval_reasons,
+                    &turn.approval_decisions,
+                    ToolBatchDispatchContext {
+                        session_id,
+                        issuing_message_id,
+                        operation_id,
+                        activity: turn.activity.as_ref(),
+                        source_usage: turn.source_usage.as_ref(),
+                        tool_occurrences: &mut turn.tool_occurrences,
+                        tracker: &mut turn.tracker,
+                        tool_handles: TurnState::tools_mut(&mut turn.phase)?,
+                    },
+                )
+                .await?;
             }
             (
                 _,
                 AgentState::Idle,
                 AgentInput::LlmCompleted {
                     calls,
+                    issuing_message_id: _,
                     stop_reason,
                     produced_text,
                     response,
@@ -969,49 +1717,45 @@ impl AgentRunner {
                     usage: _,
                 },
             ) if calls.is_empty() => {
-                if *produced_text {
-                    // A turn that answered is healthy and ends silently.
-                    // Whether tools ran is deliberately not part of this
-                    // decision: a turn that dispatched tools and then
-                    // closed on reasoning alone still leaves the user
-                    // without a reply, and cemented tool rails above a
-                    // silent end read as a turn that is still thinking.
-                    self.emit(AgentEvent::PromptTurnComplete {
-                        response: response.clone(),
-                    })
-                    .await?;
+                if self.one_run.is_some() {
+                    let cause = if *produced_text {
+                        ChildTerminalCause::Completed
+                    } else {
+                        ChildTerminalCause::Failed(match stop_reason {
+                            None => "provider stream ended without a reply".to_string(),
+                            Some(StopReason::MaxTokens) => {
+                                "provider stopped before the child produced a reply".to_string()
+                            }
+                            Some(_) => "provider completed without a child reply".to_string(),
+                        })
+                    };
+                    self.finish_one_run_with_usage(
+                        cause,
+                        turn.budget_usage().unwrap_or_default(),
+                        Some(response.clone()),
+                    );
                 } else {
-                    match stop_reason {
-                        // The provider closed the stream without a `Done`
-                        // event. An empty live region is byte-identical to
-                        // a hung UI, so this is a failure, not a pass.
-                        None => {
-                            self.emit(AgentEvent::Error(
-                                "stream ended without a reply".to_string(),
-                            ))
-                            .await?;
-                        }
-                        // The turn hit its token budget before producing
-                        // text: real but not a crash.
-                        Some(StopReason::MaxTokens) => {
-                            self.emit(AgentEvent::Notice("reply truncated".to_string()))
-                                .await?;
-                        }
-                        // A normal `EndTurn` (or any other terminal reason)
-                        // with nothing to show — e.g. a model that streamed
-                        // only reasoning and stopped. Worded as an event
-                        // rather than as an absence: this notice is the
-                        // only thing telling the user the turn is over, and
-                        // after tool calls the alternative reading is that
-                        // it is still working.
-                        Some(_) => {
-                            self.emit(AgentEvent::Notice(
-                                "the model request ended without a reply".to_string(),
-                            ))
-                            .await?;
-                        }
-                    }
+                    self.emit_root_final_answer(response, *produced_text, *stop_reason)
+                        .await?;
                 }
+            }
+            (_, AgentState::Idle, AgentInput::CompleteAfterChildren { .. }) => {
+                let answer = turn.pending_final_answer.take().ok_or_else(|| {
+                    AgentError::Failure(
+                        "child wait completed without a cached root answer".to_string(),
+                    )
+                })?;
+                if self.one_run.is_some() {
+                    return Err(AgentError::Failure(
+                        "a one-run child cannot complete a parent child wait".to_string(),
+                    ));
+                }
+                self.emit_root_final_answer(
+                    &answer.response,
+                    answer.produced_text,
+                    answer.stop_reason,
+                )
+                .await?;
             }
             _ => {}
         }
@@ -1048,31 +1792,87 @@ impl AgentRunner {
             ..
         } = input
         {
-            if let Some(warning) = turn.record_auxiliary_usage(*reserved_tokens, usage.as_ref()) {
-                self.emit(AgentEvent::BudgetWarning(warning)).await?;
-            }
-            if let Some(kind) = turn.auxiliary_budget_stop() {
-                budget_stop = Some((kind, Vec::new()));
+            let shared_exhausted = turn
+                .token_ceiling
+                .as_ref()
+                .is_some_and(SharedTokenCeiling::is_exhausted);
+            let external_token_cap = turn.token_ceiling.is_some();
+            let active_elapsed = turn.active_elapsed();
+            if let Some(budget) = turn.tracker.as_mut() {
+                if let Some(warning) = budget.record_auxiliary_usage(
+                    *reserved_tokens,
+                    usage.as_ref(),
+                    external_token_cap,
+                ) {
+                    self.emit(AgentEvent::BudgetWarning(warning)).await?;
+                }
+                if budget.active_time_exhausted_at(active_elapsed) {
+                    budget_stop = Some((BudgetKind::ActiveTime, Vec::new()));
+                } else if budget.tokens_exhausted() || shared_exhausted {
+                    budget_stop = Some((BudgetKind::TotalTokens, Vec::new()));
+                }
             }
         }
 
         if let AgentInput::LlmCompleted { usage, calls, .. } = input {
-            if let Some(warning) = turn.record_model_usage(usage.as_ref()) {
-                self.emit(AgentEvent::BudgetWarning(warning)).await?;
-            }
-            if let Some(stop) = turn.model_budget_stop(calls) {
-                budget_stop = Some(stop);
-            }
-            if budget_stop.is_none()
-                && let Some(warning) = turn.no_progress_warning()
-            {
-                self.emit(AgentEvent::BudgetWarning(warning)).await?;
+            let shared_exhausted = turn
+                .token_ceiling
+                .as_ref()
+                .is_some_and(SharedTokenCeiling::is_exhausted);
+            let external_token_cap = turn.token_ceiling.is_some();
+            let has_pending_steers = turn.has_pending_steers();
+            if let Some(budget) = turn.tracker.as_mut() {
+                if let Some(warning) =
+                    budget.record_usage_with_external_cap(usage.as_ref(), external_token_cap)
+                {
+                    self.emit(AgentEvent::BudgetWarning(warning)).await?;
+                }
+                // A response that asks for no tools is a finished answer: the
+                // cap is spent, but nothing further will be spent either, so
+                // the prompt turn completes normally rather than being stopped
+                // one step short of the reply the user is waiting for.
+                if (budget.tokens_exhausted() || shared_exhausted)
+                    && (!calls.is_empty() || has_pending_steers)
+                {
+                    budget_stop = Some((
+                        BudgetKind::TotalTokens,
+                        calls.iter().map(|call| call.id.clone()).collect(),
+                    ));
+                }
+                // Same shape as the token check, and for the same reason: a
+                // response asking for no tools is a finished answer, and
+                // stopping there would withhold the reply rather than prevent
+                // waste. A queued steer also stays the execution — the user has
+                // just supplied the correction this limit exists to ask for.
+                if budget_stop.is_none()
+                    && !calls.is_empty()
+                    && !has_pending_steers
+                    && budget.no_progress_exhausted()
+                {
+                    budget_stop = Some((
+                        BudgetKind::NoProgress,
+                        calls.iter().map(|call| call.id.clone()).collect(),
+                    ));
+                }
+                if budget_stop.is_none()
+                    && let Some(warning) = budget.no_progress_warning()
+                {
+                    self.emit(AgentEvent::BudgetWarning(warning)).await?;
+                }
             }
         }
 
         let steer_boundary = turn.has_pending_steers()
             && (matches!((previous, &next, input),
                 (AgentState::AwaitingLlm { .. }, AgentState::Idle, AgentInput::LlmCompleted { calls, .. }) if calls.is_empty())
+                || matches!(
+                    (previous, &next, input),
+                    (
+                        AgentState::AwaitingChildren,
+                        AgentState::AwaitingLlm { .. },
+                        AgentInput::ContinueAfterChildren { .. }
+                    )
+                )
                 || matches!(
                     (previous, &next, input),
                     (
@@ -1090,11 +1890,34 @@ impl AgentRunner {
         let entering_llm = !matches!(previous, AgentState::AwaitingLlm { .. })
             && matches!(next, AgentState::AwaitingLlm { .. });
         let starting_llm = entering_llm || steer_boundary;
-        if starting_llm
-            && budget_stop.is_none()
-            && let Some(kind) = turn.begin_model_request(self.spec().prompt_turn_budget())
-        {
-            budget_stop = Some((kind, Vec::new()));
+        if starting_llm && budget_stop.is_none() {
+            // `get_or_insert_with` rather than an `if let`: entering
+            // `AwaitingLlm` always happens inside a prompt turn, so a
+            // missing tracker is a bug — and the safe response to that bug
+            // is an enforced budget, not a silently unbounded run.
+            //
+            // The spec is read here, not cached at boot: an agent swapped
+            // in between prompt turns brings its own budget, and a cached
+            // limit would run the new agent under the old one's.
+            let active_time_exhausted = turn.active_time_exhausted();
+            let budget = turn.tracker.get_or_insert_with(|| {
+                PromptTurnBudgetTracker::new(self.spec().prompt_turn_budget())
+            });
+            if active_time_exhausted {
+                budget_stop = Some((BudgetKind::ActiveTime, Vec::new()));
+            } else if turn
+                .token_ceiling
+                .as_ref()
+                .is_some_and(SharedTokenCeiling::is_exhausted)
+            {
+                budget_stop = Some((BudgetKind::TotalTokens, Vec::new()));
+            } else if budget.has_model_request_available() {
+                budget.record_model_request();
+            } else {
+                // Checked before the request is spawned, so the limit is a
+                // promise about requests actually sent.
+                budget_stop = Some((BudgetKind::ModelRequests, Vec::new()));
+            }
         }
 
         Ok(TransitionPlan {
@@ -1172,17 +1995,26 @@ impl AgentRunner {
     /// `ExecutingTools` transition.
     async fn dispatch_tool_batch(
         self: &Arc<Self>,
-        session_id: &str,
         calls: &[ToolCall],
         approval_reasons: &HashMap<ToolCallId, GrantResolution>,
-        turn: &mut TurnState,
+        decisions: &HashMap<ToolCallId, ApprovalDecision>,
+        context: ToolBatchDispatchContext<'_>,
     ) -> Result<()> {
-        turn.ensure_tool_phase()?;
+        let ToolBatchDispatchContext {
+            session_id,
+            issuing_message_id,
+            operation_id,
+            activity,
+            source_usage,
+            tool_occurrences,
+            tracker,
+            tool_handles,
+        } = context;
         for call in calls {
             let Some(GrantResolution::NeedsAsk(reason)) = approval_reasons.get(&call.id) else {
                 continue;
             };
-            let scope = match turn.approval_decision(&call.id) {
+            let scope = match decisions.get(&call.id) {
                 Some(ApprovalDecision::AllowSession) => GrantScope::Session,
                 Some(ApprovalDecision::AllowWorkspace) => GrantScope::Workspace {
                     expires_at: SystemTime::now() + WORKSPACE_GRANT_TTL,
@@ -1209,16 +2041,13 @@ impl AgentRunner {
             };
 
             match scope {
-                GrantScope::Session => self
-                    .session_grants
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(rule),
+                GrantScope::Session => self.grants.add_session(rule),
                 GrantScope::Workspace { .. } => self.record_workspace_grant(rule).await,
             }
         }
 
         self.emit(AgentEvent::ToolBatch {
+            issuing_message_id,
             calls: calls
                 .iter()
                 .map(|call| ToolBatchCall {
@@ -1232,33 +2061,69 @@ impl AgentRunner {
             batch_size = calls.len(),
             "dispatching tool batch concurrently"
         );
-        turn.record_dispatched_calls(calls);
-        for call in calls {
-            let grant = match approval_reasons.get(&call.id) {
-                Some(GrantResolution::AutoApproved(_)) => {
-                    crate::tools::ExecutionGrant::host_approved()
-                }
-                Some(GrantResolution::NeedsAsk(_)) => match turn.approval_decision(&call.id) {
-                    // Every allowing decision runs this call; they differ only
-                    // in what was recorded above, not in what happens now.
-                    Some(
-                        ApprovalDecision::AllowOnce
-                        | ApprovalDecision::AllowSession
-                        | ApprovalDecision::AllowWorkspace,
-                    ) => crate::tools::ExecutionGrant::host_approved(),
-                    Some(ApprovalDecision::Deny) | None => {
-                        crate::tools::ExecutionGrant::host_denied()
+        let mut spawn_calls = || -> Result<()> {
+            if let Some(tracker) = tracker.as_mut() {
+                tracker.record_dispatched_calls(calls);
+            }
+            record_source_tool_calls(source_usage, calls.len());
+            self.publish_one_run_source_usage();
+            for call in calls {
+                let grant = match approval_reasons.get(&call.id) {
+                    Some(GrantResolution::AutoApproved(_)) => {
+                        crate::tools::ExecutionGrant::host_approved()
                     }
-                },
-                None => crate::tools::ExecutionGrant::sandboxed(),
-            };
-            let handle = AbortOnDropHandle::new(self.spawn_tool_task(
-                session_id,
-                call.clone(),
-                grant,
-                self.input_tx(),
-            ));
-            turn.insert_tool(call.id.clone(), handle)?;
+                    Some(GrantResolution::NeedsAsk(_)) => match decisions.get(&call.id) {
+                        Some(
+                            ApprovalDecision::AllowOnce
+                            | ApprovalDecision::AllowSession
+                            | ApprovalDecision::AllowWorkspace,
+                        ) => crate::tools::ExecutionGrant::host_approved(),
+                        Some(ApprovalDecision::Deny) | None => {
+                            crate::tools::ExecutionGrant::host_denied()
+                        }
+                    },
+                    None => crate::tools::ExecutionGrant::sandboxed(),
+                };
+                let occurrence = ToolCallOccurrence {
+                    parent_session_id: session_id.to_string(),
+                    issuing_message_id,
+                    call_id: call.id.clone(),
+                };
+                if let Some(activity) = activity {
+                    activity.set_tool_call_active(&occurrence, true);
+                }
+                tool_occurrences.insert(call.id.clone(), occurrence.clone());
+                let handle = AbortOnDropHandle::new(self.spawn_tool_task(
+                    session_id,
+                    call.clone(),
+                    occurrence,
+                    operation_id,
+                    grant,
+                    self.input_tx(),
+                ));
+                tool_handles.insert(call.id.clone(), handle);
+            }
+            Ok(())
+        };
+        let admitted = match &self.one_run {
+            Some(mode) => mode.try_admit(spawn_calls),
+            None => Some(spawn_calls()),
+        };
+        match admitted {
+            Some(result) => result?,
+            None => {
+                let usage = tracker
+                    .as_ref()
+                    .map(|tracker| {
+                        tracker.usage_with_active_elapsed(
+                            activity
+                                .map(OperationActivityHandle::active_elapsed)
+                                .unwrap_or_else(|| tracker.active_elapsed(Instant::now())),
+                        )
+                    })
+                    .unwrap_or_default();
+                self.finish_one_run_with_usage(ChildTerminalCause::Cancelled, usage, None);
+            }
         }
         Ok(())
     }
@@ -1280,6 +2145,7 @@ impl AgentRunner {
         kind: BudgetKind,
         tracker: &PromptTurnBudgetTracker,
         unresolved: &[ToolCallId],
+        usage: crate::agent::BudgetUsage,
     ) -> Result<()> {
         self.finalize_interrupted_prompt_turn(
             session_id,
@@ -1291,7 +2157,6 @@ impl AgentRunner {
         self.history_store
             .update_state(session_id, AgentState::Idle)
             .await?;
-        let usage = tracker.usage(Instant::now());
         tracing::info!(
             budget = kind.as_str(),
             limit = tracker.budget().limit_for(kind),
@@ -1342,5 +2207,422 @@ impl AgentRunner {
             self.emit(AgentEvent::PromptTurnCancelled).await?;
         }
         Ok(())
+    }
+}
+
+struct ToolBatchDispatchContext<'a> {
+    session_id: &'a str,
+    issuing_message_id: MessageId,
+    operation_id: OperationId,
+    activity: Option<&'a OperationActivityHandle>,
+    source_usage: &'a Mutex<crate::agent::BudgetUsage>,
+    tool_occurrences: &'a mut HashMap<ToolCallId, ToolCallOccurrence>,
+    tracker: &'a mut Option<PromptTurnBudgetTracker>,
+    tool_handles: &'a mut HashMap<ToolCallId, AbortOnDropHandle<Result<()>>>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct OperationBudgetUsage {
+    pub(super) aggregate: crate::agent::BudgetUsage,
+    pub(super) root_source: crate::agent::BudgetUsage,
+}
+
+impl OperationBudgetUsage {
+    fn include_root_source_after(mut self, final_source: crate::agent::BudgetUsage) -> Self {
+        self.aggregate.model_requests = self.aggregate.model_requests.saturating_add(
+            final_source
+                .model_requests
+                .saturating_sub(self.root_source.model_requests),
+        );
+        self.aggregate.tool_calls = self.aggregate.tool_calls.saturating_add(
+            final_source
+                .tool_calls
+                .saturating_sub(self.root_source.tool_calls),
+        );
+        self.aggregate.reported_input_tokens = self.aggregate.reported_input_tokens.saturating_add(
+            final_source
+                .reported_input_tokens
+                .saturating_sub(self.root_source.reported_input_tokens),
+        );
+        self.aggregate.reported_output_tokens =
+            self.aggregate.reported_output_tokens.saturating_add(
+                final_source
+                    .reported_output_tokens
+                    .saturating_sub(self.root_source.reported_output_tokens),
+            );
+        self.aggregate.cached_input_tokens = self.aggregate.cached_input_tokens.saturating_add(
+            final_source
+                .cached_input_tokens
+                .saturating_sub(self.root_source.cached_input_tokens),
+        );
+        self.aggregate.cache_write_tokens = self.aggregate.cache_write_tokens.saturating_add(
+            final_source
+                .cache_write_tokens
+                .saturating_sub(self.root_source.cache_write_tokens),
+        );
+        self
+    }
+}
+
+impl AgentRunner {
+    async fn unwind_infrastructure_failure(&self, turn: &mut TurnState, error: &AgentError) {
+        if matches!(turn.phase, AgentPhase::AwaitingChildren)
+            && let Err(event_error) = self.emit(AgentEvent::ChildrenWaitEnded).await
+        {
+            tracing::warn!(%event_error, "could not publish child-wait end after runner failure");
+        }
+        if self.one_run.is_some() {
+            self.close_child_admission();
+        } else if let Err(cleanup_error) = self.finalize_owned_operation(turn).await {
+            tracing::error!(
+                %cleanup_error,
+                error = %error,
+                "owned operation cleanup failed after runner infrastructure error"
+            );
+        }
+        turn.halt("runner infrastructure failed").await;
+        if self.one_run.is_none() {
+            self.execution_context.mutations().settle().await;
+        }
+    }
+
+    async fn expire_budget(
+        &self,
+        session_id: &str,
+        turn: &mut TurnState,
+        state: &AgentState,
+        input_rx: &mut mpsc::Receiver<AgentInput>,
+        kind: BudgetKind,
+    ) -> Result<()> {
+        let exhausted = match kind {
+            BudgetKind::ActiveTime => turn.active_time_exhausted(),
+            BudgetKind::TotalTokens => turn
+                .token_ceiling
+                .as_ref()
+                .is_some_and(SharedTokenCeiling::is_exhausted),
+            BudgetKind::ModelRequests | BudgetKind::NoProgress => false,
+        };
+        if !exhausted {
+            return Ok(());
+        }
+        if matches!(state, AgentState::AwaitingChildren) {
+            self.emit(AgentEvent::ChildrenWaitEnded).await?;
+        }
+        let operation_usage = if self.one_run.is_none() {
+            self.finalize_owned_operation(turn).await?
+        } else {
+            None
+        };
+        if self.one_run.is_some() {
+            self.close_child_admission();
+        }
+        // Preempt whatever is running. The LLM task saves its partial
+        // text during the join inside this call, so the history is
+        // already coherent by the time the prompt turn is finalized
+        // below.
+        let reason = match kind {
+            BudgetKind::ActiveTime => "active-time budget exhausted",
+            BudgetKind::TotalTokens => "shared token budget exhausted",
+            BudgetKind::ModelRequests | BudgetKind::NoProgress => "prompt-turn budget exhausted",
+        };
+        turn.halt(reason).await;
+        if self.one_run.is_none() {
+            self.execution_context.mutations().settle().await;
+        }
+        // The completion and cancellation events those tasks just
+        // produced describe a prompt turn that is already over.
+        // Delivering them would emit a second terminal event or walk
+        // the FSM back out of `Idle`. External control inputs are a
+        // different matter and are kept: a `ShutdownRequested` that
+        // arrived while this cleanup was running is the host asking to
+        // exit, and dropping it leaves the actor idle forever with its
+        // owner waiting on a join that never completes.
+        let rejected = turn.drain_prompt_turn_inputs(input_rx, reason);
+        self.reject_drained_prompt_inputs(rejected, SteerRejection::PromptTurnTerminated)
+            .await?;
+        self.reject_pending_steers(turn, SteerRejection::PromptTurnTerminated)
+            .await?;
+        let unresolved = unresolved_calls(state);
+        if self.one_run.is_some() {
+            self.finish_one_run(turn, ChildTerminalCause::BudgetExhausted(kind), true);
+            turn.tracker = None;
+        } else if let Some(spent) = turn.tracker.take() {
+            let usage = operation_usage
+                .map(|snapshot| {
+                    snapshot
+                        .include_root_source_after(turn.source_usage_snapshot())
+                        .aggregate
+                })
+                .unwrap_or_else(|| spent.usage(Instant::now()));
+            self.terminate_for_budget(session_id, kind, &spent, &unresolved, usage)
+                .await?;
+        }
+        turn.set_phase(AgentState::Idle);
+        turn.clear_approval_decisions();
+        self.apply_pending_agent(session_id, turn).await?;
+        Ok(())
+    }
+
+    fn child_approval_decisions(
+        &self,
+        turn: &mut TurnState,
+        state: &AgentState,
+        operation: OperationId,
+        request_id: &ToolCallId,
+        decisions: &[(ToolCallId, ApprovalDecision)],
+    ) -> Result<crate::tools::subagent::ApprovalRouteOutcome> {
+        use crate::tools::subagent::ApprovalRouteOutcome;
+
+        let live_child = self
+            .one_run
+            .as_ref()
+            .is_some_and(|mode| mode.actor_operation == operation && !mode.is_closed());
+        let AgentState::AwaitingApproval {
+            request_id: active_request,
+            approval_reasons,
+            ..
+        } = state
+        else {
+            return Ok(ApprovalRouteOutcome::AlreadyResolved);
+        };
+        if !live_child || turn.operation_id != Some(operation) || active_request != request_id {
+            return Ok(ApprovalRouteOutcome::AlreadyResolved);
+        }
+
+        let required = approval_reasons
+            .iter()
+            .filter_map(|(id, reason)| {
+                matches!(reason, GrantResolution::NeedsAsk(_)).then_some(id.clone())
+            })
+            .collect::<HashSet<_>>();
+        let provided = decisions
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect::<HashSet<_>>();
+        if decisions.len() != provided.len() || provided != required {
+            return Err(AgentError::Failure(
+                "child approval decisions must match every pending call exactly".to_string(),
+            ));
+        }
+        turn.clear_approval_decisions();
+        turn.approval_decisions.extend(decisions.iter().cloned());
+        Ok(ApprovalRouteOutcome::Applied)
+    }
+
+    fn child_approval_withdrawal(
+        &self,
+        turn: &mut TurnState,
+        state: &AgentState,
+        operation: OperationId,
+        request_id: &ToolCallId,
+    ) -> Result<crate::tools::subagent::ApprovalRouteOutcome> {
+        use crate::tools::subagent::ApprovalRouteOutcome;
+
+        let live_child = self
+            .one_run
+            .as_ref()
+            .is_some_and(|mode| mode.actor_operation == operation && !mode.is_closed());
+        let AgentState::AwaitingApproval {
+            request_id: active_request,
+            calls,
+            approval_reasons,
+        } = state
+        else {
+            return Ok(ApprovalRouteOutcome::AlreadyResolved);
+        };
+        if !live_child || turn.operation_id != Some(operation) || active_request != request_id {
+            return Ok(ApprovalRouteOutcome::AlreadyResolved);
+        }
+        turn.clear_approval_decisions();
+        for call in calls {
+            if matches!(
+                approval_reasons.get(&call.id),
+                Some(GrantResolution::NeedsAsk(_))
+            ) {
+                turn.approval_decisions
+                    .insert(call.id.clone(), ApprovalDecision::Deny);
+            }
+        }
+        Ok(ApprovalRouteOutcome::Withdrawn)
+    }
+
+    pub(super) async fn reject_drained_prompt_inputs(
+        &self,
+        inputs: Vec<AgentInput>,
+        reason: SteerRejection,
+    ) -> Result<()> {
+        for input in inputs {
+            match input {
+                AgentInput::Steer(request) => {
+                    self.emit(AgentEvent::SteerRejected {
+                        id: request.id,
+                        reason,
+                    })
+                    .await?;
+                }
+                AgentInput::SubagentSteer { operation, ack, .. } => {
+                    if ack.send(SubagentSteerAck::Rejected(reason)).is_err() {
+                        tracing::debug!(%operation, ?reason, "subagent steer acknowledgement receiver ended during cleanup");
+                    }
+                }
+                AgentInput::SubagentApprovalResolved { operation, ack, .. }
+                | AgentInput::SubagentApprovalWithdrawn { operation, ack, .. } => {
+                    if let Some(ack) = ack
+                        && ack
+                            .send(Ok(
+                                crate::tools::subagent::ApprovalRouteOutcome::AlreadyResolved,
+                            ))
+                            .is_err()
+                    {
+                        tracing::debug!(%operation, "child approval acknowledgement receiver ended during cleanup");
+                    }
+                }
+                AgentInput::SubagentActivityChanged {
+                    operation,
+                    revision,
+                } => {
+                    tracing::debug!(%operation, revision, "discarded stale activity wake during operation cleanup");
+                }
+                AgentInput::Prompt(_)
+                | AgentInput::CancelRequested
+                | AgentInput::ShutdownRequested
+                | AgentInput::ApprovalResolved { .. }
+                | AgentInput::ApprovalCallResolved { .. }
+                | AgentInput::AgentSwitchRequested { .. }
+                | AgentInput::StreamingStarted
+                | AgentInput::ReasoningStarted
+                | AgentInput::LlmCompleted { .. }
+                | AgentInput::ContinueAfterChildren { .. }
+                | AgentInput::CompleteAfterChildren { .. }
+                | AgentInput::CompactionStarted { .. }
+                | AgentInput::CompactionFinished { .. }
+                | AgentInput::LlmFailed(_)
+                | AgentInput::LlmCancelled
+                | AgentInput::ToolCompleted { .. }
+                | AgentInput::ToolFailed { .. }
+                | AgentInput::ToolTaskFailed { .. } => {
+                    tracing::error!("cleanup rejection received a non-message input");
+                    return Err(AgentError::Failure(
+                        "cleanup rejection received a non-message input".to_string(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn emit_root_final_answer(
+        &self,
+        response: &str,
+        produced_text: bool,
+        stop_reason: Option<StopReason>,
+    ) -> Result<()> {
+        if produced_text {
+            self.emit(AgentEvent::PromptTurnComplete {
+                response: response.to_string(),
+            })
+            .await?;
+            return Ok(());
+        }
+        match stop_reason {
+            None => {
+                self.emit(AgentEvent::Error(
+                    "stream ended without a reply".to_string(),
+                ))
+                .await?;
+            }
+            Some(StopReason::MaxTokens) => {
+                self.emit(AgentEvent::Notice("reply truncated".to_string()))
+                    .await?;
+            }
+            Some(_) => {
+                self.emit(AgentEvent::Notice(
+                    "the model request ended without a reply".to_string(),
+                ))
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn finalize_owned_operation(
+        &self,
+        turn: &TurnState,
+    ) -> Result<Option<OperationBudgetUsage>> {
+        self.finalize_owned_operation_with_notice(turn, false).await
+    }
+
+    async fn finalize_owned_operation_with_notice(
+        &self,
+        turn: &TurnState,
+        normal_completion: bool,
+    ) -> Result<Option<OperationBudgetUsage>> {
+        if self.one_run.is_some() {
+            return Ok(turn.operation_budget_usage());
+        }
+        let Some(operation) = turn.operation_id else {
+            return Ok(turn.operation_budget_usage());
+        };
+        let runtime = self
+            .subagent_runtime
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(runtime) = runtime {
+            let report = runtime.cleanup().close_and_cancel(operation).await;
+            let usage = turn.operation_budget_usage();
+            if let Some(activity) = &turn.activity {
+                activity.finish();
+            }
+            runtime.finish_operation(operation);
+            if normal_completion {
+                let finalized = report
+                    .children
+                    .iter()
+                    .filter(|child| {
+                        matches!(
+                            &child.outcome,
+                            crate::tools::subagent::ChildCleanupOutcome::Finalized
+                        )
+                    })
+                    .count();
+                if finalized > 0
+                    && let Err(error) = self
+                        .emit(AgentEvent::Progress(format!(
+                            "Stopped {finalized} remaining {} as this turn ended.",
+                            if finalized == 1 {
+                                "subagent"
+                            } else {
+                                "subagents"
+                            }
+                        )))
+                        .await
+                {
+                    tracing::warn!(%error, finalized, "could not publish normal child cleanup status");
+                }
+            }
+            for child in report.children.iter().filter(|child| {
+                !matches!(
+                    &child.outcome,
+                    crate::tools::subagent::ChildCleanupOutcome::Finalized
+                )
+            }) {
+                if let Err(error) = self
+                    .emit(AgentEvent::Progress(format!(
+                        "delegated child {} cleanup is incomplete",
+                        child.id
+                    )))
+                    .await
+                {
+                    tracing::warn!(%error, child = %child.id, "could not publish child cleanup status");
+                }
+            }
+            return Ok(usage);
+        }
+        let usage = turn.operation_budget_usage();
+        if let Some(activity) = &turn.activity {
+            activity.finish();
+        }
+        Ok(usage)
     }
 }

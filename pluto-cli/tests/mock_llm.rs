@@ -9,9 +9,12 @@
 //! developer's own history would pass or fail based on what they happened to do
 //! yesterday.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::process::{Child, Command};
+use std::sync::mpsc::{self, Receiver};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 use pluto_engine::providers::eventsource_stream::Event as SseEvent;
 use pluto_engine::providers::openai::OpenAiParser;
@@ -37,12 +40,35 @@ const FIXTURE: &str = r#"[
 struct Server {
     child: Child,
     port: u16,
+    stderr_events: Receiver<String>,
+    stderr_reader: Option<JoinHandle<()>>,
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Some(reader) = self.stderr_reader.take()
+            && let Err(error) = reader.join()
+        {
+            eprintln!("mock-llm stderr reader panicked: {error:?}");
+        }
+    }
+}
+
+impl Server {
+    fn wait_for_selected_turn(&self, index: usize) {
+        let selected = format!("-> turn {index}");
+        let mut observed = Vec::new();
+        loop {
+            match self.stderr_events.recv_timeout(Duration::from_secs(10)) {
+                Ok(event) if event.starts_with(&selected) => return,
+                Ok(event) => observed.push(event),
+                Err(error) => {
+                    panic!("waiting for {selected:?}: {error}; observed {observed:#?}")
+                }
+            }
+        }
     }
 }
 
@@ -66,7 +92,7 @@ fn start_with_order(fixture: &std::path::Path, sequential: bool) -> Server {
         .arg("--fixture")
         .arg(fixture)
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
         .spawn()
         .expect("spawn mock-llm");
 
@@ -83,9 +109,32 @@ fn start_with_order(fixture: &std::path::Path, sequential: bool) -> Server {
         .and_then(|value| value.parse::<u16>().ok())
         .unwrap_or_else(|| {
             let _ = child.kill();
-            panic!("mock-llm did not announce a port; said {announcement:?}")
+            let mut stderr = String::new();
+            match child.stderr.take() {
+                Some(mut pipe) => {
+                    if let Err(error) = pipe.read_to_string(&mut stderr) {
+                        stderr.push_str(&format!(" (failed to read stderr: {error})"));
+                    }
+                }
+                None => stderr.push_str("<stderr pipe unavailable>"),
+            }
+            panic!("mock-llm did not announce a port; said {announcement:?}; stderr: {stderr}")
         });
-    Server { child, port }
+    let stderr = child.stderr.take().expect("piped stderr");
+    let (stderr_tx, stderr_events) = mpsc::channel();
+    let stderr_reader = std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if stderr_tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    Server {
+        child,
+        port,
+        stderr_events,
+        stderr_reader: Some(stderr_reader),
+    }
 }
 
 /// Ask for the reply that follows `assistant_turns` assistant messages.
@@ -446,7 +495,7 @@ fn sequential_cursor_advances_after_a_text_then_error_fault() {
 }
 
 #[test]
-fn sequential_http_faults_rewind_only_for_retryable_statuses() {
+fn sequential_http_faults_replay_only_for_retryable_statuses() {
     for status in [408, 429, 500, 599, 400] {
         let directory = tempfile::tempdir().unwrap();
         let fixture = directory.path().join("turns.json");
@@ -484,6 +533,59 @@ fn sequential_http_faults_rewind_only_for_retryable_statuses() {
             assert_eq!(text_of(&next.events), "following turn", "status {status}");
         }
     }
+}
+
+#[test]
+fn retryable_fault_keeps_its_turn_while_a_concurrent_request_advances_the_cursor() {
+    let directory = tempfile::tempdir().unwrap();
+    let fixture = directory.path().join("turns.json");
+    std::fs::write(
+        &fixture,
+        serde_json::json!([
+            {
+                "content": "retried turn",
+                "delay_ms": 2000,
+                "fault": {"kind": "status", "code": 503, "times": 1}
+            },
+            {"content": "concurrent turn", "delay_ms": 800},
+            {"content": "following turn"}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let server = start_in_order(&fixture);
+    let messages = vec![serde_json::json!({"role": "user", "content": "hi"})];
+
+    let first_port = server.port;
+    let first_messages = messages.clone();
+    let first = std::thread::spawn(move || request_with_messages(first_port, first_messages));
+    server.wait_for_selected_turn(0);
+    let concurrent_port = server.port;
+    let concurrent_messages = messages.clone();
+    let concurrent =
+        std::thread::spawn(move || request_with_messages(concurrent_port, concurrent_messages));
+    server.wait_for_selected_turn(1);
+
+    let failure = first.join().unwrap();
+    assert_eq!(failure.status, 503);
+    let retry = request_with_messages(server.port, messages.clone());
+    assert_eq!(retry.status, 200, "{retry:#?}");
+    assert_eq!(text_of(&retry.events), "retried turn", "{retry:#?}");
+
+    let concurrent = concurrent.join().unwrap();
+    assert_eq!(concurrent.status, 200, "{concurrent:#?}");
+    assert_eq!(
+        text_of(&concurrent.events),
+        "concurrent turn",
+        "{concurrent:#?}"
+    );
+    let following = request_with_messages(server.port, messages);
+    assert_eq!(following.status, 200, "{following:#?}");
+    assert_eq!(
+        text_of(&following.events),
+        "following turn",
+        "{following:#?}"
+    );
 }
 
 #[test]

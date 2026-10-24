@@ -199,9 +199,14 @@ async fn load_session(
         .load_session(session_id.clone(), cwd, connection.clone())
         .await
     {
-        Ok((session, resumed_entries)) => {
-            for entry in resumed_entries {
-                for update in event_map::history_entry_updates(entry) {
+        Ok((session, replay)) => {
+            for update in event_map::identified_history_updates(replay.entries) {
+                let notification =
+                    SessionNotification::new(SessionId::new(session_id.clone()), update);
+                connection.send_notification(notification)?;
+            }
+            for entry in replay.subagents {
+                for update in event_map::subagent_replay_updates(entry) {
                     let notification =
                         SessionNotification::new(SessionId::new(session_id.clone()), update);
                     connection.send_notification(notification)?;
@@ -487,26 +492,221 @@ mod tests {
     #[tokio::test]
     async fn channel_load_replays_durable_history_without_starting_work() {
         let workspace = tempfile::tempdir().expect("workspace");
-        let options = test_options().await;
-        let runtime_parts = pluto_engine::runtime::build(
-            &options.config,
-            pluto_engine::runtime::RuntimeOptions::new(
-                Arc::clone(&options.history),
-                workspace.path(),
-                Arc::clone(&options.catalog),
-                options.active_agent.clone(),
-                options.active_model.clone(),
-            )
-            .with_context_limit(options.context_limit),
+        use pluto_engine::{
+            history::{
+                Message, Role, SubagentMode, SubagentTerminalStatus, SubagentTerminalUpdate,
+                ToolOutcome, WorkspaceKey,
+            },
+            providers::{ToolCall, ToolCallId},
+            tools::subagent::{ChangedFiles, OutcomeTruncation, SubagentOutcome},
+        };
+        use std::time::SystemTime;
+
+        let server = MockServer::start().await;
+        let provider_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let provider_calls_for_prompt = Arc::clone(&provider_calls);
+        let provider_calls_for_response = Arc::clone(&provider_calls);
+        let response = ResponseTemplate::new(200)
+            .insert_header("content-type", "text/event-stream")
+            .set_body_string(concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"prompt response\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ));
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(move |_request: &wiremock::Request| {
+                provider_calls_for_response.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                response.clone()
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        let config_path = tempfile::NamedTempFile::new().expect("config file");
+        std::fs::write(
+            config_path.path(),
+            format!(
+                "[agent]\nactive = \"build\"\nactive_provider = \"lmstudio\"\n\n[providers.lmstudio]\nmodel = \"fixture\"\nbase_url = \"{}\"\n",
+                server.uri()
+            ),
         )
-        .await
-        .expect("runtime");
-        runtime_parts
-            .runner
-            .record_prompt("resume-id", "persisted prompt")
+        .expect("provider config writes");
+        let history = Arc::new(History::in_memory().await.expect("history"));
+        history
+            .register_session("resume-id", &WorkspaceKey::new(workspace.path()))
             .await
-            .expect("record prompt");
-        drop(runtime_parts);
+            .expect("resumable root session registers");
+        history
+            .append_message_identified(
+                "resume-id",
+                Message {
+                    role: Role::User,
+                    content: "persisted prompt".to_string(),
+                    tool_call_id: None,
+                    tool_calls: Vec::new(),
+                    reasoning: None,
+                    tool_status: None,
+                },
+            )
+            .await
+            .expect("persisted user prompt writes");
+        let first_provider_id = ToolCallId::from("reused-provider-id");
+        let first_issuer = history
+            .append_message_identified(
+                "resume-id",
+                Message {
+                    role: Role::Assistant,
+                    content: String::new(),
+                    tool_call_id: None,
+                    tool_calls: vec![ToolCall {
+                        id: first_provider_id.clone(),
+                        name: "read_file".to_string(),
+                        args: "{\"path\":\"first.rs\"}".to_string().into(),
+                    }],
+                    reasoning: None,
+                    tool_status: None,
+                },
+            )
+            .await
+            .expect("first issued call persists");
+        history
+            .append_message_identified(
+                "resume-id",
+                Message {
+                    role: Role::Tool,
+                    content: "first result".to_string(),
+                    tool_call_id: Some(first_provider_id.as_str().to_string()),
+                    tool_calls: Vec::new(),
+                    reasoning: None,
+                    tool_status: Some(ToolOutcome::Ok),
+                },
+            )
+            .await
+            .expect("first result persists");
+        let second_issuer = history
+            .append_message_identified(
+                "resume-id",
+                Message {
+                    role: Role::Assistant,
+                    content: String::new(),
+                    tool_call_id: None,
+                    tool_calls: vec![ToolCall {
+                        id: first_provider_id.clone(),
+                        name: "search_files".to_string(),
+                        args: "{\"pattern\":\"entrypoint\"}".to_string().into(),
+                    }],
+                    reasoning: None,
+                    tool_status: None,
+                },
+            )
+            .await
+            .expect("second issued call persists with a reused provider id");
+        history
+            .append_message_identified(
+                "resume-id",
+                Message {
+                    role: Role::Tool,
+                    content: "second result".to_string(),
+                    tool_call_id: Some(first_provider_id.as_str().to_string()),
+                    tool_calls: Vec::new(),
+                    reasoning: None,
+                    tool_status: Some(ToolOutcome::Ok),
+                },
+            )
+            .await
+            .expect("second result persists");
+        let delegate_id = ToolCallId::from("delegate-provider-id");
+        let delegate_issuer = history
+            .append_message_identified(
+                "resume-id",
+                Message {
+                    role: Role::Assistant,
+                    content: String::new(),
+                    tool_call_id: None,
+                    tool_calls: vec![ToolCall {
+                        id: delegate_id.clone(),
+                        name: "delegate".to_string(),
+                        args: "{}".to_string().into(),
+                    }],
+                    reasoning: None,
+                    tool_status: None,
+                },
+            )
+            .await
+            .expect("delegate issuer persists");
+        history
+            .append_message_identified(
+                "resume-id",
+                Message {
+                    role: Role::Tool,
+                    content: "child work completed".to_string(),
+                    tool_call_id: Some(delegate_id.as_str().to_string()),
+                    tool_calls: Vec::new(),
+                    reasoning: None,
+                    tool_status: Some(ToolOutcome::Ok),
+                },
+            )
+            .await
+            .expect("delegate tool result persists");
+        let child_id = pluto_engine::identity::SubagentId::generate().expect("child id");
+        let occurrence = pluto_engine::history::ToolCallOccurrence {
+            parent_session_id: "resume-id".to_string(),
+            issuing_message_id: delegate_issuer,
+            call_id: delegate_id,
+        };
+        let now = SystemTime::now();
+        history
+            .register_subagent(pluto_engine::history::SubagentRegistration {
+                id: child_id.clone(),
+                child_session_id: format!("subagent-{child_id}"),
+                occurrence: occurrence.clone(),
+                operation_id: Some("op-restored".to_string()),
+                runtime_key: pluto_engine::identity::RuntimeKey::generate()
+                    .expect("runtime key generates"),
+                agent: "plan".to_string(),
+                model: "lmstudio".to_string(),
+                mode: SubagentMode::Spawn,
+                prompt: "inspect the saved task".to_string(),
+                title: "Saved child".to_string(),
+                started_at: now,
+            })
+            .await
+            .expect("child registration persists");
+        let outcome = SubagentOutcome {
+            status: pluto_engine::tools::subagent::TerminalStatus::Completed,
+            summary: "Saved child report".to_string(),
+            changed_files: ChangedFiles::default(),
+            verification: vec!["cargo test: passed".to_string()],
+            unresolved: Vec::new(),
+            truncation: OutcomeTruncation::default(),
+        };
+        history
+            .finish_subagent(
+                "resume-id",
+                &child_id,
+                SubagentTerminalUpdate {
+                    status: SubagentTerminalStatus::Completed,
+                    outcome: serde_json::to_value(&outcome).expect("outcome serializes"),
+                    input_tokens: Some(13),
+                    output_tokens: Some(5),
+                    ended_at: now,
+                    retired_at: now,
+                },
+            )
+            .await
+            .expect("child terminal outcome persists");
+
+        let options = AcpServeOptions {
+            config: EngineConfig::load(config_path.path()).expect("provider config loads"),
+            catalog: Arc::new(AgentCatalog::builder().with_builtins().build()),
+            history,
+            active_agent: "build".to_string(),
+            active_model: "lmstudio".to_string(),
+            context_limit: Some(32_000),
+            auto_approve: false,
+            models: BTreeMap::new(),
+            credentials: Credentials::default(),
+        };
 
         let (server_transport, client_transport) = Channel::duplex();
         let server = tokio::spawn(PlutoAcpAgent::new(options).connect_to(server_transport));
@@ -530,20 +730,148 @@ mod tests {
                     .send_request(LoadSessionRequest::new("resume-id", workspace.path()))
                     .block_task()
                     .await?;
+                assert_eq!(
+                    provider_calls_for_prompt.load(std::sync::atomic::Ordering::Relaxed),
+                    0
+                );
+                let response = connection
+                    .send_request(PromptRequest::new(
+                        "resume-id",
+                        vec![ContentBlock::Text(
+                            agent_client_protocol::schema::v1::TextContent::new(
+                                "start the next prompt",
+                            ),
+                        )],
+                    ))
+                    .block_task()
+                    .await?;
+                assert_eq!(response.stop_reason, StopReason::EndTurn);
                 Ok(())
             })
             .await;
         assert!(client.is_ok(), "ACP load failed: {client:?}");
-        let notification = updates_rx.try_recv().expect("history update");
-        match notification.update {
-            SessionUpdate::UserMessageChunk(chunk) => match chunk.content {
-                agent_client_protocol::schema::v1::ContentBlock::Text(text) => {
-                    assert_eq!(text.text, "persisted prompt")
+        assert_eq!(provider_calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+        let notifications = std::iter::from_fn(|| updates_rx.try_recv().ok()).collect::<Vec<_>>();
+        let updates = notifications
+            .iter()
+            .map(|notification| &notification.update)
+            .collect::<Vec<_>>();
+        let hex = |value: &str| {
+            value
+                .bytes()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        };
+        let first_root_id = format!(
+            "pluto:root:{}:{}",
+            first_issuer.as_i64(),
+            hex("reused-provider-id")
+        );
+        let second_root_id = format!(
+            "pluto:root:{}:{}",
+            second_issuer.as_i64(),
+            hex("reused-provider-id")
+        );
+        let delegate_root_id = format!(
+            "pluto:root:{}:{}",
+            delegate_issuer.as_i64(),
+            hex("delegate-provider-id")
+        );
+        assert_ne!(first_root_id, second_root_id);
+        let root_tool_ids = updates
+            .iter()
+            .filter_map(|update| match update {
+                SessionUpdate::ToolCall(call) => Some(call.tool_call_id.to_string()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(root_tool_ids.contains(&first_root_id));
+        assert!(root_tool_ids.contains(&second_root_id));
+        assert!(root_tool_ids.contains(&delegate_root_id));
+        let reused_result_ids = updates
+            .iter()
+            .filter_map(|update| match update {
+                SessionUpdate::ToolCallUpdate(update)
+                    if update.fields.raw_output == Some(serde_json::json!("first result"))
+                        || update.fields.raw_output == Some(serde_json::json!("second result")) =>
+                {
+                    Some(update.tool_call_id.to_string())
                 }
-                _ => panic!("history update was not text"),
-            },
-            other => panic!("unexpected history update: {other:?}"),
-        }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(reused_result_ids, vec![first_root_id, second_root_id]);
+        let child_run_id = format!("pluto:subagent:{}:run", child_id.as_str());
+        let child_run_call = updates
+            .iter()
+            .find_map(|update| match update {
+                SessionUpdate::ToolCall(call) if call.tool_call_id.to_string() == child_run_id => {
+                    Some(call)
+                }
+                _ => None,
+            })
+            .expect("durable child run is restored");
+        let child_scope = child_run_call
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get("pluto"))
+            .expect("child run metadata has Pluto scope");
+        assert_eq!(child_scope["subagentId"], child_id.to_string());
+        assert_eq!(
+            child_scope["childSessionId"],
+            format!("subagent-{child_id}")
+        );
+        assert_eq!(child_scope["parent"]["messageId"], delegate_issuer.as_i64());
+        assert_eq!(child_scope["parent"]["acpToolCallId"], delegate_root_id);
+        let child_terminal = updates
+            .iter()
+            .find_map(|update| match update {
+                SessionUpdate::ToolCallUpdate(update)
+                    if update.tool_call_id.to_string() == child_run_id
+                        && update.fields.status
+                            == Some(
+                                agent_client_protocol::schema::v1::ToolCallStatus::Completed,
+                            ) =>
+                {
+                    Some(update)
+                }
+                _ => None,
+            })
+            .expect("durable child terminal report is replayed");
+        assert_eq!(
+            child_terminal
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.get("pluto"))
+                .and_then(|scope| scope.get("parent"))
+                .and_then(|parent| parent.get("toolCallId"))
+                .and_then(serde_json::Value::as_str),
+            Some("delegate-provider-id")
+        );
+        let child_report_leaked_to_root =
+            notifications
+                .iter()
+                .any(|notification| match &notification.update {
+                    SessionUpdate::AgentMessageChunk(chunk)
+                    | SessionUpdate::AgentThoughtChunk(chunk) => match &chunk.content {
+                        ContentBlock::Text(text) => text.text.contains("Saved child report"),
+                        _ => false,
+                    },
+                    _ => false,
+                });
+        assert!(!child_report_leaked_to_root);
+        assert!(updates.iter().any(|update| {
+            match update {
+                SessionUpdate::ToolCallUpdate(update)
+                    if update.tool_call_id.to_string() == child_run_id =>
+                {
+                    update.fields.content.as_ref().is_some_and(|content| {
+                        format!("{content:?}").contains("Saved child report")
+                    })
+                }
+                _ => false,
+            }
+        }));
         assert!(server.await.expect("server task").is_ok());
     }
 
@@ -698,6 +1026,7 @@ mod tests {
     async fn channel_tool_approval_preserves_exact_arguments_and_runs_the_allowed_call() {
         let workspace = tempfile::tempdir().expect("workspace");
         let server = MockServer::start().await;
+        let permission_call_id = Arc::new(std::sync::Mutex::new(None::<String>));
         let first_stream = concat!(
             "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"printf acp-tool\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
             "data: [DONE]\n\n"
@@ -732,7 +1061,7 @@ mod tests {
 
         let config_path = tempfile::NamedTempFile::new().expect("config file");
         let config_text = format!(
-            "[agent]\nactive = \"build\"\nactive_provider = \"lmstudio\"\n\n[providers.lmstudio]\nmodel = \"fixture\"\nbase_url = \"{}\"\n",
+            "[agent]\nactive = \"build\"\nactive_provider = \"lmstudio\"\n\n[providers.lmstudio]\nmodel = \"fixture\"\nbase_url = \"{}\"\n\n[tools]\nsandbox = \"off\"\n",
             server.uri()
         );
         std::fs::write(config_path.path(), config_text).expect("write config");
@@ -764,48 +1093,62 @@ mod tests {
                 agent_client_protocol::on_receive_notification!(),
             )
             .on_receive_request(
-                async |request: RequestPermissionRequest, responder, _connection| {
-                    assert_eq!(request.tool_call.tool_call_id.to_string(), "call-1");
-                    // The ids, not just the count: they are what the decision
-                    // is decoded from on the way back, so a rename here is a
-                    // client silently falling through to Deny.
-                    assert_eq!(
-                        request
-                            .options
-                            .iter()
-                            .map(|option| option.option_id.to_string())
-                            .collect::<Vec<_>>(),
-                        vec!["allow_once", "allow_session", "allow_workspace", "deny"]
-                    );
-                    assert!(matches!(
-                        request.options[0].kind,
-                        PermissionOptionKind::AllowOnce
-                    ));
-                    assert_eq!(
-                        request.tool_call.fields.raw_input,
-                        Some(serde_json::json!({"command": "printf acp-tool"}))
-                    );
-                    // The title is the only place an ACP client learns *why*
-                    // approval is needed, and it carries the same wording the
-                    // TUI shows. Asserted against the engine's `Display` rather
-                    // than a literal, so the two surfaces cannot drift into
-                    // describing the same decision differently.
-                    assert_eq!(
-                        request.tool_call.fields.title.as_deref(),
-                        Some(
-                            format!(
-                                "bash ({})",
-                                pluto_engine::tools::ApprovalReason::SandboxUnavailable
-                            )
-                            .as_str()
-                        ),
-                        "the ACP title must name the tool and why it needs approval"
-                    );
-                    responder.respond(RequestPermissionResponse::new(
-                        RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
-                            "allow_once",
-                        )),
-                    ))
+                {
+                    let expected_permission_call_id = Arc::clone(&permission_call_id);
+                    async move |request: RequestPermissionRequest, responder, _connection| {
+                        let permission_call_id = Arc::clone(&expected_permission_call_id);
+                        let call_id = request.tool_call.tool_call_id.to_string();
+                        assert!(call_id.starts_with("pluto:root:"));
+                        *permission_call_id.lock().expect("permission call id lock") =
+                            Some(call_id);
+                        assert!(request.tool_call.meta.as_ref().is_some_and(|meta| {
+                            meta.get("pluto")
+                                .and_then(serde_json::Value::as_object)
+                                .and_then(|scope| scope.get("issuingMessageId"))
+                                .and_then(serde_json::Value::as_i64)
+                                .is_some()
+                        }));
+                        // The ids, not just the count: they are what the decision
+                        // is decoded from on the way back, so a rename here is a
+                        // client silently falling through to Deny.
+                        assert_eq!(
+                            request
+                                .options
+                                .iter()
+                                .map(|option| option.option_id.to_string())
+                                .collect::<Vec<_>>(),
+                            vec!["allow_once", "allow_session", "allow_workspace", "deny"]
+                        );
+                        assert!(matches!(
+                            request.options[0].kind,
+                            PermissionOptionKind::AllowOnce
+                        ));
+                        assert_eq!(
+                            request.tool_call.fields.raw_input,
+                            Some(serde_json::json!({"command": "printf acp-tool"}))
+                        );
+                        // The title is the only place an ACP client learns *why*
+                        // approval is needed, and it carries the same wording the
+                        // TUI shows. Asserted against the engine's `Display` rather
+                        // than a literal, so the two surfaces cannot drift into
+                        // describing the same decision differently.
+                        assert_eq!(
+                            request.tool_call.fields.title.as_deref(),
+                            Some(
+                                format!(
+                                    "bash ({})",
+                                    pluto_engine::tools::ApprovalReason::SandboxUnavailable
+                                )
+                                .as_str()
+                            ),
+                            "the ACP title must name the tool and why it needs approval"
+                        );
+                        responder.respond(RequestPermissionResponse::new(
+                            RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
+                                "allow_once",
+                            )),
+                        ))
+                    }
                 },
                 agent_client_protocol::on_receive_request!(),
             )
@@ -854,22 +1197,22 @@ mod tests {
         assert!(client.is_ok(), "ACP approval prompt failed: {client:?}");
 
         let mut tool_announcements = 0;
-        let mut saw_completed = false;
+        let mut completed_call_id = None;
         while let Ok(notification) = updates_rx.try_recv() {
             match notification.update {
                 SessionUpdate::ToolCall(tool_call)
-                    if tool_call.tool_call_id.to_string() == "call-1" =>
+                    if tool_call_id_string(&tool_call.tool_call_id).starts_with("pluto:root:") =>
                 {
                     tool_announcements += 1;
                 }
                 SessionUpdate::ToolCallUpdate(update)
-                    if update.tool_call_id.to_string() == "call-1"
+                    if tool_call_id_string(&update.tool_call_id).starts_with("pluto:root:")
                         && update.fields.status
                             == Some(
                                 agent_client_protocol::schema::v1::ToolCallStatus::Completed,
                             ) =>
                 {
-                    saw_completed = true;
+                    completed_call_id = Some(tool_call_id_string(&update.tool_call_id));
                 }
                 _ => {}
             }
@@ -878,7 +1221,950 @@ mod tests {
             tool_announcements, 1,
             "tool call was announced more than once"
         );
-        assert!(saw_completed, "approved tool did not complete over ACP");
+        let expected_call_id = permission_call_id
+            .lock()
+            .expect("permission call id lock")
+            .clone()
+            .expect("permission request was sent");
+        assert_eq!(
+            completed_call_id.as_deref(),
+            Some(expected_call_id.as_str())
+        );
         assert!(agent.await.expect("agent task").is_ok());
+    }
+
+    #[tokio::test]
+    async fn acp_runtime_advertises_operation_modes_and_rejects_detached_calls() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let server = MockServer::start().await;
+        let delegate_stream = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"reused-call\",\"type\":\"function\",\"function\":{\"name\":\"delegate\",\"arguments\":\"{\\\"agent\\\":\\\"plan\\\",\\\"prompt\\\":\\\"inspect the change\\\",\\\"mode\\\":\\\"detached\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}] }\n\n",
+            "data: [DONE]\n\n"
+        );
+        let final_stream = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"detached was rejected\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(|request: &wiremock::Request| {
+                let Ok(body) = serde_json::from_slice::<serde_json::Value>(&request.body) else {
+                    return false;
+                };
+                if body["messages"].as_array().is_some_and(|messages| {
+                    messages.iter().any(|message| message["role"] == "tool")
+                }) {
+                    return false;
+                }
+                let Some(tools) = body["tools"].as_array() else {
+                    return false;
+                };
+                tools.iter().any(|tool| {
+                    tool["function"]["name"] == "delegate"
+                        && tool["function"]["parameters"]["properties"]["mode"]["enum"]
+                            == serde_json::json!(["await", "spawn"])
+                })
+            })
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(delegate_stream),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(body_string_contains("\"role\":\"tool\""))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(final_stream),
+            )
+            .mount(&server)
+            .await;
+
+        let config_path = tempfile::NamedTempFile::new().expect("config file");
+        std::fs::write(
+            config_path.path(),
+            format!(
+                "[agent]\nactive = \"build\"\nactive_provider = \"lmstudio\"\n\n[providers.lmstudio]\nmodel = \"fixture\"\nbase_url = \"{}\"\n\n[tools]\nsandbox = \"off\"\n",
+                server.uri()
+            ),
+        )
+        .expect("write config");
+        let options = AcpServeOptions {
+            config: EngineConfig::load(config_path.path()).expect("load config"),
+            catalog: Arc::new(AgentCatalog::builder().with_builtins().build()),
+            history: Arc::new(History::in_memory().await.expect("history")),
+            active_agent: "build".to_string(),
+            active_model: "lmstudio".to_string(),
+            context_limit: Some(32_000),
+            auto_approve: false,
+            models: BTreeMap::new(),
+            credentials: Credentials::default(),
+        };
+
+        let (server_transport, client_transport) = Channel::duplex();
+        let agent = tokio::spawn(PlutoAcpAgent::new(options).connect_to(server_transport));
+        let (updates_tx, mut updates_rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = Client
+            .builder()
+            .on_receive_notification(
+                async move |notification: SessionNotification, _connection| {
+                    updates_tx
+                        .send(notification)
+                        .map_err(|_| agent_client_protocol::Error::internal_error())
+                },
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .on_receive_request(
+                async |_: RequestPermissionRequest, responder, _connection| {
+                    responder.respond(RequestPermissionResponse::new(
+                        RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
+                            "allow_once",
+                        )),
+                    ))
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .connect_with(client_transport, async move |connection| {
+                connection
+                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                let session = connection
+                    .send_request(NewSessionRequest::new(workspace.path()))
+                    .block_task()
+                    .await?;
+                let response = connection
+                    .send_request(PromptRequest::new(
+                        session.session_id,
+                        vec![ContentBlock::Text(
+                            agent_client_protocol::schema::v1::TextContent::new(
+                                "delegate in detached mode",
+                            ),
+                        )],
+                    ))
+                    .block_task()
+                    .await?;
+                assert_eq!(response.stop_reason, StopReason::EndTurn);
+                Ok(())
+            })
+            .await;
+        assert!(client.is_ok(), "ACP delegated prompt failed: {client:?}");
+
+        let mut rejected = false;
+        let mut root_scoped_id = None;
+        while let Ok(notification) = updates_rx.try_recv() {
+            match notification.update {
+                SessionUpdate::ToolCall(call) => {
+                    let id = call.tool_call_id.to_string();
+                    assert!(id.starts_with("pluto:root:"));
+                    assert!(!id.contains("reused-call"));
+                    root_scoped_id = Some(id);
+                }
+                SessionUpdate::ToolCallUpdate(update)
+                    if update.fields.status
+                        == Some(agent_client_protocol::schema::v1::ToolCallStatus::Failed) =>
+                {
+                    assert_eq!(
+                        update.tool_call_id.to_string(),
+                        root_scoped_id
+                            .as_deref()
+                            .expect("delegate tool was announced")
+                    );
+                    rejected = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            rejected,
+            "unsupported detached invocation did not fail its tool call"
+        );
+        assert!(agent.await.expect("agent task").is_ok());
+    }
+
+    #[tokio::test]
+    async fn spawned_child_wait_keeps_prompt_live_and_root_message_identity_stable() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let server = MockServer::start().await;
+        let root_first = tool_calls_stream(vec![serde_json::json!({
+            "index": 0,
+            "id": "shared-provider-id",
+            "type": "function",
+            "function": {
+                "name": "delegate",
+                "arguments": "{\"agent\":\"build\",\"prompt\":\"run child commands\",\"mode\":\"spawn\"}"
+            }
+        })]);
+        let child_first = tool_calls_stream(vec![
+            serde_json::json!({
+                "index": 0,
+                "id": "shared-provider-id",
+                "type": "function",
+                "function": {
+                    "name": "bash",
+                    "arguments": "{\"command\":\"printf child-one\"}"
+                }
+            }),
+            serde_json::json!({
+                "index": 1,
+                "id": "child-call-2",
+                "type": "function",
+                "function": {
+                    "name": "bash",
+                    "arguments": "{\"command\":\"printf child-two\"}"
+                }
+            }),
+        ]);
+        let child_final = text_completion_stream("child report streamed once");
+        let root_preliminary = text_completion_chunks_stream(&[
+            "Root answer is ready.",
+            " Child checks are still running.",
+        ]);
+        let root_after_notice =
+            text_completion_stream("Final answer after the spawned child report.");
+
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(|request: &wiremock::Request| {
+                request_has_delegate(request) && !request_has_tool_result(request)
+            })
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(root_first),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(|request: &wiremock::Request| {
+                !request_has_delegate(request) && !request_has_tool_result(request)
+            })
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(child_first),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(|request: &wiremock::Request| {
+                !request_has_delegate(request) && request_has_tool_result(request)
+            })
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(child_final),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(|request: &wiremock::Request| {
+                request_has_delegate(request)
+                    && request_has_tool_result(request)
+                    && !request_has_spawn_notice(request)
+            })
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(root_preliminary),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(|request: &wiremock::Request| {
+                request_has_delegate(request)
+                    && request_has_tool_result(request)
+                    && request_has_spawn_notice(request)
+            })
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(root_after_notice),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let config_path = tempfile::NamedTempFile::new().expect("config file");
+        std::fs::write(
+            config_path.path(),
+            format!(
+                "[agent]\nactive = \"build\"\nactive_provider = \"lmstudio\"\n\n[providers.lmstudio]\nmodel = \"fixture\"\nbase_url = \"{}\"\n\n[tools]\nsandbox = \"off\"\n",
+                server.uri()
+            ),
+        )
+        .expect("write config");
+        let options = AcpServeOptions {
+            config: EngineConfig::load(config_path.path()).expect("load config"),
+            catalog: Arc::new(AgentCatalog::builder().with_builtins().build()),
+            history: Arc::new(History::in_memory().await.expect("history")),
+            active_agent: "build".to_string(),
+            active_model: "lmstudio".to_string(),
+            context_limit: Some(32_000),
+            auto_approve: false,
+            models: BTreeMap::new(),
+            credentials: Credentials::default(),
+        };
+
+        let (server_transport, client_transport) = Channel::duplex();
+        let agent = tokio::spawn(PlutoAcpAgent::new(options).connect_to(server_transport));
+        let (updates_tx, mut updates_rx) = tokio::sync::mpsc::unbounded_channel();
+        let wait_started = Arc::new(tokio::sync::Notify::new());
+        let (approval_gate_tx, approval_gate_rx) = tokio::sync::watch::channel(false);
+        let child_terminal_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let child_terminal_notify = Arc::new(tokio::sync::Notify::new());
+        let permission_requests = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let client = Client
+            .builder()
+            .on_receive_notification(
+                {
+                    let child_terminal_seen = Arc::clone(&child_terminal_seen);
+                    let child_terminal_notify = Arc::clone(&child_terminal_notify);
+                    let wait_started = Arc::clone(&wait_started);
+                    async move |notification: SessionNotification, _connection| {
+                        if let SessionUpdate::AgentMessageChunk(chunk) = &notification.update
+                            && let ContentBlock::Text(text) = &chunk.content
+                            && text.text.contains("[pluto] Waiting for subagents")
+                        {
+                            wait_started.notify_one();
+                        }
+                        if let SessionUpdate::ToolCallUpdate(update) = &notification.update
+                            && update
+                                .tool_call_id
+                                .to_string()
+                                .starts_with("pluto:subagent:")
+                            && update.tool_call_id.to_string().ends_with(":run")
+                            && matches!(
+                                update.fields.status,
+                                Some(
+                                    agent_client_protocol::schema::v1::ToolCallStatus::Completed
+                                        | agent_client_protocol::schema::v1::ToolCallStatus::Failed
+                                )
+                            )
+                        {
+                            child_terminal_seen.store(true, std::sync::atomic::Ordering::Release);
+                            child_terminal_notify.notify_waiters();
+                        }
+                        updates_tx
+                            .send(notification)
+                            .map_err(|_| agent_client_protocol::Error::internal_error())
+                    }
+                },
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .on_receive_request(
+                {
+                    let permission_requests = Arc::clone(&permission_requests);
+                    let approval_gate = approval_gate_rx.clone();
+                    async move |request: RequestPermissionRequest, responder, connection| {
+                        permission_requests
+                            .lock()
+                            .expect("permission request lock")
+                            .push(serde_json::json!({
+                                "id": request.tool_call.tool_call_id.to_string(),
+                                "input": request.tool_call.fields.raw_input,
+                                "meta": request.tool_call.meta,
+                            }));
+                        // Callbacks block the client dispatch loop. Holding the
+                        // gate here would starve the root's wait notice.
+                        let mut approval_gate = approval_gate.clone();
+                        connection.spawn(async move {
+                            while !*approval_gate.borrow_and_update() {
+                                approval_gate.changed().await.map_err(|_| {
+                                    agent_client_protocol::Error::internal_error()
+                                        .data("child approval gate closed before release")
+                                })?;
+                            }
+                            responder.respond(RequestPermissionResponse::new(
+                                RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
+                                    "allow_once",
+                                )),
+                            ))
+                        })
+                    }
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .connect_with(client_transport, async move |connection| {
+                connection
+                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                let session = connection
+                    .send_request(NewSessionRequest::new(workspace.path()))
+                    .block_task()
+                    .await?;
+                let session_id = session.session_id;
+                let mut first_prompt = Box::pin(
+                    connection
+                        .send_request(PromptRequest::new(
+                            session_id.clone(),
+                            vec![ContentBlock::Text(
+                                agent_client_protocol::schema::v1::TextContent::new(
+                                    "have a child run both commands and report",
+                                ),
+                            )],
+                        ))
+                        .block_task(),
+                );
+                tokio::select! {
+                    response = &mut first_prompt => {
+                        return Err(agent_client_protocol::Error::internal_error().data(format!(
+                            "root prompt ended before its child wait began: {response:?}"
+                        )));
+                    }
+                    result = tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        wait_started.notified(),
+                    ) => {
+                        result.map_err(|_| {
+                            agent_client_protocol::Error::internal_error()
+                                .data("root children-wait notice was not forwarded")
+                        })?;
+                    }
+                }
+                let second_prompt = connection
+                    .send_request(PromptRequest::new(
+                        session_id,
+                        vec![ContentBlock::Text(
+                            agent_client_protocol::schema::v1::TextContent::new(
+                                "this prompt must be rejected while children are pending",
+                            ),
+                        )],
+                    ))
+                    .block_task()
+                    .await;
+                assert_eq!(
+                    second_prompt
+                        .expect_err("the active root prompt retains the session slot")
+                        .code,
+                    ErrorCode::InvalidParams
+                );
+                approval_gate_tx.send(true).map_err(|_| {
+                    agent_client_protocol::Error::internal_error()
+                        .data("child approval handlers stopped before release")
+                })?;
+                let response =
+                    tokio::time::timeout(std::time::Duration::from_secs(30), &mut first_prompt)
+                        .await
+                        .map_err(|_| {
+                            agent_client_protocol::Error::internal_error()
+                                .data("root prompt did not finish after its child completed")
+                        })??;
+                assert_eq!(response.stop_reason, StopReason::EndTurn);
+                if !child_terminal_seen.load(std::sync::atomic::Ordering::Acquire) {
+                    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                        loop {
+                            let notified = child_terminal_notify.notified();
+                            if child_terminal_seen.load(std::sync::atomic::Ordering::Acquire) {
+                                break;
+                            }
+                            notified.await;
+                        }
+                    })
+                    .await
+                    .map_err(|_| {
+                        agent_client_protocol::Error::internal_error()
+                            .data("child terminal update did not reach ACP before disconnect")
+                    })?;
+                }
+                Ok(())
+            });
+        let client = tokio::time::timeout(std::time::Duration::from_secs(60), client)
+            .await
+            .expect("child approval prompt timed out");
+        assert!(client.is_ok(), "ACP child prompt failed: {client:?}");
+
+        let requests = permission_requests
+            .lock()
+            .expect("permission request lock")
+            .clone();
+        assert_eq!(requests.len(), 2, "the whole child batch is approved");
+        let mut child_id: Option<String> = None;
+        let mut parent_call_id: Option<String> = None;
+        let mut child_permission_ids = std::collections::HashSet::new();
+        for request in &requests {
+            let meta = request["meta"]
+                .as_object()
+                .expect("ACP permission metadata");
+            let scope = meta["pluto"].as_object().expect("Pluto scope metadata");
+            assert_eq!(scope["scope"], "subagent");
+            assert!(scope["issuingMessageId"].as_i64().is_some());
+            assert!(scope["childSessionId"].as_str().is_some());
+            let current_child = scope["subagentId"].as_str().expect("child id");
+            let parent = scope["parent"].as_object().expect("parent identity");
+            assert_eq!(parent["toolCallId"], "shared-provider-id");
+            let current_parent = parent["acpToolCallId"].as_str().expect("ACP parent id");
+            assert!(current_parent.starts_with("pluto:root:"));
+            assert!(!current_parent.contains("shared-provider-id"));
+            assert_eq!(scope["acpParentToolCallId"], current_parent);
+            if let Some(existing_child_id) = child_id.as_deref() {
+                assert_eq!(existing_child_id, current_child);
+            } else {
+                child_id = Some(current_child.to_string());
+            }
+            if let Some(existing_parent_call_id) = parent_call_id.as_deref() {
+                assert_eq!(existing_parent_call_id, current_parent);
+            } else {
+                parent_call_id = Some(current_parent.to_string());
+            }
+            let permission_id = request["id"].as_str().expect("permission call id");
+            assert!(permission_id.starts_with("pluto:subagent:"));
+            assert!(!permission_id.contains("shared-provider-id"));
+            child_permission_ids.insert(permission_id.to_string());
+        }
+        assert_eq!(child_permission_ids.len(), 2);
+        let mut inputs = requests
+            .iter()
+            .map(|request| request["input"].clone())
+            .collect::<Vec<_>>();
+        inputs.sort_by_key(|value| value.to_string());
+        let mut expected_inputs = vec![
+            serde_json::json!({"command": "printf child-one"}),
+            serde_json::json!({"command": "printf child-two"}),
+        ];
+        expected_inputs.sort_by_key(|value| value.to_string());
+        assert_eq!(inputs, expected_inputs,);
+
+        let child_run_id = format!("pluto:subagent:{}:run", child_id.expect("spawned child"));
+        let parent_call_id = parent_call_id.expect("parent tool call");
+        let mut saw_nested_child_report = false;
+        let mut saw_child_terminal = false;
+        let mut saw_root_report = false;
+        let mut saw_root_continuation = false;
+        let mut saw_root_final_answer = false;
+        let mut saw_wait_started = false;
+        let mut saw_wait_ended = false;
+        let mut root_message_ids = Vec::new();
+        let mut saw_root_completed = false;
+        let mut root_usage_updates = 0;
+        let mut latest_child_run_text = Vec::new();
+        let mut child_run_statuses = Vec::new();
+        while let Ok(notification) = updates_rx.try_recv() {
+            match notification.update {
+                SessionUpdate::ToolCall(call) if call.title.contains("delegate") => {
+                    assert_eq!(call.tool_call_id.to_string(), parent_call_id);
+                }
+                SessionUpdate::ToolCall(call) if call.tool_call_id.to_string() == child_run_id => {
+                    let meta = call.meta.expect("child run has metadata");
+                    let scope = meta["pluto"].as_object().expect("child scope");
+                    assert_eq!(scope["acpParentToolCallId"], parent_call_id);
+                }
+                SessionUpdate::ToolCallUpdate(update)
+                    if update.tool_call_id.to_string() == child_run_id =>
+                {
+                    child_run_statuses.push(update.fields.status);
+                    saw_child_terminal |= update.fields.status
+                        == Some(agent_client_protocol::schema::v1::ToolCallStatus::Completed);
+                    latest_child_run_text = update
+                        .fields
+                        .content
+                        .as_deref()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|block| match block {
+                            agent_client_protocol::schema::v1::ToolCallContent::Content(
+                                content,
+                            ) => match &content.content {
+                                ContentBlock::Text(text) => Some(text.text.clone()),
+                                _ => None,
+                            },
+                            _ => None,
+                        })
+                        .collect();
+                    saw_nested_child_report = latest_child_run_text
+                        .iter()
+                        .any(|text| text.contains("child report streamed once"));
+                }
+                SessionUpdate::ToolCallUpdate(update)
+                    if update.tool_call_id.to_string() == parent_call_id
+                        && update.fields.status
+                            == Some(
+                                agent_client_protocol::schema::v1::ToolCallStatus::Completed,
+                            ) =>
+                {
+                    saw_root_completed = true;
+                }
+                SessionUpdate::AgentMessageChunk(chunk) => {
+                    if let ContentBlock::Text(text) = chunk.content {
+                        if text.text.contains("child report streamed once") {
+                            panic!("child report leaked into the root transcript");
+                        }
+                        if text.text.contains("Root answer is ready.")
+                            || text.text.contains("Child checks are still running.")
+                            || text
+                                .text
+                                .contains("Final answer after the spawned child report.")
+                            || text.text.contains("[pluto] Waiting for subagents")
+                            || text.text.contains("[pluto] Finished waiting for subagents")
+                        {
+                            root_message_ids.push(chunk.message_id);
+                        }
+                        if text.text.contains("Root answer is ready.") {
+                            saw_root_report = true;
+                        }
+                        if text.text.contains("Child checks are still running.") {
+                            saw_root_continuation = true;
+                        }
+                        if text
+                            .text
+                            .contains("Final answer after the spawned child report.")
+                        {
+                            saw_root_final_answer = true;
+                        }
+                        saw_wait_started |= text.text.contains("[pluto] Waiting for subagents");
+                        saw_wait_ended |=
+                            text.text.contains("[pluto] Finished waiting for subagents");
+                    }
+                }
+                SessionUpdate::UsageUpdate(_) => root_usage_updates += 1,
+                _ => {}
+            }
+        }
+        let terminal_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !saw_child_terminal {
+            let notification =
+                match tokio::time::timeout_at(terminal_deadline, updates_rx.recv()).await {
+                    Ok(Some(notification)) => notification,
+                    Ok(None) | Err(_) => break,
+                };
+            let SessionUpdate::ToolCallUpdate(update) = notification.update else {
+                continue;
+            };
+            if update.tool_call_id.to_string() != child_run_id {
+                continue;
+            }
+            child_run_statuses.push(update.fields.status);
+            saw_child_terminal |= update.fields.status
+                == Some(agent_client_protocol::schema::v1::ToolCallStatus::Completed);
+            latest_child_run_text = update
+                .fields
+                .content
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|block| match block {
+                    agent_client_protocol::schema::v1::ToolCallContent::Content(content) => {
+                        match content.content {
+                            ContentBlock::Text(text) => Some(text.text),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                })
+                .collect();
+            saw_nested_child_report = latest_child_run_text
+                .iter()
+                .any(|text| text.contains("child report streamed once"));
+        }
+        assert!(
+            saw_nested_child_report,
+            "child report was not streamed in its run tool call"
+        );
+        assert!(
+            saw_child_terminal,
+            "child completion was not projected to its run tool call: {child_run_statuses:?}"
+        );
+        assert!(
+            latest_child_run_text
+                .iter()
+                .any(|text| text.starts_with("Usage:")),
+            "cumulative child usage belongs to the child run update"
+        );
+        assert_eq!(
+            latest_child_run_text
+                .iter()
+                .filter(|text| text.contains("child report streamed once"))
+                .count(),
+            1,
+            "the terminal replacement must not duplicate streamed child text"
+        );
+        assert!(
+            saw_root_report,
+            "the root's preliminary answer was not streamed before child completion"
+        );
+        assert!(
+            saw_root_continuation,
+            "the second root text chunk was not streamed before child completion"
+        );
+        assert!(
+            saw_root_final_answer,
+            "the root did not continue after the spawned child notice was delivered"
+        );
+        assert!(saw_wait_started, "the root child wait was not forwarded");
+        assert!(
+            saw_wait_ended,
+            "the end of the root child wait was not forwarded"
+        );
+        let first_root_message_id = root_message_ids
+            .first()
+            .and_then(Option::as_ref)
+            .expect("root answer and wait notices carry an ACP message id");
+        assert!(
+            root_message_ids
+                .iter()
+                .all(|message_id| message_id.as_ref() == Some(first_root_message_id)),
+            "the same assistant message remains open across the child wait: {root_message_ids:?}"
+        );
+        assert!(
+            saw_root_completed,
+            "the root delegate tool call did not complete"
+        );
+        assert_eq!(
+            root_usage_updates, 3,
+            "the root's three model requests update root usage"
+        );
+        assert!(agent.await.expect("agent task").is_ok());
+    }
+
+    #[tokio::test]
+    async fn child_cancellation_withdraws_pending_acp_permission_requests() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let server = MockServer::start().await;
+        let root_first = tool_calls_stream(vec![serde_json::json!({
+            "index": 0,
+            "id": "delegate-call",
+            "type": "function",
+            "function": {
+                "name": "delegate",
+                "arguments": "{\"agent\":\"build\",\"prompt\":\"wait for approval\",\"mode\":\"await\"}"
+            }
+        })]);
+        let child_first = tool_calls_stream(vec![serde_json::json!({
+            "index": 0,
+            "id": "pending-child-call",
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "arguments": "{\"command\":\"printf never-run\"}"
+            }
+        })]);
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(|request: &wiremock::Request| {
+                request_has_delegate(request) && !request_has_tool_result(request)
+            })
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(root_first),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(|request: &wiremock::Request| {
+                !request_has_delegate(request) && !request_has_tool_result(request)
+            })
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(child_first),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let config_path = tempfile::NamedTempFile::new().expect("config file");
+        std::fs::write(
+            config_path.path(),
+            format!(
+                "[agent]\nactive = \"build\"\nactive_provider = \"lmstudio\"\n\n[providers.lmstudio]\nmodel = \"fixture\"\nbase_url = \"{}\"\n\n[tools]\nsandbox = \"off\"\n",
+                server.uri()
+            ),
+        )
+        .expect("write config");
+        let options = AcpServeOptions {
+            config: EngineConfig::load(config_path.path()).expect("load config"),
+            catalog: Arc::new(AgentCatalog::builder().with_builtins().build()),
+            history: Arc::new(
+                History::connect(workspace.path().join("history.sqlite"))
+                    .await
+                    .expect("history"),
+            ),
+            active_agent: "build".to_string(),
+            active_model: "lmstudio".to_string(),
+            context_limit: Some(32_000),
+            auto_approve: false,
+            models: BTreeMap::new(),
+            credentials: Credentials::default(),
+        };
+
+        let (server_transport, client_transport) = Channel::duplex();
+        let agent = tokio::spawn(PlutoAcpAgent::new(options).connect_to(server_transport));
+        let cancellation_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cancellation_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let client = Client
+            .builder()
+            .on_receive_request(
+                {
+                    let cancellation_count = Arc::clone(&cancellation_count);
+                    let cancellation_sent = Arc::clone(&cancellation_sent);
+                    async move |request: RequestPermissionRequest, responder, connection| {
+                        let cancellation_sent = Arc::clone(&cancellation_sent);
+                        let task_cancellation_count = Arc::clone(&cancellation_count);
+                        assert!(
+                            request
+                                .tool_call
+                                .tool_call_id
+                                .to_string()
+                                .starts_with("pluto:subagent:")
+                        );
+                        let cancelled = responder.cancellation();
+                        if !cancellation_sent.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            connection.send_notification(CancelNotification::new(
+                                request.session_id.clone(),
+                            ))?;
+                        }
+                        connection.spawn(async move {
+                            tokio::time::timeout(
+                                std::time::Duration::from_secs(10),
+                                cancelled.cancelled(),
+                            )
+                            .await
+                            .expect("child permission request was not withdrawn");
+                            task_cancellation_count
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            responder.respond_with_error(
+                                agent_client_protocol::Error::request_cancelled(),
+                            )
+                        })?;
+                        Ok(())
+                    }
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .connect_with(client_transport, async move |connection| {
+                connection
+                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                let session = connection
+                    .send_request(NewSessionRequest::new(workspace.path()))
+                    .block_task()
+                    .await?;
+                let response = connection
+                    .send_request(PromptRequest::new(
+                        session.session_id.clone(),
+                        vec![ContentBlock::Text(
+                            agent_client_protocol::schema::v1::TextContent::new(
+                                "start the child and cancel its pending approval",
+                            ),
+                        )],
+                    ))
+                    .block_task()
+                    .await?;
+                assert_eq!(response.stop_reason, StopReason::Cancelled);
+                Ok(())
+            });
+        let client = tokio::time::timeout(std::time::Duration::from_secs(60), client)
+            .await
+            .expect("cancelled child prompt timed out");
+        assert!(
+            client.is_ok(),
+            "ACP cancelled child prompt failed: {client:?}"
+        );
+        assert!(
+            cancellation_count.load(std::sync::atomic::Ordering::Relaxed) > 0,
+            "ACP child permission request was not cancelled after withdrawal"
+        );
+        assert!(agent.await.expect("agent task").is_ok());
+        server.verify().await;
+    }
+
+    fn tool_calls_stream(calls: Vec<serde_json::Value>) -> String {
+        let event = serde_json::json!({
+            "choices": [{
+                "index": 0,
+                "delta": {"tool_calls": calls},
+                "finish_reason": "tool_calls"
+            }]
+        });
+        let usage = serde_json::json!({
+            "choices": [],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}
+        });
+        format!("data: {event}\n\ndata: {usage}\n\ndata: [DONE]\n\n")
+    }
+
+    fn text_completion_stream(text: &str) -> String {
+        let chunk = serde_json::json!({
+            "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": null}]
+        });
+        let end = serde_json::json!({
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+        });
+        let usage = serde_json::json!({
+            "choices": [],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}
+        });
+        format!("data: {chunk}\n\ndata: {end}\n\ndata: {usage}\n\ndata: [DONE]\n\n")
+    }
+
+    fn text_completion_chunks_stream(chunks: &[&str]) -> String {
+        let mut stream = String::new();
+        for text in chunks {
+            let chunk = serde_json::json!({
+                "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": null}]
+            });
+            stream.push_str(&format!("data: {chunk}\n\n"));
+        }
+        let end = serde_json::json!({
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+        });
+        let usage = serde_json::json!({
+            "choices": [],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}
+        });
+        stream.push_str(&format!("data: {end}\n\ndata: {usage}\n\ndata: [DONE]\n\n"));
+        stream
+    }
+
+    fn request_has_delegate(request: &wiremock::Request) -> bool {
+        let Ok(body) = serde_json::from_slice::<serde_json::Value>(&request.body) else {
+            return false;
+        };
+        body["tools"].as_array().is_some_and(|tools| {
+            tools
+                .iter()
+                .any(|tool| tool["function"]["name"] == "delegate")
+        })
+    }
+
+    fn request_has_tool_result(request: &wiremock::Request) -> bool {
+        let Ok(body) = serde_json::from_slice::<serde_json::Value>(&request.body) else {
+            return false;
+        };
+        body["messages"]
+            .as_array()
+            .is_some_and(|messages| messages.iter().any(|message| message["role"] == "tool"))
+    }
+
+    fn request_has_spawn_notice(request: &wiremock::Request) -> bool {
+        let Ok(body) = serde_json::from_slice::<serde_json::Value>(&request.body) else {
+            return false;
+        };
+        body["messages"].as_array().is_some_and(|messages| {
+            messages.iter().any(|message| {
+                message["content"]
+                    .as_str()
+                    .is_some_and(|content| content.contains("Spawned subagent "))
+            })
+        })
+    }
+
+    fn tool_call_id_string(id: &agent_client_protocol::schema::v1::ToolCallId) -> String {
+        id.to_string()
     }
 }

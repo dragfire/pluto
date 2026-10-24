@@ -182,6 +182,7 @@ proptest! {
         let content_width =
             inline_content_width(width).expect("width strategy starts at 10");
         let mut screen = Screen::new();
+        screen.start_session("repaint-root");
         screen.set_layout(layout);
         screen.set_activity_detail(detail);
         let compiler = FrameCompiler::new(Theme::dark());

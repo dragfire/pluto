@@ -45,14 +45,26 @@ pub struct Turn {
     /// Serve this response when the latest user message contains this text.
     #[serde(skip_serializing_if = "Option::is_none")]
     match_user_text: Option<String>,
+    /// Whether a matching conditional response is consumed for one
+    /// conversation stream. The older matcher remains repeat-persistent.
+    #[serde(skip_serializing_if = "is_false")]
+    match_user_text_once: bool,
     usage: Option<ScriptedUsage>,
     omit_usage: bool,
     delay_ms: u64,
     wait_for_disconnect_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file_release_gate: Option<FileReleaseGate>,
     http_status: Option<u16>,
     eof: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     fault: Option<FaultSpec>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct FileReleaseGate {
+    path: String,
+    timeout_ms: u64,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -98,10 +110,12 @@ impl Turn {
             summary: false,
             finish: None,
             match_user_text: None,
+            match_user_text_once: false,
             usage: None,
             omit_usage: false,
             delay_ms: 0,
             wait_for_disconnect_ms: 0,
+            file_release_gate: None,
             http_status: None,
             eof: false,
             fault: None,
@@ -130,6 +144,16 @@ impl Turn {
     /// Conditional turns do not advance the ordinary scripted response queue.
     pub fn when_user_contains(mut self, text: impl Into<String>) -> Self {
         self.match_user_text = Some(text.into());
+        self
+    }
+
+    /// Serve this conditional turn once per conversation stream, then advance
+    /// to the next fixture turn with the same match text. The wire protocol has
+    /// no session key, so the harness scopes these queues by first user text;
+    /// tests using the same prompt for separate streams must use distinct text.
+    pub fn when_user_contains_once(mut self, text: impl Into<String>) -> Self {
+        self.match_user_text = Some(text.into());
+        self.match_user_text_once = true;
         self
     }
 
@@ -180,6 +204,20 @@ impl Turn {
         self
     }
 
+    /// Hold the response until the test creates `path`, or the client closes
+    /// the request. The bounded wait makes fixture mistakes fail visibly.
+    pub fn hold_until_file_or_disconnect(
+        mut self,
+        path: impl AsRef<Path>,
+        timeout_ms: u64,
+    ) -> Self {
+        self.file_release_gate = Some(FileReleaseGate {
+            path: path.as_ref().to_string_lossy().into_owned(),
+            timeout_ms,
+        });
+        self
+    }
+
     /// Fail the first `times` requests for this turn with `fault`; later ones
     /// are served normally. A retry therefore shows up as a completed turn,
     /// and a wrongly withheld one as a failed run.
@@ -198,7 +236,12 @@ impl Turn {
     /// Script a call whose arguments are a raw JSON string rather than a
     /// `Value`. `serde_json::Value` silently collapses duplicate keys, so a
     /// malformed object — the shape a confused model actually emits — cannot be
-    /// expressed any other way.
+    /// expressed any other way. Fixture strings may use `{{last_subagent_id}}`
+    /// inside a JSON string, `{{last_subagent_ids}}` as a comma-separated array
+    /// fragment, `{{subagent_id:<delegate-call-id>}}` inside a JSON string, or
+    /// `{{unknown_subagent_id}}` for a canonical ID derived from an actual
+    /// returned ID that is absent from the fixture run. The server resolves
+    /// these from actual tool-result messages in the provider request.
     pub fn calling_raw(
         mut self,
         name: impl Into<String>,
@@ -232,6 +275,10 @@ impl Turn {
         let command: String = command.into();
         self.calling("bash", id, serde_json::json!({"command": command}))
     }
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 /// A running mock model server. Killed when dropped.
@@ -484,6 +531,12 @@ impl Headless {
         self.home.path()
     }
 
+    /// The JSONL event log. Each event is flushed as it is recorded, so a test
+    /// may poll it while the run is still in progress.
+    pub fn events_path(&self) -> PathBuf {
+        self.output.path().join("events.jsonl")
+    }
+
     /// The sentinel a sandbox test looks for. Readable outside the sandbox and
     /// unreadable inside it.
     pub fn credentials_path(&self) -> PathBuf {
@@ -554,7 +607,7 @@ impl Headless {
     pub fn run(self, prompt: &str) -> RunOutcome {
         let prompt_file = self.output.path().join("prompt.md");
         std::fs::write(&prompt_file, prompt).expect("write prompt");
-        let events = self.output.path().join("events.jsonl");
+        let events = self.events_path();
 
         let mut command = Command::new(env!("CARGO_BIN_EXE_pluto"));
         #[cfg(unix)]

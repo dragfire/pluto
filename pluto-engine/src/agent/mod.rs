@@ -10,11 +10,13 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 
 use crate::history::HistoryError;
+use crate::identity::OperationIdGenerationError;
 use crate::providers::ProviderError;
 use crate::tools::ToolError;
 
 mod budget;
 mod catalog;
+pub(crate) mod child;
 mod compaction;
 mod fsm;
 mod markdown;
@@ -22,6 +24,7 @@ mod protocol;
 mod resolve;
 mod runner;
 mod spec;
+pub(crate) mod subagent;
 
 pub use budget::{
     BudgetKind, BudgetUsage, BudgetWarning, DEFAULT_MAX_ACTIVE_SECS, DEFAULT_MAX_MODEL_REQUESTS,
@@ -30,6 +33,10 @@ pub use budget::{
 pub use catalog::{
     AgentCatalog, AgentCatalogBuilder, AgentCatalogError, AgentDefinition, AgentLoadFailure,
     AgentSource,
+};
+pub(crate) use child::{
+    ChildActivitySink, ChildRunRequest, ChildRunnerError, ChildRunnerFactory, OneRunActor,
+    ResolvedChildAgent,
 };
 pub use compaction::{
     COMPACTION_THRESHOLD_PERCENT, CompactionOutcome, CompactionRequest, KEEP_RECENT_ENTRIES,
@@ -41,11 +48,15 @@ pub use protocol::{
     AgentCapabilitySnapshot, AgentEvent, AgentInput, AgentState, AgentTransition, ApprovalCall,
     ApprovalDecision, CompactionBudgetDecision, CompactionFailure, ContextBudgetSource,
     ContextSnapshot, LlmPhase, MAX_PENDING_STEER_BYTES, MAX_PENDING_STEERS, SteerId,
-    SteerRejection, SteerRequest, ToolBatchCall, ToolStatus, WORKSPACE_GRANT_TTL,
+    SteerRejection, SteerRequest, SubagentSteerAck, ToolBatchCall, ToolStatus, WORKSPACE_GRANT_TTL,
 };
 pub use resolve::resolve_agent;
 pub use runner::{AgentRunner, AgentSelection, SpecResolver};
 pub use spec::{Agent, AgentSpec, RESERVED_AGENTS, ToolFilter};
+pub use subagent::{
+    SUBAGENT_DRAIN_TIMEOUT, SUBAGENT_JOIN_TIMEOUT, SubagentOccupancySnapshot,
+    SubagentRuntimeHandle, SupervisorDrainReport,
+};
 
 pub use crate::context::{BYTES_PER_TOKEN, DEFAULT_MAX_HISTORY_BYTES, ResolvedHistoryBudget};
 
@@ -73,6 +84,8 @@ pub enum AgentError {
     WorkspaceDiff(#[source] tokio::task::JoinError),
     #[error("agent input channel is closed")]
     InputChannelClosed,
+    #[error("could not allocate an operation identity: {0}")]
+    OperationIdGeneration(#[source] OperationIdGenerationError),
     #[error("agent event channel is closed")]
     EventChannelClosed,
     // Generic failures already carry the user-facing message from the task
@@ -92,6 +105,7 @@ impl AgentError {
             Self::Tool(_) => "tool",
             Self::WorkspaceDiff(_) => "workspace_diff",
             Self::InputChannelClosed => "input_channel_closed",
+            Self::OperationIdGeneration(_) => "operation_id_generation",
             Self::EventChannelClosed => "event_channel_closed",
             Self::Failure(_) => "failure",
         }
@@ -113,6 +127,7 @@ impl AgentError {
             | Self::Tool(_)
             | Self::WorkspaceDiff(_)
             | Self::InputChannelClosed
+            | Self::OperationIdGeneration(_)
             | Self::EventChannelClosed
             | Self::Failure(_) => String::new(),
         }
@@ -124,6 +139,12 @@ pub type Result<T> = std::result::Result<T, AgentError>;
 impl From<HistoryError> for AgentError {
     fn from(error: HistoryError) -> Self {
         Self::Persistence(error)
+    }
+}
+
+impl From<OperationIdGenerationError> for AgentError {
+    fn from(error: OperationIdGenerationError) -> Self {
+        Self::OperationIdGeneration(error)
     }
 }
 

@@ -11,8 +11,9 @@ use serde::Deserialize;
 use crate::registry::Named;
 use crate::tools::context::{ReadEvidence, WorkspacePath};
 use crate::tools::fs::{
-    MutationEnv, atomic_persist, check_expected_digest_preflight, mutation_lock, mutation_report,
-    read_within_limit, revalidate_target, sha256_bytes, validate_digest,
+    MutationEnv, atomic_persist, check_expected_digest_preflight, check_overwrite_revision,
+    mutation_lock, mutation_report, read_within_limit, revalidate_target, sha256_bytes,
+    validate_digest,
 };
 use crate::tools::session_changes::{ChangeKind, record_change};
 use crate::tools::{ExecutionContext, Tool, ToolOutput, ToolResultMetadata, schema_json};
@@ -38,12 +39,16 @@ struct WriteFileArgs {
     #[serde(alias = "absolutePath")]
     absolute_path: String,
     content: String,
+    /// Existing files require revision evidence from a prior read or the
+    /// `expected_sha256` field. An overwrite of a missing path creates it.
     #[serde(default)]
     mode: WriteMode,
     #[serde(default = "default_true")]
     #[serde(alias = "createParentDirs")]
     create_parent_dirs: bool,
     #[serde(alias = "expectedSha256")]
+    /// The current SHA-256 digest. This authorizes overwriting an existing file
+    /// the session has not read and is rechecked immediately before commit.
     expected_sha256: Option<String>,
 }
 
@@ -62,8 +67,14 @@ impl Named for WriteFileTool {
 
 #[async_trait]
 impl Tool for WriteFileTool {
+    fn write_capability(&self) -> crate::tools::WriteCapability {
+        crate::tools::WriteCapability::Tracked
+    }
+
     fn description(&self) -> &'static str {
         "Atomically creates, overwrites, or appends to a regular UTF-8 file. \
+         Overwriting an existing file requires that this session has read its current revision \
+         or that you pass its current expected_sha256; a new file can be created without either. \
          Returns a unified diff of the change."
     }
 
@@ -88,7 +99,10 @@ impl Tool for WriteFileTool {
         let env = MutationEnv::from_context(ctx);
         let report = ctx
             .mutations()
-            .spawn(move || write_file(target, workspace, args, env))
+            .spawn_with_token(move |cancel| {
+                write_file(target, workspace, args, env.with_cancel_token(cancel))
+            })
+            .map_err(|error| anyhow::anyhow!("write_file mutation could not be admitted: {error}"))?
             .await
             .context("write_file worker failed")??;
         // Carries the artifact for the same reason `read_file` does: this call
@@ -111,14 +125,23 @@ fn write_file(
 ) -> Result<String> {
     let MutationEnv {
         limit,
+        lock_timeout,
         ledger,
         changes,
         cancel,
+        writer,
+        progress,
     } = env;
+    let lock_started_at = std::time::Instant::now();
     let lock = mutation_lock(target.as_path());
-    let _guard = lock
-        .lock()
-        .map_err(|_| anyhow::anyhow!("mutation lock poisoned"))?;
+    let _guard = lock.acquire(
+        &writer,
+        lock_started_at,
+        lock_timeout,
+        &cancel,
+        progress.as_ref(),
+        &target.display_relative(),
+    )?;
     if args.create_parent_dirs
         && let Some(parent) = target.parent()
     {
@@ -132,14 +155,11 @@ fn write_file(
         WriteMode::Overwrite => {}
     }
     let mut previous = String::new();
-    // Digest of the pre-image an append derives its output from, re-checked at
-    // the rename. See the note at `atomic_persist` in `edit/mod.rs`: the
-    // mutation lock is process-local, so without this an external append landing
-    // between the read below and the rename is silently discarded. Only
-    // `Append` needs it — `Overwrite` and `Create` do not read the pre-image to
-    // produce their output, so making them conditional on it would be a
-    // different tool.
-    let mut append_pre_image: Option<String> = None;
+    // The pre-image digest is re-checked at the rename. Append derives its
+    // output from those bytes, and an overwrite of an existing file must not
+    // discard an external change that lands after its revision check. Create
+    // and overwrite of an absent path have no pre-image to protect.
+    let mut commit_pre_image: Option<String> = None;
     let permissions = if existing {
         let metadata = fs::metadata(&target)?;
         ensure!(
@@ -148,16 +168,30 @@ fn write_file(
         );
         // Bounded: a small replacement must not allocate a huge pre-image.
         let existing_bytes = read_within_limit(&target, limit)?;
+        let pre_image = sha256_bytes(&existing_bytes);
         if matches!(args.mode, WriteMode::Append) {
-            append_pre_image = Some(sha256_bytes(&existing_bytes));
+            commit_pre_image = Some(pre_image.clone());
         }
         previous = String::from_utf8(existing_bytes)
             .map_err(|_| anyhow::anyhow!("write_file supports UTF-8 text files only"))?;
-        check_expected_digest_preflight(
-            &target,
-            args.expected_sha256.as_deref(),
-            ledger.previous_read(&target).map(|r| r.digest).as_deref(),
-        )?;
+        let known = ledger.previous_read(&target).map(|record| record.digest);
+        match args.mode {
+            WriteMode::Overwrite => {
+                check_overwrite_revision(
+                    &target,
+                    args.expected_sha256.as_deref(),
+                    known.as_deref(),
+                    &pre_image,
+                )?;
+                commit_pre_image = Some(pre_image);
+            }
+            WriteMode::Append => check_expected_digest_preflight(
+                &target,
+                args.expected_sha256.as_deref(),
+                known.as_deref(),
+            )?,
+            WriteMode::Create => {}
+        }
         Some(metadata.permissions())
     } else {
         ensure!(
@@ -180,25 +214,28 @@ fn write_file(
         !cancel.is_cancelled(),
         "cancelled before the write was committed; the file is unchanged"
     );
+    #[cfg(test)]
+    super::tests::mutation_test_checkpoint(target.as_path())?;
     atomic_persist(
         &target,
         updated.as_bytes(),
         permissions,
-        matches!(args.mode, WriteMode::Create),
+        matches!(args.mode, WriteMode::Create) || !existing,
         &workspace,
-        append_pre_image
+        commit_pre_image
             .as_deref()
             .or(args.expected_sha256.as_deref()),
     )?;
     // Captured here, still holding the per-path mutation lock, so `/diff`
     // reports this write as one cumulative change against the session floor.
-    // `append` targets an existing file, hence `Modified`; only `create`
-    // establishes a file that was not there.
-    let kind = match args.mode {
-        WriteMode::Create => ChangeKind::Created,
-        WriteMode::Overwrite | WriteMode::Append => ChangeKind::Modified,
+    // Classify by what existed at the lock boundary: default overwrite can
+    // create a new file as well as replace an existing one.
+    let kind = if existing {
+        ChangeKind::Modified
+    } else {
+        ChangeKind::Created
     };
-    record_change(changes, &target, &previous, kind, &updated);
+    record_change(changes, &writer, &target, &previous, kind, &updated);
     let operation = match args.mode {
         WriteMode::Overwrite => "overwrite",
         WriteMode::Create => "create",
@@ -288,18 +325,236 @@ mod tests {
             );
         }
         let before = fs::read(&path).unwrap();
+        let typo = execute(
+            &WriteFileTool,
+            serde_json::json!({
+                "absolute_path": path, "content": "bad", "expected_sha256": "0".repeat(64)
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(typo.contains("mistyped digest"), "{typo}");
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn existing_overwrite_requires_current_revision_evidence() {
+        let (root, ctx) = context(4096, 4096);
+        let path = root.path().join("unread.txt");
+        fs::write(&path, "original").unwrap();
+
+        let error = execute(
+            &WriteFileTool,
+            serde_json::json!({"absolute_path": path, "content": "replacement"}),
+            &ctx,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+
+        assert!(error.contains("no revision evidence"), "{error}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "original");
         assert!(
-            execute(
-                &WriteFileTool,
+            ctx.previous_read(&path).is_none(),
+            "a refused overwrite must not seed evidence"
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_overwrite_from_a_second_reader_preserves_the_first_writer() {
+        use crate::identity::{SubagentId, WriterId};
+        use crate::tools::{ExecutionContext, ExecutionGrant, ExecutionPolicy, ToolRegistry};
+        use std::sync::Arc;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("shared.txt");
+        fs::write(&path, "original").unwrap();
+        let policy = ExecutionPolicy::default();
+        let first = ExecutionContext::with_policy(root.path().to_path_buf(), policy.clone())
+            .with_writer_id(WriterId::Root);
+        let second = ExecutionContext::with_policy(root.path().to_path_buf(), policy)
+            .with_writer_id(WriterId::Subagent(
+                SubagentId::try_from("sa_0123456789abcdef0123456789abcdef").unwrap(),
+            ));
+        let mut registry = ToolRegistry::new();
+        registry.add(Arc::new(crate::tools::fs::ReadFileTool));
+        registry.add(Arc::new(WriteFileTool));
+        let path_arg = path.to_string_lossy().to_string();
+        let read_call = crate::providers::ToolCall {
+            id: "read".into(),
+            name: "read_file".to_string(),
+            args: serde_json::json!({"absolute_path": path_arg, "force": true})
+                .to_string()
+                .into(),
+        };
+        registry
+            .execute_call(&read_call, &first, ExecutionGrant::sandboxed())
+            .await
+            .unwrap();
+        registry
+            .execute_call(&read_call, &second, ExecutionGrant::sandboxed())
+            .await
+            .unwrap();
+
+        let first_write = crate::providers::ToolCall {
+            id: "first-write".into(),
+            name: "write_file".to_string(),
+            args: serde_json::json!({"absolute_path": path_arg, "content": "first writer"})
+                .to_string()
+                .into(),
+        };
+        registry
+            .execute_call(&first_write, &first, ExecutionGrant::sandboxed())
+            .await
+            .unwrap();
+        let stale_write = crate::providers::ToolCall {
+            id: "stale-write".into(),
+            name: "write_file".to_string(),
+            args: serde_json::json!({"absolute_path": path_arg, "content": "stale writer"})
+                .to_string()
+                .into(),
+        };
+        let second_error = registry
+            .execute_call(&stale_write, &second, ExecutionGrant::sandboxed())
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(second_error.contains("SHA-256 conflict"), "{second_error}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "first writer");
+        assert_eq!(
+            second
+                .previous_read(second.resolve_lookup("shared.txt").unwrap().as_path())
+                .unwrap()
+                .digest,
+            crate::tools::fs::sha256_bytes(b"original"),
+            "the stale reader's evidence must not be silently refreshed"
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_digest_authorizes_an_unread_overwrite() {
+        let (root, ctx) = context(4096, 4096);
+        let path = root.path().join("digest.txt");
+        fs::write(&path, "original").unwrap();
+        let expected = sha256_bytes(b"original");
+
+        execute(
+            &WriteFileTool,
+            serde_json::json!({
+                "absolute_path": path, "content": "replacement", "expected_sha256": expected
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), "replacement");
+        assert_eq!(
+            ctx.previous_read(ctx.resolve_lookup("digest.txt").unwrap().as_path())
+                .unwrap()
+                .digest,
+            sha256_bytes(b"replacement")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn overwrite_rechecks_the_preimage_after_revision_authorization() {
+        let (root, ctx) = context(4096, 4096);
+        let path = root.path().join("external-change.txt");
+        fs::write(&path, "original").unwrap();
+        crate::tools::fs::tests::read_whole(&ctx, &path).await;
+        let mut checkpoint = crate::tools::fs::tests::MutationTestCheckpoint::install(&path);
+        let registry = crate::tools::fs::tests::fs_tool_registry();
+        let call_registry = registry.clone();
+        let call_context = std::sync::Arc::new(ctx);
+        let task_context = std::sync::Arc::clone(&call_context);
+        let task_path = path.clone();
+        let task = tokio::spawn(async move {
+            crate::tools::fs::tests::execute_registered(
+                &call_registry,
+                "write_file",
                 serde_json::json!({
-                    "absolute_path": path, "content": "bad", "expected_sha256": "0".repeat(64)
+                    "absolute_path": task_path,
+                    "content": "pluto replacement"
                 }),
-                &ctx
+                &task_context,
             )
             .await
-            .is_err()
+        });
+
+        checkpoint.wait_until_entered();
+        fs::write(&path, "external change").unwrap();
+        checkpoint.release();
+
+        let error = task.await.unwrap().unwrap_err().to_string();
+        assert!(error.contains("SHA-256 conflict"), "{error}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "external change");
+        assert_eq!(
+            call_context
+                .previous_read(
+                    call_context
+                        .resolve_lookup("external-change.txt")
+                        .unwrap()
+                        .as_path(),
+                )
+                .unwrap()
+                .digest,
+            sha256_bytes(b"original"),
+            "a failed pre-image check must not refresh revision evidence"
         );
-        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn absent_overwrite_create_and_unread_append_remain_supported() {
+        let (root, ctx) = context(4096, 4096);
+        let created_by_overwrite = root.path().join("overwrite-new.txt");
+        execute(
+            &WriteFileTool,
+            serde_json::json!({
+                "absolute_path": created_by_overwrite, "content": "new"
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fs::read_to_string(&created_by_overwrite).unwrap(), "new");
+        let crate::tools::session_changes::DiffOutcome::Rendered { operation, .. } =
+            crate::tools::session_changes::render_change(
+                ctx.change_handle(),
+                "overwrite-new.txt",
+                ctx.resolve_lookup("overwrite-new.txt"),
+            )
+        else {
+            panic!("a default overwrite of a missing path must be tracked as a create");
+        };
+        assert_eq!(operation, ChangeKind::Created);
+
+        let created = root.path().join("create.txt");
+        execute(
+            &WriteFileTool,
+            serde_json::json!({
+                "absolute_path": created, "content": "created", "mode": "create"
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+        let appended = root.path().join("unread-append.txt");
+        fs::write(&appended, "preimage").unwrap();
+        execute(
+            &WriteFileTool,
+            serde_json::json!({
+                "absolute_path": appended, "content": "-tail", "mode": "append"
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fs::read_to_string(appended).unwrap(), "preimage-tail");
     }
 
     #[tokio::test]

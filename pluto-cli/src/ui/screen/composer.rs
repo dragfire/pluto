@@ -701,6 +701,9 @@ fn steer_rejection_message(reason: SteerRejection) -> &'static str {
         SteerRejection::NoActivePromptTurn => {
             "The prompt turn ended before this steer was accepted"
         }
+        SteerRejection::OperationMismatch => {
+            "The prompt operation ended before this steer was accepted"
+        }
         SteerRejection::DuplicateId => "This steer was already submitted",
         SteerRejection::QueueLimit => "The pending steer limit was reached",
         SteerRejection::ByteLimit => "The pending steer byte limit was reached",

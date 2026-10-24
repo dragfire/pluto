@@ -7,9 +7,16 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use pluto_engine::agent::{AgentEvent, ApprovalCall, ToolBatchCall, ToolStatus};
+use pluto_engine::agent::{
+    AgentEvent, ApprovalCall, SubagentOccupancySnapshot, ToolBatchCall, ToolStatus,
+};
+use pluto_engine::history::SubagentMode;
+use pluto_engine::history::ToolCallOccurrence;
 use pluto_engine::history::{HistoryEntry, Message, Role};
+use pluto_engine::identity::SubagentId;
+use pluto_engine::providers::ToolCallId;
 use pluto_engine::tools::ApprovalReason;
+use pluto_engine::tools::subagent::{SubagentEvent, SubagentSnapshot, SubagentStatus};
 
 use crate::runtime::event_loop::{UiMessage, reduce_ui_message};
 use crate::runtime::renderer::{ActiveRenderer, FrameRequest};
@@ -18,7 +25,7 @@ use crate::ui::command::{CommandRegistry, builtin_registry};
 use crate::ui::contract::{Key, PlutoEvent, Reducer, UiEffect, UiEvent};
 use crate::ui::modal::approval::ApprovalAction;
 use crate::ui::screen::Screen;
-use crate::ui::screen::statusline::UiLayout;
+use crate::ui::screen::statusline::{StatusLineConfig, UiLayout};
 use crate::ui::state::{ConfigDefaults, UiState};
 use crate::ui::transcript::ActivityDetail;
 use crate::ui::view;
@@ -580,17 +587,125 @@ pub struct StateBandWorkloadMetrics {
     pub line_breaks: usize,
 }
 
+fn seed_subagent_profile_workload(screen: &mut Screen) -> Result<()> {
+    const ROOT: &str = "profile-state-band-root";
+    let calls = (1..=3)
+        .map(|ordinal| ToolBatchCall {
+            id: format!("profile-delegate-{ordinal}"),
+            name: "delegate".to_string(),
+        })
+        .collect();
+    screen.on_event(AgentEvent::ToolBatch {
+        issuing_message_id: 90.into(),
+        calls,
+    });
+    for ordinal in 1..=3u16 {
+        let id = SubagentId::try_from(format!("sa_{ordinal:032x}"))
+            .with_context(|| format!("invalid profile child id for ordinal {ordinal}"))?;
+        screen.on_subagent_event(
+            id.clone(),
+            ordinal,
+            SubagentEvent::Spawned {
+                snapshot: SubagentSnapshot {
+                    id: id.clone(),
+                    ordinal,
+                    agent: "reviewer".into(),
+                    title: format!("Review module {ordinal}"),
+                    mode: SubagentMode::Spawn,
+                    status: SubagentStatus::Working,
+                },
+                occurrence: ToolCallOccurrence {
+                    parent_session_id: ROOT.to_string(),
+                    issuing_message_id: 90.into(),
+                    call_id: ToolCallId::from(format!("profile-delegate-{ordinal}")),
+                },
+                model: "anthropic/claude-opus-5".into(),
+                child_session_id: format!("profile-child-{ordinal}"),
+            },
+        );
+    }
+    // Settle the delegate calls too, so the profile covers the cemented
+    // subagent row and not only the child views. That row parses both of its
+    // payloads and builds its whole view for the truncation predicate, per row
+    // per frame — a cost no other tool's row pays.
+    for ordinal in 1..=3u16 {
+        screen.on_event(AgentEvent::ToolStarted {
+            id: format!("profile-delegate-{ordinal}"),
+            name: "delegate".to_string(),
+            args: serde_json::json!({
+                "agent": "reviewer",
+                "prompt": "Review the changed module and report anything its tests do not cover.",
+                "mode": "spawn",
+                "title": format!("Review module {ordinal}")
+            })
+            .to_string(),
+        });
+        screen.on_event(AgentEvent::ToolResult {
+            id: format!("profile-delegate-{ordinal}"),
+            name: "delegate".to_string(),
+            output: serde_json::json!({
+                "id": format!("sa_{ordinal:032x}"),
+                "ordinal": ordinal,
+                "outcome": serde_json::Value::Null
+            })
+            .to_string(),
+            status: ToolStatus::Ok,
+        });
+    }
+    // One steer as well: its row names its child from neither payload, so it
+    // is the shape that resolves a child record at cement time and renders the
+    // frozen result per frame. The delegate rows above cover neither.
+    screen.on_event(AgentEvent::ToolStarted {
+        id: "profile-steer".to_string(),
+        name: "subagent_send".to_string(),
+        args: serde_json::json!({
+            "id": format!("sa_{:032x}", 1),
+            "text": "Stop editing the parser and report what you have so far."
+        })
+        .to_string(),
+    });
+    screen.on_event(AgentEvent::ToolResult {
+        id: "profile-steer".to_string(),
+        name: "subagent_send".to_string(),
+        output: r#"{"route":"steered"}"#.to_string(),
+        status: ToolStatus::Ok,
+    });
+    if let Some(id) = screen.cycle_subagent_selection(true) {
+        screen.select_subagent_for_inspection();
+        screen.on_subagent_event(
+            id.clone(),
+            1,
+            SubagentEvent::Inner(Box::new(AgentEvent::TextChunk(
+                "Checking the changed module and its tests.".into(),
+            ))),
+        );
+        screen.on_subagent_event(
+            id,
+            1,
+            SubagentEvent::Inner(Box::new(AgentEvent::ToolBatch {
+                issuing_message_id: 91.into(),
+                calls: vec![ToolBatchCall {
+                    id: "reused-child-call".into(),
+                    name: "read_file".into(),
+                }],
+            })),
+        );
+    }
+    Ok(())
+}
+
 /// Profile the persistent state band's recurring repaint path. The scripted
 /// events cover its owned surfaces in the same production frame pipeline: a
-/// connecting request, fresh reasoning, a quiet model wait, an executing
-/// compact activity rail, a dedicated approval surface, and the terminal
-/// fault block.
+/// connecting request, fresh reasoning, a quiet model wait, an owned-child wait
+/// and resumed request, an executing compact activity rail, a dedicated
+/// approval surface, and the terminal fault block.
 pub fn profile_state_band_workload(registry: &CommandRegistry) -> Result<StateBandWorkloadMetrics> {
     let size = Size::new(100, 30);
     let content_width =
         inline_content_width(size.width).context("state-band profile width is too narrow")?;
     let compiler = FrameCompiler::new(Theme::dark());
     let mut screen = Screen::new();
+    screen.start_session("profile-state-band-root");
     screen.set_activity_detail(ActivityDetail::Compact);
     screen.set_model("anthropic/claude-opus-5".into());
     set_input_with_registry(&mut screen, "profile state-band rendering", registry);
@@ -639,6 +754,16 @@ pub fn profile_state_band_workload(registry: &CommandRegistry) -> Result<StateBa
     screen.turn_mut().set_tick(quiet_tick);
     render(&screen, &mut previous, &mut metrics)?;
 
+    seed_subagent_profile_workload(&mut screen)?;
+    screen.on_event(AgentEvent::ChildrenWaitStarted);
+    render(&screen, &mut previous, &mut metrics)?;
+    screen.on_event(AgentEvent::ChildrenWaitEnded);
+    render(&screen, &mut previous, &mut metrics)?;
+    screen.on_event(AgentEvent::TextChunk(
+        "The model resumes after its owned children finish.".into(),
+    ));
+    render(&screen, &mut previous, &mut metrics)?;
+
     screen.on_event(AgentEvent::ToolStarted {
         id: "state-band-profile-plan".into(),
         name: "update_plan".into(),
@@ -667,7 +792,10 @@ pub fn profile_state_band_workload(registry: &CommandRegistry) -> Result<StateBa
             name: "read_file".into(),
         })
         .collect::<Vec<_>>();
-    screen.on_event(AgentEvent::ToolBatch { calls });
+    screen.on_event(AgentEvent::ToolBatch {
+        issuing_message_id: 1.into(),
+        calls,
+    });
     for index in 0..5 {
         screen.on_event(AgentEvent::ToolStarted {
             id: format!("state-band-profile-tool-{index}"),
@@ -679,6 +807,7 @@ pub fn profile_state_band_workload(registry: &CommandRegistry) -> Result<StateBa
     render(&screen, &mut previous, &mut metrics)?;
 
     screen.on_event(AgentEvent::ApprovalRequested {
+        issuing_message_id: pluto_engine::history::MessageId::from(1),
         request_id: "state-band-profile-approval".into(),
         calls: vec![ApprovalCall {
             id: "state-band-profile-call".into(),
@@ -1017,6 +1146,7 @@ pub fn profile_approval_workload(
         inline_content_width(size.width).context("approval profile width is too narrow")?;
     let mut screen = Screen::new();
     screen.on_event(AgentEvent::ApprovalRequested {
+        issuing_message_id: pluto_engine::history::MessageId::from(1),
         request_id: "profile-approval".into(),
         calls: vec![ApprovalCall {
             id: "profile-approval-call".into(),
@@ -1277,6 +1407,212 @@ pub fn profile_palette_coverage_append_workload(
     Ok(metrics)
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ChildSessionViewMetrics {
+    pub frames: usize,
+    pub payload_bytes: usize,
+    /// Bytes written while the view streamed child output and scrolled.
+    pub view_payload_bytes: usize,
+    /// Streamed frames that showed the viewed child's progress.
+    pub progress_frames: usize,
+    /// Streamed frames that showed the viewed child's running call.
+    pub running_call_frames: usize,
+    /// Bytes the child's animation wrote over idle-root ticks.
+    pub idle_tick_payload_bytes: usize,
+    /// Idle-root ticks whose frame differed from the one before.
+    pub idle_ticks_changed: usize,
+    /// Rows those ticks pushed into scrollback.
+    pub idle_tick_scrollback_rows: usize,
+    /// Terminal scrolls spent while root cement arrived under the view.
+    pub covered_line_breaks: usize,
+    /// Terminal scrolls the close spent banking what no longer fits.
+    pub close_line_breaks: usize,
+    /// Whether the close rebuilt rather than redrawing the visible rows.
+    pub close_purge_count: usize,
+}
+
+const IDLE_CHILD_TICKS: usize = 8;
+
+/// Profile the full child session view: child output streaming into it,
+/// scrolling, root cement arriving underneath, the child animating after the
+/// root goes idle, and the close. Production screen entry points and the real
+/// frame driver throughout.
+pub fn profile_child_session_view_workload(
+    registry: &CommandRegistry,
+    root_receipts: usize,
+) -> Result<ChildSessionViewMetrics> {
+    let size = Size::new(100, 30);
+    let content_width =
+        inline_content_width(size.width).context("child view profile width is too narrow")?;
+    let mut screen = Screen::new();
+    screen.start_session("profile-state-band-root");
+    for index in 0..8 {
+        set_input_with_registry(&mut screen, format!("child view history {index}"), registry);
+        screen.submit_input();
+        screen.cement_live();
+    }
+    set_input_with_registry(&mut screen, "profile the child session view", registry);
+    screen.submit_input();
+    seed_subagent_profile_workload(&mut screen)?;
+    if screen.selected_subagent_child().is_none() {
+        screen.cycle_subagent_selection(true);
+    }
+    let (child, ordinal) = screen
+        .selected_subagent_child()
+        .map(|child| (child.snapshot.id.clone(), child.snapshot.ordinal))
+        .context("the profile seeded no child to view")?;
+
+    let compiler = FrameCompiler::new(Theme::dark());
+    let mut driver = FrameDriver::new(CountingBackend::new(size.width, size.height));
+    let mut metrics = ChildSessionViewMetrics::default();
+    let frame_of = |screen: &mut Screen| {
+        view::normalize_with_registry(
+            screen,
+            compiler.theme(),
+            content_width,
+            size.height,
+            registry,
+        )
+    };
+    let compile = |screen: &mut Screen| compiler.compile_layout(frame_of(screen), size);
+    let shows = |frame: &view::Frame, text: &str| {
+        frame
+            .lines
+            .iter()
+            .any(|line| line.plain_text().contains(text))
+    };
+    let mut previous = compile(&mut screen);
+    driver
+        .render(&previous, &RenderFrame::default())
+        .context("child view initial render failed")?
+        .expect_drawn();
+    metrics.frames += 1;
+    metrics.payload_bytes += driver.backend_mut().take_work().payload_bytes;
+
+    screen
+        .open_child_session()
+        .context("the profile child was not selected")?;
+    for index in 0..48 {
+        let call = format!("child-view-call-{}", index / 8);
+        let event = match index % 8 {
+            2 => AgentEvent::ToolStarted {
+                id: call.clone(),
+                name: "bash".into(),
+                args: format!(r#"{{"command":"{call}"}}"#),
+            },
+            5 => AgentEvent::ToolResult {
+                id: call.clone(),
+                name: "bash".into(),
+                output: format!("{call} done"),
+                status: ToolStatus::Ok,
+            },
+            _ => AgentEvent::Progress(format!("child view progress {index}")),
+        };
+        screen.on_subagent_event(
+            child.clone(),
+            ordinal,
+            SubagentEvent::Inner(Box::new(event)),
+        );
+        if index % 8 == 7 {
+            screen.handle_overlay_key(Key::PageUp);
+        }
+        let frame = frame_of(&mut screen);
+        metrics.progress_frames += usize::from(shows(&frame, "child view progress"));
+        metrics.running_call_frames +=
+            usize::from(index % 8 > 2 && index % 8 < 5 && shows(&frame, &call));
+        let next = compiler.compile_layout(frame, size);
+        driver
+            .render(&next, &previous)
+            .context("child view stream frame failed")?
+            .expect_drawn();
+        previous = next;
+        metrics.frames += 1;
+    }
+    let streamed = driver.backend_mut().take_work();
+    metrics.payload_bytes += streamed.payload_bytes;
+    metrics.view_payload_bytes = streamed.payload_bytes;
+
+    for index in 0..root_receipts {
+        screen.on_event(AgentEvent::ToolStarted {
+            id: format!("view-coverage-{index}"),
+            name: "read_file".into(),
+            args: format!(r#"{{"absolute_path":"view-coverage-{index}.rs"}}"#),
+        });
+        screen.on_event(AgentEvent::ToolResult {
+            id: format!("view-coverage-{index}"),
+            name: "read_file".into(),
+            output: format!("read view-coverage-{index}.rs"),
+            status: ToolStatus::Ok,
+        });
+        let cemented = compile(&mut screen);
+        driver
+            .render(&cemented, &previous)
+            .context("child view covered append failed")?
+            .expect_drawn();
+        previous = cemented;
+        metrics.frames += 1;
+    }
+    let covered = driver.backend_mut().take_work();
+    metrics.payload_bytes += covered.payload_bytes;
+    metrics.covered_line_breaks = covered.line_breaks;
+
+    screen.on_event(AgentEvent::PromptTurnComplete {
+        response: "profile root done".into(),
+    });
+    screen.handle_overlay_key(Key::End);
+    screen.on_subagent_event(
+        child.clone(),
+        ordinal,
+        SubagentEvent::Inner(Box::new(AgentEvent::ToolStarted {
+            id: "child-view-idle-call".into(),
+            name: "bash".into(),
+            args: r#"{"command":"child-view-idle-call"}"#.into(),
+        })),
+    );
+    let settled = compile(&mut screen);
+    driver
+        .render(&settled, &previous)
+        .context("child view root idle frame failed")?
+        .expect_drawn();
+    previous = settled;
+    metrics.frames += 1;
+    metrics.payload_bytes += driver.backend_mut().take_work().payload_bytes;
+    let scrollback_before_idle = driver.backend_mut().terminal.scrollback_lines().len();
+    for _ in 0..IDLE_CHILD_TICKS {
+        screen.advance_subagent_tick();
+        let next = compile(&mut screen);
+        metrics.idle_ticks_changed += usize::from(next != previous);
+        driver
+            .render(&next, &previous)
+            .context("child view idle tick failed")?
+            .expect_drawn();
+        previous = next;
+        metrics.frames += 1;
+    }
+    let idle = driver.backend_mut().take_work();
+    metrics.payload_bytes += idle.payload_bytes;
+    metrics.idle_tick_payload_bytes = idle.payload_bytes;
+    metrics.idle_tick_scrollback_rows = driver
+        .backend_mut()
+        .terminal
+        .scrollback_lines()
+        .len()
+        .saturating_sub(scrollback_before_idle);
+
+    screen.handle_overlay_key(Key::Esc);
+    let closed = compile(&mut screen);
+    driver
+        .render(&closed, &previous)
+        .context("child view close failed")?
+        .expect_drawn();
+    metrics.frames += 1;
+    let close = driver.backend_mut().take_work();
+    metrics.payload_bytes += close.payload_bytes;
+    metrics.close_line_breaks = close.line_breaks;
+    metrics.close_purge_count = close.purge_count;
+    Ok(metrics)
+}
+
 /// Profile the persistent status-line indicator used while automatic host
 /// approval is active. The screen and renderer are the production path; input
 /// token changes provide the ordinary status-line redraw shape across frames.
@@ -1326,6 +1662,88 @@ pub fn profile_auto_approve_status_workload(
     }
     let work = driver.backend_mut().take_work();
     Ok(ApprovalWorkloadMetrics {
+        frames: frames + 1,
+        payload_bytes: work.payload_bytes,
+        line_breaks: work.line_breaks,
+    })
+}
+
+#[derive(Debug, Default)]
+pub struct SubagentOccupancyWorkloadMetrics {
+    pub frames: usize,
+    pub payload_bytes: usize,
+    pub line_breaks: usize,
+}
+
+/// Profile changing child occupancy while Zen and a hidden preference exercise
+/// the live status-line override through the production renderer.
+pub fn profile_subagent_occupancy_workload(
+    registry: &CommandRegistry,
+    frames: usize,
+) -> Result<SubagentOccupancyWorkloadMetrics> {
+    let size = Size::new(100, 30);
+    let content_width = inline_content_width(size.width)
+        .context("subagent occupancy profile width is too narrow")?;
+    let mut screen = Screen::new();
+    screen.set_layout(UiLayout::Zen);
+    let hidden: [String; 0] = [];
+    screen
+        .statusline_state_mut()
+        .set_config(StatusLineConfig::from_labels_with_order(
+            Some(&hidden),
+            None,
+        ));
+    let capacity = SubagentOccupancySnapshot::default().capacity;
+    screen.update_subagent_occupancy(SubagentOccupancySnapshot {
+        capacity,
+        operation_owned: usize::from(capacity > 0),
+        detached: 0,
+    });
+
+    let compiler = FrameCompiler::new(Theme::dark());
+    let mut driver = FrameDriver::new(CountingBackend::new(size.width, size.height));
+    let mut previous = compiler.compile_layout(
+        view::layout_with_registry(
+            &screen,
+            content_width,
+            size.height,
+            compiler.theme(),
+            registry,
+        ),
+        size,
+    );
+    driver
+        .render(&previous, &RenderFrame::default())
+        .context("production subagent occupancy initial render failed")?
+        .expect_drawn();
+
+    for step in 0..frames {
+        let total = step % capacity.saturating_add(1);
+        let operation_owned = total / 2;
+        screen.update_subagent_occupancy(SubagentOccupancySnapshot {
+            capacity,
+            operation_owned,
+            detached: total - operation_owned,
+        });
+        let next = compiler.compile_layout(
+            view::layout_with_registry(
+                &screen,
+                content_width,
+                size.height,
+                compiler.theme(),
+                registry,
+            ),
+            size,
+        );
+        driver
+            .render(&next, &previous)
+            .context("production subagent occupancy status render failed")?
+            .expect_drawn();
+        previous = next;
+    }
+
+    let work = driver.backend_mut().take_work();
+    Ok(SubagentOccupancyWorkloadMetrics {
         frames: frames + 1,
         payload_bytes: work.payload_bytes,
         line_breaks: work.line_breaks,
@@ -1805,10 +2223,29 @@ pub fn run_resize_profiler() -> Result<()> {
         state_band.payload_bytes,
         state_band.line_breaks,
     );
+    let occupancy = profile_subagent_occupancy_workload(&registry, 12)?;
+    println!(
+        "source-backed subagent occupancy: frames={} bytes={} line-breaks={}",
+        occupancy.frames, occupancy.payload_bytes, occupancy.line_breaks,
+    );
     let palette = profile_palette_reflow_workload(&registry)?;
     println!(
         "source-backed palette reflow: frames={} bytes={} line-breaks={}",
         palette.frames, palette.payload_bytes, palette.line_breaks,
+    );
+    let child_view = profile_child_session_view_workload(&registry, 4)?;
+    println!(
+        "source-backed child session view: frames={} bytes={} view-bytes={} \
+         covered-line-breaks={} idle-tick-bytes={} idle-tick-scrollback-rows={} \
+         close-line-breaks={} close-purges={}",
+        child_view.frames,
+        child_view.payload_bytes,
+        child_view.view_payload_bytes,
+        child_view.covered_line_breaks,
+        child_view.idle_tick_payload_bytes,
+        child_view.idle_tick_scrollback_rows,
+        child_view.close_line_breaks,
+        child_view.close_purge_count,
     );
     let coverage = profile_palette_coverage_append_workload(&registry, 4)?;
     println!(
@@ -1862,12 +2299,14 @@ mod tests {
     use super::{
         profile_approval_workload, profile_auto_approve_status_workload,
         profile_blocked_reflow_workload, profile_busy_phases_workload,
-        profile_compact_activity_workload, profile_compact_read_burst_workload,
-        profile_composer_history_workload, profile_covered_append_under_bounded_history_workload,
+        profile_child_session_view_workload, profile_compact_activity_workload,
+        profile_compact_read_burst_workload, profile_composer_history_workload,
+        profile_covered_append_under_bounded_history_workload,
         profile_large_cement_append_workload, profile_palette_coverage_append_workload,
         profile_palette_reflow_workload, profile_production_resize_workload,
         profile_reasoning_fold_workload, profile_startup_floor_append_workload,
-        profile_state_band_workload, profile_theme_switch_workload,
+        profile_state_band_workload, profile_subagent_occupancy_workload,
+        profile_theme_switch_workload,
     };
     use crate::ui::command::test_registry;
 
@@ -1955,7 +2394,7 @@ mod tests {
     #[test]
     fn state_band_profile_covers_its_owned_state_transitions() {
         let metrics = profile_state_band_workload(&test_registry()).unwrap();
-        assert_eq!(metrics.frames, 8);
+        assert_eq!(metrics.frames, 11);
         assert!(metrics.max_frame_rows > 0);
         assert!(metrics.payload_bytes > 0);
         assert!(metrics.line_breaks > 0);
@@ -2109,8 +2548,54 @@ mod tests {
     }
 
     #[test]
+    fn child_session_view_holds_covered_cement_and_banks_it_on_close() {
+        let metrics = profile_child_session_view_workload(&test_registry(), 4).unwrap();
+        assert_eq!(metrics.frames, 63);
+        assert_eq!(
+            metrics.idle_ticks_changed,
+            super::IDLE_CHILD_TICKS,
+            "the child froze when the root went idle"
+        );
+        assert_eq!(
+            metrics.idle_tick_scrollback_rows, 0,
+            "an idle tick pushed rows into scrollback"
+        );
+        assert!(metrics.view_payload_bytes > 0, "the view was never drawn");
+        assert!(
+            metrics.progress_frames > 0,
+            "the view never showed the child the workload streams to"
+        );
+        assert!(
+            metrics.running_call_frames > 0,
+            "the view never showed the child's running call"
+        );
+        // A scroll under the covering view would bank a row out of order, and
+        // native scrollback is append-only.
+        assert_eq!(
+            metrics.covered_line_breaks, 0,
+            "root cement arriving under the child view scrolled the terminal"
+        );
+        assert!(
+            metrics.close_line_breaks > 0,
+            "the close banked nothing, so the covered receipts never reached scrollback"
+        );
+        assert_eq!(
+            metrics.close_purge_count, 0,
+            "the close rebuilt when a restore would have done"
+        );
+    }
+
+    #[test]
     fn auto_approve_profile_records_status_repaints() {
         let metrics = profile_auto_approve_status_workload(&test_registry(), 4).unwrap();
+        assert_eq!(metrics.frames, 5);
+        assert!(metrics.payload_bytes > 0);
+        assert!(metrics.line_breaks > 0);
+    }
+
+    #[test]
+    fn subagent_occupancy_profile_records_hidden_zen_status_repaints() {
+        let metrics = profile_subagent_occupancy_workload(&test_registry(), 4).unwrap();
         assert_eq!(metrics.frames, 5);
         assert!(metrics.payload_bytes > 0);
         assert!(metrics.line_breaks > 0);

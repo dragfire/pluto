@@ -1,0 +1,16 @@
+---
+source: pluto-cli/src/ui/view/tests.rs
+expression: joined
+---
+❯ summarize
+
+bold and code table
+
+∴ reasoning text
+
+✓ Collected  1 of 4 outcomes — 1 pending, 1 failed, 1 unreadable, timed out    1
+  sa_00010203… completed · 2 files — retry cap is correct; two tests do not 
+  restore state
+  sa_0f0e0d0c… pending
+  sa_0a0a0a0a… HostGone: supervisor shut down
+  … +1 lines · ctrl+o to expand

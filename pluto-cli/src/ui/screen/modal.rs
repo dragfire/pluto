@@ -1,6 +1,7 @@
 //! Modal opening, precedence, and effects that cross owner boundaries.
 
 use crate::ui::agent_picker::AgentPickerState;
+use crate::ui::child_session::{ChildSessionBody, ChildSessionState};
 use crate::ui::contract::{Key, PlanHandoffChoice, SessionLaunch, UiEffect};
 use crate::ui::overlay::{OverlayAction, OverlayState};
 use crate::ui::permissions_picker::{GrantChoice, PermissionsPickerState};
@@ -13,6 +14,54 @@ use super::selection::{AgentSwitchIntent, ModelSwitchIntent};
 use super::{IMPLEMENTATION_HANDOFF_INSTRUCTION, Screen};
 
 impl Screen {
+    /// Open the full session view on the selected child. The composer keeps
+    /// its text so a half-typed steer survives a look at the child.
+    pub(crate) fn open_child_session(&mut self) -> Option<UiEffect> {
+        let id = self.subagents.selected()?.clone();
+        self.modals
+            .set_overlay(OverlayState::child_session(ChildSessionState::new()));
+        self.request_subagent_transcript(&id)
+    }
+
+    /// A reload replaces every item, so a scrolled view keeps its distance
+    /// from the newest output instead of an item that no longer exists.
+    pub(crate) fn rebase_child_session_after_reload(&mut self) {
+        if let Some(view) = self
+            .modals
+            .overlay_mut()
+            .and_then(OverlayState::child_session_mut)
+        {
+            view.keep_distance_from_newest();
+        }
+    }
+
+    pub(crate) fn observe_child_session_body(&mut self, body: ChildSessionBody) {
+        if let Some(view) = self
+            .modals
+            .overlay_mut()
+            .and_then(OverlayState::child_session_mut)
+        {
+            view.observe_body(body);
+        }
+    }
+
+    /// Switch the open child session view. The selection wraps rather than
+    /// clearing, so the view always has a child to show.
+    fn cycle_child_session(&mut self, forward: bool) -> Option<UiEffect> {
+        let id = self
+            .subagents
+            .cycle_selection(forward)
+            .or_else(|| self.subagents.cycle_selection(forward))?;
+        if let Some(view) = self
+            .modals
+            .overlay_mut()
+            .and_then(OverlayState::child_session_mut)
+        {
+            view.follow_newest();
+        }
+        self.request_subagent_transcript(&id)
+    }
+
     pub fn open_provider_setup(&mut self) {
         self.composer.close_palette();
         self.composer.reset_browsing();
@@ -182,6 +231,20 @@ impl Screen {
                 self.modals.close_overlay();
                 self.handle_overlay_effect(effect).into_iter().collect()
             }
+            OverlayAction::CycleSubagent { forward } => {
+                self.cycle_child_session(forward).into_iter().collect()
+            }
+            OverlayAction::ExpandSubagentOutput => {
+                if let Some(expansion) = self.subagents.expand_selected_output()
+                    && let Some(view) = self
+                        .modals
+                        .overlay_mut()
+                        .and_then(OverlayState::child_session_mut)
+                {
+                    view.show_item(expansion);
+                }
+                Vec::new()
+            }
         }
     }
 
@@ -262,15 +325,28 @@ use crate::ui::modal::approval::ApprovalResolution;
 
 impl Screen {
     pub fn clear_pending_approval(&mut self) {
+        if let Some(approval) = self.modals.approval()
+            && approval.subagent_id().is_some()
+        {
+            return;
+        }
         self.modals.close_approval();
         self.transcript.replace_live(LiveContent::Empty);
+        self.promote_child_approval();
     }
 
     pub(crate) fn confirm_approval(&mut self) -> Option<ApprovalResolution> {
         let approval = self.modals.take_approval()?;
         let (resolution, feedback) = approval.resolve();
-        self.transcript
-            .replace_live(feedback.unwrap_or(LiveContent::Empty));
+        if let Some(id) = &resolution.subagent_id {
+            self.subagents
+                .remove_approval_key(id, &resolution.request_id);
+        }
+        if resolution.subagent_id.is_none() {
+            self.transcript
+                .replace_live(feedback.unwrap_or(LiveContent::Empty));
+        }
+        self.promote_child_approval();
         Some(resolution)
     }
 }

@@ -1,0 +1,6 @@
+---
+source: pluto-cli/src/ui/view/tests.rs
+expression: busy_frame
+---
+Live: ⠋ read_file(src/main.rs)
+Status: 2/4 subagents (1 owned, 1 detached) · Alt+j

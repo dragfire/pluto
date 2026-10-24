@@ -12,6 +12,8 @@
 //! `Screen`. That is what lets both `model` (which needs the truncation
 //! predicate) and `components::transcript` (which renders) depend on it.
 
+pub(crate) mod subagent;
+
 use pluto_engine::tools::{PlanItem, PlanReport, PlanStatus};
 use serde::Deserialize;
 use std::path::Path;
@@ -78,6 +80,15 @@ pub(crate) enum KnownTool {
     WriteFile,
     Bash,
     UpdatePlan,
+    /// Delegation and the four tools that inspect, steer or stop the children
+    /// it produced. Registered by `tools::subagent::register_tools` rather than
+    /// `build_registry`, so the registry cross-check below pins them against
+    /// `SUBAGENT_TOOL_NAMES` instead.
+    Delegate,
+    SubagentStatus,
+    SubagentSend,
+    SubagentResult,
+    SubagentCancel,
     /// The synthetic `/diff` block. Not an engine tool: `cement_session_diff`
     /// emits a `LiveContent::ToolComplete` under this name so the mutation
     /// renderer below draws its report the way it draws `write_file`/`edit_file`
@@ -108,6 +119,19 @@ impl KnownTool {
     /// Whether this tool's result is the engine's plan report.
     fn is_plan(self) -> bool {
         matches!(self, Self::UpdatePlan)
+    }
+
+    /// Whether this tool acts on subagents, and so is described by
+    /// [`subagent::headline`] from its payloads rather than by a target key.
+    fn is_subagent(self) -> bool {
+        matches!(
+            self,
+            Self::Delegate
+                | Self::SubagentStatus
+                | Self::SubagentSend
+                | Self::SubagentResult
+                | Self::SubagentCancel
+        )
     }
 }
 
@@ -140,6 +164,18 @@ pub(crate) enum CallClass {
     /// rather than `Opaque` because `Opaque` has no verb, and the row would
     /// read `update_plan({"items":…})` where every neighbour names an action.
     TaskList {
+        present: &'static str,
+        past: &'static str,
+    },
+    /// A call that acts on subagents.
+    ///
+    /// Its own class rather than `Explore` for the same reason as `TaskList`:
+    /// `Explore` is what makes a tool groupable, and "Delegated 3 subagents"
+    /// would hide the ordinals that are the user's only handle on a child. Its
+    /// own class rather than `Opaque` because `Opaque` has no verb and renders
+    /// the raw argument payload as the target — which for `delegate` is the
+    /// entire prompt, and for `subagent_send` the entire steering message.
+    Subagent {
         present: &'static str,
         past: &'static str,
     },
@@ -198,6 +234,26 @@ pub(crate) fn call_class(name: &str) -> CallClass {
             past: "Ran",
             completed: "Bash",
         },
+        KnownTool::Delegate => CallClass::Subagent {
+            present: "Delegating",
+            past: "Delegated",
+        },
+        KnownTool::SubagentStatus => CallClass::Subagent {
+            present: "Checking",
+            past: "Checked",
+        },
+        KnownTool::SubagentSend => CallClass::Subagent {
+            present: "Sending to",
+            past: "Sent to",
+        },
+        KnownTool::SubagentResult => CallClass::Subagent {
+            present: "Collecting",
+            past: "Collected",
+        },
+        KnownTool::SubagentCancel => CallClass::Subagent {
+            present: "Cancelling",
+            past: "Cancelled",
+        },
     }
 }
 
@@ -208,6 +264,7 @@ impl CallClass {
             | Self::Mutate { present, .. }
             | Self::Shell { present, .. }
             | Self::TaskList { present, .. }
+            | Self::Subagent { present, .. }
             | Self::Opaque { present, .. } => present,
         }
     }
@@ -218,6 +275,7 @@ impl CallClass {
             | Self::Mutate { past, .. }
             | Self::Shell { past, .. }
             | Self::TaskList { past, .. }
+            | Self::Subagent { past, .. }
             | Self::Opaque { past, .. } => past,
         }
     }
@@ -258,7 +316,12 @@ pub(crate) fn preparation_label(name: &str) -> &'static str {
         | KnownTool::ListDirectory
         | KnownTool::Bash
         | KnownTool::Diff
-        | KnownTool::UpdatePlan => "Preparing changes",
+        | KnownTool::UpdatePlan
+        | KnownTool::Delegate
+        | KnownTool::SubagentStatus
+        | KnownTool::SubagentSend
+        | KnownTool::SubagentResult
+        | KnownTool::SubagentCancel => "Preparing changes",
     }
 }
 
@@ -339,6 +402,41 @@ pub(crate) fn running_activity_summary(name: &str, count: usize) -> String {
                 "checking changes".to_string()
             }
         }
+        KnownTool::Delegate => {
+            if plural {
+                format!("delegating to {count} subagents")
+            } else {
+                "delegating to a subagent".to_string()
+            }
+        }
+        KnownTool::SubagentStatus => {
+            if plural {
+                format!("checking subagents ({count} times)")
+            } else {
+                "checking subagents".to_string()
+            }
+        }
+        KnownTool::SubagentSend => {
+            if plural {
+                format!("steering {count} subagents")
+            } else {
+                "steering a subagent".to_string()
+            }
+        }
+        KnownTool::SubagentResult => {
+            if plural {
+                format!("collecting subagent results ({count} times)")
+            } else {
+                "collecting subagent results".to_string()
+            }
+        }
+        KnownTool::SubagentCancel => {
+            if plural {
+                format!("cancelling subagents ({count} times)")
+            } else {
+                "cancelling subagents".to_string()
+            }
+        }
     }
 }
 
@@ -397,6 +495,7 @@ pub(crate) fn group_verb(name: &str) -> Option<GroupVerb> {
         CallClass::Mutate { .. }
         | CallClass::Shell { .. }
         | CallClass::TaskList { .. }
+        | CallClass::Subagent { .. }
         | CallClass::Opaque { .. } => None,
     }
 }
@@ -424,6 +523,7 @@ pub(crate) fn call_verb(name: &str) -> Option<&'static str> {
         CallClass::Shell { completed, .. } => Some(completed),
         CallClass::Mutate { past, .. } => Some(past),
         CallClass::TaskList { past, .. } => Some(past),
+        CallClass::Subagent { past, .. } => Some(past),
         CallClass::Opaque { .. } => None,
     }
 }
@@ -454,7 +554,13 @@ pub(crate) fn group_headline(name: &str, count: usize, running: bool) -> String 
 /// shown: the group already sits under one verb, and four repetitions of the
 /// same directory would spend the row on the part every member shares.
 pub(crate) fn group_targets<'a>(name: &str, args: impl Iterator<Item = &'a str>) -> String {
-    let targets: Vec<String> = args.map(|args| call_target(name, args).short()).collect();
+    // No child index: a group only ever folds `CallClass::Explore` calls, and
+    // `can_join_activity_calls` refuses to join a subagent call precisely
+    // because the ordinal it names is the reader's handle on that child.
+    let children = subagent::ChildIndex::default();
+    let targets: Vec<String> = args
+        .map(|args| call_target(name, args, &children).short())
+        .collect();
     let shown = targets
         .iter()
         .take(GROUP_TARGETS_SHOWN)
@@ -540,6 +646,33 @@ fn listing_detail(rows: usize, files_matched: Option<usize>, truncated: bool) ->
 fn plural(count: usize, one: &str, many: &str) -> String {
     let noun = if count == 1 { one } else { many };
     format!("{count} {noun}")
+}
+
+/// Shared by the truncation predicate and renderer so they agree at the limit.
+/// A line exactly `columns` wide fits without a hint or cut.
+fn clips_line(line: &str, columns: usize) -> bool {
+    str_width(line) as usize > columns
+}
+
+/// Keep at most `columns` display columns, flattening line breaks before the
+/// cut. The ellipsis uses one extra column, which callers must reserve.
+pub(crate) fn clip_columns(text: &str, columns: usize) -> String {
+    let flattened = text.replace(['\n', '\r'], " ");
+    if str_width(&flattened) as usize <= columns {
+        return flattened;
+    }
+    let mut kept = String::new();
+    let mut width = 0usize;
+    for character in flattened.chars() {
+        let next = width + pluto_tui::geometry::char_width(character) as usize;
+        if next > columns {
+            break;
+        }
+        kept.push(character);
+        width = next;
+    }
+    kept.push('…');
+    kept
 }
 
 /// Parse a listing result, or `None` when `name` is not a listing tool or the
@@ -752,6 +885,10 @@ pub(crate) struct ToolView {
     /// less than it holds — a two-line `bash` result whose command was cut is
     /// still expandable.
     target_elided: bool,
+    /// Fixed column limit for collapsed report rows. Keep full text in `body`
+    /// so expansion can recover it; keep this independent of terminal width so
+    /// expandable ordinals remain stable across resize.
+    line_columns: Option<usize>,
 }
 
 impl ToolView {
@@ -784,10 +921,23 @@ impl ToolView {
         self.body.len()
     }
 
-    /// Whether this block shows less than it holds, by either route: a body
-    /// over budget, or a headline whose target was elided.
+    /// Whether the collapsed form hides body lines, clips a report line, or
+    /// elides the target. This predicate stays width-free so expand ordinals
+    /// remain stable across resize.
     pub fn is_truncated(&self) -> bool {
-        self.len() > self.shown_lines() || self.target_elided
+        self.len() > self.shown_lines() || self.target_elided || self.body_line_clipped()
+    }
+
+    /// Whether a report line exceeds the fixed collapsed column limit.
+    fn body_line_clipped(&self) -> bool {
+        let Some(columns) = self.line_columns else {
+            return false;
+        };
+        match &self.body {
+            Body::Opaque(lines) => lines.iter().any(|line| clips_line(line, columns)),
+            // Only free-text report bodies use this limit.
+            Body::TaskList(_) | Body::Diff(_) => false,
+        }
     }
 
     /// Body lines the render budget hides. Zero when the body fits and only the
@@ -822,6 +972,33 @@ impl ToolView {
                 .collect(),
             Body::TaskList(items) => task_list_body(items, count, width, theme),
             Body::Diff(rows) => diff_body(rows, count, width, theme),
+        }
+    }
+
+    /// Rows for the collapsed form. Report rows are clipped here while
+    /// [`Self::rows`] keeps the complete text for expansion.
+    pub fn collapsed_rows(&self, width: u16, theme: &Theme) -> Vec<Row> {
+        let Some(columns) = self.line_columns else {
+            return self.rows(self.shown_lines(), width, theme);
+        };
+        // Reserve one column for the ellipsis; `width` excludes the indent.
+        let budget = columns.min(usize::from(width.saturating_sub(1)));
+        match &self.body {
+            Body::Opaque(lines) => lines
+                .iter()
+                .take(self.shown_lines())
+                // Lines within the fixed limit wrap intact; only clipped rows
+                // need the expand hint.
+                .flat_map(|line| {
+                    if clips_line(line, columns) {
+                        vec![clip_columns(line, budget)]
+                    } else {
+                        wrap_text(line, width)
+                    }
+                })
+                .map(|shown| vec![styled(&format!("  {shown}"), theme.muted)])
+                .collect(),
+            Body::TaskList(_) | Body::Diff(_) => self.rows(self.shown_lines(), width, theme),
         }
     }
 }
@@ -1001,7 +1178,19 @@ fn hunk_start(token: &str) -> Option<usize> {
 }
 
 /// Lay out `output` as the result of tool `name` invoked with `args`.
-pub(crate) fn tool_view(name: &str, args: &str, output: &str) -> ToolView {
+///
+/// `children` supplies what a subagent row's payloads cannot — the ordinal and
+/// agent behind a bare `SubagentId`. It is empty for every other tool, and an
+/// empty index is also the documented fallback: see [`subagent::ChildIndex`].
+pub(crate) fn tool_view(
+    name: &str,
+    args: &str,
+    output: &str,
+    children: &subagent::ChildIndex,
+) -> ToolView {
+    if let Some(tool) = KnownTool::parse(name).filter(|tool| tool.is_subagent()) {
+        return subagent_view(tool, name, args, output, children);
+    }
     match mutation_report(name, output) {
         Some(report) => {
             let stat = DiffStat {
@@ -1012,7 +1201,7 @@ pub(crate) fn tool_view(name: &str, args: &str, output: &str) -> ToolView {
             // The report's path, not the absolute one in `args`: the engine
             // writes it relative to the workspace, matching how the rail and
             // every other row name a file.
-            let target = compact_call_target_with_output(name, args, output);
+            let target = compact_call_target_with_output(name, args, output, children);
             let verb = call_verb(name).unwrap_or(name);
             ToolView {
                 headline: format!("{verb} {}{}", report.path, stat.text()),
@@ -1024,6 +1213,7 @@ pub(crate) fn tool_view(name: &str, args: &str, output: &str) -> ToolView {
                 // A path plus a line stat has a length the filesystem already
                 // bounds. Nothing to elide.
                 target_elided: false,
+                line_columns: None,
             }
         }
         None => {
@@ -1035,23 +1225,24 @@ pub(crate) fn tool_view(name: &str, args: &str, output: &str) -> ToolView {
                 }
                 None => match plan_result(name, output).map(plan_body) {
                     Some((items, detail)) => {
-                        let target = call_target(name, args);
+                        let target = call_target(name, args, children);
                         return ToolView {
-                            headline: call_label(name, args),
+                            headline: call_label(name, args, children),
                             stat: None,
                             detail: Some(detail),
                             body: Body::TaskList(items),
                             budget: Some(MAX_TASK_BODY_LINES),
                             target_elided: target.is_elided(),
+                            line_columns: None,
                             target,
                         };
                     }
                     None => (output.lines().map(str::to_owned).collect(), None),
                 },
             };
-            let target = call_target(name, args);
+            let target = call_target(name, args, children);
             ToolView {
-                headline: call_label(name, args),
+                headline: call_label(name, args, children),
                 stat: None,
                 detail,
                 body: Body::Opaque(body),
@@ -1065,9 +1256,58 @@ pub(crate) fn tool_view(name: &str, args: &str, output: &str) -> ToolView {
                 // renderer builds from `elided_target`, and this flag is what
                 // tells that block it is holding something back.
                 target_elided: target.is_elided(),
+                // Only subagent report rows use the new column cap; ordinary
+                // tool bodies keep their existing line-count policy.
+                line_columns: None,
                 target,
             }
         }
+    }
+}
+
+/// A subagent call's view: a target drawn from both payloads, a detail drawn
+/// from the result, and either the awaited child's summary or the raw output.
+///
+/// Its own branch rather than another `call_identity` key because no single
+/// argument names these calls — `delegate`'s ordinal is in its *result*, and
+/// three of the five are named by a count rather than by any field.
+///
+/// A row whose body is `None` did not recognize its output, which is the case
+/// for a failed call — so the raw output stands, and the error text with it. A
+/// row that did recognize it and has nothing to show renders no body at all,
+/// rather than the envelope it just parsed.
+fn subagent_view(
+    tool: KnownTool,
+    name: &str,
+    args: &str,
+    output: &str,
+    children: &subagent::ChildIndex,
+) -> ToolView {
+    let row = subagent::row(tool, args, output, children);
+    let body = row
+        .body
+        .unwrap_or_else(|| output.lines().map(str::to_owned).collect());
+    // Verb and target, the way the cemented row renders them as spans — not
+    // `call_label`'s `name(args)`, which would reintroduce the tool's own name
+    // in the one place a reader looks for what happened.
+    let verb = call_verb(name).unwrap_or(name);
+    let named = row.target.text();
+    ToolView {
+        headline: if named.is_empty() {
+            verb.to_owned()
+        } else {
+            format!("{verb} {named}")
+        },
+        stat: None,
+        detail: row.detail,
+        body: Body::Opaque(body),
+        budget: Some(MAX_TOOL_BODY_LINES),
+        target_elided: row.target.is_elided(),
+        // `None` when the body is the raw output of a call this row did not
+        // recognize: that text is an error message, and cutting it is how the
+        // reason went missing in the first place.
+        line_columns: row.line_columns,
+        target: row.target,
     }
 }
 
@@ -1102,7 +1342,20 @@ fn is_hunk_header(line: &str) -> bool {
 /// Every branch here mirrors one in [`tool_view`]: the same budget, over the
 /// same lines. A listing counts its rows rather than its serialized length, or
 /// the `/expand` ordinals would number tools the renderer did not truncate.
-pub(crate) fn is_truncated(name: &str, args: &str, output: &str) -> bool {
+pub(crate) fn is_truncated(
+    name: &str,
+    args: &str,
+    output: &str,
+    children: &subagent::ChildIndex,
+) -> bool {
+    // A subagent row's body is its awaited child's summary and its target is
+    // drawn from both payloads and the child index, so none of the shortcuts
+    // below can see what this block holds. Answered from the view it must
+    // agree with instead: these calls are rare, and a wrong answer here
+    // renumbers `/expand`.
+    if KnownTool::parse(name).is_some_and(KnownTool::is_subagent) {
+        return tool_view(name, args, output, children).is_truncated();
+    }
     // The synthetic `/diff` report's truncation survives in the report (an
     // oversized baseline or an LCS that hit MAX_DIFF_LINES), so `diff` is the
     // one mutation this predicate answers true for while the headline flags it.
@@ -1121,7 +1374,7 @@ pub(crate) fn is_truncated(name: &str, args: &str, output: &str) -> bool {
     // makes the encoding wider than the value. So args within the column budget
     // cannot hold a target that exceeds it, and the common call skips the parse
     // this predicate would otherwise do on every cemented row, every frame.
-    if str_width(args) > MAX_TARGET_COLUMNS && call_target(name, args).is_elided() {
+    if str_width(args) > MAX_TARGET_COLUMNS && call_target(name, args, children).is_elided() {
         return true;
     }
     if let Some((rows, ..)) = listing_result(name, output).and_then(ListingResult::rows) {
@@ -1135,12 +1388,24 @@ pub(crate) fn is_truncated(name: &str, args: &str, output: &str) -> bool {
     output.lines().count() > MAX_TOOL_BODY_LINES
 }
 
+/// The children this call names by id, or none when it is not a subagent call.
+///
+/// Name-keyed like the rest of this module's API, so a caller holding a
+/// `(name, args, output)` triple can ask what the row will need joined without
+/// knowing which tools have children at all.
+pub(crate) fn named_children(name: &str, args: &str, output: &str) -> Vec<String> {
+    KnownTool::parse(name)
+        .filter(|tool| tool.is_subagent())
+        .map(|tool| subagent::named_children(tool, args, output))
+        .unwrap_or_default()
+}
+
 /// How a tool invocation reads while it is still running. Tools that pass a
 /// structured payload — an `edit_file` `args` carries the replacement text —
 /// show the one field that identifies the call; every other tool shows its
 /// arguments verbatim.
-pub(crate) fn call_label(name: &str, args: &str) -> String {
-    format!("{name}({})", call_target(name, args).text())
+pub(crate) fn call_label(name: &str, args: &str, children: &subagent::ChildIndex) -> String {
+    format!("{name}({})", call_target(name, args, children).text())
 }
 
 /// Summarize a shell command for the one-line activity rail.
@@ -1247,7 +1512,18 @@ fn find_closing_quote(text: &str, quote: char) -> Option<usize> {
 /// workspace root by the engine. Preferring the report keeps a file at the
 /// workspace root reading as `fibonacci.ts` rather than as a row spent entirely
 /// on the worktree directory it lives in.
-pub(crate) fn compact_call_target_with_output(name: &str, args: &str, output: &str) -> CallTarget {
+pub(crate) fn compact_call_target_with_output(
+    name: &str,
+    args: &str,
+    output: &str,
+    children: &subagent::ChildIndex,
+) -> CallTarget {
+    // The one caller that has a subagent call's *result* in hand, so the one
+    // place the rail can name the ordinal the result assigned. `call_target`
+    // below sees only the arguments and renders the in-flight form.
+    if let Some(tool) = KnownTool::parse(name).filter(|tool| tool.is_subagent()) {
+        return subagent::row(tool, args, output, children).target;
+    }
     if let Some(report) = mutation_report(name, output)
         && !report.path.trim().is_empty()
     {
@@ -1258,7 +1534,7 @@ pub(crate) fn compact_call_target_with_output(name: &str, args: &str, output: &s
             scope: String::new(),
         };
     }
-    compact_call_target(name, args)
+    compact_call_target(name, args, children)
 }
 
 /// The raw shell command a call was made with, before any summarizing.
@@ -1279,7 +1555,11 @@ pub(crate) fn shell_command(name: &str, args: &str) -> Option<String> {
 
 /// The compact rail's target. Shell commands are summarized, while ordinary
 /// targets keep the same parser as the full transcript.
-pub(crate) fn compact_call_target(name: &str, args: &str) -> CallTarget {
+pub(crate) fn compact_call_target(
+    name: &str,
+    args: &str,
+    children: &subagent::ChildIndex,
+) -> CallTarget {
     if KnownTool::parse(name) == Some(KnownTool::Bash) {
         #[derive(Deserialize)]
         struct BashArgs {
@@ -1295,7 +1575,7 @@ pub(crate) fn compact_call_target(name: &str, args: &str) -> CallTarget {
             };
         }
     }
-    call_target(name, args)
+    call_target(name, args, children)
 }
 
 /// What identifies a call, split into the parts the transcript inks
@@ -1306,6 +1586,7 @@ pub(crate) fn compact_call_target(name: &str, args: &str) -> CallTarget {
 /// renderer mute the shared context and light the part that differs — the file,
 /// the pattern, the command — without the renderer having to know how any tool
 /// names its arguments.
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct CallTarget {
     /// Leading directories, trailing `/` included, or empty when the target is
     /// not a path.
@@ -1528,6 +1809,21 @@ fn call_identity(name: &str) -> Option<Identity> {
             is_path: false,
             default: None,
         },
+        // Not reached: [`call_target`] answers for the subagent tools before it
+        // consults an identity, because no single argument names them — a
+        // `delegate` row is its agent and title, and three of the five are
+        // named by a count taken from the result. Kept as an empty key set so
+        // that a future caller reaching here degrades to the verb alone rather
+        // than to `whole(args)`, which for `delegate` is the entire prompt.
+        KnownTool::Delegate
+        | KnownTool::SubagentSend
+        | KnownTool::SubagentStatus
+        | KnownTool::SubagentResult
+        | KnownTool::SubagentCancel => Identity {
+            keys: &[],
+            is_path: false,
+            default: None,
+        },
     };
     Some(identity)
 }
@@ -1542,12 +1838,22 @@ fn call_identity(name: &str) -> Option<Identity> {
 /// path differently — JSON in a transcript, and unbounded JSON at that. An
 /// opaque tool still shows its args, because for a tool with no known shape the
 /// arguments *are* the only description of the call.
-pub(crate) fn call_target(name: &str, args: &str) -> CallTarget {
+pub(crate) fn call_target(name: &str, args: &str, children: &subagent::ChildIndex) -> CallTarget {
     let whole = |text: &str| CallTarget {
         directory: String::new(),
         name: text.to_owned(),
         scope: String::new(),
     };
+    // One definition of what names a subagent call, shared with the cemented
+    // row below. The rail and the transcript therefore cannot disagree, and
+    // `prompt` and `text` are excluded in one place rather than two. The
+    // result is not available here, so an ordinal from the *result* is not
+    // either — what this produces is the in-flight form of the same row, which
+    // is still joined to `children` because a send or a cancel names its child
+    // in the arguments.
+    if let Some(tool) = KnownTool::parse(name).filter(|tool| tool.is_subagent()) {
+        return subagent::row(tool, args, "", children).target;
+    }
     let Some(identity) = call_identity(name) else {
         return whole(args);
     };
@@ -1646,6 +1952,29 @@ mod tests {
     use pluto_tui::render::Span;
     use pluto_tui::text::row_text;
 
+    // Unjoined forms of the four entry points that take a child index, for
+    // the tests below that assert on tools having no child to join. Each
+    // shadows the glob-imported original and forwards to it, so there is one
+    // implementation and the empty index these pass is the same fallback a
+    // production row takes when a child's records are unavailable.
+    //
+    // Subagent rows are asserted against a populated index, not these.
+    fn tool_view(name: &str, args: &str, output: &str) -> ToolView {
+        super::tool_view(name, args, output, &subagent::ChildIndex::default())
+    }
+
+    fn is_truncated(name: &str, args: &str, output: &str) -> bool {
+        super::is_truncated(name, args, output, &subagent::ChildIndex::default())
+    }
+
+    fn call_target(name: &str, args: &str) -> CallTarget {
+        super::call_target(name, args, &subagent::ChildIndex::default())
+    }
+
+    fn call_label(name: &str, args: &str) -> String {
+        super::call_label(name, args, &subagent::ChildIndex::default())
+    }
+
     /// [`KnownTool`] restates wire names the engine owns — it exposes no
     /// tool-name type to reuse — so a rename there is silent here: rows degrade
     /// to the opaque `Used name(args)` form, which still renders plausibly.
@@ -1656,7 +1985,18 @@ mod tests {
         use strum::IntoEnumIterator;
 
         let root = pluto_engine::tools::build_registry();
-        let registered = root.exposed_tool_names(|_| true);
+        let mut registered = root.exposed_tool_names(|_| true);
+        // The subagent tools are registered by `register_tools`, which needs a
+        // live host, so `build_registry` does not contain them. Their names are
+        // published as constants that each `Named::name()` returns, and the
+        // engine's own registration test pins that array against a built
+        // registry — so this is the same cross-check by one more hop, not a
+        // weakening of it.
+        registered.extend(
+            pluto_engine::tools::subagent::SUBAGENT_TOOL_NAMES
+                .iter()
+                .map(|name| (*name).to_string()),
+        );
         for tool in KnownTool::iter() {
             // `/diff` is synthetic (a transcript-only name), so there is no
             // engine registry entry to pin against; the rest must round-trip.
@@ -1696,6 +2036,20 @@ mod tests {
             ("diff", 1, "checking changes"),
             ("diff", 2, "checking 2 changes"),
             ("mcp_secret_command", 1, "using a tool"),
+            ("delegate", 1, "delegating to a subagent"),
+            ("delegate", 2, "delegating to 2 subagents"),
+            ("subagent_status", 1, "checking subagents"),
+            ("subagent_status", 2, "checking subagents (2 times)"),
+            ("subagent_send", 1, "steering a subagent"),
+            ("subagent_send", 2, "steering 2 subagents"),
+            ("subagent_result", 1, "collecting subagent results"),
+            (
+                "subagent_result",
+                2,
+                "collecting subagent results (2 times)",
+            ),
+            ("subagent_cancel", 1, "cancelling subagents"),
+            ("subagent_cancel", 2, "cancelling subagents (2 times)"),
             ("mcp_secret_command", 2, "using 2 tools"),
         ];
         for (name, count, summary) in expected {
@@ -1705,6 +2059,33 @@ mod tests {
                 "{name} x {count}"
             );
         }
+    }
+
+    /// The two things a subagent body must get right, which the row shapes
+    /// alone do not state: a recognized envelope never renders as the body,
+    /// and an unrecognized one always does — that is where a failure's message
+    /// lives.
+    #[test]
+    fn a_subagent_body_shows_an_error_but_never_the_envelope_it_parsed() {
+        let args = r#"{"agent":"reviewer","prompt":"p","mode":"spawn"}"#;
+        let envelope = r#"{"id":"sa_0","ordinal":2,"outcome":null}"#;
+        let spawned = tool_view("delegate", args, envelope);
+        assert_eq!(spawned.len(), 0);
+        assert!(!spawned.is_truncated());
+
+        let failed = tool_view(
+            "delegate",
+            args,
+            "DetachedUnavailable: detached delegation is not available",
+        );
+        assert_eq!(failed.len(), 1);
+        let body = failed
+            .collapsed_rows(120, &Theme::dark())
+            .iter()
+            .map(|row| row_text(row))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(body.contains("DetachedUnavailable"), "{body}");
     }
 
     /// `/diff` blocks reuse the mutation renderer: a `Changed` headline over a
@@ -2108,6 +2489,7 @@ mod tests {
         let target = compact_call_target(
             "read_file",
             r#"{"absolute_path":"pluto-cli/src/ui/components/status.rs"}"#,
+            &subagent::ChildIndex::default(),
         );
         assert_eq!(target.activity_text(), "ui/components/status.rs");
     }
@@ -2185,8 +2567,121 @@ mod tests {
         assert_eq!(cut, "日日日日…");
     }
 
-    /// The cheap predicate and the laid-out view must never disagree, or the
-    /// `#n` expand ordinals would number tools the renderer did not truncate.
+    // A body line's column limit is read by both the predicate and renderer:
+    // pin a fit and a one-column overflow so moving the boundary in both places
+    // cannot preserve a false agreement.
+    #[test]
+    fn a_body_line_is_clipped_exactly_past_its_column_limit() {
+        // Mark the tail so the assertions distinguish clipping from the id's
+        // own abbreviation marker.
+        const END: &str = "END";
+        let report = |width: usize| {
+            let line = format!("{}{END}", "x".repeat(width - END.len()));
+            let output = serde_json::json!({
+                "cancelled": [],
+                "failed": [["sa_000102030405060708090a0b0c0d0e0f",
+                            {"code": "E", "message": line}]]
+            })
+            .to_string();
+            super::tool_view(
+                "subagent_cancel",
+                r#"{"ids":["sa_000102030405060708090a0b0c0d0e0f"]}"#,
+                &output,
+                &subagent::ChildIndex::default(),
+            )
+        };
+        let collapsed = |view: &ToolView| {
+            view.collapsed_rows(200, &Theme::dark())
+                .iter()
+                .map(|row| row_text(row))
+                .collect::<Vec<_>>()
+        };
+        // Include the report prefix when sizing the message to the boundary.
+        let prefix = str_width("sa_00010203… E: ") as usize;
+        let limit = subagent::MAX_REPORT_COLUMNS;
+
+        let fits = report(limit - prefix);
+        assert_eq!(fits.len(), 1);
+        assert!(!fits.is_truncated(), "a line at the limit hides nothing");
+        let rows = collapsed(&fits);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].ends_with(END), "{:?}", rows[0]);
+
+        let over = report(limit - prefix + 1);
+        assert!(over.is_truncated(), "one column more must be expandable");
+        let rows = collapsed(&over);
+        assert_eq!(rows.len(), 1, "a cut line stays one row");
+        assert!(!rows[0].contains(END), "{:?}", rows[0]);
+        // Expansion wraps the retained line instead of clipping it.
+        let full = over.rows(over.len(), 60, &Theme::dark());
+        assert!(full.len() > 1, "the whole line wraps past 60 columns");
+        assert!(
+            full.iter().any(|row| row_text(row).contains(END)),
+            "{:?}",
+            full.iter().map(|row| row_text(row)).collect::<Vec<_>>()
+        );
+
+        // Wide glyphs count as two columns and remain intact at the boundary.
+        let wide_body = format!("{}界", "x".repeat(limit - prefix - 2));
+        let wide_output = serde_json::json!({
+            "cancelled": [],
+            "failed": [["sa_000102030405060708090a0b0c0d0e0f",
+                        {"code": "E", "message": wide_body}]]
+        })
+        .to_string();
+        let wide_fits = super::tool_view(
+            "subagent_cancel",
+            r#"{"ids":["sa_000102030405060708090a0b0c0d0e0f"]}"#,
+            &wide_output,
+            &subagent::ChildIndex::default(),
+        );
+        assert!(!wide_fits.is_truncated(), "two-column glyph fits exactly");
+        assert!(collapsed(&wide_fits)[0].ends_with('界'));
+
+        let wide_over_output = serde_json::json!({
+            "cancelled": [],
+            "failed": [["sa_000102030405060708090a0b0c0d0e0f",
+                        {"code": "E", "message": format!("{}界x", "x".repeat(limit - prefix - 2))}]]
+        })
+        .to_string();
+        let wide_over = super::tool_view(
+            "subagent_cancel",
+            r#"{"ids":["sa_000102030405060708090a0b0c0d0e0f"]}"#,
+            &wide_over_output,
+            &subagent::ChildIndex::default(),
+        );
+        assert!(wide_over.is_truncated());
+        let shown = collapsed(&wide_over);
+        assert_eq!(shown.len(), 1);
+        assert!(shown[0].ends_with('…'), "{shown:?}");
+        assert!(
+            wide_over
+                .rows(wide_over.len(), 60, &Theme::dark())
+                .iter()
+                .any(|row| row_text(row).ends_with("界x"))
+        );
+
+        let ordinary_text = format!("{}ORDINARY_TAIL", "ordinary body content ".repeat(6));
+        let ordinary = super::tool_view(
+            "bash",
+            "{}",
+            &ordinary_text,
+            &subagent::ChildIndex::default(),
+        );
+        assert!(
+            !ordinary.is_truncated(),
+            "ordinary tool bodies keep their own policy"
+        );
+        let ordinary_rows = ordinary.collapsed_rows(200, &Theme::dark());
+        assert!(
+            ordinary_rows
+                .iter()
+                .any(|row| row_text(row).contains("ORDINARY_TAIL"))
+        );
+    }
+
+    // The cheap predicate and laid-out view must agree so expand ordinals
+    // number only rows the renderer actually truncates.
     #[test]
     fn agrees_with_tool_view() {
         let long_diff: String = (0..17).map(|i| format!("+l{i}\n")).collect();
@@ -2213,6 +2708,32 @@ mod tests {
             // text would push this over it.
             ("list_directory", "{}", listing(&["a", "b", "c"])),
             ("list_directory", "{}", "not a listing at all".to_string()),
+            // A subagent row's body is its awaited summary, which neither the
+            // args width nor the output line count can see. A four-line
+            // summary over a one-line output is the shape that disagreed.
+            (
+                "delegate",
+                r#"{"agent":"reviewer","prompt":"p"}"#,
+                subagent_result_output(4),
+            ),
+            (
+                "delegate",
+                r#"{"agent":"reviewer","prompt":"p"}"#,
+                subagent_result_output(2),
+            ),
+            // No outcome: the body falls back to the output, so the ordinary
+            // line count applies again.
+            (
+                "delegate",
+                r#"{"agent":"reviewer","prompt":"p"}"#,
+                r#"{"id":"sa_0","ordinal":1,"outcome":null}"#.to_string(),
+            ),
+            ("subagent_status", "{}", "not a status envelope".to_string()),
+            (
+                "subagent_cancel",
+                r#"{"ids":["sa_000102030405060708090a0b0c0d0e0f"]}"#,
+                r#"{"cancelled":[],"failed":[]}"#.to_string(),
+            ),
         ];
         for (name, args, output) in cases {
             assert_eq!(
@@ -2546,7 +3067,7 @@ mod tests {
         );
 
         let theme = Theme::dark();
-        let rows = view.rows(view.shown_lines(), 40, &theme);
+        let rows = view.collapsed_rows(40, &theme);
         let style_for = |needle: &str| {
             rows.iter()
                 .flat_map(|row| row.iter())
@@ -2602,6 +3123,30 @@ mod tests {
             .map(|_| ("step", "pending"))
             .collect();
         assert!(!is_truncated("update_plan", "{}", &plan(&short)));
+    }
+
+    /// An awaited `delegate` result whose summary is `lines` long.
+    fn subagent_result_output(lines: usize) -> String {
+        let summary = (0..lines)
+            .map(|index| format!("line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        serde_json::json!({
+            "id": "sa_000102030405060708090a0b0c0d0e0f",
+            "ordinal": 2,
+            "outcome": {
+                "status": "completed",
+                "summary": summary,
+                "changed_files": {
+                    "tracked": [], "shared": [],
+                    "untracked_writes_possible": false, "truncated": false
+                },
+                "verification": [],
+                "unresolved": [],
+                "truncation": {"summary": false, "verification": false, "unresolved": false}
+            }
+        })
+        .to_string()
     }
 
     fn listing(entries: &[&str]) -> String {

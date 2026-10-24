@@ -71,8 +71,20 @@ impl SessionLaunch {
     }
 }
 
+/// Names the current child transcript generation. A newer load request or
+/// reduced child presentation event advances it, so stale completions are
+/// discarded rather than installed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TranscriptRequestId(u64);
+
+impl TranscriptRequestId {
+    pub(crate) fn next(self) -> Self {
+        Self(self.0.wrapping_add(1))
+    }
+}
+
 /// A UI-directed command from the bridge (the driver / mock engine).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum UiCommand {
     /// Submit a prompt. `dispatch` records whether the driver already sent the
     /// prompt to the agent runner (mock engines pre-submit, then forward the
@@ -103,6 +115,13 @@ pub enum UiCommand {
     /// mutation blocks per changed path, or a muted notice when there is
     /// nothing to show.
     DiffScanned(Vec<pluto_engine::tools::DiffOutcome>),
+    /// The exact child transcript requested by Ctrl+o. Loaded through the
+    /// opaque runtime handle rather than through a UI-owned history store.
+    SubagentTranscriptLoaded {
+        id: pluto_engine::identity::SubagentId,
+        request: TranscriptRequestId,
+        entries: Result<Vec<pluto_engine::history::IdentifiedHistoryEntry>, String>,
+    },
     /// A background model refresh completed. The event loop validates and
     /// publishes the resulting catalog at its safe turn boundary.
     ModelCatalogRefreshed(pluto_engine::models::RefreshReport),
@@ -148,6 +167,25 @@ pub enum UiEffect {
     ResolveApproval {
         request_id: String,
         decision: pluto_engine::agent::ApprovalDecision,
+    },
+    /// Resolve the exact displayed tool calls for one child approval request.
+    ResolveSubagentApproval {
+        id: pluto_engine::identity::SubagentId,
+        request_id: pluto_engine::providers::ToolCallId,
+        decisions: Vec<(
+            pluto_engine::providers::ToolCallId,
+            pluto_engine::agent::ApprovalDecision,
+        )>,
+    },
+    /// Cancel only the visibly selected child or children. The engine keeps
+    /// ownership of their actors and terminal persistence.
+    CancelSubagents {
+        ids: Vec<pluto_engine::identity::SubagentId>,
+    },
+    /// Load the exact child transcript for the selected attachment row.
+    LoadSubagentTranscript {
+        id: pluto_engine::identity::SubagentId,
+        request: TranscriptRequestId,
     },
     /// Apply a bundled theme slug; the application layer resolves it.
     SetTheme {

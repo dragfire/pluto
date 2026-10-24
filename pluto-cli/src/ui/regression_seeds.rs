@@ -16,11 +16,22 @@ use crate::ui::frame::ScreenCompile;
 use crate::ui::screen::Screen;
 use crate::ui::screen::test_api::ScreenTestExt;
 use crate::ui::state::UiState;
-use crate::ui::test_utils::norm;
+use crate::ui::test_utils::{Fixture, Step, apply, norm};
 use crate::ui::transcript::{ActivityDetail, LiveContent};
 use crate::ui::view;
-use pluto_engine::agent::{AgentEvent, ApprovalCall, ToolBatchCall, ToolStatus};
+use pluto_engine::agent::{
+    AgentEvent, ApprovalCall, SubagentOccupancySnapshot, ToolBatchCall, ToolStatus,
+};
+use pluto_engine::history::{
+    HistoryEntry, IdentifiedHistoryEntry, Message, MessageId, Role, SubagentMode,
+    ToolCallOccurrence,
+};
+use pluto_engine::identity::SubagentId;
+use pluto_engine::providers::ToolCallId;
 use pluto_engine::tools::ApprovalReason;
+use pluto_engine::tools::subagent::{
+    SubagentEvent, SubagentSnapshot, SubagentStatus, TerminalStatus,
+};
 use pluto_tui::backend::CrosstermBackend;
 use pluto_tui::driver::FrameDriver;
 use pluto_tui::frame::FrameCompiler;
@@ -37,6 +48,177 @@ fn queued_stream_cancellation_renders_retained_text_once_at_acknowledgement() {
     assert_eq!(metrics.frames, 4);
     assert_eq!(metrics.deferred_chunks, 192);
     assert!(metrics.payload_bytes > 0);
+}
+
+#[test]
+fn active_subagent_occupancy_overrides_zen_and_hidden_statusline_preferences() {
+    let mut screen = Screen::new();
+    screen.set_layout(crate::ui::screen::statusline::UiLayout::Zen);
+    screen.statusline_state_mut().set_config(
+        crate::ui::screen::statusline::StatusLineConfig::from_labels_with_order(Some(&[]), None),
+    );
+    let capacity = SubagentOccupancySnapshot::default().capacity;
+    let operation_owned = usize::from(capacity > 0);
+    let detached = usize::from(capacity > 1);
+    let mut fixture = Fixture::default();
+    apply(
+        &mut screen,
+        &Step::SubagentOccupancy {
+            operation_owned,
+            detached,
+        },
+        0,
+        &mut fixture,
+    );
+
+    let frame = view::layout(&screen, 80, 20, &Theme::dark());
+    let status = frame
+        .lines
+        .iter()
+        .filter(|line| line.region == Region::Status)
+        .map(|line| line.plain_text())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(
+        status,
+        format!(
+            "{}/{capacity} subagents ({operation_owned} owned, {detached} detached) · Alt+j",
+            operation_owned + detached
+        )
+    );
+
+    apply(
+        &mut screen,
+        &Step::SubagentOccupancy {
+            operation_owned: 0,
+            detached: 0,
+        },
+        1,
+        &mut fixture,
+    );
+    let empty = view::layout(&screen, 80, 20, &Theme::dark());
+    assert!(
+        empty.lines.iter().all(|line| line.region != Region::Status),
+        "an empty snapshot must leave Zen status hidden: {:?}",
+        empty.lines
+    );
+}
+
+#[test]
+fn children_wait_is_dropped_at_turn_completion_instead_of_cemented() {
+    let mut screen = Screen::new();
+    screen.set_input("complete after child results");
+    assert!(screen.submit_input().is_some());
+    screen.on_event(AgentEvent::TextChunk(
+        "The answer was already visible.".to_string(),
+    ));
+    screen.on_event(AgentEvent::ChildrenWaitStarted);
+
+    assert!(matches!(
+        screen.transcript().live(),
+        LiveContent::WaitingChildren
+    ));
+    assert!(screen.transcript().cemented().iter().any(|item| {
+        matches!(&item.content, LiveContent::Markdown(text) if text == "The answer was already visible.")
+    }));
+
+    screen.on_event(AgentEvent::PromptTurnComplete {
+        response: "The answer was already visible.".to_string(),
+    });
+
+    assert!(
+        screen
+            .transcript()
+            .cemented()
+            .iter()
+            .all(|item| !matches!(item.content, LiveContent::WaitingChildren))
+    );
+    assert_eq!(screen.transcript().live(), &LiveContent::Empty);
+}
+
+// At 38×14, an expanded child used to append its full panel after the root
+// transcript and push the composer below the viewport. The panel now spends
+// only rows left after the root, selected cancel target, and composer.
+#[test]
+fn expanded_child_inspection_preserves_short_viewport_composer_and_root() {
+    let mut screen = Screen::new();
+    screen.start_session("repaint-root");
+    screen.on_event(AgentEvent::TextChunk(
+        "root-content-fidelity remains durable\nroot line two remains durable\nroot line three remains durable\nroot line four remains durable".to_string(),
+    ));
+    let mut fixture = Fixture::default();
+    apply(&mut screen, &Step::ExpandChild, 0, &mut fixture);
+    assert!(screen.expanded_subagent_child().is_some());
+    let child_id = SubagentId::try_from(format!("sa_{:032x}", 7)).unwrap();
+    for index in 0..8 {
+        screen.on_subagent_event(
+            child_id.clone(),
+            1,
+            SubagentEvent::Inner(Box::new(AgentEvent::Notice(format!("child note {index}")))),
+        );
+    }
+
+    let cemented_before_layout = screen.transcript().cemented().len();
+    let frame = view::normalize(&mut screen, &Theme::dark(), 38, 14);
+    let live_rows = frame
+        .lines
+        .iter()
+        .filter(|line| line.region != Region::Cement)
+        .count();
+    let rendered = frame
+        .lines
+        .iter()
+        .map(|line| line.plain_text())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let panel_start = frame
+        .lines
+        .iter()
+        .position(|line| line.region == Region::Live && line.plain_text().contains("↳ Child #1"));
+    let child_panel_rows = panel_start.map_or(0, |start| {
+        frame.lines[start..]
+            .iter()
+            .take_while(|line| line.region == Region::Live)
+            .count()
+    });
+
+    assert!(
+        frame.caret.is_some(),
+        "the composer caret remains available"
+    );
+    assert!(
+        frame
+            .lines
+            .iter()
+            .any(|line| line.region == Region::InputContent),
+        "the composer content remains visible"
+    );
+    assert!(
+        frame.lines.iter().any(|line| {
+            line.region == Region::StateBand && line.plain_text().contains("Esc cancel")
+        }),
+        "the selected child remains visible as a cancel target"
+    );
+    assert!(live_rows <= 14, "expanded live layout has {live_rows} rows");
+    assert!(child_panel_rows <= 10, "panel rows: {child_panel_rows}");
+    assert!(
+        rendered.contains("root-content-fidelity remains durable"),
+        "the root's in-progress Markdown remains visible: {rendered}"
+    );
+    assert!(
+        screen.transcript().cemented().iter().any(|item| {
+            matches!(&item.content, LiveContent::Markdown(text) if text.contains("root-content-fidelity remains durable"))
+        }) || matches!(
+            screen.transcript().live(),
+            LiveContent::Markdown(text) if text.contains("root-content-fidelity remains durable")
+        ),
+        "layout chrome must not rewrite root Markdown"
+    );
+    assert_eq!(screen.transcript().cemented().len(), cemented_before_layout);
+    assert!(
+        !frame.cement_live,
+        "panel height must not cement root content"
+    );
 }
 
 fn assert_frame_fits_terminal(screen: &Screen, terminal_width: u16) {
@@ -689,6 +871,7 @@ fn the_approval_palette_fits_every_narrow_pane() {
     for calls in [vec![call("c1")], vec![call("c1"), call("c2")]] {
         let mut screen = Screen::new();
         screen.on_event(AgentEvent::ApprovalRequested {
+            issuing_message_id: pluto_engine::history::MessageId::from(1),
             request_id: "seed-narrow".to_string(),
             calls,
         });
@@ -727,6 +910,7 @@ fn the_approval_hint_offers_a_digit_for_every_action_row() {
 
     let mut screen = Screen::new();
     screen.on_event(AgentEvent::ApprovalRequested {
+        issuing_message_id: pluto_engine::history::MessageId::from(1),
         request_id: "seed".to_string(),
         calls: vec![pluto_engine::agent::ApprovalCall {
             id: "call-1".to_string(),
@@ -929,6 +1113,7 @@ fn multiline_approval_collapse_does_not_duplicate_growing_activity_rail() {
   "https://raw.githubusercontent.com/anomalyco/opencode/main/packages/opencode/src/project/state.ts" \
   ; do echo "=== $url ==="; curl -fsSL --max-time 20 "$url" 2>&1 | head -80; echo; done"#;
     screen.on_event(AgentEvent::ApprovalRequested {
+        issuing_message_id: pluto_engine::history::MessageId::from(1),
         request_id: "approval".into(),
         calls: vec![ApprovalCall {
             id: "approval-call".into(),
@@ -974,6 +1159,7 @@ fn multiline_approval_collapse_does_not_duplicate_growing_activity_rail() {
     render_next(&mut screen, &compiler, &mut driver, &mut previous, size);
 
     screen.on_event(AgentEvent::ToolBatch {
+        issuing_message_id: 1.into(),
         calls: (0..3)
             .map(|index| ToolBatchCall {
                 id: format!("call-{index}"),
@@ -2408,6 +2594,7 @@ fn a_batch_promotes_its_mutations_together_and_in_dispatch_order() {
         ("r-2", "read_file", r#"{"absolute_path":"src/two.rs"}"#),
     ];
     screen.on_event(AgentEvent::ToolBatch {
+        issuing_message_id: 1.into(),
         calls: dispatch
             .iter()
             .map(|(id, name, _)| pluto_engine::agent::ToolBatchCall {
@@ -2614,6 +2801,91 @@ fn ctrl_r_seed_catches_an_unhandled_reasoning_fold_key() {
     );
     assert!(folded.contains("Ctrl+R show details"), "{folded}");
     assert!(state.screen().turn().is_busy());
+}
+
+#[test]
+fn terminal_child_state_invalidates_an_older_session_view_snapshot() {
+    let id = SubagentId::try_from(format!("sa_{:032x}", 90)).unwrap();
+    let mut state = UiState::new(test_registry());
+    state.start_session("root");
+    state.screen_mut().set_input("delegate a review");
+    state.reduce(UiEvent::Key(Key::Enter));
+    state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::Subagent {
+        id: id.clone(),
+        ordinal: 1,
+        event: Box::new(SubagentEvent::Spawned {
+            snapshot: SubagentSnapshot {
+                id: id.clone(),
+                ordinal: 1,
+                agent: "review".to_string(),
+                title: "Review the change".to_string(),
+                mode: SubagentMode::Spawn,
+                status: SubagentStatus::Working,
+            },
+            occurrence: ToolCallOccurrence {
+                parent_session_id: "root".to_string(),
+                issuing_message_id: MessageId::from(90),
+                call_id: ToolCallId::from("delegate-review"),
+            },
+            model: "test/model".to_string(),
+            child_session_id: "seed-child-session".to_string(),
+        }),
+    })));
+
+    state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::Subagent {
+        id: id.clone(),
+        ordinal: 1,
+        event: Box::new(SubagentEvent::Inner(Box::new(AgentEvent::TextChunk(
+            "TERMINAL-STATE-SEED-ANSWER".to_string(),
+        )))),
+    })));
+    state.reduce(UiEvent::Key(Key::Alt('j')));
+    let request = match state.reduce(UiEvent::Key(Key::Alt('o'))).as_slice() {
+        [
+            UiEffect::LoadSubagentTranscript {
+                id: loaded,
+                request,
+            },
+        ] if loaded == &id => *request,
+        effects => panic!("expected child transcript load, got {effects:?}"),
+    };
+    let stale_snapshot = vec![IdentifiedHistoryEntry {
+        id: MessageId::from(1),
+        entry: HistoryEntry::Message(Message {
+            role: Role::User,
+            content: "review the change".to_string(),
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+            reasoning: None,
+            tool_status: None,
+        }),
+    }];
+
+    state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::Subagent {
+        id: id.clone(),
+        ordinal: 1,
+        event: Box::new(SubagentEvent::State(SubagentSnapshot {
+            id: id.clone(),
+            ordinal: 1,
+            agent: "review".to_string(),
+            title: "Review the change".to_string(),
+            mode: SubagentMode::Spawn,
+            status: SubagentStatus::Finished(TerminalStatus::Completed),
+        })),
+    })));
+
+    state.reduce(UiEvent::App(PlutoEvent::Command(
+        crate::ui::contract::UiCommand::SubagentTranscriptLoaded {
+            id,
+            request,
+            entries: Ok(stale_snapshot),
+        },
+    )));
+    let rendered = ui_state_frame(&state, 120, 32);
+    assert!(
+        rendered.contains("TERMINAL-STATE-SEED-ANSWER"),
+        "{rendered}"
+    );
 }
 
 /// Markdown block spacing contributes rendered rows beyond the source line
@@ -3269,7 +3541,10 @@ fn state_band_reports_active_and_completed_tool_work_without_fraction_only_copy(
             name: "read_file".into(),
         })
         .collect::<Vec<_>>();
-    screen.on_event(AgentEvent::ToolBatch { calls });
+    screen.on_event(AgentEvent::ToolBatch {
+        issuing_message_id: 1.into(),
+        calls,
+    });
     for index in 0..5 {
         screen.on_event(AgentEvent::ToolStarted {
             id: format!("read-{index}"),
@@ -3363,6 +3638,7 @@ fn state_band_calls_the_post_tool_gap_working() {
 fn state_band_singular_approval_uses_a_singular_verb() {
     let mut screen = Screen::new();
     screen.on_event(AgentEvent::ApprovalRequested {
+        issuing_message_id: pluto_engine::history::MessageId::from(1),
         request_id: "singular-approval".into(),
         calls: vec![ApprovalCall {
             id: "call-1".into(),
@@ -4027,4 +4303,518 @@ fn expansion_holds(state: &UiState, thought: &str) -> bool {
             LiveContent::ActivityExpanded(activity) => activity.reasoning.text().contains(thought),
             _ => false,
         })
+}
+
+fn reduce_agent(state: &mut UiState, event: AgentEvent) {
+    state.reduce(UiEvent::App(PlutoEvent::Agent(event)));
+}
+
+fn ui_state_frame(state: &UiState, width: u16, height: u16) -> String {
+    view::layout(state.screen(), width, height, &Theme::dark())
+        .lines
+        .iter()
+        .map(|line| line.plain_text())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn register_unspawned_delegate(
+    state: &mut UiState,
+    child_id: &SubagentId,
+    ordinal: u16,
+    message_id: pluto_engine::history::MessageId,
+    call_id: &str,
+) {
+    reduce_agent(
+        state,
+        AgentEvent::ToolBatch {
+            issuing_message_id: message_id,
+            calls: vec![ToolBatchCall {
+                id: call_id.to_string(),
+                name: "delegate".to_string(),
+            }],
+        },
+    );
+    reduce_agent(
+        state,
+        AgentEvent::ToolStarted {
+            id: call_id.to_string(),
+            name: "delegate".to_string(),
+            args: r#"{"agent":"reviewer","prompt":"Review the module","mode":"spawn"}"#.into(),
+        },
+    );
+    reduce_agent(
+        state,
+        AgentEvent::ToolResult {
+            id: call_id.to_string(),
+            name: "delegate".to_string(),
+            output: serde_json::json!({
+                "id": child_id.as_ref(),
+                "ordinal": ordinal,
+                "outcome": serde_json::Value::Null
+            })
+            .to_string(),
+            status: ToolStatus::Ok,
+        },
+    );
+}
+
+fn spawn_for_occurrence(
+    child_id: SubagentId,
+    ordinal: u16,
+    message_id: pluto_engine::history::MessageId,
+    call_id: &str,
+) -> AgentEvent {
+    AgentEvent::Subagent {
+        id: child_id.clone(),
+        ordinal,
+        event: Box::new(SubagentEvent::Spawned {
+            snapshot: pluto_engine::tools::subagent::SubagentSnapshot {
+                id: child_id.clone(),
+                ordinal,
+                agent: "reviewer".to_string(),
+                title: "late child arrival".to_string(),
+                mode: pluto_engine::history::SubagentMode::Spawn,
+                status: pluto_engine::tools::subagent::SubagentStatus::Working,
+            },
+            occurrence: pluto_engine::history::ToolCallOccurrence {
+                parent_session_id: "root".to_string(),
+                issuing_message_id: message_id,
+                call_id: pluto_engine::providers::ToolCallId::from(call_id),
+            },
+            model: "test/model".to_string(),
+            child_session_id: format!("child-{ordinal}"),
+        }),
+    }
+}
+
+// A result is held in its batch while a sibling is unresolved. A delayed
+// `Spawned` event must refresh the child index before the send row cements.
+#[test]
+fn a_late_spawn_updates_a_held_send_row_before_batch_cement() {
+    let child_id = SubagentId::try_from(format!("sa_{:032x}", 4)).unwrap();
+    let mut state = UiState::new(test_registry());
+    state.start_session("root");
+    let delegate_message = pluto_engine::history::MessageId::from(55);
+    register_unspawned_delegate(&mut state, &child_id, 4, delegate_message, "delegate-4");
+
+    let send_message = pluto_engine::history::MessageId::from(56);
+    reduce_agent(
+        &mut state,
+        AgentEvent::ToolBatch {
+            issuing_message_id: send_message,
+            calls: vec![
+                ToolBatchCall {
+                    id: "send-4".to_string(),
+                    name: "subagent_send".to_string(),
+                },
+                ToolBatchCall {
+                    id: "sibling-bash".to_string(),
+                    name: "bash".to_string(),
+                },
+            ],
+        },
+    );
+    reduce_agent(
+        &mut state,
+        AgentEvent::ToolStarted {
+            id: "send-4".to_string(),
+            name: "subagent_send".to_string(),
+            args: serde_json::json!({"id": child_id.as_ref(), "text": "Stop and report."})
+                .to_string(),
+        },
+    );
+    reduce_agent(
+        &mut state,
+        AgentEvent::ToolStarted {
+            id: "sibling-bash".to_string(),
+            name: "bash".to_string(),
+            args: r#"{"command":"true"}"#.to_string(),
+        },
+    );
+    reduce_agent(
+        &mut state,
+        AgentEvent::ToolResult {
+            id: "send-4".to_string(),
+            name: "subagent_send".to_string(),
+            output: r#"{"route":"steered"}"#.to_string(),
+            status: ToolStatus::Ok,
+        },
+    );
+    assert!(state.screen().transcript().cemented().iter().all(|item| {
+        !matches!(&item.content, LiveContent::ToolComplete { name, .. } if name == "subagent_send")
+    }));
+
+    reduce_agent(
+        &mut state,
+        spawn_for_occurrence(child_id, 4, delegate_message, "delegate-4"),
+    );
+    reduce_agent(
+        &mut state,
+        AgentEvent::ToolResult {
+            id: "sibling-bash".to_string(),
+            name: "bash".to_string(),
+            output: "done".to_string(),
+            status: ToolStatus::Ok,
+        },
+    );
+
+    let frame = ui_state_frame(&state, 120, 32);
+    assert!(frame.contains("Sent to  #4 reviewer"), "{frame}");
+    assert!(
+        !frame.contains("Sent to  sa_00000000…"),
+        "the held row kept its fallback id: {frame}"
+    );
+}
+
+// Late child facts update later rows only; cemented send and cancel rows keep
+// their snapshots, including the expanded cancel output.
+#[test]
+fn a_late_spawn_preserves_cemented_send_cancel_rows_and_cancel_expansion() {
+    let child_id = SubagentId::try_from(format!("sa_{:032x}", 4)).unwrap();
+    let mut state = UiState::new(test_registry());
+    state.start_session("root");
+    let delegate_message = pluto_engine::history::MessageId::from(65);
+    register_unspawned_delegate(&mut state, &child_id, 4, delegate_message, "delegate-4");
+
+    reduce_agent(
+        &mut state,
+        AgentEvent::ToolStarted {
+            id: "send-4".to_string(),
+            name: "subagent_send".to_string(),
+            args: serde_json::json!({"id": child_id.as_ref(), "text": "Stop and report."})
+                .to_string(),
+        },
+    );
+    reduce_agent(
+        &mut state,
+        AgentEvent::ToolResult {
+            id: "send-4".to_string(),
+            name: "subagent_send".to_string(),
+            output: r#"{"route":"steered"}"#.to_string(),
+            status: ToolStatus::Ok,
+        },
+    );
+    reduce_agent(
+        &mut state,
+        AgentEvent::ToolStarted {
+            id: "cancel-4".to_string(),
+            name: "subagent_cancel".to_string(),
+            args: serde_json::json!({"ids": [child_id.as_ref()]}).to_string(),
+        },
+    );
+    reduce_agent(
+        &mut state,
+        AgentEvent::ToolResult {
+            id: "cancel-4".to_string(),
+            name: "subagent_cancel".to_string(),
+            output: serde_json::json!({
+                "cancelled": [],
+                "failed": [[child_id.as_ref(), {
+                    "code": "CleanupIncomplete",
+                    "message": format!(
+                        "{}FROZEN_EXPANSION_SENTINEL",
+                        "the cancellation deadline passed while the writer lease remained active; ".repeat(5)
+                    )
+                }]]
+            })
+            .to_string(),
+            status: ToolStatus::Ok,
+        },
+    );
+    let before_spawn = ui_state_frame(&state, 120, 32);
+    assert!(
+        before_spawn.contains("Sent to  sa_00000000…"),
+        "{before_spawn}"
+    );
+    assert!(
+        before_spawn.contains("Cancelled  sa_00000000…"),
+        "{before_spawn}"
+    );
+    assert!(
+        !before_spawn.contains("FROZEN_EXPANSION_SENTINEL"),
+        "{before_spawn}"
+    );
+
+    reduce_agent(
+        &mut state,
+        spawn_for_occurrence(child_id, 4, delegate_message, "delegate-4"),
+    );
+    let after_spawn = ui_state_frame(&state, 120, 32);
+    assert!(
+        after_spawn.contains("Sent to  sa_00000000…"),
+        "{after_spawn}"
+    );
+    assert!(
+        after_spawn.contains("Cancelled  sa_00000000…"),
+        "{after_spawn}"
+    );
+    assert!(
+        !after_spawn.contains("FROZEN_EXPANSION_SENTINEL"),
+        "{after_spawn}"
+    );
+    assert!(after_spawn.contains("child #4 ["), "{after_spawn}");
+    assert!(after_spawn.contains("late child arrival"), "{after_spawn}");
+
+    state.reduce(UiEvent::Key(Key::Ctrl('o')));
+    let expanded = ui_state_frame(&state, 120, 32);
+    assert!(
+        expanded.contains("↳ Cancelled sa_00000000… — 1 of 1 failed — full output"),
+        "{expanded}"
+    );
+    assert!(
+        expanded.contains("sa_00000000… CleanupIncomplete:"),
+        "{expanded}"
+    );
+    assert!(expanded.contains("FROZEN_EXPANSION_SENTINEL"), "{expanded}");
+    assert!(expanded.contains("child #4 ["), "{expanded}");
+    assert!(expanded.contains("late child arrival"), "{expanded}");
+}
+
+// Long report rows stay one bounded collapsed line while `ctrl+o` reaches
+// their retained text. The result summary spans lines in the tool payload;
+// the final one must survive the report's one-line presentation.
+#[test]
+fn subagent_reports_clip_only_the_collapsed_rows_and_expand_the_full_text() {
+    let result_tail = "TRAILING_SUMMARY_SENTINEL";
+    let long = format!("{}\n{result_tail}", "界 reviewer evidence ".repeat(12));
+    let report_cases = [
+        (
+            "subagent_result",
+            r#"{"mode":"all"}"#.to_string(),
+            serde_json::json!({
+                "finished": [["sa_000102030405060708090a0b0c0d0e0f", {
+                    "status": "completed",
+                    "summary": long,
+                    "changed_files": {"tracked": [], "shared": [],
+                                      "untracked_writes_possible": false, "truncated": false},
+                    "verification": [], "unresolved": [],
+                    "truncation": {"summary": false, "verification": false, "unresolved": false}
+                }]],
+                "pending": [], "failed": [], "timed_out": false
+            })
+            .to_string(),
+            result_tail,
+        ),
+        (
+            "subagent_cancel",
+            serde_json::json!({"ids": ["sa_000102030405060708090a0b0c0d0e0f"]}).to_string(),
+            serde_json::json!({
+                "cancelled": [],
+                "failed": [["sa_000102030405060708090a0b0c0d0e0f", {
+                    "code": "CleanupIncomplete",
+                    "message": format!("{}CANCEL_FAILURE_SENTINEL", "界 cleanup remained in flight ".repeat(10))
+                }]]
+            })
+            .to_string(),
+            "CANCEL_FAILURE_SENTINEL",
+        ),
+        (
+            "subagent_status",
+            "{}".to_string(),
+            serde_json::json!({
+                "subagents": [{
+                    "ordinal": 4,
+                    "agent": "reviewer",
+                    "title": format!("{}STATUS_TITLE_SENTINEL", "界 status detail ".repeat(10)),
+                    "status": {"state": "working", "detail": null}
+                }],
+                "failed": [], "failed_rows": []
+            })
+            .to_string(),
+            "STATUS_TITLE_SENTINEL",
+        ),
+    ];
+
+    for (name, args, output, tail) in report_cases {
+        let mut state = UiState::new(test_registry());
+        reduce_agent(
+            &mut state,
+            AgentEvent::ToolStarted {
+                id: "report".to_string(),
+                name: name.to_string(),
+                args,
+            },
+        );
+        reduce_agent(
+            &mut state,
+            AgentEvent::ToolResult {
+                id: "report".to_string(),
+                name: name.to_string(),
+                output,
+                status: ToolStatus::Ok,
+            },
+        );
+        let collapsed = ui_state_frame(&state, 160, 48);
+        assert!(
+            collapsed.contains("ctrl+o to expand"),
+            "{name}: {collapsed}"
+        );
+        assert!(!collapsed.contains(tail), "{name}: {collapsed}");
+
+        state.reduce(UiEvent::Key(Key::Ctrl('o')));
+        let expanded = ui_state_frame(&state, 160, 48);
+        assert!(expanded.contains(tail), "{name}: {expanded}");
+    }
+}
+
+// Awaited completion totals render from the durable tool result, so a live
+// row and a restored row report the same usage and elapsed time.
+#[test]
+fn awaited_delegate_completion_metrics_render_and_restore_from_the_result() {
+    let call_id = pluto_engine::providers::ToolCallId::from("delegate-await");
+    let args = serde_json::json!({
+        "agent": "reviewer",
+        "prompt": "Audit the saved request path.",
+        "mode": "await",
+        "title": "Saved request audit"
+    })
+    .to_string();
+    let output = serde_json::json!({
+        "id": "sa_000102030405060708090a0b0c0d0e0f",
+        "ordinal": 2,
+        "outcome": {
+            "status": "completed",
+            "summary": "The saved request path passed.",
+            "changed_files": {"tracked": ["runner.rs"], "shared": [],
+                              "untracked_writes_possible": false, "truncated": false},
+            "verification": [], "unresolved": [],
+            "truncation": {"summary": false, "verification": false, "unresolved": false}
+        },
+        "reported_input_tokens": 1_200,
+        "reported_output_tokens": 300,
+        "elapsed_ms": 12_900
+    })
+    .to_string();
+
+    let mut live = UiState::new(test_registry());
+    live.start_session("root");
+    reduce_agent(
+        &mut live,
+        AgentEvent::ToolStarted {
+            id: call_id.as_str().to_string(),
+            name: "delegate".to_string(),
+            args: args.clone(),
+        },
+    );
+    reduce_agent(
+        &mut live,
+        AgentEvent::ToolResult {
+            id: call_id.as_str().to_string(),
+            name: "delegate".to_string(),
+            output: output.clone(),
+            status: ToolStatus::Ok,
+        },
+    );
+    let live_frame = ui_state_frame(&live, 140, 32);
+    assert!(
+        live_frame.contains("completed · 1 file · 1500 tokens · 12s"),
+        "{live_frame}"
+    );
+
+    let mut restored = UiState::new(test_registry());
+    restored.start_session("root");
+    let entries = vec![
+        pluto_engine::history::IdentifiedHistoryEntry {
+            id: pluto_engine::history::MessageId::from(1),
+            entry: pluto_engine::history::HistoryEntry::Message(pluto_engine::history::Message {
+                role: pluto_engine::history::Role::Assistant,
+                content: String::new(),
+                tool_call_id: None,
+                tool_calls: vec![pluto_engine::providers::ToolCall {
+                    id: call_id.clone(),
+                    name: "delegate".to_string(),
+                    args: pluto_engine::providers::ToolCallArgs::from(args),
+                }],
+                reasoning: None,
+                tool_status: None,
+            }),
+        },
+        pluto_engine::history::IdentifiedHistoryEntry {
+            id: pluto_engine::history::MessageId::from(2),
+            entry: pluto_engine::history::HistoryEntry::Message(pluto_engine::history::Message {
+                role: pluto_engine::history::Role::Tool,
+                content: output,
+                tool_call_id: Some(call_id.as_str().to_string()),
+                tool_calls: Vec::new(),
+                reasoning: None,
+                tool_status: Some(pluto_engine::history::ToolOutcome::Ok),
+            }),
+        },
+    ];
+    restored.restore_identified_transcript(&entries, 20);
+    let restored_frame = ui_state_frame(&restored, 140, 32);
+    assert!(
+        restored_frame.contains("completed · 1 file · 1500 tokens · 12s"),
+        "{restored_frame}"
+    );
+
+    let mut invalid = UiState::new(test_registry());
+    reduce_agent(
+        &mut invalid,
+        AgentEvent::ToolStarted {
+            id: "legacy-await".to_string(),
+            name: "delegate".to_string(),
+            args: r#"{"agent":"reviewer","mode":"await"}"#.to_string(),
+        },
+    );
+    reduce_agent(
+        &mut invalid,
+        AgentEvent::ToolResult {
+            id: "legacy-await".to_string(),
+            name: "delegate".to_string(),
+            output: serde_json::json!({
+                "id": "sa_000102030405060708090a0b0c0d0e0f",
+                "ordinal": 2,
+                "outcome": {
+                    "status": "completed",
+                    "summary": "The old result remains readable.",
+                    "changed_files": {"tracked": [], "shared": [],
+                                      "untracked_writes_possible": false, "truncated": false}
+                },
+                "reported_input_tokens": "unavailable",
+                "reported_output_tokens": 300,
+                "elapsed_ms": 12_900
+            })
+            .to_string(),
+            status: ToolStatus::Ok,
+        },
+    );
+    let invalid_frame = ui_state_frame(&invalid, 140, 32);
+    assert!(
+        invalid_frame.contains("The old result remains readable."),
+        "{invalid_frame}"
+    );
+    assert!(!invalid_frame.contains(" tokens · "), "{invalid_frame}");
+}
+
+#[test]
+fn child_session_view_rows_never_exceed_the_terminal_width() {
+    use crate::ui::screen::statusline::UiLayout;
+
+    for ui_layout in [UiLayout::Transcript, UiLayout::Zen] {
+        for width in 1..=40u16 {
+            let mut screen = crate::ui::test_utils::screen_with_child_session(ui_layout, 100);
+            for scrolled in [false, true] {
+                if scrolled {
+                    view::normalize(&mut screen, &Theme::dark(), width, 14);
+                    for _ in 0..40 {
+                        screen.handle_overlay_key(Key::PageUp);
+                    }
+                }
+                let frame = view::layout(&screen, width, 14, &Theme::dark());
+                for line in frame
+                    .lines
+                    .iter()
+                    .filter(|line| line.region == Region::Palette)
+                {
+                    let text = line.plain_text();
+                    assert!(
+                        UnicodeWidthStr::width(text.as_str()) <= usize::from(width),
+                        "{ui_layout:?} width {width}, scrolled {scrolled}: {text:?}"
+                    );
+                }
+            }
+        }
+    }
 }

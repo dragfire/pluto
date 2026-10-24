@@ -8,14 +8,27 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
-use crate::agent::budget::{BudgetKind, BudgetWarning, PromptTurnBudget, PromptTurnBudgetTracker};
+use super::actor::OperationBudgetUsage;
+use super::subagent::CompletionNoticeSweep;
+use super::subagent::OperationRecordFailureKey;
+use super::subagent::PendingFinalAnswer;
+use crate::agent::budget::PromptTurnBudgetTracker;
+use crate::agent::budget::SharedTokenCeiling;
+use crate::agent::child::OperationActivityHandle;
 use crate::agent::protocol::{
-    AgentInput, AgentPhase, AgentState, ApprovalDecision, CompactionBudgetDecision,
-    MAX_PENDING_STEER_BYTES, MAX_PENDING_STEERS, SteerId, SteerRejection, SteerRequest,
+    AgentInput, AgentPhase, AgentState, ApprovalDecision, MAX_PENDING_STEER_BYTES,
+    MAX_PENDING_STEERS, SteerId, SteerRejection, SteerRequest,
 };
 use crate::agent::{AgentError, Result};
-use crate::providers::{TokenUsage, ToolCall, ToolCallId};
-
+use crate::history::MessageId;
+use crate::history::NoticeId;
+use crate::history::ToolCallOccurrence;
+use crate::identity::OperationId;
+use crate::identity::RuntimeKey;
+use crate::identity::SubagentId;
+use crate::providers::{TokenUsage, ToolCallId};
+use std::sync::Mutex;
+use tokio::sync::watch;
 type ToolTasks = HashMap<ToolCallId, AbortOnDropHandle<Result<()>>>;
 
 pub(super) struct LlmTask {
@@ -48,7 +61,7 @@ impl LlmTask {
 /// them behind one boundary makes that an invariant rather than three fields
 /// every call site has to remember to update together.
 #[derive(Default)]
-struct SteerQueue {
+pub(super) struct SteerQueue {
     pending: VecDeque<SteerRequest>,
     ids: HashSet<SteerId>,
     bytes: usize,
@@ -95,17 +108,18 @@ impl SteerQueue {
         self.pending.iter()
     }
 }
-
 /// Actor-owned state. Only `ExecutingTools` owns tool tasks; persisted pending
 /// IDs are a projection of that map, never a second live collection.
 pub(super) struct TurnState {
-    phase: AgentPhase<ToolTasks>,
-    tracker: Option<PromptTurnBudgetTracker>,
-    approval_decisions: HashMap<ToolCallId, ApprovalDecision>,
-    llm_task: Option<LlmTask>,
-    pending_agent: Option<String>,
-    steers: SteerQueue,
-    deferred: VecDeque<AgentInput>,
+    pub(super) phase: AgentPhase<ToolTasks>,
+    pub(super) operation_id: Option<OperationId>,
+    pub(super) issuing_message_id: Option<MessageId>,
+    pub(super) tracker: Option<PromptTurnBudgetTracker>,
+    pub(super) approval_decisions: HashMap<ToolCallId, ApprovalDecision>,
+    pub(super) llm_task: Option<LlmTask>,
+    pub(super) pending_agent: Option<String>,
+    pub(super) steers: SteerQueue,
+    pub(super) deferred: VecDeque<AgentInput>,
     /// Calls whose cancellation records could not be written, and which the
     /// durable state therefore still lists as pending.
     ///
@@ -114,13 +128,35 @@ pub(super) struct TurnState {
     /// recording the fault before the records land is what makes an unanswered
     /// tool call permanent. Retried before this session does anything else that
     /// would overwrite the state it is relying on.
-    unreconciled: Vec<ToolCallId>,
+    pub(super) unreconciled: Vec<ToolCallId>,
+    /// Shared operation accounting for the root, absent on standalone runners.
+    pub(super) activity: Option<OperationActivityHandle>,
+    /// Synchronous operation-wide token admission shared with owned children.
+    pub(super) token_ceiling: Option<SharedTokenCeiling>,
+    pub(super) source_usage: Arc<Mutex<crate::agent::BudgetUsage>>,
+    pub(super) tool_occurrences: HashMap<ToolCallId, ToolCallOccurrence>,
+    pub(super) completion_notice_sweep: CompletionNoticeSweep,
+    pub(super) completion_notice_boundary_remaining: Option<usize>,
+    pub(super) operation_children_changed: Option<watch::Receiver<u64>>,
+    pub(super) operation_runtime_key: Option<RuntimeKey>,
+    pub(super) operation_owned_notice_ids: HashSet<NoticeId>,
+    pub(super) completion_notice_attempts: HashMap<NoticeId, u8>,
+    pub(super) reported_notice_failures: HashSet<NoticeId>,
+    pub(super) reported_persistence_failures: HashSet<SubagentId>,
+    pub(super) operation_snapshot_attempts: u8,
+    pub(super) reported_operation_query_failure: bool,
+    pub(super) reported_operation_record_failures: HashSet<OperationRecordFailureKey>,
+    pub(super) completion_notice_retry_at: Option<Instant>,
+    pub(super) pending_final_answer: Option<PendingFinalAnswer>,
+    pub(super) force_continuation_pending: bool,
 }
 
 impl TurnState {
     pub(super) fn new(state: AgentState) -> Self {
         let mut turn = Self {
             phase: AgentPhase::Idle,
+            operation_id: None,
+            issuing_message_id: None,
             tracker: None,
             approval_decisions: HashMap::new(),
             llm_task: None,
@@ -128,6 +164,24 @@ impl TurnState {
             steers: SteerQueue::default(),
             deferred: VecDeque::new(),
             unreconciled: Vec::new(),
+            activity: None,
+            token_ceiling: None,
+            source_usage: Arc::new(Mutex::new(crate::agent::BudgetUsage::default())),
+            tool_occurrences: HashMap::new(),
+            completion_notice_sweep: CompletionNoticeSweep::default(),
+            completion_notice_boundary_remaining: None,
+            operation_children_changed: None,
+            operation_runtime_key: None,
+            operation_owned_notice_ids: HashSet::new(),
+            completion_notice_attempts: HashMap::new(),
+            reported_notice_failures: HashSet::new(),
+            reported_persistence_failures: HashSet::new(),
+            operation_snapshot_attempts: 0,
+            reported_operation_query_failure: false,
+            reported_operation_record_failures: HashSet::new(),
+            completion_notice_retry_at: None,
+            pending_final_answer: None,
+            force_continuation_pending: false,
         };
         turn.set_phase(state);
         turn
@@ -139,25 +193,30 @@ impl TurnState {
             self.phase,
             AgentPhase::AwaitingLlm { .. } | AgentPhase::ExecutingTools { .. }
         );
-        let deadline = self.tracker.as_mut().and_then(|budget| {
-            budget.set_active(active, Instant::now());
-            budget.active_deadline()
+        let now = Instant::now();
+        if let Some(budget) = self.tracker.as_mut() {
+            budget.set_active(active, now);
+        }
+        let deadline = self.tracker.as_ref().and_then(|budget| {
+            self.activity
+                .as_ref()
+                .map(|activity| activity.active_deadline(budget.max_active_duration()))
+                .unwrap_or_else(|| budget.active_deadline())
         });
         let wake = match self.deferred.pop_front() {
             Some(input) => Wake::Input(Box::new(input)),
-            None => next_wake(input_rx, deadline).await,
-        };
-        // Biased input polling must not let continuous internal traffic defer
-        // an expired deadline. Only external control inputs preempt it.
-        match wake {
-            Wake::Input(input)
-                if deadline.is_some_and(|deadline| Instant::now() >= deadline)
-                    && !preempts_budget(&input) =>
-            {
-                Wake::Deadline
+            None => {
+                next_wake(
+                    input_rx,
+                    deadline,
+                    self.operation_id,
+                    self.operation_children_changed.as_mut(),
+                    self.completion_notice_retry_at,
+                )
+                .await
             }
-            wake => wake,
-        }
+        };
+        self.normalize_wake(deadline, wake)
     }
 
     pub(super) fn snapshot(&self) -> AgentState {
@@ -165,6 +224,7 @@ impl TurnState {
             AgentPhase::Idle => AgentPhase::Idle,
             AgentPhase::Faulted(error) => AgentPhase::Faulted(error.clone()),
             AgentPhase::AwaitingLlm { phase } => AgentPhase::AwaitingLlm { phase: *phase },
+            AgentPhase::AwaitingChildren => AgentPhase::AwaitingChildren,
             AgentPhase::AwaitingApproval {
                 request_id,
                 calls,
@@ -182,10 +242,20 @@ impl TurnState {
 
     pub(super) fn set_phase(&mut self, state: AgentState) {
         let mut tasks = self.take_tools();
+        if !matches!(state, AgentPhase::AwaitingChildren) {
+            self.operation_children_changed = None;
+            self.operation_runtime_key = None;
+            self.completion_notice_retry_at = None;
+        }
+        if matches!(state, AgentPhase::Idle | AgentPhase::Faulted(_)) {
+            self.operation_id = None;
+            self.issuing_message_id = None;
+        }
         self.phase = match state {
             AgentPhase::Idle => AgentPhase::Idle,
             AgentPhase::Faulted(error) => AgentPhase::Faulted(error),
             AgentPhase::AwaitingLlm { phase } => AgentPhase::AwaitingLlm { phase },
+            AgentPhase::AwaitingChildren => AgentPhase::AwaitingChildren,
             AgentPhase::AwaitingApproval {
                 request_id,
                 calls,
@@ -202,43 +272,26 @@ impl TurnState {
         };
     }
 
-    fn tools_mut(phase: &mut AgentPhase<ToolTasks>) -> Result<&mut ToolTasks> {
+    pub(super) fn tools_mut(phase: &mut AgentPhase<ToolTasks>) -> Result<&mut ToolTasks> {
         match phase {
             AgentPhase::ExecutingTools { pending } => Ok(pending),
             AgentPhase::Idle
             | AgentPhase::Faulted(_)
             | AgentPhase::AwaitingLlm { .. }
+            | AgentPhase::AwaitingChildren
             | AgentPhase::AwaitingApproval { .. } => Err(AgentError::Failure(
                 "tool dispatch outside the executing phase".to_string(),
             )),
         }
     }
 
-    pub(super) fn ensure_tool_phase(&self) -> Result<()> {
-        if matches!(self.phase, AgentPhase::ExecutingTools { .. }) {
-            Ok(())
-        } else {
-            Err(AgentError::Failure(
-                "tool dispatch outside the executing phase".to_string(),
-            ))
-        }
-    }
-
-    pub(super) fn insert_tool(
-        &mut self,
-        id: ToolCallId,
-        handle: AbortOnDropHandle<Result<()>>,
-    ) -> Result<()> {
-        Self::tools_mut(&mut self.phase)?.insert(id, handle);
-        Ok(())
-    }
-
-    fn take_tools(&mut self) -> ToolTasks {
+    pub(super) fn take_tools(&mut self) -> ToolTasks {
         match &mut self.phase {
             AgentPhase::ExecutingTools { pending } => std::mem::take(pending),
             AgentPhase::Idle
             | AgentPhase::Faulted(_)
             | AgentPhase::AwaitingLlm { .. }
+            | AgentPhase::AwaitingChildren
             | AgentPhase::AwaitingApproval { .. } => HashMap::new(),
         }
     }
@@ -277,127 +330,9 @@ impl TurnState {
         self.approval_decisions.clear();
     }
 
-    pub(super) fn take_tracker(&mut self) -> Option<PromptTurnBudgetTracker> {
-        self.tracker.take()
-    }
-
-    /// Reserve an auxiliary (summarization) request against the prompt-turn
-    /// budget, or report why the turn must stop.
-    pub(super) fn reserve_compaction_budget(
-        &mut self,
-        reserved_tokens: u64,
-    ) -> (Option<BudgetKind>, CompactionBudgetDecision) {
-        let Some(budget) = self.tracker.as_mut() else {
-            let kind = BudgetKind::ModelRequests;
-            return (Some(kind), CompactionBudgetDecision::StopTurn(kind));
-        };
-        if budget.active_time_exhausted(Instant::now()) {
-            let kind = BudgetKind::ActiveTime;
-            return (Some(kind), CompactionBudgetDecision::StopTurn(kind));
-        }
-        (
-            None,
-            budget.reserve_auxiliary_request(reserved_tokens).map_or(
-                CompactionBudgetDecision::Proceed,
-                CompactionBudgetDecision::Declined,
-            ),
-        )
-    }
-
     pub(super) fn record_tool_outcome(&mut self, id: &ToolCallId, succeeded: bool) {
         if let Some(budget) = self.tracker.as_mut() {
             budget.record_tool_outcome(id, succeeded);
-        }
-    }
-
-    pub(super) fn record_auxiliary_usage(
-        &mut self,
-        reservation: u64,
-        usage: Option<&TokenUsage>,
-    ) -> Option<BudgetWarning> {
-        self.tracker
-            .as_mut()?
-            .record_auxiliary_usage(reservation, usage)
-    }
-
-    pub(super) fn auxiliary_budget_stop(&self) -> Option<BudgetKind> {
-        let budget = self.tracker.as_ref()?;
-        if budget.active_time_exhausted(Instant::now()) {
-            Some(BudgetKind::ActiveTime)
-        } else if budget.tokens_exhausted() {
-            Some(BudgetKind::TotalTokens)
-        } else {
-            None
-        }
-    }
-
-    pub(super) fn record_model_usage(
-        &mut self,
-        usage: Option<&TokenUsage>,
-    ) -> Option<BudgetWarning> {
-        self.tracker.as_mut()?.record_usage(usage)
-    }
-
-    pub(super) fn model_budget_stop(
-        &self,
-        calls: &[ToolCall],
-    ) -> Option<(BudgetKind, Vec<ToolCallId>)> {
-        let budget = self.tracker.as_ref()?;
-        let has_pending_steers = !self.steers.is_empty();
-        // A response that asks for no tools is a finished answer: the
-        // cap is spent, but nothing further will be spent either, so
-        // the prompt turn completes normally rather than being stopped
-        // one step short of the reply the user is waiting for.
-        if budget.tokens_exhausted() && (!calls.is_empty() || has_pending_steers) {
-            return Some((
-                BudgetKind::TotalTokens,
-                calls.iter().map(|call| call.id.clone()).collect(),
-            ));
-        }
-        // Same shape as the token check, and for the same reason: a
-        // response asking for no tools is a finished answer, and
-        // stopping there would withhold the reply rather than prevent
-        // waste. A queued steer also stays the execution — the user has
-        // just supplied the correction this limit exists to ask for.
-        if !calls.is_empty() && !has_pending_steers && budget.no_progress_exhausted() {
-            return Some((
-                BudgetKind::NoProgress,
-                calls.iter().map(|call| call.id.clone()).collect(),
-            ));
-        }
-        None
-    }
-
-    pub(super) fn no_progress_warning(&mut self) -> Option<BudgetWarning> {
-        self.tracker.as_mut()?.no_progress_warning()
-    }
-
-    /// Account for a model request that is about to start, creating the
-    /// prompt-turn tracker on demand.
-    pub(super) fn begin_model_request(
-        &mut self,
-        default_budget: PromptTurnBudget,
-    ) -> Option<BudgetKind> {
-        // `get_or_insert_with` rather than an `if let`: entering
-        // `AwaitingLlm` always happens inside a prompt turn, so a
-        // missing tracker is a bug — and the safe response to that bug
-        // is an enforced budget, not a silently unbounded run.
-        //
-        // The spec is read by the caller, not cached at boot: an agent
-        // swapped in between prompt turns brings its own budget, and a
-        // cached limit would run the new agent under the old one's.
-        let budget = self
-            .tracker
-            .get_or_insert_with(|| PromptTurnBudgetTracker::new(default_budget));
-        if budget.active_time_exhausted(Instant::now()) {
-            Some(BudgetKind::ActiveTime)
-        } else if budget.has_model_request_available() {
-            budget.record_model_request();
-            None
-        } else {
-            // Checked before the request is spawned, so the limit is a
-            // promise about requests actually sent.
-            Some(BudgetKind::ModelRequests)
         }
     }
 
@@ -411,12 +346,6 @@ impl TurnState {
         self.tracker
             .as_ref()
             .map(|budget| budget.budget().max_model_silence_duration())
-    }
-
-    pub(super) fn record_dispatched_calls(&mut self, calls: &[ToolCall]) {
-        if let Some(budget) = self.tracker.as_mut() {
-            budget.record_dispatched_calls(calls);
-        }
     }
 
     pub(super) fn llm_attempts(&self) -> u32 {
@@ -447,10 +376,6 @@ impl TurnState {
 
     pub(super) fn set_approval_decision(&mut self, id: ToolCallId, decision: ApprovalDecision) {
         self.approval_decisions.insert(id, decision);
-    }
-
-    pub(super) fn approval_decision(&self, id: &ToolCallId) -> Option<ApprovalDecision> {
-        self.approval_decisions.get(id).copied()
     }
 
     pub(super) fn has_approval_decision(&self, id: &ToolCallId) -> bool {
@@ -493,8 +418,8 @@ impl TurnState {
         &mut self,
         input_rx: &mut mpsc::Receiver<AgentInput>,
         reason: &str,
-    ) {
-        drain_prompt_turn_inputs(input_rx, &mut self.deferred, reason);
+    ) -> Vec<AgentInput> {
+        drain_prompt_turn_inputs(input_rx, &mut self.deferred, reason)
     }
 
     pub(super) fn has_unreconciled(&self) -> bool {
@@ -508,14 +433,112 @@ impl TurnState {
     pub(super) fn restore_unreconciled(&mut self, unresolved: Vec<ToolCallId>) {
         self.unreconciled = unresolved;
     }
-}
 
+    pub(super) fn normalize_wake(&self, deadline: Option<Instant>, wake: Wake) -> Wake {
+        // Biased polling must not let internal completion traffic defer an
+        // expired deadline. Recheck the source clock because a child transition
+        // may have paused active work after this deadline snapshot was armed.
+        match wake {
+            Wake::Input(input)
+                if deadline.is_some_and(|deadline| Instant::now() >= deadline)
+                    && self.active_time_exhausted()
+                    && !preempts_budget(&input) =>
+            {
+                Wake::Deadline
+            }
+            Wake::ChildrenChanged { .. } | Wake::NoticeRetry { .. }
+                if deadline.is_some_and(|deadline| Instant::now() >= deadline)
+                    && self.active_time_exhausted() =>
+            {
+                Wake::Deadline
+            }
+            wake => wake,
+        }
+    }
+
+    pub(super) fn active_elapsed(&self) -> Duration {
+        self.activity
+            .as_ref()
+            .map(OperationActivityHandle::active_elapsed)
+            .or_else(|| {
+                self.tracker
+                    .as_ref()
+                    .map(|tracker| tracker.active_elapsed(Instant::now()))
+            })
+            .unwrap_or_default()
+    }
+
+    pub(super) fn active_time_exhausted(&self) -> bool {
+        self.tracker
+            .as_ref()
+            .is_some_and(|tracker| tracker.active_time_exhausted_at(self.active_elapsed()))
+    }
+
+    pub(super) fn budget_usage(&self) -> Option<crate::agent::BudgetUsage> {
+        self.operation_budget_usage()
+            .map(|snapshot| snapshot.aggregate)
+    }
+
+    pub(super) fn source_usage_snapshot(&self) -> crate::agent::BudgetUsage {
+        *self
+            .source_usage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(super) fn operation_budget_usage(&self) -> Option<OperationBudgetUsage> {
+        let root_source = self.source_usage_snapshot();
+        let mut usage = self
+            .tracker
+            .as_ref()
+            .map(|tracker| tracker.usage_with_active_elapsed(self.active_elapsed()))
+            .unwrap_or_default();
+        merge_source_usage(&mut usage, root_source);
+        if let Some(activity) = &self.activity {
+            let child = activity.snapshot().child_usage;
+            // Children share the operation's token ceiling, but their model
+            // requests and active intervals are not root round trips/time.
+            usage.tool_calls = usage.tool_calls.saturating_add(child.tool_calls);
+            usage.reported_input_tokens = usage
+                .reported_input_tokens
+                .saturating_add(child.reported_input_tokens);
+            usage.reported_output_tokens = usage
+                .reported_output_tokens
+                .saturating_add(child.reported_output_tokens);
+            usage.cached_input_tokens = usage
+                .cached_input_tokens
+                .saturating_add(child.cached_input_tokens);
+            usage.cache_write_tokens = usage
+                .cache_write_tokens
+                .saturating_add(child.cache_write_tokens);
+        }
+        (self.tracker.is_some() || root_source != crate::agent::BudgetUsage::default()).then_some(
+            OperationBudgetUsage {
+                aggregate: usage,
+                root_source,
+            },
+        )
+    }
+
+    pub(super) fn reset_operation_children_state(&mut self) {
+        self.operation_children_changed = None;
+        self.operation_runtime_key = None;
+        self.operation_owned_notice_ids.clear();
+        self.completion_notice_attempts.clear();
+        self.reported_notice_failures.clear();
+        self.reported_persistence_failures.clear();
+        self.operation_snapshot_attempts = 0;
+        self.reported_operation_query_failure = false;
+        self.reported_operation_record_failures.clear();
+        self.completion_notice_retry_at = None;
+        self.pending_final_answer = None;
+        self.force_continuation_pending = false;
+    }
+}
 /// Why `run_loop` woke up.
 ///
-/// The actor has exactly two sources of work — an input, or the prompt turn
-/// running out of active time — and collapsing them into one type keeps the
-/// `select!` out of the loop body, where transition, persistence, and dispatch
-/// already live.
+/// Inputs, child-lifecycle changes, bounded persistence retries, and active-time
+/// expiry share one wake type so transitions stay in the actor loop.
 #[derive(Debug)]
 pub(super) enum Wake {
     Input(Box<AgentInput>),
@@ -524,6 +547,18 @@ pub(super) enum Wake {
     Deadline,
     /// Every sender is gone; the actor is done.
     ChannelClosed,
+    /// A subscribed child lifecycle changed or the subscription closed.
+    ChildrenChanged {
+        operation: OperationId,
+        revision: u64,
+    },
+    ChildrenWatchClosed {
+        operation: OperationId,
+    },
+    /// A bounded retry for a pending completion notice or operation snapshot.
+    NoticeRetry {
+        operation: OperationId,
+    },
 }
 
 /// Wait for the next input, or for the active-time deadline, whichever lands
@@ -538,12 +573,40 @@ pub(super) enum Wake {
 /// deadline. That matters for exactly one case: a cancellation that arrives in
 /// the same poll as the deadline must be handled as a cancellation, because the
 /// user asked for it and cancellation is what they will be told happened.
-async fn next_wake(input_rx: &mut mpsc::Receiver<AgentInput>, deadline: Option<Instant>) -> Wake {
-    let Some(deadline) = deadline else {
+pub(super) async fn next_wake(
+    input_rx: &mut mpsc::Receiver<AgentInput>,
+    deadline: Option<Instant>,
+    operation: Option<OperationId>,
+    children_changed: Option<&mut watch::Receiver<u64>>,
+    retry_at: Option<Instant>,
+) -> Wake {
+    let Some(operation) = operation else {
         return match input_rx.recv().await {
             Some(input) => Wake::Input(Box::new(input)),
             None => Wake::ChannelClosed,
         };
+    };
+    let mut children_changed = children_changed;
+    let children_wake = async {
+        match children_changed.as_deref_mut() {
+            Some(receiver) => match receiver.changed().await {
+                Ok(()) => Ok(*receiver.borrow_and_update()),
+                Err(_) => Err(()),
+            },
+            None => std::future::pending().await,
+        }
+    };
+    let retry_wake = async {
+        match retry_at {
+            Some(at) => tokio::time::sleep_until(at).await,
+            None => std::future::pending().await,
+        }
+    };
+    let deadline_wake = async {
+        match deadline {
+            Some(at) => tokio::time::sleep_until(at).await,
+            None => std::future::pending().await,
+        }
     };
     tokio::select! {
         biased;
@@ -551,43 +614,61 @@ async fn next_wake(input_rx: &mut mpsc::Receiver<AgentInput>, deadline: Option<I
             Some(input) => Wake::Input(Box::new(input)),
             None => Wake::ChannelClosed,
         },
-        () = tokio::time::sleep_until(deadline) => Wake::Deadline,
+        result = children_wake => match result {
+            Ok(revision) => Wake::ChildrenChanged { operation, revision },
+            Err(()) => Wake::ChildrenWatchClosed { operation },
+        },
+        () = retry_wake => Wake::NoticeRetry { operation },
+        () = deadline_wake => Wake::Deadline,
     }
 }
 
 /// Whether an input outranks an expired budget.
 ///
-/// Deliberately tiny. Cancellation and shutdown are the user and the host
-/// asking for something they must get regardless of what the engine decided a
-/// microsecond earlier, and an agent switch changes no state at all — it is
-/// intercepted before the FSM and queued to the next boundary. Every other
-/// input is a background task reporting on work the budget has already ended.
+/// Cancellation and shutdown must be handled regardless of what the engine
+/// decided a microsecond earlier. Switches and steers also change upcoming
+/// work, so they must be routed before an expired deadline is applied. Reports
+/// from completed background work do not outrank the deadline.
 pub(super) fn preempts_budget(input: &AgentInput) -> bool {
-    matches!(
-        input,
+    match input {
         AgentInput::CancelRequested
-            | AgentInput::ShutdownRequested
-            | AgentInput::AgentSwitchRequested { .. }
-            | AgentInput::Steer(_)
-    )
+        | AgentInput::ShutdownRequested
+        | AgentInput::AgentSwitchRequested { .. }
+        | AgentInput::Steer(_)
+        | AgentInput::SubagentSteer { .. }
+        | AgentInput::SubagentApprovalResolved { .. }
+        | AgentInput::SubagentApprovalWithdrawn { .. }
+        | AgentInput::SubagentActivityChanged { .. } => true,
+        AgentInput::Prompt(_)
+        | AgentInput::ApprovalResolved { .. }
+        | AgentInput::ApprovalCallResolved { .. }
+        | AgentInput::StreamingStarted
+        | AgentInput::ReasoningStarted
+        | AgentInput::LlmCompleted { .. }
+        | AgentInput::ContinueAfterChildren { .. }
+        | AgentInput::CompleteAfterChildren { .. }
+        | AgentInput::CompactionStarted { .. }
+        | AgentInput::CompactionFinished { .. }
+        | AgentInput::LlmFailed(_)
+        | AgentInput::LlmCancelled
+        | AgentInput::ToolCompleted { .. }
+        | AgentInput::ToolFailed { .. }
+        | AgentInput::ToolTaskFailed { .. } => false,
+    }
 }
 
-/// Drop the queued inputs belonging to a prompt turn that just ended, keeping
-/// the control inputs that outlive it.
+/// Drain inputs that belong to the prompt turn being finalized.
 ///
-/// The input channel carries two very different kinds of traffic: reports from
-/// this prompt turn's background tasks, and external requests from the frontend.
-/// Ending a prompt turn invalidates the first — delivering a `ToolCompleted` for
-/// a call that was just cancelled would walk the FSM back out of `Idle` — but
-/// says nothing about the second. A `ShutdownRequested` swallowed here leaves
-/// the actor running with nobody left to ask it to stop.
+/// Control inputs survive cleanup, while messages are returned so the actor can
+/// resolve them as rejected instead of admitting them into a later operation.
 pub(super) fn drain_prompt_turn_inputs(
     input_rx: &mut mpsc::Receiver<AgentInput>,
     deferred: &mut VecDeque<AgentInput>,
     reason: &str,
-) {
+) -> Vec<AgentInput> {
+    let mut rejected_messages = Vec::new();
     while let Ok(input) = input_rx.try_recv() {
-        if preempts_budget(&input) {
+        if survives_cleanup(&input) {
             let input_kind: &'static str = (&input).into();
             tracing::debug!(
                 input_kind,
@@ -597,9 +678,23 @@ pub(super) fn drain_prompt_turn_inputs(
             deferred.push_back(input);
         } else {
             let input_kind: &'static str = (&input).into();
-            tracing::debug!(input_kind, reason, "dropping input queued during cleanup");
+            match input {
+                message @ (AgentInput::Steer(_)
+                | AgentInput::SubagentSteer { .. }
+                | AgentInput::SubagentApprovalResolved { .. }
+                | AgentInput::SubagentApprovalWithdrawn { .. }) => {
+                    tracing::debug!(
+                        input_kind,
+                        reason,
+                        "rejecting message queued during cleanup"
+                    );
+                    rejected_messages.push(message);
+                }
+                _ => tracing::debug!(input_kind, reason, "dropping input queued during cleanup"),
+            }
         }
     }
+    rejected_messages
 }
 
 /// Stop every background task belonging to the current prompt turn and wait for
@@ -639,6 +734,94 @@ pub(super) fn unresolved_calls(state: &AgentState) -> Vec<ToolCallId> {
             calls.iter().map(|call| call.id.clone()).collect()
         }
         AgentState::ExecutingTools { pending } => pending.iter().cloned().collect(),
-        AgentState::Idle | AgentState::AwaitingLlm { .. } | AgentState::Faulted(_) => Vec::new(),
+        AgentState::Idle
+        | AgentState::AwaitingLlm { .. }
+        | AgentState::AwaitingChildren
+        | AgentState::Faulted(_) => Vec::new(),
+    }
+}
+
+pub(super) fn merge_source_usage(
+    usage: &mut crate::agent::BudgetUsage,
+    source: crate::agent::BudgetUsage,
+) {
+    // These counters are committed at source boundaries; the tracker may have
+    // reserved a model request that admission later refused to start.
+    usage.model_requests = source.model_requests;
+    usage.tool_calls = source.tool_calls;
+    usage.reported_input_tokens = source.reported_input_tokens;
+    usage.reported_output_tokens = source.reported_output_tokens;
+    usage.cached_input_tokens = source.cached_input_tokens;
+    usage.cache_write_tokens = source.cache_write_tokens;
+}
+
+pub(super) fn record_source_model_request(source: &Mutex<crate::agent::BudgetUsage>) {
+    let mut usage = source
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    usage.model_requests = usage.model_requests.saturating_add(1);
+}
+
+pub(super) fn record_source_tool_calls(source: &Mutex<crate::agent::BudgetUsage>, count: usize) {
+    let mut usage = source
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    usage.tool_calls = usage.tool_calls.saturating_add(count);
+}
+
+pub(super) fn record_source_response(
+    source: &Mutex<crate::agent::BudgetUsage>,
+    ceiling: Option<&SharedTokenCeiling>,
+    reported: Option<&TokenUsage>,
+) {
+    if let Some(ceiling) = ceiling {
+        ceiling.charge(reported);
+    }
+    let Some(reported) = reported else {
+        return;
+    };
+    let mut usage = source
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    usage.reported_input_tokens = usage
+        .reported_input_tokens
+        .saturating_add(reported.input_tokens);
+    usage.reported_output_tokens = usage
+        .reported_output_tokens
+        .saturating_add(reported.output_tokens);
+    usage.cached_input_tokens = usage
+        .cached_input_tokens
+        .saturating_add(reported.cached_input_tokens);
+    usage.cache_write_tokens = usage
+        .cache_write_tokens
+        .saturating_add(reported.cache_write_tokens);
+}
+
+/// Whether an input remains valid after the current prompt operation ends.
+pub(super) fn survives_cleanup(input: &AgentInput) -> bool {
+    match input {
+        AgentInput::CancelRequested
+        | AgentInput::ShutdownRequested
+        | AgentInput::AgentSwitchRequested { .. } => true,
+        AgentInput::Prompt(_)
+        | AgentInput::ApprovalResolved { .. }
+        | AgentInput::ApprovalCallResolved { .. }
+        | AgentInput::Steer(_)
+        | AgentInput::SubagentSteer { .. }
+        | AgentInput::SubagentApprovalResolved { .. }
+        | AgentInput::SubagentApprovalWithdrawn { .. }
+        | AgentInput::SubagentActivityChanged { .. }
+        | AgentInput::StreamingStarted
+        | AgentInput::ReasoningStarted
+        | AgentInput::LlmCompleted { .. }
+        | AgentInput::ContinueAfterChildren { .. }
+        | AgentInput::CompleteAfterChildren { .. }
+        | AgentInput::CompactionStarted { .. }
+        | AgentInput::CompactionFinished { .. }
+        | AgentInput::LlmFailed(_)
+        | AgentInput::LlmCancelled
+        | AgentInput::ToolCompleted { .. }
+        | AgentInput::ToolFailed { .. }
+        | AgentInput::ToolTaskFailed { .. } => false,
     }
 }

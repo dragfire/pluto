@@ -35,7 +35,37 @@ pub(crate) use self::content::{
     SpinnerDetail, ToolCallPreparation, ToolGroupMember, expansion_of, paragraph_boundary,
 };
 use self::policy::is_promoted_call;
+use super::toolview::subagent::{ChildFacts, ChildIndex};
 use super::toolview::{GROUP_MIN, is_groupable};
+
+/// How much of a session's work a restored history holds.
+#[derive(Debug)]
+pub(crate) enum RestoredHistory {
+    /// The session has finished; nothing it did is missing.
+    Complete,
+    /// The session is still running.
+    Open {
+        /// Every call id with a saved result or cancellation.
+        results: HashSet<String>,
+        /// The newest entry is an assistant message, so its streamed text and
+        /// reasoning were saved.
+        assistant_saved: bool,
+        /// Saved assistant requests with reasoning since the last user
+        /// message, oldest first.
+        saved_requests: Vec<SavedRequest>,
+    },
+}
+
+/// One saved assistant request, as reconciliation needs it.
+#[derive(Debug)]
+pub(crate) struct SavedRequest {
+    /// The ids of the calls it issued.
+    pub(crate) calls: Vec<String>,
+    pub(crate) reasoning: String,
+    /// It saved answer text, which closes the compact rail its reasoning
+    /// streamed into.
+    pub(crate) answered: bool,
+}
 
 /// The transcript's state: cemented scrollback, the live region, and the
 /// bookkeeping that governs what may cross between them.
@@ -93,6 +123,15 @@ pub struct Transcript {
     /// Detail to restore when a completed tool segment returns to the waiting
     /// spinner. It is refreshed by `Screen` at the start of each turn.
     spinner_detail: Option<SpinnerDetail>,
+    /// What this session knows about its children, for the subagent rows whose
+    /// payloads name a child by id alone.
+    ///
+    /// `Screen` fills it — the transcript cannot, because child records are
+    /// its sibling's state, not its own. Each cemented block then takes a
+    /// frozen subset of the children *its* rows name, so a later arrival
+    /// cannot rewrite a block already in the terminal's scrollback. The live
+    /// region reads this accumulator directly, where changing is correct.
+    children: ChildIndex,
 }
 
 impl Default for Transcript {
@@ -115,6 +154,7 @@ impl Default for Transcript {
             activity_detail: ActivityDetail::Verbose,
             workspace_root: None,
             spinner_detail: None,
+            children: ChildIndex::default(),
         }
     }
 }
@@ -127,6 +167,49 @@ impl Transcript {
     /// `cement_live`.
     pub(crate) fn cemented(&self) -> &[CementedItem] {
         &self.cemented
+    }
+
+    /// Bound the transcript retained for one child actor. Root transcripts
+    /// keep their existing history policy; child output is a live attachment
+    /// and must not grow with the actor's lifetime.
+    pub(crate) fn enforce_child_limits(
+        &mut self,
+        max_items: usize,
+        max_bytes: usize,
+        max_live_text_bytes: usize,
+    ) -> bool {
+        let mut truncated = self.live.truncate_child_text(max_live_text_bytes);
+        let per_item_limit = max_live_text_bytes;
+        for item in &mut self.cemented {
+            if item.content.estimated_bytes() > per_item_limit {
+                truncated |= item.content.truncate_child_text(per_item_limit);
+            }
+        }
+
+        let mut bytes = self.live.estimated_bytes().saturating_add(
+            self.cemented
+                .iter()
+                .map(|item| item.content.estimated_bytes())
+                .sum::<usize>(),
+        );
+        let mut remove = 0;
+        while self.cemented.len().saturating_sub(remove) > max_items || bytes > max_bytes {
+            let Some(item) = self.cemented.get(remove) else {
+                break;
+            };
+            bytes = bytes.saturating_sub(item.content.estimated_bytes());
+            remove += 1;
+        }
+        if remove > 0 {
+            let removed_ids = self.cemented[..remove]
+                .iter()
+                .map(|item| item.id)
+                .collect::<HashSet<_>>();
+            self.expanded_items.retain(|id| !removed_ids.contains(id));
+            self.cemented.drain(..remove);
+            truncated = true;
+        }
+        truncated
     }
 
     /// The in-progress region: what the model is currently producing.
@@ -278,6 +361,7 @@ impl Transcript {
                     content,
                     LiveContent::Empty
                         | LiveContent::Spinner { .. }
+                        | LiveContent::WaitingChildren
                         | LiveContent::ToolCallPreparation(_)
                         // A compact activity that contains only a volatile
                         // preparation receipt has no durable transcript
@@ -335,10 +419,65 @@ impl Transcript {
     }
 
     pub(super) fn cement_railed(&mut self, content: LiveContent, rail: Option<Rail>) {
+        // Resolved from the content rather than passed in, so a caller that
+        // cements a subagent row cannot forget to join it: the parser that
+        // reads an id for display is the one that reports which ids it read.
+        let children = self
+            .children
+            .subset(content.named_children().iter().map(String::as_str));
+        self.cement_railed_with_children(content, rail, children);
+    }
+
+    /// [`Self::cement`] with facts taken from an existing block instead of the
+    /// accumulator — for an expansion companion, which must name its children
+    /// exactly as the row it expands did.
+    pub(super) fn cement_with_children(&mut self, content: LiveContent, children: ChildIndex) {
+        self.cement_railed_with_children(content, None, children);
+    }
+
+    fn cement_railed_with_children(
+        &mut self,
+        content: LiveContent,
+        rail: Option<Rail>,
+        children: ChildIndex,
+    ) {
         let mut item = CementedItem::new(self.next_cement_id, content);
         item.rail = rail;
+        item.children = children;
         self.cemented.push(item);
         self.next_cement_id = self.next_cement_id.saturating_add(1);
+    }
+
+    /// The children this session knows about, for the live region's rows.
+    pub(crate) fn children(&self) -> &ChildIndex {
+        &self.children
+    }
+
+    /// Record what is known about a child, for the rows that name it by id.
+    ///
+    /// Called by `Screen` before the row that needs it cements. A later call
+    /// for the same child can only add its final spend — ordinal and agent are
+    /// assigned once — and reaches blocks cemented afterwards, never the ones
+    /// already written.
+    pub(crate) fn note_child(&mut self, id: impl Into<String>, facts: ChildFacts) {
+        self.children.note(id, facts);
+    }
+
+    /// Re-freeze every cemented block's child facts from the accumulator.
+    ///
+    /// Bootstrap only, and ordering is the whole reason it exists: a resumed
+    /// transcript is rebuilt before `restore_subagents` loads the child
+    /// records, so those blocks cemented with nothing to join. This runs once
+    /// the records are in, before the first frame — which is also why it may
+    /// rewrite cement at all.
+    pub(crate) fn rejoin_cemented_children(&mut self) {
+        let Self {
+            children, cemented, ..
+        } = self;
+        for item in cemented.iter_mut() {
+            item.children =
+                children.subset(item.content.named_children().iter().map(String::as_str));
+        }
     }
 
     /// `/clear`: drop the visible transcript, keeping only the durable session
@@ -361,6 +500,95 @@ impl Transcript {
         self.cemented
             .retain(|item| matches!(item.content, LiveContent::SessionHeader { .. }));
         self.expanded_items.clear();
+    }
+
+    /// Drop live state that a just-restored durable history already shows.
+    ///
+    /// The engine saves a tool result before emitting it, and an assistant
+    /// message before dispatching its calls. Every settled call is therefore
+    /// durable, and only unsaved streamed text and running calls stay live.
+    pub(crate) fn drop_restored_live(&mut self, restored: &RestoredHistory) {
+        let RestoredHistory::Open {
+            results,
+            assistant_saved,
+            saved_requests,
+        } = restored
+        else {
+            self.live = LiveContent::Empty;
+            self.running.clear();
+            self.railed.clear();
+            self.batch = None;
+            self.settled.clear();
+            return;
+        };
+        match &mut self.live {
+            LiveContent::Markdown(_) | LiveContent::Reasoning(_) => {
+                if *assistant_saved {
+                    self.live = LiveContent::Empty;
+                }
+            }
+            LiveContent::Activity(activity) => {
+                // A compact rail appends each request's reasoning, so only the
+                // saved prefix from requests whose calls it holds belongs to
+                // the restored receipt; equal text from an earlier segment
+                // does not. The rail keeps its caption, as a reopened rail
+                // does. A prefix that does not match, such as one trimmed by
+                // the live-text cap, stays: a repeated thought is recoverable,
+                // an erased one is not.
+                let heading = activity.heading.clone();
+                let thought = activity.take_reasoning();
+                let unsaved = if *assistant_saved {
+                    ""
+                } else {
+                    saved_requests
+                        .iter()
+                        .filter(|request| {
+                            !request.answered
+                                && request
+                                    .calls
+                                    .iter()
+                                    .any(|id| activity.calls.iter().any(|call| call.id == *id))
+                        })
+                        .fold(thought.as_str(), |rest, request| {
+                            rest.strip_prefix(request.reasoning.as_str())
+                                .unwrap_or(rest)
+                        })
+                };
+                activity.heading = heading;
+                activity.push_reasoning(unsaved);
+                activity.calls.retain(|call| !results.contains(&call.id));
+                if !activity.has_content() && activity.preparing.is_none() {
+                    self.live = LiveContent::Empty;
+                }
+            }
+            LiveContent::Empty
+            | LiveContent::Spinner { .. }
+            | LiveContent::WaitingChildren
+            | LiveContent::ToolCallPreparation(_)
+            | LiveContent::ThoughtReceipt { .. }
+            | LiveContent::ActivityReceipt(_)
+            | LiveContent::ActivityExpanded(_)
+            | LiveContent::ToolComplete { .. }
+            | LiveContent::ToolExpanded { .. }
+            | LiveContent::ReasoningExpanded(_)
+            | LiveContent::ToolGroup { .. }
+            | LiveContent::ToolGroupExpanded { .. }
+            | LiveContent::ChildAttachment { .. }
+            | LiveContent::Error(_)
+            | LiveContent::ApprovalRejected { .. }
+            | LiveContent::BudgetExhausted { .. }
+            | LiveContent::Notice(_)
+            | LiveContent::Echo(_)
+            | LiveContent::SessionHeader { .. }
+            | LiveContent::SessionUpdate(_) => {}
+        }
+        self.settled.clear();
+        if let Some(roster) = &mut self.batch {
+            roster.retain(|id| !results.contains(id));
+            if roster.is_empty() {
+                self.batch = None;
+            }
+        }
     }
 
     /// Cement the live rail once the batch it is showing has fully settled and
@@ -405,6 +633,19 @@ impl Transcript {
         self.live = LiveContent::Activity(ActivityState::resumed(heading));
     }
 
+    /// Settle every call still running as cancelled, through the same path a
+    /// real cancelled result takes.
+    pub(crate) fn interrupt_running(&mut self, output: &str) {
+        let running = self
+            .running
+            .iter()
+            .map(|tool| (tool.id.clone(), tool.name.clone()))
+            .collect::<Vec<_>>();
+        for (id, name) in running {
+            self.on_tool_result(&id, name, output.to_string(), ToolStatus::Cancelled, false);
+        }
+    }
+
     /// Drop the dispatch bookkeeping a finished turn owns. `railed` is scoped to
     /// the turn for the same reason `running` is: the next turn's calls carry
     /// fresh ids, and retaining the old set would only grow without bound.
@@ -428,16 +669,20 @@ impl Transcript {
     pub fn expand_latest(&mut self) -> bool {
         let item = self.cemented.iter().rev().find(|item| {
             !self.expanded_items.contains(&item.id)
-                && (item.content.is_expandable_tool() || item.content.is_expandable_reasoning())
+                && (item.is_expandable_tool() || item.content.is_expandable_reasoning())
         });
         let Some(item) = item else {
             return false;
         };
         let id = item.id;
+        // The original's frozen facts, not whatever the index holds now: an
+        // expansion that named a child differently from the row it expands
+        // would read as a different call.
+        let children = item.children.clone();
         let Some(expansion) = expansion_of(&item.content) else {
             return false;
         };
-        self.cement(expansion);
+        self.cement_with_children(expansion, children);
         self.expanded_items.insert(id);
         true
     }
@@ -458,10 +703,11 @@ impl Transcript {
             return false;
         };
         let id = item.id;
+        let children = item.children.clone();
         let Some(expansion) = expansion_of(&item.content) else {
             return false;
         };
-        self.cement(expansion);
+        self.cement_with_children(expansion, children);
         self.expanded_items.insert(id);
         true
     }
@@ -474,7 +720,7 @@ impl Transcript {
     pub(super) fn expandable_items(&self) -> Vec<&CementedItem> {
         self.cemented
             .iter()
-            .filter(|item| item.content.is_expandable_tool())
+            .filter(|item| item.is_expandable_tool())
             .collect()
     }
 

@@ -2,12 +2,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Result;
-use pluto_engine::agent::AgentRunner;
+use pluto_engine::agent::{AgentRunner, SubagentRuntimeHandle};
 use pluto_engine::config::EngineConfig;
 use pluto_engine::credentials;
 use pluto_engine::history::WorkspaceKey;
 use pluto_engine::models::{RefreshReason, RefreshScope, RefreshService};
 use pluto_engine::tools::ApprovalPolicy;
+use pluto_engine::tools::subagent::{ApprovalRouteOutcome, SubagentError};
 
 use super::renderer::ActiveRenderer;
 use super::session::TaskRegistrar;
@@ -39,6 +40,7 @@ use std::time::SystemTime;
 /// crosses into the UI layer.
 pub(super) struct EffectDeps {
     runner: Arc<AgentRunner>,
+    subagents: Option<SubagentRuntimeHandle>,
     session_id: String,
     catalog: ThemeCatalog,
     workspace: PathBuf,
@@ -57,6 +59,7 @@ pub(super) struct EffectDeps {
 /// What an [`EffectDeps`] is built from.
 pub(super) struct EffectParts {
     pub(super) runner: Arc<AgentRunner>,
+    pub(super) subagents: Option<SubagentRuntimeHandle>,
     pub(super) session_id: String,
     pub(super) catalog: ThemeCatalog,
     pub(super) workspace: PathBuf,
@@ -67,6 +70,10 @@ pub(super) struct EffectParts {
 }
 
 impl EffectDeps {
+    pub(super) fn subagents(&self) -> Option<&SubagentRuntimeHandle> {
+        self.subagents.as_ref()
+    }
+
     pub(super) fn refresh_service(&self) -> Option<RefreshService> {
         self.refresh.clone()
     }
@@ -96,6 +103,7 @@ impl EffectDeps {
     pub(super) fn new(parts: EffectParts) -> Self {
         let EffectParts {
             runner,
+            subagents,
             session_id,
             catalog,
             workspace,
@@ -106,6 +114,7 @@ impl EffectDeps {
         } = parts;
         Self {
             runner,
+            subagents,
             session_id,
             catalog,
             workspace,
@@ -153,6 +162,95 @@ impl EffectDeps {
                 decision,
             } => {
                 self.runner.resolve_approval(request_id, decision).await?;
+                ExecutionOutcome::Continue
+            }
+            UiEffect::ResolveSubagentApproval {
+                id,
+                request_id,
+                decisions,
+            } => {
+                if let Some(handle) = self.subagents.clone() {
+                    self.tasks.register(
+                        "subagent_approval",
+                        tokio::spawn(async move {
+                            match handle
+                                .resolve_child_approval(&id, &request_id, decisions)
+                                .await
+                            {
+                                Ok(ApprovalRouteOutcome::Applied) => {}
+                                Ok(ApprovalRouteOutcome::Withdrawn)
+                                | Ok(ApprovalRouteOutcome::AlreadyResolved) => {
+                                    tracing::debug!(subagent_id = %id, "child approval was already withdrawn or resolved");
+                                }
+                                Err(error @ (SubagentError::UnknownSubagent(_)
+                                | SubagentError::SubagentFinished(_)
+                                | SubagentError::SubagentStopping(_))) => {
+                                    tracing::debug!(subagent_id = %id, %error, "child approval decision was no longer applicable");
+                                }
+                                Err(error) => {
+                                    tracing::warn!(subagent_id = %id, %error, "child approval decision failed");
+                                }
+                            }
+                        }),
+                    );
+                }
+                ExecutionOutcome::Continue
+            }
+            UiEffect::CancelSubagents { ids } => {
+                if let Some(handle) = self.subagents.clone() {
+                    self.tasks.register(
+                        "subagent_cancel",
+                        tokio::spawn(async move {
+                            for (id, result) in handle.cancel_selected(&ids).await {
+                                match result {
+                                    Ok(_) => {}
+                                    Err(error @ (SubagentError::UnknownSubagent(_)
+                                    | SubagentError::SubagentFinished(_)
+                                    | SubagentError::SubagentStopping(_))) => {
+                                        tracing::debug!(subagent_id = %id, %error, "selected child cancellation was no longer applicable");
+                                    }
+                                    Err(error) => {
+                                        tracing::warn!(subagent_id = %id, %error, "selected child cancellation failed");
+                                    }
+                                }
+                            }
+                        }),
+                    );
+                }
+                ExecutionOutcome::Continue
+            }
+            UiEffect::LoadSubagentTranscript { id, request } => {
+                if let Some(handle) = self.subagents.clone() {
+                    let control = self.control.clone();
+                    self.tasks.register(
+                        "subagent_transcript",
+                        tokio::spawn(async move {
+                            let entries = match handle.restore_transcript(&id).await {
+                                Ok(Some(entries)) => Ok(entries),
+                                Ok(None) => {
+                                    Err("child transcript is no longer available".to_string())
+                                }
+                                Err(error) => {
+                                    tracing::warn!(subagent_id = %id, %error, "failed to restore child transcript");
+                                    Err("child transcript could not be loaded".to_string())
+                                }
+                            };
+                            if control
+                                .send(crate::ui::contract::UiCommand::SubagentTranscriptLoaded {
+                                    id,
+                                    request,
+                                    entries,
+                                })
+                                .await
+                                .is_err()
+                            {
+                                tracing::debug!(
+                                    "child transcript result arrived after the UI ended"
+                                );
+                            }
+                        }),
+                    );
+                }
                 ExecutionOutcome::Continue
             }
             UiEffect::SetTheme { slug } => {
@@ -748,6 +846,7 @@ mod tests {
         let (control_tx, _control_rx) = mpsc::channel(16);
         let deps = EffectDeps::new(EffectParts {
             runner: runner().await,
+            subagents: None,
             session_id: "s-1".to_string(),
             catalog: ThemeCatalog::load(workspace.path()),
             workspace: workspace.path().to_path_buf(),
@@ -788,6 +887,7 @@ mod tests {
         let (control_tx, _control_rx) = mpsc::channel(1);
         let deps = EffectDeps::new(EffectParts {
             runner: Arc::clone(&runner),
+            subagents: None,
             session_id: "s-1".to_string(),
             catalog: ThemeCatalog::load(root.path()),
             workspace: root.path().to_path_buf(),

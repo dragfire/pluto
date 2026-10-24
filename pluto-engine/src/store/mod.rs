@@ -7,9 +7,11 @@ use std::time::SystemTime;
 use thiserror::Error;
 
 use crate::agent::{AgentState, AgentTransition, BudgetKind, ToolStatus};
+use crate::identity::{NoticeId, RuntimeKey, SubagentId};
 use crate::providers::ToolCall;
 use crate::providers::ToolCallId;
 use crate::tools::PermissionRule;
+use serde_json::Value;
 
 /// Failures returned by the history-store boundary.
 ///
@@ -48,6 +50,51 @@ pub enum HistoryError {
     },
     #[error("invalid permission grant: {detail}")]
     InvalidGrant { detail: String },
+    #[error(
+        "tool-call occurrence does not identify an assistant call in session {parent_session_id:?} at message {issuing_message_id}"
+    )]
+    InvalidSubagentOccurrence {
+        parent_session_id: String,
+        issuing_message_id: i64,
+    },
+    #[error("invalid subagent record {subagent_id:?}: {detail}")]
+    InvalidSubagentRecord { subagent_id: String, detail: String },
+    #[error("subagent ordinal space is exhausted for parent session {parent_session_id:?}")]
+    SubagentOrdinalExhausted { parent_session_id: String },
+    #[error("subagent outcome is {actual_bytes} bytes; maximum is {max_bytes}")]
+    SubagentOutcomeTooLarge {
+        actual_bytes: usize,
+        max_bytes: usize,
+    },
+    #[error("subagent status page limit {requested} is outside 1..={max}")]
+    InvalidSubagentPageLimit { requested: u8, max: u8 },
+    #[error(
+        "subagent registration conflicts with an existing id or child session: {subagent_id:?}"
+    )]
+    SubagentIdentityConflict { subagent_id: String },
+    #[error("could not confirm terminal persistence for subagent {subagent_id:?}")]
+    SubagentTerminalCommitUnconfirmed { subagent_id: String },
+    #[error("unknown completion notice {notice_id:?}")]
+    UnknownCompletionNotice { notice_id: String },
+    #[error("completion notice {notice_id:?} belongs to a different parent session")]
+    CompletionNoticeParentMismatch { notice_id: String },
+    #[error("completion notice {notice_id:?} is not eligible for delivery")]
+    CompletionNoticeIneligible { notice_id: String },
+    #[error("completion notice {notice_id:?} is not terminal yet")]
+    CompletionNoticeNotTerminal { notice_id: String },
+    #[error("completion notice parent session {session_id:?} is not a root session")]
+    CompletionNoticeParentNotRoot { session_id: String },
+    #[error("invalid completion notice {notice_id:?}: {detail}")]
+    InvalidCompletionNotice { notice_id: String, detail: String },
+    #[error("completion notice is {actual_bytes} bytes; maximum is {max_bytes}")]
+    CompletionNoticeTooLarge {
+        actual_bytes: usize,
+        max_bytes: usize,
+    },
+    #[error("completion notice page limit {requested} is outside 1..={max}")]
+    InvalidCompletionNoticePageLimit { requested: u8, max: u8 },
+    #[error("could not confirm completion notice delivery for {notice_id:?}")]
+    CompletionNoticeDeliveryUnconfirmed { notice_id: String },
     #[error("unable to serialize {kind}: {source}")]
     Serialization {
         kind: &'static str,
@@ -163,6 +210,8 @@ pub enum InterruptionCause {
     /// here and unactionable: the session is still live, and the missing tool
     /// replies are the part the model has to work around.
     AgentFault,
+    /// The child was stopped after its bounded cancellation grace period.
+    Killed,
 }
 
 impl InterruptionCause {
@@ -179,6 +228,7 @@ impl InterruptionCause {
             Self::UserCancellation => "user_cancellation",
             Self::ProcessEnded => "process_ended",
             Self::AgentFault => "agent_fault",
+            Self::Killed => "killed",
             Self::BudgetExhausted(BudgetKind::ModelRequests) => "budget_round_trips",
             Self::BudgetExhausted(BudgetKind::ActiveTime) => "budget_active_time",
             Self::BudgetExhausted(BudgetKind::TotalTokens) => "budget_total_tokens",
@@ -194,6 +244,7 @@ impl InterruptionCause {
             "user_cancellation" => Some(Self::UserCancellation),
             "process_ended" => Some(Self::ProcessEnded),
             "agent_fault" => Some(Self::AgentFault),
+            "killed" => Some(Self::Killed),
             "budget_round_trips" => Some(Self::BudgetExhausted(BudgetKind::ModelRequests)),
             "budget_active_time" => Some(Self::BudgetExhausted(BudgetKind::ActiveTime)),
             "budget_total_tokens" => Some(Self::BudgetExhausted(BudgetKind::TotalTokens)),
@@ -212,6 +263,9 @@ impl InterruptionCause {
             }
             Self::AgentFault => {
                 "The preceding assistant reasoning, content, and tool activity was interrupted because the agent could not record a tool result, and may be incomplete. The results of those tool calls are unavailable; re-run any whose output you still need rather than assuming what it was."
+            }
+            Self::Killed => {
+                "The preceding assistant reasoning, content, and tool activity was interrupted because the child was stopped after its cancellation grace period, and may be incomplete."
             }
             Self::BudgetExhausted(BudgetKind::ModelRequests) => {
                 "The preceding assistant reasoning, content, and tool activity was interrupted because the prompt turn reached its model-request limit and may be incomplete. Continue from here if asked, and prefer batching independent tool calls into a single response."
@@ -238,6 +292,7 @@ impl InterruptionCause {
             Self::AgentFault => {
                 "Tool call cancelled because the agent could not record its result."
             }
+            Self::Killed => "Tool call cancelled because the child was stopped.",
             Self::BudgetExhausted(_) => {
                 "Tool call cancelled because the prompt turn exhausted its budget."
             }
@@ -250,7 +305,7 @@ impl InterruptionCause {
 /// Newtyped because it is the one thing that makes a compaction checkpoint
 /// reconstructible, and a bare `i64` next to the many counts and byte sizes in
 /// this subsystem is an argument waiting to be swapped.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct MessageId(i64);
 
 impl MessageId {
@@ -557,9 +612,359 @@ pub struct SessionSummary {
     pub last_active_ms: Option<i64>,
 }
 
+/// Maximum compact JSON outcome size accepted by the history boundary.
+///
+/// The supervisor projects and truncates user-facing fields before persistence;
+/// the store rejects oversized values.
+pub const MAX_SUBAGENT_OUTCOME_BYTES: usize = 16 * 1024;
+pub const MAX_SUBAGENT_PAGE_SIZE: u8 = 32;
+
+/// Mode selected when a child was registered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentMode {
+    Await,
+    Spawn,
+    Detached,
+}
+
+/// The kind of completion notice a child may produce.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompletionNoticeKind {
+    Detached,
+    Spawn,
+}
+
+/// The durable completion-notice state represented by a child row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoticeState {
+    /// This child mode does not produce a completion notice.
+    Ineligible,
+    /// A stable notice id exists, but its message has not been delivered.
+    Pending {
+        kind: CompletionNoticeKind,
+        notice_id: NoticeId,
+    },
+    /// The notice message was delivered at this time.
+    Delivered {
+        kind: CompletionNoticeKind,
+        notice_id: NoticeId,
+        notified_at: SystemTime,
+    },
+}
+
+/// A durable terminal outcome category for one child run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentTerminalStatus {
+    Completed,
+    Cancelled,
+    Killed,
+    Failed,
+    BudgetExhausted,
+}
+
+impl std::fmt::Display for SubagentTerminalStatus {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Completed => "completed",
+            Self::Cancelled => "cancelled",
+            Self::Killed => "killed",
+            Self::Failed => "failed",
+            Self::BudgetExhausted => "budget_exhausted",
+        })
+    }
+}
+
+/// The persisted lifecycle of a child, independent of its live UI status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubagentRecordStatus {
+    Running,
+    Cancelling,
+    FinalizationFailed,
+    Terminal(SubagentTerminalStatus),
+}
+
+/// Input for an occurrence-validated child registration.
+#[derive(Debug, Clone)]
+pub struct SubagentRegistration {
+    pub id: SubagentId,
+    pub child_session_id: String,
+    pub occurrence: crate::history::ToolCallOccurrence,
+    pub operation_id: Option<String>,
+    /// The registering root runtime. It is stored beside `operation_id`
+    /// because process-local operation ids can repeat across runtimes.
+    pub runtime_key: RuntimeKey,
+    pub agent: String,
+    pub model: String,
+    pub mode: SubagentMode,
+    pub prompt: String,
+    pub title: String,
+    pub started_at: SystemTime,
+}
+
+/// The rows one operation-page listing may select: a root session's children
+/// registered by one runtime under one operation.
+#[derive(Debug, Clone, Copy)]
+pub struct SubagentOperationScope<'a> {
+    pub parent_session_id: &'a str,
+    pub operation_id: &'a str,
+    pub runtime_key: &'a RuntimeKey,
+}
+
+/// The durable child row and its registration-time allocation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubagentRecord {
+    pub id: SubagentId,
+    pub parent_session_id: String,
+    pub child_session_id: String,
+    pub ordinal: u16,
+    pub occurrence: crate::history::ToolCallOccurrence,
+    pub operation_id: Option<String>,
+    pub agent: String,
+    pub model: String,
+    pub mode: SubagentMode,
+    pub notice: NoticeState,
+    pub prompt: String,
+    pub title: String,
+    pub status: SubagentRecordStatus,
+    pub outcome: Option<Value>,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub started_at: SystemTime,
+    pub ended_at: Option<SystemTime>,
+    pub retired_at: Option<SystemTime>,
+}
+
+/// Result of registration, where an occurrence replay returns the original row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubagentRegistrationResult {
+    pub record: SubagentRecord,
+    pub created: bool,
+}
+
+/// Terminal data committed atomically with a child lifecycle transition.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubagentTerminalUpdate {
+    pub status: SubagentTerminalStatus,
+    pub outcome: Value,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub ended_at: SystemTime,
+    pub retired_at: SystemTime,
+}
+
+/// Maximum UTF-8 bytes in a completion notice, including its id,
+/// bounded title, status, and report-retrieval hint.
+pub const MAX_NOTICE_BYTES: usize = 512;
+/// Maximum UTF-8 bytes retained from a title before quoting. Spawn notices also
+/// charge quote and backslash escapes against this cap.
+pub const MAX_NOTICE_TITLE_BYTES: usize = 160;
+pub const MAX_COMPLETION_NOTICE_PAGE_SIZE: u8 = 32;
+
+/// A finished detached or spawned child whose compact completion notice is pending.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingCompletionNotice {
+    pub kind: CompletionNoticeKind,
+    pub notice_id: NoticeId,
+    pub subagent_id: SubagentId,
+    pub ordinal: u16,
+    pub title: String,
+    pub status: SubagentTerminalStatus,
+}
+
+impl PendingCompletionNotice {
+    /// Builds the root-history message accepted for this notice.
+    pub fn message(&self) -> Message {
+        let title = bounded_notice_title(self.kind, &self.title);
+        let title = if title.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", quote_notice_title(&title))
+        };
+        let content = match self.kind {
+            CompletionNoticeKind::Detached => format!(
+                "Detached subagent {}{title} finished with status {}. Use subagent_result to read its report.",
+                self.subagent_id, self.status
+            ),
+            CompletionNoticeKind::Spawn => format!(
+                "Spawned subagent {} (#{}){title} finished with status {}. Retrieve its stored report with subagent_result using the explicit id above; it remains available after the original operation ends.",
+                self.subagent_id, self.ordinal, self.status
+            ),
+        };
+        Message {
+            role: Role::System,
+            content,
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+            reasoning: None,
+            tool_status: None,
+        }
+    }
+}
+
+/// One page slot. A corrupt row retains its ordinal so paging can proceed.
+#[derive(Debug)]
+pub struct CompletionNoticePageEntry {
+    /// `None` when the durable primary key is not a canonical subagent ID.
+    pub subagent_id: Option<SubagentId>,
+    /// Raw SQLite ordinal so even an out-of-range value remains a page slot.
+    pub ordinal: i64,
+    pub notice: Result<PendingCompletionNotice>,
+}
+
+/// A bounded keyset page of pending completion notices.
+#[derive(Debug)]
+pub struct CompletionNoticePage {
+    pub entries: Vec<CompletionNoticePageEntry>,
+    /// Raw high-water value, including values outside the valid `u16` range.
+    pub high_water_ordinal: i64,
+    pub has_more: bool,
+}
+
+/// Result of atomically inserting a completion notice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeliveryOutcome {
+    Delivered,
+    AlreadyDelivered,
+}
+
+fn bounded_notice_title(kind: CompletionNoticeKind, title: &str) -> String {
+    let marker = "…";
+    let mut bounded = String::with_capacity(MAX_NOTICE_TITLE_BYTES);
+    let mut measured_bytes = 0;
+    let mut truncated = false;
+    for character in title.chars() {
+        let character = if character.is_control() {
+            ' '
+        } else {
+            character
+        };
+        let character_bytes = match kind {
+            CompletionNoticeKind::Detached => character.len_utf8(),
+            CompletionNoticeKind::Spawn => escaped_notice_title_char_len(character),
+        };
+        if measured_bytes + character_bytes > MAX_NOTICE_TITLE_BYTES {
+            truncated = true;
+            break;
+        }
+        bounded.push(character);
+        measured_bytes += character_bytes;
+    }
+    if truncated {
+        while measured_bytes + marker.len() > MAX_NOTICE_TITLE_BYTES {
+            let Some(character) = bounded.pop() else {
+                break;
+            };
+            measured_bytes -= match kind {
+                CompletionNoticeKind::Detached => character.len_utf8(),
+                CompletionNoticeKind::Spawn => escaped_notice_title_char_len(character),
+            };
+        }
+        bounded.push_str(marker);
+    }
+    bounded
+}
+
+fn escaped_notice_title_char_len(character: char) -> usize {
+    character.len_utf8() + usize::from(matches!(character, '"' | '\\'))
+}
+
+fn quote_notice_title(title: &str) -> String {
+    let mut quoted = String::with_capacity(title.len() + 2);
+    quoted.push('"');
+    for character in title.chars() {
+        if matches!(character, '"' | '\\') {
+            quoted.push('\\');
+        }
+        quoted.push(character);
+    }
+    quoted.push('"');
+    quoted
+}
+
+/// One keyset page slot. Invalid rows retain their raw ordinal and any
+/// canonical id so callers can advance past them without fabricating identity.
+#[derive(Debug)]
+pub enum SubagentPageEntry {
+    /// The box keeps page slots compact beside row-specific errors.
+    Record(Box<SubagentRecord>),
+    Failure {
+        ordinal: i64,
+        id: Option<SubagentId>,
+        error: HistoryError,
+    },
+}
+
+impl SubagentPageEntry {
+    /// The raw ordinal used to page past this row.
+    pub fn ordinal(&self) -> i64 {
+        match self {
+            Self::Record(record) => i64::from(record.ordinal),
+            Self::Failure { ordinal, .. } => *ordinal,
+        }
+    }
+
+    /// The row's canonical identity, if its id could be decoded.
+    pub fn id(&self) -> Option<&SubagentId> {
+        match self {
+            Self::Record(record) => Some(&record.id),
+            Self::Failure { id, .. } => id.as_ref(),
+        }
+    }
+
+    /// Return the decoded record or the row-specific validation error.
+    pub fn into_record(self) -> Result<SubagentRecord> {
+        match self {
+            Self::Record(record) => Ok(*record),
+            Self::Failure { error, .. } => Err(error),
+        }
+    }
+}
+
+/// A bounded child page scoped to one parent and a captured high-water mark.
+#[derive(Debug)]
+pub struct SubagentPage {
+    pub entries: Vec<SubagentPageEntry>,
+    pub high_water_ordinal: i64,
+    pub has_more: bool,
+}
+
+/// Result of conditionally writing a terminal row.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SubagentTerminalWrite {
+    Applied,
+    AlreadyApplied,
+    AlreadyTerminal(Box<SubagentRecord>),
+    NotFound,
+}
+
+/// Durable evidence that failed terminal finalization can be retired safely.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SubagentFinalizationCheckpoint {
+    /// A `finalization_failed` status is stored, either now or already.
+    Marked,
+    /// A terminal status is already stored.
+    AlreadyTerminal,
+    /// The parent-scoped subagent row no longer exists.
+    Missing,
+}
+
 #[async_trait]
 pub(crate) trait HistoryStore: Send + Sync {
-    async fn load_entries(&self, session_id: &str) -> Result<Vec<HistoryEntry>>;
+    async fn load_identified_entries(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<IdentifiedHistoryEntry>>;
+
+    async fn load_entries(&self, session_id: &str) -> Result<Vec<HistoryEntry>> {
+        Ok(self
+            .load_identified_entries(session_id)
+            .await?
+            .into_iter()
+            .map(|identified| identified.entry)
+            .collect())
+    }
 
     /// Non-summary rows strictly after `after` and through `through`, oldest
     /// first. Used to build a checkpoint from only the newly covered span.
@@ -635,7 +1040,13 @@ pub(crate) trait HistoryStore: Send + Sync {
         session_id: &str,
         keep_recent: usize,
     ) -> Result<Option<MessageId>>;
-    async fn save_message(&self, session_id: &str, msg: Message) -> Result<()>;
+    async fn append_message_identified(&self, session_id: &str, msg: Message) -> Result<MessageId>;
+
+    async fn save_message(&self, session_id: &str, msg: Message) -> Result<()> {
+        self.append_message_identified(session_id, msg)
+            .await
+            .map(|_| ())
+    }
     async fn save_messages(&self, session_id: &str, messages: &[Message]) -> Result<()>;
     async fn save_agent_transition(
         &self,
@@ -693,4 +1104,74 @@ pub(crate) trait HistoryStore: Send + Sync {
     /// Remove one grant. Revoking an id that is already gone is not an error —
     /// the caller's intent is satisfied either way.
     async fn revoke_grant(&self, id: GrantId) -> Result<()>;
+
+    async fn register_subagent(
+        &self,
+        registration: SubagentRegistration,
+    ) -> Result<SubagentRegistrationResult>;
+    async fn get_subagent(
+        &self,
+        parent_session_id: &str,
+        id: &SubagentId,
+    ) -> Result<Option<SubagentRecord>>;
+    async fn get_subagent_by_occurrence(
+        &self,
+        occurrence: &crate::history::ToolCallOccurrence,
+    ) -> Result<Option<SubagentRecord>>;
+    async fn list_subagents_page(
+        &self,
+        parent_session_id: &str,
+        after_ordinal: Option<i64>,
+        high_water_ordinal: Option<i64>,
+        limit: u8,
+    ) -> Result<SubagentPage>;
+    /// Reads a keyset page of `scope`'s rows. `high_water_ordinal` is captured
+    /// from the scoped rows when `None` and returned for the next cursor.
+    async fn list_operation_subagents_page(
+        &self,
+        scope: SubagentOperationScope<'_>,
+        after_ordinal: Option<i64>,
+        high_water_ordinal: Option<i64>,
+        limit: u8,
+    ) -> Result<SubagentPage>;
+    async fn mark_subagent_cancelling(
+        &self,
+        parent_session_id: &str,
+        id: &SubagentId,
+    ) -> Result<Option<SubagentRecord>>;
+    async fn mark_subagent_finalization_failed(
+        &self,
+        parent_session_id: &str,
+        id: &SubagentId,
+    ) -> Result<Option<SubagentRecord>>;
+    async fn checkpoint_subagent_finalization_failed(
+        &self,
+        parent_session_id: &str,
+        id: &SubagentId,
+    ) -> Result<SubagentFinalizationCheckpoint>;
+    async fn finish_subagent(
+        &self,
+        parent_session_id: &str,
+        id: &SubagentId,
+        update: SubagentTerminalUpdate,
+    ) -> Result<SubagentTerminalWrite>;
+    async fn load_reconcilable_subagents(
+        &self,
+        parent_session_id: &str,
+    ) -> Result<Vec<SubagentPageEntry>>;
+
+    async fn insert_completion_notice(
+        &self,
+        parent_session_id: &str,
+        notice_id: &NoticeId,
+        message: Message,
+    ) -> Result<DeliveryOutcome>;
+
+    async fn list_pending_completion_notices_page(
+        &self,
+        parent_session_id: &str,
+        after_ordinal: Option<i64>,
+        high_water_ordinal: Option<i64>,
+        limit: u8,
+    ) -> Result<CompletionNoticePage>;
 }

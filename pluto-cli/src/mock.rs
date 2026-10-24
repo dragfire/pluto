@@ -182,6 +182,7 @@ impl FixtureAction {
             Self::TextChunk { text } => Some(AgentEvent::TextChunk(text.clone())),
             Self::ReasoningChunk { text } => Some(AgentEvent::ReasoningChunk(text.clone())),
             Self::ToolBatch { calls } => Some(AgentEvent::ToolBatch {
+                issuing_message_id: 1.into(),
                 calls: calls.iter().cloned().map(Into::into).collect(),
             }),
             Self::ToolStarted { id, name, args } => Some(AgentEvent::ToolStarted {
@@ -1037,9 +1038,14 @@ mod tests {
         let targets: Vec<bool> = fixture
             .iter()
             .filter_map(|line| match &line.action {
-                FixtureAction::ToolStarted { name, args, .. } => {
-                    Some(call_target(name, args).is_elided())
-                }
+                FixtureAction::ToolStarted { name, args, .. } => Some(
+                    call_target(
+                        name,
+                        args,
+                        &crate::ui::toolview::subagent::ChildIndex::default(),
+                    )
+                    .is_elided(),
+                ),
                 _ => None,
             })
             .collect();

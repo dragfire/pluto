@@ -1,0 +1,36 @@
+---
+source: pluto-cli/src/ui/view/tests.rs
+assertion_line: 4674
+expression: text
+---
+--- wide (80 columns) ---
+❯ finish the delegated task
+
+The answer is ready while the child is finishing.
+
+◈ Waiting for subagents
+╭──────────────────────────────────────────────────────────────────────────────╮
+│ ❯                                                                            │
+╰──────────────────────────────────────────────────────────────────────────────╯
+[build] · transcript · 0/200k · ↑0 · ↓0 · provider/model
+--- narrow (10 columns) ---
+❯ finish 
+  the 
+  delegate
+  d task
+
+The answer
+is ready
+while the
+child is
+finishing.
+
+◈ Waiting
+╭────────╮
+│ ❯      │
+╰────────╯
+[build] · 
+transcript
+ · 0/200k 
+· ↑0 · ↓0 
+· model

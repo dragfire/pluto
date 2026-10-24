@@ -38,10 +38,14 @@ impl RegionView for StatusView {
             .filter(|status| {
                 let compaction_pending =
                     *status == StatusLine::Context && screen.context_state().is_compacting();
+                let occupied_subagents =
+                    *status == StatusLine::Subagents && screen.subagent_occupancy().total() > 0;
                 (screen.statusline_state().layout().shows_status()
                     || *status == StatusLine::Approval
-                    || compaction_pending)
+                    || compaction_pending
+                    || occupied_subagents)
                     && (compaction_pending
+                        || occupied_subagents
                         || screen
                             .statusline_state()
                             .is_visible(*status, screen.auto_approve()))
@@ -85,10 +89,9 @@ fn model_spans(model: &str, theme: &pluto_tui::theme::Theme) -> Vec<Span> {
     }
 }
 
-/// Shorten the model segment until the status line fits on one row.
+/// The model is elastic; all other segments keep their complete values, so the
+/// remaining status line can still wrap when it exceeds the available width.
 ///
-/// The model id is the only elastic segment: every other one is already a
-/// handful of columns whose value cannot be abbreviated without losing it.
 /// Components are dropped from the *left*, most general first, because the
 /// provider is a session-long fact the user chose and the trailing name is the
 /// one thing that distinguishes this model from the next. A full id returns
@@ -243,6 +246,28 @@ impl StatusLine {
             Self::Model => model_spans(screen.selection().model(), theme),
             Self::Approval if !screen.auto_approve() => Vec::new(),
             Self::Approval => vec![styled(&format!("{GAP}auto"), theme.status)],
+            Self::Subagents => {
+                let occupancy = screen.subagent_occupancy();
+                let total = occupancy.total();
+                if total == 0 {
+                    Vec::new()
+                } else {
+                    vec![
+                        styled(
+                            &format!("{GAP}{total}/{} subagents", occupancy.capacity),
+                            theme.foreground,
+                        ),
+                        styled(
+                            &format!(
+                                " ({} owned, {} detached)",
+                                occupancy.operation_owned, occupancy.detached
+                            ),
+                            theme.muted,
+                        ),
+                        styled(&format!("{GAP}Alt+j"), theme.status),
+                    ]
+                }
+            }
         }
     }
 }

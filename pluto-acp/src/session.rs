@@ -1,15 +1,23 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use agent_client_protocol::schema::v1::{
-    PermissionOption, PermissionOptionKind, ReadTextFileRequest, RequestPermissionOutcome,
-    RequestPermissionRequest, ResourceLink, SelectedPermissionOutcome, SessionId, ToolCallStatus,
-    ToolCallUpdate, ToolCallUpdateFields,
+    Meta, PermissionOption, PermissionOptionKind, ReadTextFileRequest, RequestPermissionOutcome,
+    RequestPermissionRequest, ResourceLink, SelectedPermissionOutcome, SessionId,
+    ToolCallId as AcpToolCallId, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
 };
 use agent_client_protocol::{ConnectionTo, Error as AcpError, RequestCancellation};
-use pluto_engine::agent::{AgentError, AgentRunner, ApprovalCall, ApprovalDecision};
+use futures::future::join_all;
+use pluto_engine::agent::{
+    AgentError, AgentRunner, ApprovalCall, ApprovalDecision, SUBAGENT_DRAIN_TIMEOUT,
+    SUBAGENT_JOIN_TIMEOUT,
+};
+use pluto_engine::identity::SubagentId;
+use pluto_engine::providers::ToolCallId;
 use pluto_engine::runtime::RuntimeParts;
+use pluto_engine::tools::subagent::ApprovalRouteOutcome;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -41,6 +49,7 @@ pub struct SessionRuntime {
     session_id: String,
     workspace: PathBuf,
     runner: Arc<AgentRunner>,
+    subagents: Option<pluto_engine::agent::SubagentRuntimeHandle>,
     connection: ConnectionTo<agent_client_protocol::Client>,
     context_tokens: u32,
     client_can_read_files: bool,
@@ -48,7 +57,9 @@ pub struct SessionRuntime {
     engine_handle: tokio::sync::Mutex<Option<JoinHandle<Result<(), AgentError>>>>,
     forwarder_handle: tokio::sync::Mutex<Option<JoinHandle<()>>>,
     permission_handles: tokio::sync::Mutex<Vec<JoinHandle<()>>>,
+    child_permissions: tokio::sync::Mutex<HashMap<(SubagentId, String), CancellationToken>>,
     shutdown: CancellationToken,
+    forwarder_stop: CancellationToken,
 }
 
 impl SessionRuntime {
@@ -63,6 +74,7 @@ impl SessionRuntime {
             session_id,
             workspace,
             runner: Arc::clone(&parts.runner),
+            subagents: parts.subagents,
             connection,
             context_tokens: parts.context_tokens,
             client_can_read_files,
@@ -70,7 +82,9 @@ impl SessionRuntime {
             engine_handle: tokio::sync::Mutex::new(None),
             forwarder_handle: tokio::sync::Mutex::new(None),
             permission_handles: tokio::sync::Mutex::new(Vec::new()),
+            child_permissions: tokio::sync::Mutex::new(HashMap::new()),
             shutdown: CancellationToken::new(),
+            forwarder_stop: CancellationToken::new(),
         });
 
         let engine_session = Arc::clone(&session);
@@ -152,6 +166,10 @@ impl SessionRuntime {
         self.shutdown.clone()
     }
 
+    pub(crate) fn forwarder_stop_token(&self) -> CancellationToken {
+        self.forwarder_stop.clone()
+    }
+
     /// Reserve the single prompt slot, enqueue the prompt, and return a
     /// receiver that completes with the turn's terminal event.
     pub async fn begin_prompt(
@@ -184,6 +202,9 @@ impl SessionRuntime {
         if let Some(active) = self.active.lock().await.as_ref() {
             active.cancel.cancel();
         }
+        // Stop local permission requests before the runner closes operation-
+        // owned children. The supervisor owns child approval withdrawal.
+        self.cancel_all_child_permissions().await;
         self.runner
             .cancel()
             .await
@@ -212,23 +233,30 @@ impl SessionRuntime {
     /// The handle is kept by the session so a connection close can abort the
     /// request and let ACP's `SentRequest` drop guard send cancellation to the
     /// client. A denied or malformed response is always fail-closed.
-    pub async fn spawn_permission(
+    pub(crate) async fn spawn_permission(
         self: &Arc<Self>,
         request_id: String,
         call: ApprovalCall,
+        identity: crate::event_map::AcpCallIdentity,
     ) -> Result<(), AcpError> {
         let Some(request_cancellation) = self.request_cancellation().await else {
             return Ok(());
         };
         let session = Arc::clone(self);
         let handle = tokio::spawn(async move {
-            let (request_id, call_id, decision) = session
-                .request_permission(request_id, call, request_cancellation)
-                .await;
-            if let Err(error) = session
-                .runner
-                .resolve_approval_call(request_id, call_id, decision)
+            if let Some(decision) = session
+                .ask_permission(
+                    &call,
+                    identity.id,
+                    identity.meta,
+                    session.current_turn_cancel().await,
+                    Some(request_cancellation),
+                )
                 .await
+                && let Err(error) = session
+                    .runner
+                    .resolve_approval_call(request_id, call.id, decision)
+                    .await
             {
                 tracing::debug!(
                     session_id = %session.session_id,
@@ -237,82 +265,127 @@ impl SessionRuntime {
                 );
             }
         });
-
-        let mut handles = self.permission_handles.lock().await;
-        let mut pending = Vec::with_capacity(handles.len() + 1);
-        for handle in handles.drain(..) {
-            if handle.is_finished() {
-                if let Err(error) = handle.await
-                    && !error.is_cancelled()
-                {
-                    tracing::debug!(%error, "ACP permission task ended with a join error");
-                }
-            } else {
-                pending.push(handle);
-            }
-        }
-        if self.shutdown.is_cancelled() {
-            handle.abort();
-            let join_result = handle.await;
-            if let Err(error) = join_result
-                && !error.is_cancelled()
-            {
-                tracing::debug!(%error, "permission task failed while ACP session was shutting down");
-            }
-        } else {
-            pending.push(handle);
-        }
-        *handles = pending;
+        self.retain_permission_handle(handle).await;
         Ok(())
     }
 
-    async fn request_permission(
-        &self,
+    /// Ask every member of one immutable child approval batch, then route the
+    /// complete decision vector to the owning child in a single call.
+    pub async fn spawn_child_permission(
+        self: &Arc<Self>,
+        id: SubagentId,
         request_id: String,
-        call: ApprovalCall,
-        request_cancellation: RequestCancellation,
-    ) -> (String, String, ApprovalDecision) {
+        calls: Vec<(ApprovalCall, String, Meta)>,
+    ) -> Result<(), AcpError> {
+        let Some(subagents) = self.subagents.as_ref() else {
+            return Err(AcpError::internal_error()
+                .data("subagent approval arrived without an ACP delegation handle"));
+        };
+        let key = (id.clone(), request_id.clone());
+        let cancellation = CancellationToken::new();
+        {
+            let mut pending = self.child_permissions.lock().await;
+            if pending.contains_key(&key) {
+                return Err(
+                    AcpError::internal_error().data("duplicate pending subagent approval request")
+                );
+            }
+            pending.insert(key.clone(), cancellation.clone());
+        }
+
+        let subagents = subagents.clone();
+        let session = Arc::clone(self);
+        let task_cancellation = cancellation.clone();
+        let request_cancellation = self.request_cancellation().await;
+        let handle = tokio::spawn(async move {
+            let requests = calls.into_iter().map(|(call, acp_id, meta)| {
+                let session = Arc::clone(&session);
+                let cancellation = task_cancellation.clone();
+                let request_cancellation = request_cancellation.clone();
+                async move {
+                    let decision = session
+                        .ask_permission(&call, acp_id, meta, cancellation, request_cancellation)
+                        .await?;
+                    Some((ToolCallId::new(call.id), decision))
+                }
+            });
+            let decisions = join_all(requests).await;
+            if !task_cancellation.is_cancelled() && decisions.iter().all(Option::is_some) {
+                let decisions = decisions.into_iter().flatten().collect();
+                match subagents
+                    .resolve_child_approval(&id, &ToolCallId::new(request_id.clone()), decisions)
+                    .await
+                {
+                    Ok(ApprovalRouteOutcome::Applied) => {}
+                    Ok(ApprovalRouteOutcome::Withdrawn | ApprovalRouteOutcome::AlreadyResolved) => {
+                        tracing::debug!(subagent_id = %id, "child approval was already withdrawn or resolved");
+                    }
+                    Err(error) => tracing::debug!(
+                        subagent_id = %id,
+                        %error,
+                        "complete ACP approval batch could not reach its child"
+                    ),
+                }
+            }
+            let mut pending = session.child_permissions.lock().await;
+            pending.remove(&key);
+        });
+        self.retain_permission_handle(handle).await;
+        Ok(())
+    }
+
+    async fn ask_permission(
+        &self,
+        call: &ApprovalCall,
+        acp_call_id: String,
+        meta: Meta,
+        cancellation: CancellationToken,
+        request_cancellation: Option<RequestCancellation>,
+    ) -> Option<ApprovalDecision> {
         let input = parse_tool_args(&call.args);
         let title = format!("{} ({})", call.name, call.reason);
         let tool_call = ToolCallUpdate::new(
-            call.id.clone(),
+            AcpToolCallId::new(acp_call_id),
             ToolCallUpdateFields::new()
                 .title(title)
                 .status(ToolCallStatus::Pending)
                 .raw_input(input),
-        );
+        )
+        .meta(Some(meta));
         let request = RequestPermissionRequest::new(
             SessionId::new(self.session_id.clone()),
             tool_call,
-            vec![
-                PermissionOption::new("allow_once", "Allow once", PermissionOptionKind::AllowOnce),
-                PermissionOption::new(
-                    "allow_session",
-                    "Allow for this session",
-                    PermissionOptionKind::AllowAlways,
-                ),
-                // Both durable options map to ACP's `AllowAlways` kind, which
-                // is the closest the protocol has; the ids are what actually
-                // distinguish the two lifetimes on the way back.
-                PermissionOption::new(
-                    "allow_workspace",
-                    "Allow for this project (8h)",
-                    PermissionOptionKind::AllowAlways,
-                ),
-                PermissionOption::new("deny", "Deny", PermissionOptionKind::RejectOnce),
-            ],
+            permission_options(),
         );
-
-        let turn_cancel = self.current_turn_cancel().await;
-        let response = tokio::select! {
-            response = self
-                .connection
-                .send_request(request)
-                .forward_cancellation_from(request_cancellation)
-                .block_task() => response,
-            _ = turn_cancel.cancelled() => Err(AcpError::request_cancelled()),
+        let sent = self.connection.send_request(request);
+        let request_id = sent.id().clone();
+        let response_future = sent.block_task();
+        tokio::pin!(response_future);
+        let parent_cancellation = async {
+            match request_cancellation.as_ref() {
+                Some(request_cancellation) => request_cancellation.cancelled().await,
+                None => std::future::pending().await,
+            }
         };
-        let decision = match response {
+        tokio::pin!(parent_cancellation);
+        let response = tokio::select! {
+            response = &mut response_future => Some(response),
+            _ = cancellation.cancelled() => None,
+            _ = self.shutdown.cancelled() => None,
+            _ = &mut parent_cancellation => None,
+        };
+        let Some(response) = response else {
+            if let Err(error) = self.connection.send_cancel_request(request_id) {
+                tracing::debug!(
+                    session_id = %self.session_id,
+                    tool = %call.name,
+                    %error,
+                    "ACP permission request cancellation could not reach the client"
+                );
+            }
+            return None;
+        };
+        Some(match response {
             Ok(response) => permission_decision(response.outcome),
             Err(error) => {
                 tracing::debug!(
@@ -323,8 +396,59 @@ impl SessionRuntime {
                 );
                 ApprovalDecision::Deny
             }
-        };
-        (request_id, call.id, decision)
+        })
+    }
+
+    async fn retain_permission_handle(&self, handle: JoinHandle<()>) {
+        let mut handles = self.permission_handles.lock().await;
+        let mut pending = Vec::with_capacity(handles.len() + 1);
+        for previous in handles.drain(..) {
+            if previous.is_finished() {
+                if let Err(error) = previous.await
+                    && !error.is_cancelled()
+                {
+                    tracing::debug!(%error, "ACP permission task ended with a join error");
+                }
+            } else {
+                pending.push(previous);
+            }
+        }
+        if self.shutdown.is_cancelled() {
+            handle.abort();
+            if let Err(error) = handle.await
+                && !error.is_cancelled()
+            {
+                tracing::debug!(%error, "permission task failed while ACP session was shutting down");
+            }
+        } else {
+            pending.push(handle);
+        }
+        *handles = pending;
+    }
+
+    pub async fn withdraw_child_permission(&self, id: &SubagentId, request_id: &str) {
+        if let Some(cancellation) = self
+            .child_permissions
+            .lock()
+            .await
+            .remove(&(id.clone(), request_id.to_string()))
+        {
+            cancellation.cancel();
+        }
+    }
+
+    pub async fn cancel_child_permissions(&self, id: &SubagentId) {
+        let request_ids: Vec<String> = self
+            .child_permissions
+            .lock()
+            .await
+            .keys()
+            .filter(|&(child_id, _)| child_id == id)
+            .map(|(_, request_id)| request_id.clone())
+            .collect();
+        for request_id in request_ids {
+            self.withdraw_child_permission(id, &request_id).await;
+        }
     }
 
     pub async fn complete_turn(&self, end: TurnEnd) {
@@ -348,6 +472,7 @@ impl SessionRuntime {
 
     pub async fn shutdown(&self) {
         self.shutdown.cancel();
+        self.cancel_all_child_permissions().await;
         self.fail_active_turn("ACP connection closed before the turn completed")
             .await;
 
@@ -369,14 +494,63 @@ impl SessionRuntime {
             }
         }
 
+        if let Some(subagents) = self.subagents.as_ref() {
+            let report = subagents.shutdown_all(SUBAGENT_JOIN_TIMEOUT).await;
+            for child in report.children {
+                tracing::warn!(
+                    session_id = %self.session_id,
+                    subagent_id = %child.id,
+                    outcome = ?child.outcome,
+                    "ACP shutdown child outcome"
+                );
+            }
+        }
+
         if let Err(error) = self.runner.shutdown().await {
             tracing::debug!(%error, session_id = %self.session_id, "agent actor was already unavailable during ACP shutdown");
         }
 
         let engine = self.engine_handle.lock().await.take();
-        let forwarder = self.forwarder_handle.lock().await.take();
         join_or_abort("acp-engine", engine).await;
+
+        if let Some(subagents) = self.subagents.as_ref() {
+            let report = subagents.drain_retained(SUBAGENT_DRAIN_TIMEOUT).await;
+            for child in report.children {
+                tracing::warn!(
+                    session_id = %self.session_id,
+                    subagent_id = %child.id,
+                    outcome = ?child.outcome,
+                    "ACP shutdown retained child owner"
+                );
+            }
+            for (id, mutation) in report.mutations {
+                if mutation != pluto_engine::tools::context::MutationDrain::Settled {
+                    tracing::warn!(
+                        session_id = %self.session_id,
+                        subagent_id = %id,
+                        mutation = ?mutation,
+                        "ACP shutdown retained child mutation"
+                    );
+                }
+            }
+        }
+
+        // Keep the forwarder draining while child owners and the root actor
+        // publish their final relay events. The transport may already be
+        // closed, but EventForwarder continues consuming in that case.
+        self.forwarder_stop.cancel();
+        let forwarder = self.forwarder_handle.lock().await.take();
         join_or_abort("acp-forwarder", forwarder).await;
+    }
+
+    async fn cancel_all_child_permissions(&self) {
+        let pending = {
+            let mut pending = self.child_permissions.lock().await;
+            std::mem::take(&mut *pending)
+        };
+        for cancellation in pending.into_values() {
+            cancellation.cancel();
+        }
     }
 }
 
@@ -446,6 +620,25 @@ fn permission_decision(outcome: RequestPermissionOutcome) -> ApprovalDecision {
         }
         _ => ApprovalDecision::Deny,
     }
+}
+
+fn permission_options() -> Vec<PermissionOption> {
+    vec![
+        PermissionOption::new("allow_once", "Allow once", PermissionOptionKind::AllowOnce),
+        PermissionOption::new(
+            "allow_session",
+            "Allow for this session",
+            PermissionOptionKind::AllowAlways,
+        ),
+        // Both durable options use AllowAlways; the IDs retain their distinct
+        // process and workspace lifetimes when the result is decoded.
+        PermissionOption::new(
+            "allow_workspace",
+            "Allow for this project (8h)",
+            PermissionOptionKind::AllowAlways,
+        ),
+        PermissionOption::new("deny", "Deny", PermissionOptionKind::RejectOnce),
+    ]
 }
 
 fn parse_tool_args(args: &str) -> serde_json::Value {

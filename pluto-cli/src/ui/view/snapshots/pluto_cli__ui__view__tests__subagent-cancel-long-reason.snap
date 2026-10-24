@@ -1,0 +1,13 @@
+---
+source: pluto-cli/src/ui/view/tests.rs
+expression: joined
+---
+❯ summarize
+
+bold and code table
+
+∴ reasoning text
+
+✓ Cancelled  sa_00010203… — 1 of 1 failed                                      1
+  sa_00010203… CleanupIncomplete: a mutation was still in flight when the deadl…
+  … call truncated · ctrl+o to expand

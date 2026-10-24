@@ -134,8 +134,8 @@ enabled = true
 # layout = "transcript"          # "transcript" or "zen"
 # activity_detail = "compact"    # "compact" or "verbose"
 # statusline = ["agent", "layout", "context", "input", "output", "model",
-#               "approval"]      # the default: all indicators. List fewer to
-#                                # hide the rest.
+#               "approval", "subagents"] # all segments shown by default.
+#                                          # Active child count overrides hiding it.
 # resize_reflow_max_rows = 10000 # transcript rows replayed after a resize;
 #                                # 0 = unlimited
 # context_limit = 200000         # example; unset = the model's catalog window.
@@ -589,7 +589,7 @@ mod tests {
             "layout",
             "activity_detail",
             "statusline",
-            "\"approval\"]", // statusline continuation line
+            "\"approval\", \"subagents\"]", // statusline continuation line
             "resize_reflow_max_rows",
             "experiments",
             "max_output_bytes",
@@ -972,8 +972,17 @@ max_context_size = 200000
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.toml");
         fs::write(&path, "[ui]\n").unwrap();
-        let visible = ["layout", "mode"];
-        let order = ["context", "layout", "mode", "input", "output", "model"];
+        let visible = ["layout", "mode", "subagents"];
+        let order = [
+            "context",
+            "layout",
+            "mode",
+            "input",
+            "output",
+            "model",
+            "approval",
+            "subagents",
+        ];
 
         CliConfig::persist_ui_with_statusline_ordered(
             path.to_str().unwrap(),

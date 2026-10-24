@@ -38,6 +38,24 @@ fn file_tool_preparation_case() -> RenderCase {
     )
 }
 
+fn subagent_report_case() -> RenderCase {
+    RenderCase::new(
+        Workload::SubagentReport,
+        UiLayout::Transcript,
+        Size::new(120, 40),
+        registry(),
+    )
+}
+
+fn subagent_occupancy_case() -> RenderCase {
+    RenderCase::new(
+        Workload::SubagentOccupancy,
+        UiLayout::Zen,
+        Size::new(120, 40),
+        registry(),
+    )
+}
+
 fn state_band_case() -> RenderCase {
     RenderCase::new(
         Workload::StateBand,
@@ -123,6 +141,8 @@ fn model_picker_refresh_case() -> RenderCase {
 #[bench::markdown(markdown_case())]
 #[bench::busy_phases(busy_phases_case())]
 #[bench::file_tool_preparation(file_tool_preparation_case())]
+#[bench::subagent_report(subagent_report_case())]
+#[bench::subagent_occupancy(subagent_occupancy_case())]
 #[bench::state_band(state_band_case())]
 #[bench::state_band_quiet_model(state_band_quiet_model_case())]
 #[bench::task_list(task_list_case())]

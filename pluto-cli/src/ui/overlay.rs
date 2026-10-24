@@ -5,6 +5,7 @@
 //! and palette handling without introducing a dynamic component registry.
 
 use crate::ui::agent_picker::AgentPickerState;
+use crate::ui::child_session::ChildSessionState;
 use crate::ui::contract::{Key, UiEffect};
 use crate::ui::model_picker::ModelPickerState;
 use crate::ui::permissions_picker::PermissionsPickerState;
@@ -32,6 +33,8 @@ pub enum OverlayState {
     /// revoking the selection. See `ui::permissions_picker`.
     PermissionsPicker(PermissionsPickerState),
     PlanHandoff(PlanHandoffState),
+    /// `Alt+o`. The full session of the selected child.
+    ChildSession(ChildSessionState),
 }
 
 /// Lifecycle result produced by an overlay key handler.
@@ -41,6 +44,14 @@ pub enum OverlayAction {
     Close,
     Emit(UiEffect),
     CloseAndEmit(UiEffect),
+    /// Move the subagent selection the overlay is showing. Only the host
+    /// knows the children, so it applies the move.
+    CycleSubagent {
+        forward: bool,
+    },
+    /// Expand the latest clipped block of the viewed child, as `ctrl+o` does
+    /// for the root transcript.
+    ExpandSubagentOutput,
 }
 
 /// The shared key handling for a search-filtered list picker.
@@ -167,6 +178,7 @@ overlay_accessors! {
     SessionPicker     => SessionPickerState     { session_picker_ref },
     PermissionsPicker => PermissionsPickerState { permissions_picker_ref, mut permissions_picker_mut },
     PlanHandoff       => PlanHandoffState       { plan_handoff_ref },
+    ChildSession      => ChildSessionState      { child_session_ref, mut child_session_mut },
 }
 
 impl OverlayState {
@@ -192,6 +204,10 @@ impl OverlayState {
 
     pub fn plan_handoff(state: PlanHandoffState) -> Self {
         Self::PlanHandoff(state)
+    }
+
+    pub fn child_session(state: ChildSessionState) -> Self {
+        Self::ChildSession(state)
     }
 
     /// Handle a key without knowing anything about the surrounding screen.
@@ -413,6 +429,51 @@ impl OverlayState {
                 | Key::End
                 | Key::PageUp
                 | Key::PageDown
+                | Key::Delete
+                | Key::Insert
+                | Key::Function(_)
+                | Key::ShiftLeft
+                | Key::ShiftRight
+                | Key::Char(_) => OverlayAction::Noop,
+            },
+            // Read-only. `Esc` closes and never cancels the child: the
+            // cancel path stays behind the band, one deliberate step away.
+            Self::ChildSession(view) => match key {
+                Key::Esc => OverlayAction::Close,
+                Key::Alt('j') => OverlayAction::CycleSubagent { forward: true },
+                Key::Alt('k') => OverlayAction::CycleSubagent { forward: false },
+                Key::Up => {
+                    view.scroll_older(1);
+                    OverlayAction::Noop
+                }
+                Key::Down => {
+                    view.scroll_newer(1);
+                    OverlayAction::Noop
+                }
+                Key::PageUp => {
+                    view.scroll_older(crate::ui::child_session::PAGE_ROWS);
+                    OverlayAction::Noop
+                }
+                Key::PageDown => {
+                    view.scroll_newer(crate::ui::child_session::PAGE_ROWS);
+                    OverlayAction::Noop
+                }
+                Key::End => {
+                    view.follow_newest();
+                    OverlayAction::Noop
+                }
+                Key::Ctrl('o') => OverlayAction::ExpandSubagentOutput,
+                Key::Enter
+                | Key::Backspace
+                | Key::Tab
+                | Key::BackTab
+                | Key::Left
+                | Key::Right
+                | Key::ShiftUp
+                | Key::ShiftDown
+                | Key::Ctrl(_)
+                | Key::Alt(_)
+                | Key::Home
                 | Key::Delete
                 | Key::Insert
                 | Key::Function(_)

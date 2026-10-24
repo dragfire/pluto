@@ -18,6 +18,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 const COMPACTION_TIMEOUT: Duration = Duration::from_secs(45);
+const RESUME_REPLAY_BLOCK_LIMIT: usize = 12;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelling_compaction_stops_provider_work_and_checkpoint_resumes_in_a_new_process() {
@@ -626,6 +627,107 @@ fn mock_disconnect_log(mock: &MockLlm) -> String {
         .filter(|line| line.contains("disconnect_hold_"))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn mock_fixture_diagnostics(mock: &MockLlm) -> String {
+    format!(
+        "requests:\n{}\nserver log:\n{}",
+        mock_request_outline(&mock.requests()),
+        mock.server_log()
+    )
+}
+
+fn terminal_history_block_contains(history: &[String], headline: &str, detail: &str) -> bool {
+    history.iter().enumerate().any(|(index, row)| {
+        row.contains(headline)
+            && history
+                .iter()
+                .skip(index + 1)
+                .take(5)
+                .any(|row| row.contains(detail))
+    })
+}
+
+fn awaited_delegate_elapsed_label(history: &[String], child_label: &str) -> Option<String> {
+    history
+        .iter()
+        .find(|row| {
+            row.contains("Delegated") && row.contains(child_label) && row.contains("48 tokens · ")
+        })
+        .and_then(|row| {
+            row.split_once("48 tokens · ")
+                .map(|(_, elapsed)| elapsed.trim().to_owned())
+        })
+        .filter(|elapsed| !elapsed.is_empty())
+}
+
+fn restored_transcript_block_count(entries: &[pluto_engine::history::HistoryEntry]) -> usize {
+    entries
+        .iter()
+        .map(|entry| match entry {
+            pluto_engine::history::HistoryEntry::Message(message) => {
+                let reasoning_block = message
+                    .reasoning
+                    .as_deref()
+                    .is_some_and(|reasoning| !reasoning.trim().is_empty())
+                    as usize;
+                let content_block = match &message.role {
+                    pluto_engine::history::Role::User | pluto_engine::history::Role::Tool => 1,
+                    pluto_engine::history::Role::Assistant => {
+                        usize::from(!message.content.trim().is_empty())
+                    }
+                    pluto_engine::history::Role::System => 0,
+                };
+                reasoning_block + content_block
+            }
+            pluto_engine::history::HistoryEntry::ToolCancelled { .. }
+            | pluto_engine::history::HistoryEntry::TurnInterrupted { .. }
+            | pluto_engine::history::HistoryEntry::AgentTransition { .. }
+            | pluto_engine::history::HistoryEntry::Summary { .. } => 1,
+        })
+        .sum()
+}
+
+async fn wait_for_mock_server_log(mock: &MockLlm, marker: &str, session: &TmuxSession) {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let log = mock.server_log();
+        if log.contains(marker) {
+            return;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "timed out waiting for mock server log {marker:?}; requests:\n{}\nserver log:\n{log}\npane:\n{}",
+                mock_request_outline(&mock.requests()),
+                session.capture()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+}
+
+async fn wait_for_mock_server_log_count(
+    mock: &MockLlm,
+    marker: &str,
+    expected_count: usize,
+    session: &TmuxSession,
+) {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let log = mock.server_log();
+        let count = log.lines().filter(|line| line.contains(marker)).count();
+        if count >= expected_count {
+            return;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "timed out waiting for {expected_count} mock server log entries containing {marker:?}; found {count}; requests:\n{}\nserver log:\n{log}\npane:\n{}",
+                mock_request_outline(&mock.requests()),
+                session.capture()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
 }
 
 fn pane_tail(pane: &str, lines: usize) -> String {
@@ -1837,6 +1939,2902 @@ async fn escape_at_approval_rejects_the_call_and_allows_the_turn_to_finish() {
     exit_cleanly(&session);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn alt_j_escape_cancels_only_the_selected_detached_child_while_root_is_idle() {
+    if !require_tmux("tmux selected child cancellation regression") {
+        return;
+    }
+
+    let mock = MockLlm::serving_in_order(&[
+        Turn::text("Started a detached child.").calling(
+            "delegate",
+            "cancel-child",
+            serde_json::json!({
+                "agent": "build",
+                "prompt": "CHILD-CANCEL-PROMPT-PIN: wait until selected for cancellation",
+                "mode": "detached",
+                "title": "Cancelable child"
+            }),
+        ),
+        Turn::text("ROOT-CANCEL-ROOT-DONE"),
+        Turn::text("Child provider work is still open.")
+            .wait_for_disconnect(60_000)
+            .when_user_contains_once("CHILD-CANCEL-PROMPT-PIN"),
+        Turn::text("ROOT-CANCEL-FOLLOWUP-ANSWER")
+            .when_user_contains_once("ROOT-CANCEL-FOLLOWUP-PIN"),
+    ]);
+    let workspace = tempfile::tempdir().expect("workspace");
+    let home = isolated_mock_home(&mock);
+    let session = TmuxSession::start(
+        home.clone(),
+        LaunchSpec {
+            binary: Path::new(env!("CARGO_BIN_EXE_pluto")),
+            args: Vec::new(),
+            workspace: workspace.path(),
+            width: 100,
+            height: 30,
+            linger_after_exit: false,
+        },
+    )
+    .expect("launch Pluto");
+
+    wait_for_initial_composer(&session);
+    session
+        .send_text("ROOT-CANCEL-PROMPT-PIN: start one detached worker")
+        .unwrap();
+    session.send_enter().unwrap();
+    let root_idle = session.capture_until(TIMEOUT, |pane| {
+        pane.contains("ROOT-CANCEL-ROOT-DONE")
+            && pane.contains("│ ❯")
+            && !pane.contains("Thinking")
+            && !pane.contains("Cancelling")
+    });
+    assert!(
+        root_idle.contains("ROOT-CANCEL-ROOT-DONE") && root_idle.contains("│ ❯"),
+        "root operation did not return to idle:\n{root_idle}"
+    );
+    wait_for_user_prompt(&mock, "CHILD-CANCEL-PROMPT-PIN", &session).await;
+
+    session.send_key("M-j").unwrap();
+    let selected = session.capture_until(TIMEOUT, |pane| {
+        pane.contains("Esc cancel") && pane.contains("Ctrl+o inspect")
+    });
+    assert!(
+        selected.contains("Esc cancel"),
+        "selected child cancellation target was not visibly rendered:\n{selected}"
+    );
+    session.send_escape().unwrap();
+    let cancelled = session.capture_until(TIMEOUT, |pane| {
+        pane.contains("Cancelled")
+            && pane.contains("ROOT-CANCEL-ROOT-DONE")
+            && pane.contains("│ ❯")
+            && !pane.contains("Thinking")
+            && !pane.contains("Cancelling")
+    });
+    assert!(
+        cancelled.contains("Cancelled")
+            && !cancelled.contains("Interrupted")
+            && cancelled.contains("│ ❯"),
+        "Escape did not cancel only the selected child:\n{cancelled}"
+    );
+
+    let (root_session_id, _) = load_only_session(home.path()).await;
+    let records = wait_for_subagent_records(
+        home.path(),
+        &root_session_id,
+        1,
+        pluto_engine::history::SubagentTerminalStatus::Cancelled,
+        &session,
+    )
+    .await;
+    assert_eq!(
+        records[0].mode,
+        pluto_engine::history::SubagentMode::Detached
+    );
+    let child_requests = mock
+        .conversation_requests()
+        .iter()
+        .filter(|request| request_user_contains(request, "CHILD-CANCEL-PROMPT-PIN"))
+        .count();
+    assert_eq!(child_requests, 1, "the cancelled child was restarted");
+
+    session.send_key("M-k").unwrap();
+    let before_followup = mock.conversation_requests().len();
+    session
+        .send_text("ROOT-CANCEL-FOLLOWUP-PIN: continue the root session")
+        .unwrap();
+    session.send_enter().unwrap();
+    let followup = session.capture_until(TIMEOUT, |pane| {
+        pane.contains("ROOT-CANCEL-FOLLOWUP-ANSWER")
+            && pane.contains("│ ❯")
+            && !pane.contains("Thinking")
+    });
+    assert!(
+        followup.contains("ROOT-CANCEL-FOLLOWUP-ANSWER")
+            && followup.contains("│ ❯")
+            && !followup.contains("Interrupted"),
+        "the root could not continue after child cancellation:\n{followup}"
+    );
+    assert_eq!(
+        mock.conversation_requests().len(),
+        before_followup + 1,
+        "the root follow-up did not produce exactly one provider request"
+    );
+    let child_requests_after_followup = mock
+        .conversation_requests()
+        .iter()
+        .filter(|request| request_user_contains(request, "CHILD-CANCEL-PROMPT-PIN"))
+        .count();
+    assert_eq!(child_requests_after_followup, 1);
+    exit_cleanly(&session);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_subagent_occupancy_is_live_ephemeral_and_cancellation_aware_in_zen() {
+    if !require_tmux("tmux runtime subagent occupancy regression") {
+        return;
+    }
+
+    let mock = MockLlm::serving_in_order(&[
+        Turn::text("Starting both workers.")
+            .calling(
+                "delegate",
+                "occupancy-owned-child",
+                serde_json::json!({
+                    "agent": "build",
+                    "prompt": "OCCUPANCY-OWNED-PROMPT-PIN: hold until the root turn is cancelled",
+                    "mode": "spawn",
+                    "title": "Owned occupancy worker"
+                }),
+            )
+            .calling(
+                "delegate",
+                "occupancy-detached-child",
+                serde_json::json!({
+                    "agent": "build",
+                    "prompt": "OCCUPANCY-DETACHED-PROMPT-PIN: hold until selected for cancellation",
+                    "mode": "detached",
+                    "title": "Detached occupancy worker"
+                }),
+            ),
+        Turn::text("").wait_for_disconnect(60_000),
+        Turn::text("ROOT-OCCUPANCY-FOLLOWUP-ANSWER")
+            .when_user_contains_once("ROOT-OCCUPANCY-FOLLOWUP-PIN"),
+        Turn::text("The owned child provider request remains open.")
+            .wait_for_disconnect(60_000)
+            .when_user_contains_once("OCCUPANCY-OWNED-PROMPT-PIN"),
+        Turn::text("The detached child provider request remains open.")
+            .wait_for_disconnect(60_000)
+            .when_user_contains_once("OCCUPANCY-DETACHED-PROMPT-PIN"),
+    ]);
+    let workspace = tempfile::tempdir().expect("workspace");
+    let home = isolated_mock_home_with_zen_and_hidden_statusline(&mock);
+    let session = TmuxSession::start(
+        home.clone(),
+        LaunchSpec {
+            binary: Path::new(env!("CARGO_BIN_EXE_pluto")),
+            args: Vec::new(),
+            workspace: workspace.path(),
+            width: 110,
+            height: 30,
+            linger_after_exit: false,
+        },
+    )
+    .expect("launch Pluto with Zen and a hidden statusline preference");
+
+    wait_for_initial_zen_composer(&session);
+    session
+        .send_text("ROOT-OCCUPANCY-OPENING-PIN: start one owned and one detached worker")
+        .unwrap();
+    session.send_enter().unwrap();
+    wait_for_user_prompt(&mock, "OCCUPANCY-OWNED-PROMPT-PIN", &session).await;
+    wait_for_user_prompt(&mock, "OCCUPANCY-DETACHED-PROMPT-PIN", &session).await;
+    wait_for_mock_server_log_count(&mock, "disconnect_hold_started", 3, &session).await;
+
+    let root_continuation = mock
+        .conversation_requests()
+        .into_iter()
+        .find(|request| {
+            request_user_contains(request, "ROOT-OCCUPANCY-OPENING-PIN")
+                && request["messages"].as_array().is_some_and(|messages| {
+                    messages.iter().any(|message| message["role"] == "tool")
+                })
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "the root provider continuation after both delegate calls was not live\n{}",
+                mock_fixture_diagnostics(&mock)
+            )
+        });
+    let (session_id, before_cancel) = load_only_session(home.path()).await;
+    let ready_children =
+        wait_for_subagent_records_where(home.path(), &session_id, &session, &mock, |records| {
+            records.len() == 2
+                && records.iter().any(|record| {
+                    record.mode == pluto_engine::history::SubagentMode::Spawn
+                        && record.status == pluto_engine::history::SubagentRecordStatus::Running
+                })
+                && records.iter().any(|record| {
+                    record.mode == pluto_engine::history::SubagentMode::Detached
+                        && record.status == pluto_engine::history::SubagentRecordStatus::Running
+                })
+        })
+        .await;
+    assert_eq!(ready_children.len(), 2);
+    assert!(request_user_contains(
+        &root_continuation,
+        "ROOT-OCCUPANCY-OPENING-PIN"
+    ));
+    assert!(
+        root_continuation["messages"]
+            .as_array()
+            .expect("provider request messages")
+            .iter()
+            .any(|message| message["role"] == "tool")
+    );
+
+    let owned_child = ready_children
+        .iter()
+        .find(|record| record.mode == pluto_engine::history::SubagentMode::Spawn)
+        .expect("operation-owned child record");
+    let detached_child = ready_children
+        .iter()
+        .find(|record| record.mode == pluto_engine::history::SubagentMode::Detached)
+        .expect("detached child record");
+    assert_eq!(
+        owned_child.occurrence.call_id.as_str(),
+        "occupancy-owned-child"
+    );
+    assert_eq!(
+        detached_child.occurrence.call_id.as_str(),
+        "occupancy-detached-child"
+    );
+    let detached_ordinal = detached_child.ordinal;
+    let detached_selection_key_presses = {
+        let mut ordinals = ready_children
+            .iter()
+            .map(|record| record.ordinal)
+            .collect::<Vec<_>>();
+        ordinals.sort_unstable();
+        ordinals
+            .iter()
+            .position(|ordinal| *ordinal == detached_ordinal)
+            .expect("detached child ordinal is in the ready record set")
+            + 1
+    };
+    let capacity = pluto_engine::agent::SubagentOccupancySnapshot::default().capacity;
+    let both_occupied = format!("2/{capacity} subagents (1 owned, 1 detached) · Alt+j");
+    let occupied = session
+        .capture_state_until(TIMEOUT, |state| {
+            state.screen.join("\n").contains(&both_occupied)
+        })
+        .unwrap_or_else(|error| {
+            panic!(
+                "live runtime occupancy did not render with Zen and statusline=[]: {error}\n{}",
+                mock_fixture_diagnostics(&mock)
+            )
+        });
+    assert!(
+        occupied.screen.join("\n").contains(&both_occupied),
+        "live screen omitted the explicit total 2 and owned/detached breakdown:\n{}",
+        occupied.screen.join("\n")
+    );
+    let occupied_screen = occupied.screen.join("\n");
+    assert!(
+        contains_busy_status(&occupied_screen),
+        "the held root provider request did not show a visible busy indicator before Escape:\n{occupied_screen}\n{}",
+        mock_fixture_diagnostics(&mock)
+    );
+    assert!(
+        !zen_composer_is_idle(&occupied),
+        "the held root provider request appeared idle before Escape:\n{occupied_screen}"
+    );
+    assert!(
+        !occupied.history.join("\n").contains("subagents"),
+        "ephemeral occupancy leaked into native terminal scrollback:\n{}",
+        occupied.history.join("\n")
+    );
+    assert_eq!(
+        mock_disconnect_log(&mock)
+            .lines()
+            .filter(|line| line.contains("disconnect_hold_started"))
+            .count(),
+        3,
+        "both child requests and the root continuation should remain held:\n{}",
+        mock_disconnect_log(&mock)
+    );
+    let requests_before_root_cancel = mock.conversation_requests().len();
+
+    session.send_escape().unwrap();
+    wait_for_mock_server_log_count(&mock, "disconnect_hold_ended peer_eof", 2, &session).await;
+    assert_eq!(
+        mock_disconnect_log(&mock)
+            .lines()
+            .filter(|line| line.contains("disconnect_hold_ended peer_eof"))
+            .count(),
+        2,
+        "root Escape should close its provider request and owned child's request while leaving the detached request held:\n{}",
+        mock_disconnect_log(&mock)
+    );
+    let root_cancelled =
+        wait_for_subagent_records_where(home.path(), &session_id, &session, &mock, |records| {
+            records.len() == 2
+                && records.iter().any(|record| {
+                    record.mode == pluto_engine::history::SubagentMode::Spawn
+                        && record.status
+                            == pluto_engine::history::SubagentRecordStatus::Terminal(
+                                pluto_engine::history::SubagentTerminalStatus::Cancelled,
+                            )
+                })
+                && records.iter().any(|record| {
+                    record.mode == pluto_engine::history::SubagentMode::Detached
+                        && record.status == pluto_engine::history::SubagentRecordStatus::Running
+                })
+        })
+        .await;
+    assert_eq!(root_cancelled.len(), 2);
+    assert_eq!(
+        stored_tool_call_count(&load_only_session(home.path()).await.1),
+        stored_tool_call_count(&before_cancel),
+        "cancelling the root implicitly started more tool work"
+    );
+    assert_eq!(
+        mock.conversation_requests().len(),
+        requests_before_root_cancel,
+        "cancelling the root implicitly started another provider request"
+    );
+    let one_detached = format!("1/{capacity} subagents (0 owned, 1 detached) · Alt+j");
+    let idle_with_detached = session
+        .capture_state_until(TIMEOUT, |state| {
+            let screen = state.screen.join("\n");
+            screen.contains(&one_detached) && zen_composer_is_idle(state)
+        })
+        .unwrap_or_else(|error| {
+            panic!(
+                "root cancellation did not leave one detached child and an idle composer: {error}\n{}",
+                mock_fixture_diagnostics(&mock)
+            )
+        });
+    assert_zen_idle_root_composer(&idle_with_detached, "after cancelling the root-owned child");
+    assert!(
+        idle_with_detached.screen.join("\n").contains(&one_detached),
+        "live screen omitted the explicit total 1 after root cancellation:\n{}",
+        idle_with_detached.screen.join("\n")
+    );
+    assert!(
+        !idle_with_detached.history.join("\n").contains("subagents"),
+        "ephemeral occupancy leaked into native terminal scrollback after root cancellation:\n{}",
+        idle_with_detached.history.join("\n")
+    );
+
+    for _ in 0..detached_selection_key_presses {
+        session.send_key("M-j").unwrap();
+    }
+    let selected_detached = session.capture_until(TIMEOUT, |pane| {
+        pane.contains(&format!("▸ #{detached_ordinal}")) && pane.contains("Esc cancel")
+    });
+    assert!(
+        selected_detached.contains(&format!("▸ #{detached_ordinal}"))
+            && selected_detached.contains("Esc cancel"),
+        "the still-running detached child was not selected as the Escape target:\n{selected_detached}\n{}",
+        mock_fixture_diagnostics(&mock)
+    );
+    session.send_escape().unwrap();
+    wait_for_mock_server_log_count(&mock, "disconnect_hold_ended peer_eof", 3, &session).await;
+    let all_cancelled =
+        wait_for_subagent_records_where(home.path(), &session_id, &session, &mock, |records| {
+            records.len() == 2
+                && records.iter().all(|record| {
+                    record.status
+                        == pluto_engine::history::SubagentRecordStatus::Terminal(
+                            pluto_engine::history::SubagentTerminalStatus::Cancelled,
+                        )
+                })
+        })
+        .await;
+    assert_eq!(all_cancelled.len(), 2);
+    assert_eq!(
+        mock_disconnect_log(&mock)
+            .lines()
+            .filter(|line| line.contains("disconnect_hold_ended peer_eof"))
+            .count(),
+        3,
+        "root cancellation plus both child cancellations should close exactly three held requests:\n{}",
+        mock_disconnect_log(&mock)
+    );
+    assert_eq!(
+        mock.conversation_requests().len(),
+        requests_before_root_cancel,
+        "child cancellation implicitly started provider work"
+    );
+    let zero_occupancy = format!("0/{capacity} subagents");
+    let requests_before_followup = mock.conversation_requests().len();
+    let no_occupancy = session
+        .capture_state_until(TIMEOUT, |state| {
+            let screen = state.screen.join("\n");
+            !screen.contains("subagents")
+                && !screen.contains(&zero_occupancy)
+                && zen_composer_is_idle(state)
+        })
+        .unwrap_or_else(|error| {
+            panic!(
+                "statusline did not disappear when occupancy reached zero: {error}\n{}",
+                mock_fixture_diagnostics(&mock)
+            )
+        });
+    assert_zen_idle_root_composer(&no_occupancy, "after both children are cancelled");
+    assert!(
+        !no_occupancy.screen.join("\n").contains(&zero_occupancy),
+        "zero occupancy should not render a 0/{capacity} segment:\n{}",
+        no_occupancy.screen.join("\n")
+    );
+    assert!(
+        !no_occupancy.history.join("\n").contains("subagents"),
+        "ephemeral occupancy leaked into native terminal scrollback at zero:\n{}",
+        no_occupancy.history.join("\n")
+    );
+
+    session.send_key("M-k").unwrap();
+    session
+        .send_text("ROOT-OCCUPANCY-FOLLOWUP-PIN: continue after cancelling workers")
+        .unwrap();
+    session.send_enter().unwrap();
+    let followup = session
+        .capture_state_when_stable(TIMEOUT, |state| {
+            state.transcript_text().contains("ROOT-OCCUPANCY-FOLLOWUP-ANSWER")
+                && zen_composer_is_idle(state)
+        })
+        .unwrap_or_else(|error| {
+            panic!(
+                "the idle composer could not accept a fresh prompt after all cancellations: {error}\n{}",
+                mock_fixture_diagnostics(&mock)
+            )
+        });
+    assert_zen_idle_root_composer(&followup, "after a fresh prompt");
+    assert_eq!(
+        mock.conversation_requests().len(),
+        requests_before_followup + 1,
+        "a fresh prompt should issue exactly one new root request"
+    );
+    let child_requests = mock.conversation_requests();
+    for marker in [
+        "OCCUPANCY-OWNED-PROMPT-PIN",
+        "OCCUPANCY-DETACHED-PROMPT-PIN",
+    ] {
+        assert_eq!(
+            child_requests
+                .iter()
+                .filter(|request| request_user_contains(request, marker))
+                .count(),
+            1,
+            "cancelled child work restarted for {marker}"
+        );
+    }
+    let (_, after_followup) = load_only_session(home.path()).await;
+    assert_eq!(
+        stored_tool_call_count(&after_followup),
+        stored_tool_call_count(&before_cancel),
+        "the fresh root prompt restarted child tool work"
+    );
+    exit_cleanly(&session);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resumed_subagent_tool_rows_rejoin_child_identity_in_native_scrollback() {
+    if !require_tmux("tmux subagent transcript rejoin across process restart regression") {
+        return;
+    }
+
+    let report = format!(
+        "CHILD-RESULT-SUMMARY-START {} CHILD-RESULT-TAIL-PIN",
+        "inspection detail ".repeat(24)
+    );
+    let mock = MockLlm::serving_in_order(&[
+        Turn::text("")
+            .calling(
+                "delegate",
+                "restart-result-child",
+                serde_json::json!({
+                    "agent": "build",
+                    "prompt": "CHILD-RESULT-PROMPT-PIN: inspect the persisted session",
+                    "mode": "await",
+                    "title": "Result child"
+                }),
+            )
+            .calling(
+                "delegate",
+                "restart-cancel-child",
+                serde_json::json!({
+                    "agent": "build",
+                    "prompt": "CHILD-CANCEL-PROMPT-PIN: stay available for cancellation",
+                    "mode": "detached",
+                    "title": "Cancel child"
+                }),
+            ),
+        Turn::text("ROOT-RESTART-START-ANSWER"),
+        Turn::text("")
+            .calling_raw(
+                "subagent_send",
+                "restart-send",
+                r#"{"id":"{{subagent_id:restart-cancel-child}}","text":"Continue and report the durable result."}"#,
+            )
+            .when_user_contains_once("ROOT-RESTART-SEND-PIN"),
+        Turn::text("").when_user_contains_once("ROOT-RESTART-SEND-PIN"),
+        Turn::text("")
+            .calling_raw(
+                "subagent_cancel",
+                "restart-cancel",
+                r#"{"ids":["{{subagent_id:restart-cancel-child}}"]}"#,
+            )
+            .when_user_contains_once("ROOT-RESTART-CANCEL-PIN"),
+        Turn::text("").when_user_contains_once("ROOT-RESTART-CANCEL-PIN"),
+        Turn::text("Collecting both terminal outcomes.")
+            .calling_raw(
+                "subagent_result",
+                "restart-result",
+                r#"{"ids":["{{subagent_id:restart-result-child}}","{{subagent_id:restart-cancel-child}}"],"mode":"all"}"#,
+            )
+            .when_user_contains_once("ROOT-RESTART-RESULT-PIN"),
+        Turn::text(format!(
+            "ROOT-RESTART-ARCHIVE-PIN\n{}",
+            (0..64)
+                .map(|line| format!("archive row {line:02} remains in terminal history"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ))
+            .when_user_contains_once("ROOT-RESTART-RESULT-PIN"),
+        Turn::text("ROOT-RESTART-FOLLOWUP-ANSWER")
+            .when_user_contains_once("ROOT-RESTART-FOLLOWUP-PIN"),
+        Turn::text(report)
+            .with_usage(37, 11)
+            .when_user_contains_once("CHILD-RESULT-PROMPT-PIN"),
+        Turn::text("The cancel child provider request remains open.")
+            .wait_for_disconnect(60_000)
+            .when_user_contains_once("CHILD-CANCEL-PROMPT-PIN"),
+    ]);
+    let workspace = tempfile::tempdir().expect("workspace");
+    let home = isolated_mock_home_with_activity_detail(&mock, Some("verbose"));
+    let first = TmuxSession::start(
+        home.clone(),
+        LaunchSpec {
+            binary: Path::new(env!("CARGO_BIN_EXE_pluto")),
+            args: Vec::new(),
+            workspace: workspace.path(),
+            width: 110,
+            height: 30,
+            linger_after_exit: false,
+        },
+    )
+    .expect("launch first Pluto process");
+
+    wait_for_initial_composer(&first);
+    first
+        .send_text("ROOT-RESTART-OPENING-PIN: start the two child workers")
+        .unwrap();
+    first.send_enter().unwrap();
+    let root_idle = first.capture_until(TIMEOUT, |pane| {
+        pane.contains("ROOT-RESTART-START-ANSWER")
+            && pane.contains("│ ❯")
+            && !pane.contains("Thinking")
+            && !pane.contains("Cancelling")
+    });
+    assert!(
+        root_idle.contains("ROOT-RESTART-START-ANSWER") && root_idle.contains("│ ❯"),
+        "the initial root operation did not return to the composer:\n{root_idle}\n{}",
+        mock_fixture_diagnostics(&mock)
+    );
+    wait_for_user_prompt(&mock, "CHILD-RESULT-PROMPT-PIN", &first).await;
+    wait_for_user_prompt(&mock, "CHILD-CANCEL-PROMPT-PIN", &first).await;
+    wait_for_mock_server_log(&mock, "disconnect_hold_started", &first).await;
+
+    let (session_id, _) = load_only_session(home.path()).await;
+    let ready_children =
+        wait_for_subagent_records_where(home.path(), &session_id, &first, &mock, |records| {
+            records.iter().any(|record| {
+                record.occurrence.call_id.as_str() == "restart-result-child"
+                    && record.status
+                        == pluto_engine::history::SubagentRecordStatus::Terminal(
+                            pluto_engine::history::SubagentTerminalStatus::Completed,
+                        )
+            }) && records.iter().any(|record| {
+                record.occurrence.call_id.as_str() == "restart-cancel-child"
+                    && record.status == pluto_engine::history::SubagentRecordStatus::Running
+            })
+        })
+        .await;
+    assert_eq!(ready_children.len(), 2);
+    let result_call = ready_children
+        .iter()
+        .find(|record| record.occurrence.call_id.as_str() == "restart-result-child")
+        .expect("result child record is durable after completion");
+    let cancel_call = ready_children
+        .iter()
+        .find(|record| record.occurrence.call_id.as_str() == "restart-cancel-child")
+        .expect("cancel child record is durable while it runs");
+    let result_id = result_call.id.clone();
+    let cancel_id = cancel_call.id.clone();
+    let result_label = format!("#{} {}", result_call.ordinal, result_call.agent);
+    let cancel_label = format!("#{} {}", cancel_call.ordinal, cancel_call.agent);
+
+    first
+        .send_text("ROOT-RESTART-SEND-PIN: steer the held cancel child")
+        .unwrap();
+    first.send_enter().unwrap();
+    let sent = first.capture_until(TIMEOUT, |pane| {
+        pane.contains("Sent to") && pane.contains("│ ❯") && !pane.contains("Thinking")
+    });
+    assert!(
+        sent.contains("Sent to") && sent.contains(&cancel_label),
+        "subagent_send did not render the joined child identity:\n{sent}\n{}",
+        mock_fixture_diagnostics(&mock)
+    );
+    first
+        .send_text("ROOT-RESTART-CANCEL-PIN: cancel the other child")
+        .unwrap();
+    first.send_enter().unwrap();
+    let cancelled = first.capture_until(TIMEOUT, |pane| {
+        pane.contains("Cancelled")
+            && pane.contains("│ ❯")
+            && !pane.contains("Thinking")
+            && !pane.contains("Cancelling")
+    });
+    assert!(
+        cancelled.contains("Cancelled")
+            && cancelled.contains(&cancel_label)
+            && !cancelled.contains("Interrupted"),
+        "subagent_cancel did not render the joined child identity or settle the root:\n{cancelled}\n{}",
+        mock_fixture_diagnostics(&mock)
+    );
+    let terminal =
+        wait_for_subagent_records_where(home.path(), &session_id, &first, &mock, |records| {
+            records.iter().any(|record| {
+                record.id == result_id
+                    && record.status
+                        == pluto_engine::history::SubagentRecordStatus::Terminal(
+                            pluto_engine::history::SubagentTerminalStatus::Completed,
+                        )
+            }) && records.iter().any(|record| {
+                record.id == cancel_id
+                    && record.status
+                        == pluto_engine::history::SubagentRecordStatus::Terminal(
+                            pluto_engine::history::SubagentTerminalStatus::Cancelled,
+                        )
+            })
+        })
+        .await;
+    assert_eq!(terminal.len(), 2);
+    wait_for_mock_server_log(&mock, "disconnect_hold_ended peer_eof", &first).await;
+    assert_eq!(
+        mock_disconnect_log(&mock)
+            .lines()
+            .filter(|line| line.contains("disconnect_hold_ended peer_eof"))
+            .count(),
+        1,
+        "subagent_cancel did not close exactly the held child provider request:\n{}",
+        mock_disconnect_log(&mock)
+    );
+
+    first
+        .send_text("ROOT-RESTART-RESULT-PIN: collect both terminal outcomes")
+        .unwrap();
+    first.send_enter().unwrap();
+    let collected = first.capture_until(TIMEOUT, |pane| {
+        pane.contains("ROOT-RESTART-ARCHIVE-PIN")
+            && pane.contains("Collected")
+            && pane.contains("│ ❯")
+            && !pane.contains("Thinking")
+    });
+    assert!(
+        collected.contains("ROOT-RESTART-ARCHIVE-PIN") && collected.contains("Collected"),
+        "subagent_result did not collect the terminal children:\n{collected}\n{}",
+        mock_fixture_diagnostics(&mock)
+    );
+    let first_state = first
+        .capture_state_when_stable(TIMEOUT, |state| {
+            let text = state.transcript_text();
+            text.contains("ROOT-RESTART-ARCHIVE-PIN")
+                && state.screen.iter().any(|row| row.contains("│ ❯"))
+                && !contains_busy_status(&text)
+        })
+        .unwrap_or_else(|error| {
+            panic!(
+                "first process should settle with the archive answer and idle composer: {error}\n{}",
+                mock_fixture_diagnostics(&mock)
+            )
+        });
+    assert_idle_root_composer(&first_state, "first process after archived tool rows");
+    let first_history = first_state.history.join("\n");
+    for (verb, label) in [
+        ("Sent to", cancel_label.as_str()),
+        ("Cancelled", cancel_label.as_str()),
+    ] {
+        assert!(
+            first_state
+                .history
+                .iter()
+                .any(|row| row.contains(verb) && row.contains(label)),
+            "first process terminal scrollback omitted {verb} {label}:\n{first_history}\n{}",
+            mock_fixture_diagnostics(&mock)
+        );
+    }
+    assert!(
+        terminal_history_block_contains(&first_state.history, "Collected", &result_label),
+        "first process terminal scrollback omitted the joined result row for {result_label}:\n{first_history}\n{}",
+        mock_fixture_diagnostics(&mock)
+    );
+    let first_elapsed_label = awaited_delegate_elapsed_label(&first_state.history, &result_label)
+        .expect("the awaited delegate row should show reported usage and elapsed time");
+    let (stored_session_id, before_restart) = load_only_session(home.path()).await;
+    assert_eq!(stored_session_id, session_id);
+    let restored_blocks = restored_transcript_block_count(&before_restart);
+    assert!(
+        restored_blocks <= RESUME_REPLAY_BLOCK_LIMIT,
+        "fixture has {restored_blocks} replay blocks across {} durable entries, exceeding the {RESUME_REPLAY_BLOCK_LIMIT}-block resume suffix",
+        before_restart.len()
+    );
+    for expected in [
+        "delegate",
+        "subagent_send",
+        "subagent_cancel",
+        "subagent_result",
+    ] {
+        assert!(
+            before_restart.iter().any(|entry| match entry {
+                pluto_engine::history::HistoryEntry::Message(message) =>
+                    message.tool_calls.iter().any(|call| call.name == expected),
+                _ => false,
+            }),
+            "the first process did not persist its {expected} call"
+        );
+    }
+    let stored_calls_before_restart = stored_tool_call_count(&before_restart);
+    let requests_before_restart = mock.conversation_requests().len();
+    exit_cleanly(&first);
+    drop(first);
+
+    let second = TmuxSession::start(
+        home.clone(),
+        LaunchSpec {
+            binary: Path::new(env!("CARGO_BIN_EXE_pluto")),
+            args: vec!["--resume".to_string(), session_id.clone()],
+            workspace: workspace.path(),
+            width: 110,
+            height: 30,
+            linger_after_exit: false,
+        },
+    )
+    .expect("launch second Pluto process with the same session");
+    let resumed = second
+        .capture_state_when_stable(TIMEOUT, |state| {
+            let text = state.transcript_text();
+            text.contains("ROOT-RESTART-ARCHIVE-PIN")
+                && state.screen.iter().any(|row| row.contains("│ ❯"))
+                && !contains_busy_status(&text)
+        })
+        .unwrap_or_else(|error| {
+            panic!(
+                "resumed process should restore the archive answer and idle composer: {error}\n{}",
+                mock_fixture_diagnostics(&mock)
+            )
+        });
+    assert_idle_root_composer(&resumed, "resumed process before a fresh prompt");
+    let resumed_history = resumed.history.join("\n");
+    for (verb, label) in [
+        ("Sent to", cancel_label.as_str()),
+        ("Cancelled", cancel_label.as_str()),
+    ] {
+        assert!(
+            resumed
+                .history
+                .iter()
+                .any(|row| row.contains(verb) && row.contains(label)),
+            "resumed native terminal scrollback omitted {verb} {label}:\n{resumed_history}\n{}",
+            mock_fixture_diagnostics(&mock)
+        );
+    }
+    assert!(
+        terminal_history_block_contains(&resumed.history, "Collected", &result_label),
+        "resumed native terminal scrollback omitted the joined result row for {result_label}:\n{resumed_history}\n{}",
+        mock_fixture_diagnostics(&mock)
+    );
+    let resumed_elapsed_label =
+        awaited_delegate_elapsed_label(&resumed.history, &result_label).unwrap_or_else(|| {
+            panic!(
+                "the resumed awaited delegate row omitted reported usage or elapsed time; first elapsed={first_elapsed_label:?}, resumed transcript contains delegate row={}, history_size={}, history_limit={}\nfirst:\n{first_history}\nresumed native history:\n{resumed_history}\nresumed live screen:\n{}\n{}",
+                resumed.transcript_text().contains(&format!("Delegated {result_label}")),
+                resumed.history_size,
+                resumed.history_limit,
+                resumed.screen.join("\n"),
+                mock_fixture_diagnostics(&mock)
+            )
+        });
+    assert_eq!(
+        resumed_elapsed_label, first_elapsed_label,
+        "the awaited delegate's elapsed label changed across process restart:\nfirst:\n{first_history}\nresumed:\n{resumed_history}"
+    );
+    assert_eq!(
+        mock.conversation_requests().len(),
+        requests_before_restart,
+        "resume implicitly restarted provider work"
+    );
+    let (_, after_resume_startup) = load_only_session(home.path()).await;
+    assert_eq!(
+        stored_tool_call_count(&after_resume_startup),
+        stored_calls_before_restart,
+        "resume implicitly restarted tool work"
+    );
+
+    second.send_key("C-o").unwrap();
+    let expanded = second
+        .capture_state_when_stable(TIMEOUT, |state| {
+            let text = state.transcript_text();
+            text.contains("↳ Collected 2 of 2 outcomes — full output")
+                && text.contains("CHILD-RESULT-TAIL-PIN")
+                && text.contains(&result_label)
+                && state.screen.iter().any(|row| row.contains("│ ❯"))
+        })
+        .unwrap_or_else(|error| {
+            panic!(
+                "the resumed result row should expand to its complete child summary: {error}\n{}",
+                mock_fixture_diagnostics(&mock)
+            )
+        });
+    let expanded_text = expanded.transcript_text();
+    assert!(
+        expanded_text.contains("↳ Collected 2 of 2 outcomes — full output")
+            && expanded_text.contains("CHILD-RESULT-TAIL-PIN")
+            && expanded_text.contains(&result_label),
+        "the expanded resumed result omitted its child label or full report tail:\n{expanded_text}"
+    );
+    assert_idle_root_composer(&expanded, "resumed process after expanding the result row");
+    assert_eq!(
+        mock.conversation_requests().len(),
+        requests_before_restart,
+        "expanding the restored report started provider work"
+    );
+
+    let before_followup = mock.conversation_requests().len();
+    second
+        .send_text("ROOT-RESTART-FOLLOWUP-PIN: continue after restart")
+        .unwrap();
+    second.send_enter().unwrap();
+    let followup = second
+        .capture_state_when_stable(TIMEOUT, |state| {
+            let text = state.transcript_text();
+            text.contains("ROOT-RESTART-FOLLOWUP-ANSWER")
+                && state.screen.iter().any(|row| row.contains("│ ❯"))
+                && !contains_busy_status(&text)
+        })
+        .unwrap_or_else(|error| {
+            panic!(
+                "the resumed composer could not settle after a fresh prompt: {error}\n{}",
+                mock_fixture_diagnostics(&mock)
+            )
+        });
+    assert_idle_root_composer(&followup, "resumed process after a fresh prompt");
+    let followup_text = followup.transcript_text();
+    assert!(
+        followup_text.contains("ROOT-RESTART-FOLLOWUP-ANSWER") && followup_text.contains("│ ❯"),
+        "the resumed composer could not accept a new prompt:\n{followup_text}\n{}",
+        mock_fixture_diagnostics(&mock)
+    );
+    assert_eq!(
+        mock.conversation_requests().len(),
+        before_followup + 1,
+        "the fresh prompt did not produce exactly one provider request"
+    );
+    let followup_request = mock
+        .conversation_requests()
+        .into_iter()
+        .next_back()
+        .expect("the post-resume prompt reached the provider");
+    assert!(
+        request_user_contains(&followup_request, "ROOT-RESTART-FOLLOWUP-PIN"),
+        "the fresh prompt was not sent to the provider:\n{followup_request}"
+    );
+    let (_, after_followup) = load_only_session(home.path()).await;
+    assert_eq!(
+        stored_tool_call_count(&after_followup),
+        stored_calls_before_restart,
+        "the fresh prompt restarted a subagent tool call"
+    );
+    let child_requests = mock.conversation_requests();
+    for marker in ["CHILD-RESULT-PROMPT-PIN", "CHILD-CANCEL-PROMPT-PIN"] {
+        assert_eq!(
+            child_requests
+                .iter()
+                .filter(|request| request_user_contains(request, marker))
+                .count(),
+            1,
+            "resume or the fresh prompt restarted {marker}"
+        );
+    }
+    exit_cleanly(&second);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn root_approval_preempts_two_child_approvals_and_finished_children_resume_for_inspection() {
+    if !require_tmux("tmux child approval queue and resume inspection regression") {
+        return;
+    }
+
+    let commands = tempfile::tempdir().expect("command marker directory");
+    let root_marker = commands.path().join("root-approved");
+    let first_marker = commands.path().join("child-one-approved");
+    let second_marker = commands.path().join("child-two-approved");
+    let root_command = format!("printf ROOT_APPROVAL_PIN > '{}'", root_marker.display());
+    let first_command = format!(
+        "printf CHILD_ONE_APPROVAL_PIN > '{}'",
+        first_marker.display()
+    );
+    let second_command = format!(
+        "printf CHILD_TWO_APPROVAL_PIN > '{}'",
+        second_marker.display()
+    );
+    let mock = MockLlm::serving_in_order(&[
+        Turn::text("Started two detached children.")
+            .calling(
+                "delegate",
+                "delegate-one",
+                serde_json::json!({
+                    "agent": "build",
+                    "prompt": "CHILD-ONE-APPROVAL-PROMPT-PIN: request host execution",
+                    "mode": "detached",
+                    "title": "First approval child"
+                }),
+            )
+            .calling(
+                "delegate",
+                "delegate-two",
+                serde_json::json!({
+                    "agent": "build",
+                    "prompt": "CHILD-TWO-APPROVAL-PROMPT-PIN: request host execution",
+                    "mode": "detached",
+                    "title": "Second approval child"
+                }),
+            ),
+        Turn::text("Root requests host approval.")
+            .calling(
+                "bash",
+                "root-host-call",
+                serde_json::json!({"command": root_command, "execution": "host"}),
+            )
+            .delay_ms(1_500),
+        Turn::text("ROOT-APPROVAL-ROOT-DONE"),
+        Turn::text("Child one requests host approval.")
+            .calling(
+                "bash",
+                "child-one-host-call",
+                serde_json::json!({"command": first_command, "execution": "host"}),
+            )
+            .when_user_contains_once("CHILD-ONE-APPROVAL-PROMPT-PIN"),
+        Turn::text("CHILD-ONE-APPROVAL-FOLLOWUP-PIN: continued after denial")
+            .when_user_contains_once("CHILD-ONE-APPROVAL-PROMPT-PIN"),
+        Turn::text("Child two requests host approval.")
+            .calling(
+                "bash",
+                "child-two-host-call",
+                serde_json::json!({"command": second_command, "execution": "host"}),
+            )
+            .delay_ms(250)
+            .when_user_contains_once("CHILD-TWO-APPROVAL-PROMPT-PIN"),
+        Turn::text("CHILD-TWO-APPROVAL-FOLLOWUP-PIN: continued after denial")
+            .when_user_contains_once("CHILD-TWO-APPROVAL-PROMPT-PIN"),
+        Turn::text("Collecting the finished reports.")
+            .calling_raw(
+                "subagent_result",
+                "resume-subagent-results",
+                r#"{"ids":["{{subagent_id:delegate-one}}","{{subagent_id:delegate-two}}"],"mode":"all"}"#,
+            )
+            .when_user_contains_once("ROOT-RESUME-FOLLOWUP-PIN"),
+        Turn::text("ROOT-RESUME-FOLLOWUP-ANSWER")
+            .when_user_contains_once("ROOT-RESUME-FOLLOWUP-PIN"),
+    ]);
+    let workspace = tempfile::tempdir().expect("workspace");
+    let home = isolated_mock_home(&mock);
+    let first = TmuxSession::start(
+        home.clone(),
+        LaunchSpec {
+            binary: Path::new(env!("CARGO_BIN_EXE_pluto")),
+            args: Vec::new(),
+            workspace: workspace.path(),
+            width: 110,
+            height: 32,
+            linger_after_exit: false,
+        },
+    )
+    .expect("launch first Pluto process");
+    wait_for_initial_composer(&first);
+    first
+        .send_text("ROOT-APPROVAL-PROMPT-PIN: start children and request approval")
+        .unwrap();
+    first.send_enter().unwrap();
+
+    wait_for_user_prompt(&mock, "CHILD-ONE-APPROVAL-PROMPT-PIN", &first).await;
+    wait_for_user_prompt(&mock, "CHILD-TWO-APPROVAL-PROMPT-PIN", &first).await;
+    let first_child_modal = first.capture_until(TIMEOUT, |pane| {
+        pane.contains("Run this command?") && pane.contains("CHILD_ONE_APPROVAL_PIN")
+    });
+    assert!(
+        first_child_modal.contains("CHILD_ONE_APPROVAL_PIN"),
+        "first child approval did not arrive before the root approval:\n{first_child_modal}"
+    );
+    let root_modal = first.capture_until(TIMEOUT, |pane| {
+        pane.contains("Run this command?") && pane.contains("ROOT_APPROVAL_PIN")
+    });
+    assert!(
+        root_modal.contains("ROOT_APPROVAL_PIN") && !root_modal.contains("CHILD_ONE_APPROVAL_PIN"),
+        "root approval did not preempt the visible child approval:\n{root_modal}"
+    );
+    first.send_text("1").unwrap();
+    let first_child_restored = first.capture_until(TIMEOUT, |pane| {
+        pane.contains("ROOT-APPROVAL-ROOT-DONE")
+            && pane.contains("Run this command?")
+            && pane.contains("CHILD_ONE_APPROVAL_PIN")
+    });
+    assert!(
+        first_child_restored.contains("ROOT-APPROVAL-ROOT-DONE")
+            && first_child_restored.contains("CHILD_ONE_APPROVAL_PIN"),
+        "the queued first child approval did not survive root completion:\n{first_child_restored}"
+    );
+    assert!(root_marker.exists(), "approved root command did not run");
+
+    first.send_escape().unwrap();
+    let second_child_modal = first.capture_until(TIMEOUT, |pane| {
+        pane.contains("Run this command?") && pane.contains("CHILD_TWO_APPROVAL_PIN")
+    });
+    assert!(
+        second_child_modal.contains("CHILD_TWO_APPROVAL_PIN"),
+        "the second queued child approval did not follow the first:\n{second_child_modal}"
+    );
+    first.send_escape().unwrap();
+    let root_idle = first.capture_until(TIMEOUT, |pane| {
+        pane.contains("ROOT-APPROVAL-ROOT-DONE")
+            && pane.contains("│ ❯")
+            && !pane.contains("Run this command?")
+            && !pane.contains("Thinking")
+    });
+    assert!(
+        root_idle.contains("ROOT-APPROVAL-ROOT-DONE")
+            && root_idle.contains("│ ❯")
+            && !root_idle.contains("Interrupted"),
+        "rejecting child approvals interrupted or blocked the root:\n{root_idle}"
+    );
+    assert!(!first_marker.exists(), "rejected first child command ran");
+    assert!(!second_marker.exists(), "rejected second child command ran");
+
+    let (root_session_id, _) = load_only_session(home.path()).await;
+    let mut records = wait_for_subagent_records(
+        home.path(),
+        &root_session_id,
+        2,
+        pluto_engine::history::SubagentTerminalStatus::Completed,
+        &first,
+    )
+    .await;
+    records.sort_by_key(|record| record.ordinal);
+    assert_eq!(
+        records
+            .iter()
+            .map(|record| record.ordinal)
+            .collect::<Vec<_>>(),
+        [1, 2],
+        "concurrent registration assigns a unique, monotonic ordinal pair"
+    );
+    let child_one = records
+        .iter()
+        .find(|record| record.occurrence.call_id.as_str() == "delegate-one")
+        .expect("first delegate call has a durable child row");
+    let child_two = records
+        .iter()
+        .find(|record| record.occurrence.call_id.as_str() == "delegate-two")
+        .expect("second delegate call has a durable child row");
+    let history = pluto_engine::history::History::connect(home.path().join(".pluto/pluto.db"))
+        .await
+        .expect("open child histories");
+    for (record, answer) in [
+        (child_one, "CHILD-ONE-APPROVAL-FOLLOWUP-PIN"),
+        (child_two, "CHILD-TWO-APPROVAL-FOLLOWUP-PIN"),
+    ] {
+        let entries = history
+            .load_identified_entries(&record.child_session_id)
+            .await
+            .expect("load completed child history");
+        assert!(
+            entries.iter().any(|entry| match &entry.entry {
+                pluto_engine::history::HistoryEntry::Message(message) => {
+                    message.content.contains(answer)
+                }
+                _ => false,
+            }),
+            "completed child {} omitted its post-approval answer",
+            record.id
+        );
+    }
+
+    first.send_key("M-j").unwrap();
+    let selected_first = first.capture_until(TIMEOUT, |pane| {
+        pane.contains("▸ #1")
+            && pane.contains("Finished")
+            && pane.contains("Ctrl+o")
+            && pane.contains("inspect")
+    });
+    assert!(
+        selected_first.contains("▸ #1") && selected_first.contains("Finished"),
+        "{selected_first}"
+    );
+    first.send_key("C-o").unwrap();
+    let ordinal_one_answer = if records[0].occurrence.call_id.as_str() == "delegate-one" {
+        "CHILD-ONE-APPROVAL-FOLLOWUP-PIN"
+    } else {
+        "CHILD-TWO-APPROVAL-FOLLOWUP-PIN"
+    };
+    let inspected_first = first.capture_until(TIMEOUT, |pane| {
+        pane.contains(&records[0].id.to_string()) && pane.contains(ordinal_one_answer)
+    });
+    assert!(
+        inspected_first.contains(&records[0].id.to_string())
+            && inspected_first.contains(ordinal_one_answer),
+        "the live completed-child inspection did not show its durable transcript:\n{inspected_first}"
+    );
+    first.send_key("M-j").unwrap();
+    first.send_key("C-o").unwrap();
+    let ordinal_two_answer = if records[1].occurrence.call_id.as_str() == "delegate-one" {
+        "CHILD-ONE-APPROVAL-FOLLOWUP-PIN"
+    } else {
+        "CHILD-TWO-APPROVAL-FOLLOWUP-PIN"
+    };
+    let inspected_second = first.capture_until(TIMEOUT, |pane| {
+        pane.contains(&records[1].id.to_string()) && pane.contains(ordinal_two_answer)
+    });
+    assert!(
+        inspected_second.contains(&records[1].id.to_string())
+            && inspected_second.contains(ordinal_two_answer),
+        "cycling did not attach inspection to the second child:\n{inspected_second}"
+    );
+    exit_cleanly(&first);
+    drop(first);
+
+    let child_prompt_markers = [
+        "CHILD-ONE-APPROVAL-PROMPT-PIN",
+        "CHILD-TWO-APPROVAL-PROMPT-PIN",
+    ];
+    let requests_before_resume = mock.conversation_requests();
+    let child_prompt_counts_before_resume = child_prompt_markers.map(|marker| {
+        requests_before_resume
+            .iter()
+            .filter(|request| request_user_contains(request, marker))
+            .count()
+    });
+    let second = TmuxSession::start(
+        home.clone(),
+        LaunchSpec {
+            binary: Path::new(env!("CARGO_BIN_EXE_pluto")),
+            args: vec!["--resume".to_string(), root_session_id.clone()],
+            workspace: workspace.path(),
+            width: 110,
+            height: 32,
+            linger_after_exit: false,
+        },
+    )
+    .expect("launch resumed Pluto process");
+    let resumed = second.capture_until(TIMEOUT, |pane| {
+        pane.contains("ROOT-APPROVAL-ROOT-DONE") && pane.contains("│ ❯")
+    });
+    assert!(resumed.contains("ROOT-APPROVAL-ROOT-DONE"), "{resumed}");
+    assert_eq!(
+        mock.conversation_requests().len(),
+        requests_before_resume.len(),
+        "resume restarted root or child model work implicitly"
+    );
+    second.send_key("M-j").unwrap();
+    second.send_key("M-j").unwrap();
+    let second_selected = second.capture_until(TIMEOUT, |pane| {
+        pane.contains("▸ #2")
+            && pane.contains("Finished")
+            && pane.contains("Ctrl+o")
+            && pane.contains("inspect")
+    });
+    assert!(
+        second_selected.contains("▸ #2") && second_selected.contains("Finished"),
+        "{second_selected}"
+    );
+    second.send_key("C-o").unwrap();
+    let second_restored_inspection = second.capture_until(TIMEOUT, |pane| {
+        pane.contains(&records[1].id.to_string()) && pane.contains(ordinal_two_answer)
+    });
+    assert!(
+        second_restored_inspection.contains(&records[1].id.to_string())
+            && second_restored_inspection.contains(ordinal_two_answer),
+        "the second process did not restore the selected child's exact transcript:\n{second_restored_inspection}"
+    );
+
+    let before_followup = mock.conversation_requests().len();
+    second
+        .send_text("ROOT-RESUME-FOLLOWUP-PIN: continue after restart")
+        .unwrap();
+    second.send_enter().unwrap();
+    let followup = second.capture_until(TIMEOUT, |pane| {
+        pane.contains("ROOT-RESUME-FOLLOWUP-ANSWER")
+            && pane.contains("│ ❯")
+            && !pane.contains("Thinking")
+    });
+    assert!(
+        followup.contains("ROOT-RESUME-FOLLOWUP-ANSWER") && followup.contains("│ ❯"),
+        "the resumed root composer could not start new work:\n{followup}"
+    );
+    assert_eq!(
+        mock.conversation_requests().len(),
+        before_followup + 2,
+        "the resumed result collection and final answer should each use one provider request"
+    );
+    let requests = mock.conversation_requests();
+    let result_request = &requests[before_followup + 1];
+    let result_content = result_request["messages"]
+        .as_array()
+        .and_then(|messages| {
+            messages.iter().find(|message| {
+                message["role"] == "tool" && message["tool_call_id"] == "resume-subagent-results"
+            })
+        })
+        .and_then(|message| message["content"].as_str())
+        .expect("resumed provider request contains the subagent_result response");
+    for record in &records {
+        assert!(
+            result_content.contains(record.id.as_str()),
+            "subagent_result did not return the finished child {} to the resumed root:\n{result_content}",
+            record.id
+        );
+    }
+    assert!(result_content.contains("completed"), "{result_content}");
+    assert!(
+        result_content.contains("CHILD-ONE-APPROVAL-FOLLOWUP-PIN")
+            && result_content.contains("CHILD-TWO-APPROVAL-FOLLOWUP-PIN"),
+        "the persisted reports were not returned to the resumed root:\n{result_content}"
+    );
+    assert!(
+        result_request["messages"]
+            .as_array()
+            .is_some_and(|messages| {
+                messages
+                    .iter()
+                    .rev()
+                    .find(|message| message["role"] == "assistant")
+                    .and_then(|message| message["tool_calls"].as_array())
+                    .is_some_and(|calls| {
+                        calls
+                            .iter()
+                            .any(|call| call["function"]["name"] == "subagent_result")
+                    })
+            }),
+        "the resumed root did not request the stored results"
+    );
+    for (marker, expected_count) in child_prompt_markers
+        .into_iter()
+        .zip(child_prompt_counts_before_resume)
+    {
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request_user_contains(request, marker))
+                .count(),
+            expected_count,
+            "resume follow-up restarted child work for {marker}"
+        );
+    }
+    exit_cleanly(&second);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spawned_child_wait_keeps_root_steerable_then_delivers_its_notice_once() {
+    if !require_tmux("tmux spawned-child wait and steering regression") {
+        return;
+    }
+
+    let gates = tempfile::tempdir().expect("child response gate directory");
+    let release_gate = gates.path().join("release-child");
+    let child_report = "CHILD-WAIT-REPORT-PIN: the requested inspection is complete.";
+    let mock = MockLlm::serving_in_order(&[
+        Turn::text("").calling(
+            "delegate",
+            "await-spawn-child",
+            serde_json::json!({
+                "agent": "build",
+                "prompt": "CHILD-WAIT-PROMPT-PIN: inspect the requested state",
+                "mode": "spawn",
+                "title": "Held spawn"
+            }),
+        ),
+        Turn::text("ROOT-PRELIMINARY-ANSWER-PIN: the child is still working."),
+        Turn::text("Collecting the spawned report.").calling_raw(
+            "subagent_result",
+            "await-spawn-results",
+            r#"{"ids":["{{subagent_id:await-spawn-child}}"],"mode":"all"}"#,
+        ),
+        Turn::text("ROOT-AFTER-CHILD-ANSWER-PIN: the report is available."),
+        Turn::text(child_report)
+            .hold_until_file_or_disconnect(&release_gate, 60_000)
+            .when_user_contains_once("CHILD-WAIT-PROMPT-PIN"),
+        Turn::text("ROOT-AFTER-STEER-PIN: I incorporated the correction.")
+            .when_user_contains_once("ROOT-STEER-DURING-WAIT-PIN"),
+        Turn::text("ROOT-FRESH-PROMPT-ANSWER-PIN").when_user_contains_once("ROOT-FRESH-PROMPT-PIN"),
+    ]);
+    let workspace = tempfile::tempdir().expect("workspace");
+    let home = isolated_mock_home(&mock);
+    let session = TmuxSession::start(
+        home.clone(),
+        LaunchSpec {
+            binary: Path::new(env!("CARGO_BIN_EXE_pluto")),
+            args: Vec::new(),
+            workspace: workspace.path(),
+            width: 110,
+            height: 32,
+            linger_after_exit: false,
+        },
+    )
+    .expect("launch Pluto");
+
+    wait_for_initial_composer(&session);
+    session
+        .send_text("ROOT-WAIT-OPENING-PIN: start a spawned child")
+        .unwrap();
+    session.send_enter().unwrap();
+    let waiting = session.capture_until(TIMEOUT, |pane| {
+        pane.contains("ROOT-PRELIMINARY-ANSWER-PIN")
+            && pane.contains("Waiting for subagents")
+            && pane.contains("│ ❯")
+    });
+    assert!(
+        waiting.contains("ROOT-PRELIMINARY-ANSWER-PIN")
+            && waiting.contains("Waiting for subagents")
+            && waiting.contains("│ ❯"),
+        "root did not remain steerable while waiting for the child:\n{waiting}\n{}",
+        mock_fixture_diagnostics(&mock)
+    );
+    let (session_id, before_steer) = load_only_session(home.path()).await;
+    wait_for_agent_state(
+        home.path(),
+        &session_id,
+        pluto_engine::agent::AgentState::AwaitingChildren,
+        &session,
+        &mock,
+    )
+    .await;
+    assert!(
+        before_steer.iter().any(|entry| matches!(
+            entry,
+            pluto_engine::history::HistoryEntry::Message(message)
+                if message.content.contains("ROOT-PRELIMINARY-ANSWER-PIN")
+        )),
+        "the preliminary root answer was not durable before the child finished"
+    );
+    let waiting_state = session.capture_state().expect("capture waiting state");
+    assert!(
+        !waiting_state
+            .history
+            .join("\n")
+            .contains("Waiting for subagents"),
+        "volatile wait chrome was written into native terminal scrollback:\n{}",
+        waiting_state.history.join("\n")
+    );
+    wait_for_mock_server_log(&mock, "file_gate_started", &session).await;
+    let running =
+        wait_for_subagent_records_where(home.path(), &session_id, &session, &mock, |records| {
+            records.len() == 1
+                && records[0].mode == pluto_engine::history::SubagentMode::Spawn
+                && records[0].status == pluto_engine::history::SubagentRecordStatus::Running
+        })
+        .await;
+    let child_id = running[0].id.clone();
+    assert_eq!(mock.conversation_requests().len(), 3);
+    assert_eq!(
+        mock.conversation_requests()
+            .iter()
+            .filter(|request| request_user_contains(request, "CHILD-WAIT-PROMPT-PIN"))
+            .count(),
+        1,
+        "the child request was not held at its first provider boundary"
+    );
+    assert!(
+        !mock.server_log().contains("file_gate_released")
+            && !mock.server_log().contains("file_gate_disconnected"),
+        "the child response gate was not still closed:\n{}",
+        mock.server_log()
+    );
+
+    session
+        .send_text("ROOT-STEER-DURING-WAIT-PIN: include the corrected scope")
+        .unwrap();
+    let typed_steer = session.capture_until(TIMEOUT, |pane| {
+        pane.contains("ROOT-STEER-DURING-WAIT-PIN") && pane.contains("Waiting for subagents")
+    });
+    assert!(
+        typed_steer.contains("ROOT-STEER-DURING-WAIT-PIN"),
+        "the waiting composer did not accept the steering text:\n{typed_steer}"
+    );
+    session.send_enter().unwrap();
+    let steered_wait = session.capture_until(TIMEOUT, |pane| {
+        pane.contains("ROOT-AFTER-STEER-PIN")
+            && pane.contains("Waiting for subagents")
+            && pane.contains("│ ❯")
+    });
+    assert!(
+        steered_wait.contains("ROOT-AFTER-STEER-PIN")
+            && steered_wait.contains("Waiting for subagents")
+            && steered_wait.contains("│ ❯"),
+        "the root did not return to the child wait after applying steering:\n{steered_wait}\n{}",
+        mock_fixture_diagnostics(&mock)
+    );
+    wait_for_agent_state(
+        home.path(),
+        &session_id,
+        pluto_engine::agent::AgentState::AwaitingChildren,
+        &session,
+        &mock,
+    )
+    .await;
+    assert_eq!(mock.conversation_requests().len(), 4);
+    assert_eq!(
+        mock.conversation_requests()
+            .iter()
+            .filter(|request| request_user_contains(request, "ROOT-STEER-DURING-WAIT-PIN"))
+            .count(),
+        1,
+        "the user's correction did not produce exactly one root request"
+    );
+    assert!(
+        !mock.server_log().contains("file_gate_released")
+            && !mock.server_log().contains("file_gate_disconnected"),
+        "root steering closed or released the child provider request:\n{}",
+        mock.server_log()
+    );
+
+    std::fs::write(&release_gate, "release").expect("release child provider response");
+    let settled = session
+        .capture_state_when_stable(TIMEOUT, |state| {
+            let text = state.transcript_text();
+            text.contains("ROOT-AFTER-CHILD-ANSWER-PIN")
+                && state.screen.iter().any(|row| row.contains("│ ❯"))
+                && !contains_busy_status(&text)
+        })
+        .unwrap_or_else(|error| {
+            panic!(
+                "the root did not finish after the child report was released: {error}\n{}",
+                mock_fixture_diagnostics(&mock)
+            )
+        });
+    assert_idle_root_composer(&settled, "root after the spawned child report");
+    wait_for_mock_server_log(&mock, "file_gate_released", &session).await;
+    let terminal =
+        wait_for_subagent_records_where(home.path(), &session_id, &session, &mock, |records| {
+            records.len() == 1
+                && records[0].id == child_id
+                && records[0].status
+                    == pluto_engine::history::SubagentRecordStatus::Terminal(
+                        pluto_engine::history::SubagentTerminalStatus::Completed,
+                    )
+        })
+        .await;
+    assert_eq!(terminal.len(), 1);
+
+    let requests = mock.conversation_requests();
+    assert_eq!(
+        requests.len(),
+        6,
+        "unexpected provider work after child release"
+    );
+    let notice_request = requests
+        .iter()
+        .find(|request| request_calls_tool(request, "subagent_result"))
+        .expect("root continuation requests the spawned report");
+    let notice_messages = system_notice_messages(notice_request, child_id.as_str());
+    assert_eq!(
+        notice_messages.len(),
+        1,
+        "the provider request should carry exactly one explicit-id Spawn notice:\n{notice_request}"
+    );
+    assert!(
+        notice_messages[0]["content"]
+            .as_str()
+            .is_some_and(|content| content.contains("subagent_result")),
+        "the Spawn notice did not name the result tool:\n{}",
+        notice_messages[0]
+    );
+    assert!(
+        notice_messages[0]["content"]
+            .as_str()
+            .is_some_and(|content| content.contains("explicit id")),
+        "the Spawn notice did not say the displayed id remains usable:\n{}",
+        notice_messages[0]
+    );
+    let result_message = requests
+        .iter()
+        .flat_map(|request| request["messages"].as_array().into_iter().flatten())
+        .find(|message| {
+            message["role"] == "tool" && message["tool_call_id"] == "await-spawn-results"
+        })
+        .expect("subagent_result reply reached the root provider");
+    let result_content = result_message["content"].as_str().unwrap_or_default();
+    assert!(
+        result_content.contains(child_report) && result_content.contains(child_id.as_str()),
+        "subagent_result did not return the explicit child report:\n{result_content}"
+    );
+    let root_history = pluto_engine::history::History::connect(home.path().join(".pluto/pluto.db"))
+        .await
+        .expect("open persisted history");
+    let record = root_history
+        .get_subagent(&session_id, &child_id)
+        .await
+        .expect("load spawned child")
+        .expect("spawned child row exists");
+    assert!(matches!(
+        record.notice,
+        pluto_engine::history::NoticeState::Delivered {
+            kind: pluto_engine::history::CompletionNoticeKind::Spawn,
+            ..
+        }
+    ));
+    let entries = root_history
+        .load_entries(&session_id)
+        .await
+        .expect("load root transcript");
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| matches!(
+                entry,
+                pluto_engine::history::HistoryEntry::Message(message)
+                    if message.role == pluto_engine::history::Role::System
+                        && message.content.contains(child_id.as_str())
+            ))
+            .count(),
+        1,
+        "the completion notice was not durably inserted exactly once"
+    );
+
+    session
+        .send_text("ROOT-FRESH-PROMPT-PIN: start another root prompt")
+        .unwrap();
+    session.send_enter().unwrap();
+    let fresh = session
+        .capture_state_when_stable(TIMEOUT, |state| {
+            let text = state.transcript_text();
+            text.contains("ROOT-FRESH-PROMPT-ANSWER-PIN")
+                && state.screen.iter().any(|row| row.contains("│ ❯"))
+                && !contains_busy_status(&text)
+        })
+        .unwrap_or_else(|error| {
+            panic!(
+                "root was not reusable after delivering the Spawn notice: {error}\n{}",
+                mock_fixture_diagnostics(&mock)
+            )
+        });
+    assert_idle_root_composer(&fresh, "root after a fresh prompt");
+    assert_eq!(
+        mock.conversation_requests().len(),
+        7,
+        "fresh root input should add exactly one request and no child replay"
+    );
+    assert_eq!(
+        mock.conversation_requests()
+            .iter()
+            .filter(|request| request_user_contains(request, "CHILD-WAIT-PROMPT-PIN"))
+            .count(),
+        1,
+        "the completed child provider work restarted"
+    );
+    exit_cleanly(&session);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn escaping_during_spawned_child_wait_cancels_root_without_delivering_notice() {
+    if !require_tmux("tmux root cancellation during spawned-child wait regression") {
+        return;
+    }
+
+    let gates = tempfile::tempdir().expect("child response gate directory");
+    let release_gate = gates.path().join("release-child");
+    let mock = MockLlm::serving_in_order(&[
+        Turn::text("").calling(
+            "delegate",
+            "escape-spawn-child",
+            serde_json::json!({
+                "agent": "build",
+                "prompt": "CHILD-ESC-PROMPT-PIN: remain held while root waits",
+                "mode": "spawn",
+                "title": "Escaped wait"
+            }),
+        ),
+        Turn::text("ROOT-ESC-PRELIMINARY-PIN: waiting for the child."),
+        Turn::text("ROOT-ESC-FRESH-ANSWER-PIN")
+            .when_user_contains_once("ROOT-ESC-FRESH-PROMPT-PIN"),
+        Turn::text("CHILD-ESC-REPORT-PIN")
+            .hold_until_file_or_disconnect(&release_gate, 60_000)
+            .when_user_contains_once("CHILD-ESC-PROMPT-PIN"),
+    ]);
+    let workspace = tempfile::tempdir().expect("workspace");
+    let home = isolated_mock_home(&mock);
+    let session = TmuxSession::start(
+        home.clone(),
+        LaunchSpec {
+            binary: Path::new(env!("CARGO_BIN_EXE_pluto")),
+            args: Vec::new(),
+            workspace: workspace.path(),
+            width: 110,
+            height: 32,
+            linger_after_exit: false,
+        },
+    )
+    .expect("launch Pluto");
+
+    wait_for_initial_composer(&session);
+    session
+        .send_text("ROOT-ESC-OPENING-PIN: start a cancellable spawned child")
+        .unwrap();
+    session.send_enter().unwrap();
+    let waiting = session.capture_until(TIMEOUT, |pane| {
+        pane.contains("ROOT-ESC-PRELIMINARY-PIN")
+            && pane.contains("Waiting for subagents")
+            && pane.contains("│ ❯")
+    });
+    assert!(
+        waiting.contains("Waiting for subagents"),
+        "root never entered the spawned-child wait:\n{waiting}\n{}",
+        mock_fixture_diagnostics(&mock)
+    );
+    let (session_id, _) = load_only_session(home.path()).await;
+    wait_for_agent_state(
+        home.path(),
+        &session_id,
+        pluto_engine::agent::AgentState::AwaitingChildren,
+        &session,
+        &mock,
+    )
+    .await;
+    wait_for_mock_server_log(&mock, "file_gate_started", &session).await;
+    let running =
+        wait_for_subagent_records_where(home.path(), &session_id, &session, &mock, |records| {
+            records.len() == 1
+                && records[0].mode == pluto_engine::history::SubagentMode::Spawn
+                && records[0].status == pluto_engine::history::SubagentRecordStatus::Running
+        })
+        .await;
+    let child_id = running[0].id.clone();
+    assert_eq!(mock.conversation_requests().len(), 3);
+
+    session.send_escape().unwrap();
+    let cancelled = session.capture_until(TIMEOUT, |pane| {
+        pane.contains("ROOT-ESC-PRELIMINARY-PIN")
+            && pane.contains("Interrupted")
+            && pane.contains("│ ❯")
+            && !pane.contains("Waiting for subagents")
+            && !pane.contains("Cancelling")
+    });
+    assert!(
+        cancelled.contains("Interrupted")
+            && cancelled.contains("│ ❯")
+            && !cancelled.contains("Waiting for subagents"),
+        "Escape did not interrupt the whole root operation and restore the composer:\n{cancelled}"
+    );
+    wait_for_mock_server_log(&mock, "file_gate_disconnected", &session).await;
+    let terminal =
+        wait_for_subagent_records_where(home.path(), &session_id, &session, &mock, |records| {
+            records.len() == 1
+                && records[0].id == child_id
+                && records[0].status
+                    == pluto_engine::history::SubagentRecordStatus::Terminal(
+                        pluto_engine::history::SubagentTerminalStatus::Cancelled,
+                    )
+        })
+        .await;
+    assert_eq!(terminal.len(), 1);
+    assert_eq!(
+        stored_agent_state(home.path(), &session_id).await,
+        pluto_engine::agent::AgentState::Idle
+    );
+    let history = pluto_engine::history::History::connect(home.path().join(".pluto/pluto.db"))
+        .await
+        .expect("open persisted history");
+    let record = history
+        .get_subagent(&session_id, &child_id)
+        .await
+        .expect("read cancelled child")
+        .expect("cancelled child exists");
+    let pending_notice_id = match record.notice {
+        pluto_engine::history::NoticeState::Pending {
+            kind: pluto_engine::history::CompletionNoticeKind::Spawn,
+            notice_id,
+        } => notice_id,
+        state => panic!("cancelled Spawn should keep a pending notice: {state:?}"),
+    };
+    assert_eq!(
+        pending_notice_id,
+        pluto_engine::history::NoticeId::for_subagent(&child_id)
+    );
+    assert_eq!(
+        stored_notified_at(home.path(), child_id.as_str()).await,
+        None
+    );
+    let entries = history
+        .load_entries(&session_id)
+        .await
+        .expect("load interrupted root history");
+    assert!(entries.iter().any(|entry| matches!(
+        entry,
+        pluto_engine::history::HistoryEntry::TurnInterrupted {
+            cause: pluto_engine::history::InterruptionCause::UserCancellation
+        }
+    )));
+    assert!(!entries.iter().any(|entry| matches!(
+        entry,
+        pluto_engine::history::HistoryEntry::ToolCancelled { tool_call_id, .. }
+            if tool_call_id.as_str() == "escape-spawn-child"
+    )));
+    assert_eq!(
+        mock.conversation_requests().len(),
+        3,
+        "root cancellation implicitly started provider work"
+    );
+
+    session
+        .send_text("ROOT-ESC-FRESH-PROMPT-PIN: continue after cancelling the wait")
+        .unwrap();
+    session.send_enter().unwrap();
+    let fresh = session
+        .capture_state_when_stable(TIMEOUT, |state| {
+            let text = state.transcript_text();
+            text.contains("ROOT-ESC-FRESH-ANSWER-PIN")
+                && state.screen.iter().any(|row| row.contains("│ ❯"))
+                && !contains_busy_status(&text)
+        })
+        .unwrap_or_else(|error| {
+            panic!(
+                "root could not accept a new prompt after cancelling the wait: {error}\n{}",
+                mock_fixture_diagnostics(&mock)
+            )
+        });
+    assert_idle_root_composer(&fresh, "root after cancelling the spawned-child wait");
+    assert_eq!(mock.conversation_requests().len(), 4);
+    assert_eq!(
+        mock.conversation_requests()
+            .iter()
+            .filter(|request| request_user_contains(request, "CHILD-ESC-PROMPT-PIN"))
+            .count(),
+        1,
+        "the cancelled child provider request restarted"
+    );
+    let after_fresh = history
+        .get_subagent(&session_id, &child_id)
+        .await
+        .expect("read child after fresh prompt")
+        .expect("child remains durable");
+    assert!(matches!(
+        after_fresh.notice,
+        pluto_engine::history::NoticeState::Delivered {
+            kind: pluto_engine::history::CompletionNoticeKind::Spawn,
+            ..
+        }
+    ));
+    exit_cleanly(&session);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn selected_child_escape_during_root_wait_does_not_cancel_the_root() {
+    if !require_tmux("tmux selected-child cancellation during root wait regression") {
+        return;
+    }
+
+    let gates = tempfile::tempdir().expect("child response gate directory");
+    let release_gate = gates.path().join("release-child");
+    let mock = MockLlm::serving_in_order(&[
+        Turn::text("").calling(
+            "delegate",
+            "selected-escape-spawn-child",
+            serde_json::json!({
+                "agent": "build",
+                "prompt": "CHILD-SELECTED-ESC-PROMPT-PIN: remain held until selected",
+                "mode": "spawn",
+                "title": "Selected wait child"
+            }),
+        ),
+        Turn::text("ROOT-SELECTED-ESC-PRELIMINARY-PIN"),
+        Turn::text("ROOT-SELECTED-ESC-FINAL-PIN: root remained active."),
+        Turn::text("CHILD-SELECTED-ESC-REPORT-MUST-NOT-ARRIVE")
+            .hold_until_file_or_disconnect(&release_gate, 60_000)
+            .when_user_contains_once("CHILD-SELECTED-ESC-PROMPT-PIN"),
+    ]);
+    let workspace = tempfile::tempdir().expect("workspace");
+    let home = isolated_mock_home(&mock);
+    let session = TmuxSession::start(
+        home.clone(),
+        LaunchSpec {
+            binary: Path::new(env!("CARGO_BIN_EXE_pluto")),
+            args: Vec::new(),
+            workspace: workspace.path(),
+            width: 110,
+            height: 32,
+            linger_after_exit: false,
+        },
+    )
+    .expect("launch Pluto");
+
+    wait_for_initial_composer(&session);
+    session
+        .send_text("ROOT-SELECTED-ESC-OPENING-PIN: start one spawned child")
+        .unwrap();
+    session.send_enter().unwrap();
+    let waiting = session.capture_until(TIMEOUT, |pane| {
+        pane.contains("ROOT-SELECTED-ESC-PRELIMINARY-PIN")
+            && pane.contains("Waiting for subagents")
+            && pane.contains("│ ❯")
+    });
+    assert!(
+        waiting.contains("Waiting for subagents"),
+        "root did not enter its child wait:\n{waiting}\n{}",
+        mock_fixture_diagnostics(&mock)
+    );
+    let (session_id, _) = load_only_session(home.path()).await;
+    wait_for_agent_state(
+        home.path(),
+        &session_id,
+        pluto_engine::agent::AgentState::AwaitingChildren,
+        &session,
+        &mock,
+    )
+    .await;
+    wait_for_mock_server_log(&mock, "file_gate_started", &session).await;
+    let running =
+        wait_for_subagent_records_where(home.path(), &session_id, &session, &mock, |records| {
+            records.len() == 1
+                && records[0].mode == pluto_engine::history::SubagentMode::Spawn
+                && records[0].status == pluto_engine::history::SubagentRecordStatus::Running
+        })
+        .await;
+    let child_id = running[0].id.clone();
+
+    session.send_key("M-j").unwrap();
+    let selected = session.capture_until(TIMEOUT, |pane| {
+        pane.contains("Esc cancel") && pane.contains("Ctrl+o inspect")
+    });
+    assert!(
+        selected.contains("Esc cancel") && selected.contains("Ctrl+o inspect"),
+        "the child was not selectable while the root waited:\n{selected}"
+    );
+    session.send_escape().unwrap();
+    wait_for_mock_server_log(&mock, "file_gate_disconnected", &session).await;
+    let settled = session
+        .capture_state_when_stable(TIMEOUT, |state| {
+            let text = state.transcript_text();
+            text.contains("ROOT-SELECTED-ESC-FINAL-PIN")
+                && state.screen.iter().any(|row| row.contains("│ ❯"))
+                && !contains_busy_status(&text)
+                && !text.contains("Esc cancel")
+        })
+        .unwrap_or_else(|error| {
+            panic!(
+                "selected-child Escape cancelled the whole root operation: {error}\n{}",
+                mock_fixture_diagnostics(&mock)
+            )
+        });
+    assert_idle_root_composer(&settled, "root after selected-child Escape");
+    assert!(!settled.transcript_text().contains("Interrupted"));
+    let terminal =
+        wait_for_subagent_records_where(home.path(), &session_id, &session, &mock, |records| {
+            records.len() == 1
+                && records[0].id == child_id
+                && records[0].status
+                    == pluto_engine::history::SubagentRecordStatus::Terminal(
+                        pluto_engine::history::SubagentTerminalStatus::Cancelled,
+                    )
+        })
+        .await;
+    assert_eq!(terminal.len(), 1);
+    assert_eq!(
+        stored_agent_state(home.path(), &session_id).await,
+        pluto_engine::agent::AgentState::Idle
+    );
+    let history = pluto_engine::history::History::connect(home.path().join(".pluto/pluto.db"))
+        .await
+        .expect("open persisted history");
+    let entries = history
+        .load_entries(&session_id)
+        .await
+        .expect("load root history");
+    assert!(!entries.iter().any(|entry| matches!(
+        entry,
+        pluto_engine::history::HistoryEntry::TurnInterrupted { .. }
+    )));
+    let requests = mock.conversation_requests();
+    assert_eq!(
+        requests.len(),
+        4,
+        "selected-child cancellation started extra work"
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request_user_contains(request, "CHILD-SELECTED-ESC-PROMPT-PIN"))
+            .count(),
+        1,
+        "the selected child provider request restarted"
+    );
+    let root_continuation = requests
+        .iter()
+        .find(|request| {
+            request["messages"].as_array().is_some_and(|messages| {
+                messages.iter().any(|message| {
+                    message["role"] == "assistant"
+                        && message["content"].as_str().is_some_and(|content| {
+                            content.contains("ROOT-SELECTED-ESC-PRELIMINARY-PIN")
+                        })
+                })
+            })
+        })
+        .expect("root continuation request follows the canceled child");
+    assert_eq!(
+        system_notice_messages(root_continuation, child_id.as_str()).len(),
+        1,
+        "root did not receive the cancelled child's explicit-id Spawn notice"
+    );
+    let record = history
+        .get_subagent(&session_id, &child_id)
+        .await
+        .expect("read cancelled child")
+        .expect("child remains durable");
+    assert!(matches!(
+        record.notice,
+        pluto_engine::history::NoticeState::Delivered {
+            kind: pluto_engine::history::CompletionNoticeKind::Spawn,
+            ..
+        }
+    ));
+    exit_cleanly(&session);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn process_ended_during_spawn_wait_reconciles_pending_notice_on_resume() {
+    if !require_tmux("tmux process restart during spawned-child wait regression") {
+        return;
+    }
+
+    let gates = tempfile::tempdir().expect("child response gate directory");
+    let release_gate = gates.path().join("release-child");
+    let mock = MockLlm::serving_in_order(&[
+        Turn::text("").calling(
+            "delegate",
+            "restart-spawn-child",
+            serde_json::json!({
+                "agent": "build",
+                "prompt": "CHILD-RESTART-PROMPT-PIN: remain open through root process exit",
+                "mode": "spawn",
+                "title": "Interrupted spawn"
+            }),
+        ),
+        Turn::text("ROOT-RESTART-PRELIMINARY-PIN: awaiting the spawned child."),
+        Turn::text("Collecting the recovered report.")
+            .calling_raw(
+                "subagent_result",
+                "restart-spawn-results",
+                r#"{"ids":["{{subagent_id:restart-spawn-child}}"],"mode":"all"}"#,
+            )
+            .when_user_contains_once("ROOT-RESTART-FRESH-PROMPT-PIN"),
+        Turn::text("ROOT-RESTART-FINAL-PIN: recovered result inspected.")
+            .when_user_contains_once("ROOT-RESTART-FRESH-PROMPT-PIN"),
+        Turn::text("CHILD-RESTART-REPORT-MUST-NOT-ARRIVE")
+            .hold_until_file_or_disconnect(&release_gate, 60_000)
+            .when_user_contains_once("CHILD-RESTART-PROMPT-PIN"),
+    ]);
+    let workspace = tempfile::tempdir().expect("workspace");
+    let home = isolated_mock_home(&mock);
+    let binary = Path::new(env!("CARGO_BIN_EXE_pluto"));
+    let first = TmuxSession::start(
+        home.clone(),
+        LaunchSpec {
+            binary,
+            args: Vec::new(),
+            workspace: workspace.path(),
+            width: 110,
+            height: 32,
+            linger_after_exit: false,
+        },
+    )
+    .expect("launch first Pluto process");
+
+    wait_for_initial_composer(&first);
+    first
+        .send_text("ROOT-RESTART-OPENING-PIN: start a held spawned child")
+        .unwrap();
+    first.send_enter().unwrap();
+    let waiting = first.capture_until(TIMEOUT, |pane| {
+        pane.contains("ROOT-RESTART-PRELIMINARY-PIN")
+            && pane.contains("Waiting for subagents")
+            && pane.contains("│ ❯")
+    });
+    assert!(
+        waiting.contains("Waiting for subagents"),
+        "first process did not reach the persisted child wait:\n{waiting}\n{}",
+        mock_fixture_diagnostics(&mock)
+    );
+    let (session_id, before_exit) = load_only_session(home.path()).await;
+    wait_for_agent_state(
+        home.path(),
+        &session_id,
+        pluto_engine::agent::AgentState::AwaitingChildren,
+        &first,
+        &mock,
+    )
+    .await;
+    assert!(before_exit.iter().any(|entry| matches!(
+        entry,
+        pluto_engine::history::HistoryEntry::Message(message)
+            if message.content.contains("ROOT-RESTART-PRELIMINARY-PIN")
+    )));
+    let running =
+        wait_for_subagent_records_where(home.path(), &session_id, &first, &mock, |records| {
+            records.len() == 1
+                && records[0].mode == pluto_engine::history::SubagentMode::Spawn
+                && records[0].status == pluto_engine::history::SubagentRecordStatus::Running
+        })
+        .await;
+    let child_id = running[0].id.clone();
+    wait_for_mock_server_log(&mock, "file_gate_started", &first).await;
+    let pane_before_exit = first.capture();
+    let request_count_before_exit = mock.conversation_requests().len();
+    assert_eq!(request_count_before_exit, 3);
+
+    kill_isolated_pluto_process(&first, binary);
+    wait_for_mock_server_log_after_process_exit(&mock, "file_gate_disconnected", &pane_before_exit)
+        .await;
+    assert_eq!(
+        stored_agent_state(home.path(), &session_id).await,
+        pluto_engine::agent::AgentState::AwaitingChildren,
+        "the first process normalized its waiting state instead of being killed"
+    );
+    assert!(
+        !mock.server_log().contains("file_gate_released"),
+        "the killed child request received its scripted response:\n{}",
+        mock.server_log()
+    );
+    drop(first);
+
+    let second = TmuxSession::start(
+        home.clone(),
+        LaunchSpec {
+            binary,
+            args: vec!["--resume".into(), session_id.clone()],
+            workspace: workspace.path(),
+            width: 110,
+            height: 32,
+            linger_after_exit: false,
+        },
+    )
+    .expect("launch second Pluto process with the same session");
+    let resumed = second
+        .capture_state_when_stable(TIMEOUT, |state| {
+            let text = state.transcript_text();
+            text.contains("ROOT-RESTART-PRELIMINARY-PIN")
+                && text.contains("Interrupted because Pluto exited")
+                && state.screen.iter().any(|row| row.contains("│ ❯"))
+                && !contains_busy_status(&text)
+        })
+        .unwrap_or_else(|error| {
+            panic!(
+                "second process did not restore and interrupt the waiting root: {error}\n{}",
+                mock_fixture_diagnostics(&mock)
+            )
+        });
+    assert_idle_root_composer(&resumed, "resumed root before a new prompt");
+    assert_eq!(
+        mock.conversation_requests().len(),
+        request_count_before_exit,
+        "resume implicitly restarted the root or child provider request"
+    );
+    let after_resume = pluto_engine::history::History::connect(home.path().join(".pluto/pluto.db"))
+        .await
+        .expect("open resumed history");
+    assert_eq!(
+        stored_agent_state(home.path(), &session_id).await,
+        pluto_engine::agent::AgentState::Idle
+    );
+    let root_entries = after_resume
+        .load_entries(&session_id)
+        .await
+        .expect("load resumed root transcript");
+    assert_eq!(
+        stored_tool_call_count(&before_exit),
+        stored_tool_call_count(&root_entries),
+        "resume restarted a tool call before a new prompt"
+    );
+    assert!(root_entries.iter().any(|entry| matches!(
+        entry,
+        pluto_engine::history::HistoryEntry::TurnInterrupted {
+            cause: pluto_engine::history::InterruptionCause::ProcessEnded
+        }
+    )));
+    assert!(!root_entries.iter().any(|entry| matches!(
+        entry,
+        pluto_engine::history::HistoryEntry::ToolCancelled { tool_call_id, .. }
+            if tool_call_id.as_str() == "restart-spawn-child"
+    )));
+    let orphan = after_resume
+        .get_subagent(&session_id, &child_id)
+        .await
+        .expect("read reconciled child")
+        .expect("reconciled child remains durable");
+    assert_eq!(
+        orphan.status,
+        pluto_engine::history::SubagentRecordStatus::Terminal(
+            pluto_engine::history::SubagentTerminalStatus::Failed
+        )
+    );
+    assert!(matches!(
+        orphan.notice,
+        pluto_engine::history::NoticeState::Pending {
+            kind: pluto_engine::history::CompletionNoticeKind::Spawn,
+            ..
+        }
+    ));
+    assert_eq!(
+        stored_notified_at(home.path(), child_id.as_str()).await,
+        None
+    );
+    assert_eq!(
+        mock.conversation_requests()
+            .iter()
+            .filter(|request| request_user_contains(request, "CHILD-RESTART-PROMPT-PIN"))
+            .count(),
+        1,
+        "the orphaned child request restarted during resume"
+    );
+
+    second
+        .send_text("ROOT-RESTART-FRESH-PROMPT-PIN: inspect the recovered child by id")
+        .unwrap();
+    second.send_enter().unwrap();
+    let finished = second
+        .capture_state_when_stable(TIMEOUT, |state| {
+            let text = state.transcript_text();
+            text.contains("ROOT-RESTART-FINAL-PIN")
+                && state.screen.iter().any(|row| row.contains("│ ❯"))
+                && !contains_busy_status(&text)
+        })
+        .unwrap_or_else(|error| {
+            panic!(
+                "resumed root could not inspect its recovered child: {error}\n{}",
+                mock_fixture_diagnostics(&mock)
+            )
+        });
+    assert_idle_root_composer(
+        &finished,
+        "resumed root after inspecting the recovered child",
+    );
+    let requests = mock.conversation_requests();
+    assert_eq!(
+        requests.len(),
+        request_count_before_exit + 2,
+        "the fresh prompt should request the recovered report and final answer only"
+    );
+    let recovery_request = requests
+        .iter()
+        .find(|request| request_calls_tool(request, "subagent_result"))
+        .expect("fresh prompt asks to inspect the recovered result");
+    let notices = system_notice_messages(recovery_request, child_id.as_str());
+    assert_eq!(
+        notices.len(),
+        1,
+        "recovered Spawn notice with its explicit id was absent or duplicated:\n{recovery_request}"
+    );
+    assert!(
+        notices[0]["content"].as_str().is_some_and(
+            |content| content.contains("subagent_result") && content.contains("explicit id")
+        ),
+        "recovered Spawn notice was not informational or omitted explicit-id guidance:\n{}",
+        notices[0]
+    );
+    let recovered_result = requests
+        .iter()
+        .flat_map(|request| request["messages"].as_array().into_iter().flatten())
+        .find(|message| {
+            message["role"] == "tool" && message["tool_call_id"] == "restart-spawn-results"
+        })
+        .and_then(|message| message["content"].as_str())
+        .expect("subagent_result returned the reconciled orphan");
+    assert!(
+        recovered_result.contains(child_id.as_str())
+            && recovered_result.contains("failed")
+            && recovered_result.contains("process ended before a durable result"),
+        "the recovered child report did not describe the failed orphan:\n{recovered_result}"
+    );
+    let delivered = after_resume
+        .get_subagent(&session_id, &child_id)
+        .await
+        .expect("read delivered recovered child")
+        .expect("recovered child remains durable");
+    assert!(matches!(
+        delivered.notice,
+        pluto_engine::history::NoticeState::Delivered {
+            kind: pluto_engine::history::CompletionNoticeKind::Spawn,
+            ..
+        }
+    ));
+    let after_delivery = after_resume
+        .load_entries(&session_id)
+        .await
+        .expect("load delivered root history");
+    assert_eq!(
+        after_delivery
+            .iter()
+            .filter(|entry| matches!(
+                entry,
+                pluto_engine::history::HistoryEntry::Message(message)
+                    if message.role == pluto_engine::history::Role::System
+                        && message.content.contains(child_id.as_str())
+            ))
+            .count(),
+        1,
+        "resume or result collection inserted the recovered notice more than once"
+    );
+    assert!(!mock.server_log().contains("file_gate_released"));
+    exit_cleanly(&second);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn child_approval_can_complete_while_root_waits_for_spawned_child() {
+    if !require_tmux("tmux approval during spawned-child wait regression") {
+        return;
+    }
+
+    let commands = tempfile::tempdir().expect("approved command marker directory");
+    let marker = commands.path().join("approved-child-command");
+    let command = format!("printf CHILD-WAIT-APPROVAL-PIN > '{}'", marker.display());
+    let gates = tempfile::tempdir().expect("child tool-request gate directory");
+    let tool_request_gate = gates.path().join("release-child-tool-request");
+    let report_gate = gates.path().join("release-child-report");
+    let mock = MockLlm::serving_in_order(&[
+        Turn::text("").calling(
+            "delegate",
+            "approval-spawn-child",
+            serde_json::json!({
+                "agent": "build",
+                "prompt": "CHILD-APPROVAL-WAIT-PROMPT-PIN: request host approval",
+                "mode": "spawn",
+                "title": "Approval during wait"
+            }),
+        ),
+        Turn::text("ROOT-APPROVAL-WAIT-PRELIMINARY-PIN"),
+        Turn::text("ROOT-APPROVAL-WAIT-FINAL-PIN"),
+        Turn::text("Child requires host execution approval.")
+            .calling(
+                "bash",
+                "approval-wait-bash",
+                serde_json::json!({"command": command, "execution": "host"}),
+            )
+            .hold_until_file_or_disconnect(&tool_request_gate, 60_000)
+            .when_user_contains_once("CHILD-APPROVAL-WAIT-PROMPT-PIN"),
+        Turn::text("CHILD-APPROVAL-WAIT-REPORT-PIN")
+            .hold_until_file_or_disconnect(&report_gate, 60_000)
+            .when_user_contains_once("CHILD-APPROVAL-WAIT-PROMPT-PIN"),
+    ]);
+    let workspace = tempfile::tempdir().expect("workspace");
+    let home = isolated_mock_home(&mock);
+    let session = TmuxSession::start(
+        home.clone(),
+        LaunchSpec {
+            binary: Path::new(env!("CARGO_BIN_EXE_pluto")),
+            args: Vec::new(),
+            workspace: workspace.path(),
+            width: 110,
+            height: 32,
+            linger_after_exit: false,
+        },
+    )
+    .expect("launch Pluto");
+
+    wait_for_initial_composer(&session);
+    session
+        .send_text("ROOT-APPROVAL-WAIT-OPENING-PIN: start an approval child")
+        .unwrap();
+    session.send_enter().unwrap();
+    let waiting = session.capture_until(TIMEOUT, |pane| {
+        pane.contains("ROOT-APPROVAL-WAIT-PRELIMINARY-PIN")
+            && pane.contains("Waiting for subagents")
+            && pane.contains("│ ❯")
+    });
+    assert!(
+        waiting.contains("Waiting for subagents"),
+        "root did not enter the child wait before the approval request:\n{waiting}"
+    );
+    let (session_id, _) = load_only_session(home.path()).await;
+    wait_for_agent_state(
+        home.path(),
+        &session_id,
+        pluto_engine::agent::AgentState::AwaitingChildren,
+        &session,
+        &mock,
+    )
+    .await;
+    wait_for_mock_server_log(&mock, "file_gate_started", &session).await;
+    assert!(!marker.exists());
+    std::fs::write(&tool_request_gate, "release").expect("release child tool request");
+
+    let approval = session.capture_until(TIMEOUT, |pane| {
+        pane.contains("Run this command?") && pane.contains("CHILD-WAIT-APPROVAL-PIN")
+    });
+    assert!(
+        approval.contains("CHILD-WAIT-APPROVAL-PIN"),
+        "the child approval modal did not arrive while the root waited:\n{approval}\n{}",
+        mock_fixture_diagnostics(&mock)
+    );
+    assert!(!marker.exists(), "the child command ran before approval");
+    assert_eq!(
+        stored_agent_state(home.path(), &session_id).await,
+        pluto_engine::agent::AgentState::AwaitingChildren,
+        "the child's approval changed the root's wait state"
+    );
+    session.send_text("1").unwrap();
+    wait_for_mock_server_log_count(&mock, "file_gate_started", 2, &session).await;
+    let approved_wait = session.capture_until(TIMEOUT, |pane| {
+        pane.contains("Waiting for subagents")
+            && pane.contains("ROOT-APPROVAL-WAIT-PRELIMINARY-PIN")
+            && !pane.contains("Run this command?")
+    });
+    assert!(
+        approved_wait.contains("Waiting for subagents")
+            && !approved_wait.contains("Run this command?"),
+        "approval dismissed the modal without returning to the root wait:\n{approved_wait}"
+    );
+    assert!(marker.exists(), "approved child command did not run");
+    assert_eq!(
+        std::fs::read_to_string(&marker).expect("read approved command result"),
+        "CHILD-WAIT-APPROVAL-PIN"
+    );
+    assert_eq!(
+        stored_agent_state(home.path(), &session_id).await,
+        pluto_engine::agent::AgentState::AwaitingChildren,
+        "approved child tool work ended the root wait before the child report"
+    );
+    std::fs::write(&report_gate, "release").expect("release child final report");
+    let finished = session
+        .capture_state_when_stable(TIMEOUT, |state| {
+            let text = state.transcript_text();
+            text.contains("ROOT-APPROVAL-WAIT-FINAL-PIN")
+                && state.screen.iter().any(|row| row.contains("│ ❯"))
+                && !contains_busy_status(&text)
+                && !text.contains("Run this command?")
+        })
+        .unwrap_or_else(|error| {
+            panic!(
+                "approval did not let the child finish and root continue: {error}\n{}",
+                mock_fixture_diagnostics(&mock)
+            )
+        });
+    assert_idle_root_composer(&finished, "root after child approval and completion");
+    wait_for_mock_server_log_count(&mock, "file_gate_released", 2, &session).await;
+    let terminal =
+        wait_for_subagent_records_where(home.path(), &session_id, &session, &mock, |records| {
+            records.len() == 1
+                && records[0].status
+                    == pluto_engine::history::SubagentRecordStatus::Terminal(
+                        pluto_engine::history::SubagentTerminalStatus::Completed,
+                    )
+        })
+        .await;
+    let child_history =
+        pluto_engine::history::History::connect(home.path().join(".pluto/pluto.db"))
+            .await
+            .expect("open child approval history");
+    let child_entries = child_history
+        .load_identified_entries(&terminal[0].child_session_id)
+        .await
+        .expect("load approved child transcript");
+    assert!(child_entries.iter().any(|entry| match &entry.entry {
+        pluto_engine::history::HistoryEntry::Message(message) => {
+            message.tool_calls.iter().any(|call| call.name == "bash")
+        }
+        _ => false,
+    }));
+    assert!(child_entries.iter().any(|entry| match &entry.entry {
+        pluto_engine::history::HistoryEntry::Message(message) => {
+            message.content.contains("CHILD-APPROVAL-WAIT-REPORT-PIN")
+        }
+        _ => false,
+    }));
+    let requests = mock.conversation_requests();
+    assert_eq!(
+        requests.len(),
+        5,
+        "approval wait started unexpected model work"
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request_user_contains(request, "CHILD-APPROVAL-WAIT-PROMPT-PIN"))
+            .count(),
+        2,
+        "the child must make one tool request and one post-approval request"
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request_user_contains(request, "ROOT-APPROVAL-WAIT-OPENING-PIN"))
+            .count(),
+        3,
+        "the root should start, finish its preliminary answer, and continue once"
+    );
+    let root_continuation = requests
+        .iter()
+        .find(|request| {
+            request["messages"].as_array().is_some_and(|messages| {
+                messages.iter().any(|message| {
+                    message["role"] == "assistant"
+                        && message["content"].as_str().is_some_and(|content| {
+                            content.contains("ROOT-APPROVAL-WAIT-PRELIMINARY-PIN")
+                        })
+                })
+            })
+        })
+        .expect("root continuation follows the approved child report");
+    assert_eq!(
+        system_notice_messages(root_continuation, terminal[0].id.as_str()).len(),
+        1,
+        "root continuation omitted the approved child's explicit-id notice"
+    );
+    exit_cleanly(&session);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn escape_closes_the_child_session_view_and_leaves_the_child_running() {
+    if !require_tmux("tmux child session view Escape regression") {
+        return;
+    }
+
+    let gates = tempfile::tempdir().expect("child response gate directory");
+    let release_gate = gates.path().join("release-child");
+    let mock = MockLlm::serving_in_order(&[
+        Turn::text("").calling(
+            "delegate",
+            "view-spawn-child",
+            serde_json::json!({
+                "agent": "build",
+                "prompt": "CHILD-VIEW-PROMPT-PIN: remain held while viewed",
+                "mode": "spawn",
+                "title": "Viewed child"
+            }),
+        ),
+        Turn::text("ROOT-VIEW-PRELIMINARY-PIN"),
+        Turn::text("ROOT-VIEW-FINAL-PIN: the viewed child finished."),
+        Turn::text("CHILD-VIEW-REPORT-PIN")
+            .hold_until_file_or_disconnect(&release_gate, 60_000)
+            .when_user_contains_once("CHILD-VIEW-PROMPT-PIN"),
+    ]);
+    let workspace = tempfile::tempdir().expect("workspace");
+    let home = isolated_mock_home(&mock);
+    let session = TmuxSession::start(
+        home.clone(),
+        LaunchSpec {
+            binary: Path::new(env!("CARGO_BIN_EXE_pluto")),
+            args: Vec::new(),
+            workspace: workspace.path(),
+            width: 110,
+            height: 32,
+            linger_after_exit: false,
+        },
+    )
+    .expect("launch Pluto");
+
+    wait_for_initial_composer(&session);
+    session
+        .send_text("ROOT-VIEW-OPENING-PIN: start one spawned child")
+        .unwrap();
+    session.send_enter().unwrap();
+    let (session_id, _) = {
+        session.capture_until(TIMEOUT, |pane| pane.contains("Waiting for subagents"));
+        load_only_session(home.path()).await
+    };
+    wait_for_agent_state(
+        home.path(),
+        &session_id,
+        pluto_engine::agent::AgentState::AwaitingChildren,
+        &session,
+        &mock,
+    )
+    .await;
+    wait_for_mock_server_log(&mock, "file_gate_started", &session).await;
+
+    session.send_key("M-j").unwrap();
+    session.capture_until(TIMEOUT, |pane| pane.contains("Alt+o open"));
+    session.send_key("M-o").unwrap();
+    let open = session.capture_until(TIMEOUT, |pane| {
+        pane.contains("Esc close") && pane.contains("Viewed child")
+    });
+    assert!(
+        open.contains("Esc close") && !open.contains("Alt+o open"),
+        "Alt+o did not open the child session view over the band:\n{open}"
+    );
+
+    session.send_escape().unwrap();
+    let closed = session.capture_until(TIMEOUT, |pane| {
+        !pane.contains("Esc close") && pane.contains("Esc cancel")
+    });
+    assert!(
+        closed.contains("Esc cancel") && !closed.contains("Esc close"),
+        "Escape did not return to the band with the child still selected:\n{closed}"
+    );
+    let running =
+        wait_for_subagent_records_where(home.path(), &session_id, &session, &mock, |records| {
+            records.len() == 1
+                && records[0].status == pluto_engine::history::SubagentRecordStatus::Running
+        })
+        .await;
+    assert_eq!(
+        stored_agent_state(home.path(), &session_id).await,
+        pluto_engine::agent::AgentState::AwaitingChildren,
+        "closing the view changed the root's wait"
+    );
+
+    // Released rather than disconnected: the child's provider request
+    // survived the Escape that closed its view.
+    std::fs::write(&release_gate, b"").expect("release the held child");
+    wait_for_mock_server_log(&mock, "file_gate_released", &session).await;
+    let settled = session
+        .capture_state_when_stable(TIMEOUT, |state| {
+            let text = state.transcript_text();
+            text.contains("ROOT-VIEW-FINAL-PIN")
+                && state.screen.iter().any(|row| row.contains("│ ❯"))
+                && !contains_busy_status(&text)
+        })
+        .unwrap_or_else(|error| {
+            panic!(
+                "the root did not finish after the viewed child: {error}\n{}",
+                mock_fixture_diagnostics(&mock)
+            )
+        });
+    assert_idle_root_composer(&settled, "root after the viewed child finished");
+    assert!(!mock.server_log().contains("file_gate_disconnected"));
+    let terminal =
+        wait_for_subagent_records_where(home.path(), &session_id, &session, &mock, |records| {
+            records.len() == 1
+                && records[0].id == running[0].id
+                && records[0].status
+                    == pluto_engine::history::SubagentRecordStatus::Terminal(
+                        pluto_engine::history::SubagentTerminalStatus::Completed,
+                    )
+        })
+        .await;
+    assert_eq!(terminal.len(), 1);
+    exit_cleanly(&session);
+}
+
+async fn stored_agent_state(home: &Path, session_id: &str) -> pluto_engine::agent::AgentState {
+    let database = home.join(".pluto/pluto.db");
+    let pool = sqlx::SqlitePool::connect(&database.to_string_lossy())
+        .await
+        .expect("open agent state database");
+    let state_json: String =
+        sqlx::query_scalar("SELECT state_json FROM agent_states WHERE session_id = ?")
+            .bind(session_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read agent state");
+    pool.close().await;
+    serde_json::from_str(&state_json).expect("decode persisted agent state")
+}
+
+async fn stored_notified_at(home: &Path, subagent_id: &str) -> Option<i64> {
+    let database = home.join(".pluto/pluto.db");
+    let pool = sqlx::SqlitePool::connect(&database.to_string_lossy())
+        .await
+        .expect("open subagent database");
+    let notified_at: Option<i64> =
+        sqlx::query_scalar("SELECT notified_at FROM subagents WHERE id = ?")
+            .bind(subagent_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read durable notice timestamp");
+    pool.close().await;
+    notified_at
+}
+
+async fn wait_for_agent_state(
+    home: &Path,
+    session_id: &str,
+    expected: pluto_engine::agent::AgentState,
+    session: &TmuxSession,
+    mock: &MockLlm,
+) {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let current = stored_agent_state(home, session_id).await;
+        if current == expected {
+            return;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "agent state did not become {expected:?}; current={current:?}; requests:\n{}\nserver:\n{}\npane:\n{}",
+                mock_request_outline(&mock.requests()),
+                mock.server_log(),
+                session.capture()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+}
+
+async fn wait_for_mock_server_log_after_process_exit(
+    mock: &MockLlm,
+    marker: &str,
+    last_pane: &str,
+) {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let log = mock.server_log();
+        if log.contains(marker) {
+            return;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "timed out waiting for mock server log {marker:?} after process exit; requests:\n{}\nserver:\n{log}\nlast pane:\n{last_pane}",
+                mock_request_outline(&mock.requests())
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+}
+
+fn kill_isolated_pluto_process(session: &TmuxSession, binary: &Path) {
+    let pane_pid_output = session
+        .run_checked(&["display-message", "-p", "-t", &session.pane, "#{pane_pid}"])
+        .expect("read isolated tmux pane process id");
+    let pane_pid = String::from_utf8_lossy(&pane_pid_output.stdout)
+        .trim()
+        .parse::<i32>()
+        .expect("parse isolated tmux pane process id");
+    let process_list = Command::new("ps")
+        .args(["-axo", "pid=,ppid=,command="])
+        .output()
+        .expect("list isolated process tree");
+    assert!(
+        process_list.status.success(),
+        "ps failed while resolving the isolated Pluto PID: {}",
+        String::from_utf8_lossy(&process_list.stderr)
+    );
+    let mut processes = Vec::new();
+    for line in String::from_utf8_lossy(&process_list.stdout).lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(pid), Some(parent), Some(command)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let (Ok(pid), Ok(parent)) = (pid.parse::<i32>(), parent.parse::<i32>()) else {
+            continue;
+        };
+        processes.push((pid, parent, command.to_string()));
+    }
+    let binary = binary.to_string_lossy();
+    let mut parents = vec![pane_pid];
+    let mut descendants = Vec::new();
+    while let Some(parent) = parents.pop() {
+        for (pid, process_parent, command) in &processes {
+            if *process_parent != parent {
+                continue;
+            }
+            if command == binary.as_ref() {
+                descendants.push(*pid);
+            } else {
+                parents.push(*pid);
+            }
+        }
+    }
+    if let Some((pid, _, _)) = processes
+        .iter()
+        .find(|(pid, _, command)| *pid == pane_pid && command == binary.as_ref())
+    {
+        descendants.push(*pid);
+    }
+    descendants.sort_unstable();
+    descendants.dedup();
+    assert_eq!(
+        descendants.len(),
+        1,
+        "expected one Pluto process below isolated pane {pane_pid}, found {descendants:?}; process list:\n{}",
+        String::from_utf8_lossy(&process_list.stdout)
+    );
+    let pid = descendants[0].to_string();
+    let killed = Command::new("kill")
+        .args(["-KILL", &pid])
+        .status()
+        .expect("signal isolated Pluto process");
+    assert!(
+        killed.success(),
+        "SIGKILL failed for isolated Pluto PID {pid}"
+    );
+}
+
+fn request_calls_tool(request: &serde_json::Value, tool_name: &str) -> bool {
+    request["messages"].as_array().is_some_and(|messages| {
+        messages.iter().any(|message| {
+            message["role"] == "assistant"
+                && message["tool_calls"].as_array().is_some_and(|calls| {
+                    calls
+                        .iter()
+                        .any(|call| call["function"]["name"] == tool_name)
+                })
+        })
+    })
+}
+
+fn system_notice_messages<'a>(
+    request: &'a serde_json::Value,
+    subagent_id: &str,
+) -> Vec<&'a serde_json::Value> {
+    request["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|message| {
+            message["role"] == "system"
+                && message["content"]
+                    .as_str()
+                    .is_some_and(|content| content.contains(subagent_id))
+        })
+        .collect()
+}
+
+fn isolated_mock_home(mock: &MockLlm) -> IsolatedHome {
+    isolated_mock_home_with_activity_detail(mock, None)
+}
+
+fn isolated_mock_home_with_zen_and_hidden_statusline(mock: &MockLlm) -> IsolatedHome {
+    let home = isolated_mock_home(mock);
+    let config_path = home.path().join(".pluto/config.toml");
+    let mut config = std::fs::read_to_string(config_path).expect("read isolated mock config");
+    config.push_str("\n[ui]\nlayout = \"zen\"\nstatusline = []\n");
+    home.with_home_file(".pluto/config.toml", &config)
+}
+
+fn isolated_mock_home_with_activity_detail(
+    mock: &MockLlm,
+    activity_detail: Option<&str>,
+) -> IsolatedHome {
+    let ui_config = activity_detail.map_or_else(String::new, |detail| {
+        format!("\n[ui]\nactivity_detail = \"{detail}\"\n")
+    });
+    IsolatedHome::with_config(&format!(
+        r#"default_model = "mock/mock"
+
+[model_catalog]
+auto_refresh = false
+metadata_enrichment = false
+
+[agent]
+active_provider = "mock"
+
+[models."mock/mock"]
+max_context_size = 200000
+supports_tools = true
+model = "mock"
+provider = "mock"
+
+[providers.mock]
+api_key_env = "PLUTO_TEST_API_KEY"
+base_url = "{}"
+model = "mock"
+type = "openai"
+{ui_config}
+"#,
+        mock.api_base_url(),
+    ))
+}
+
+fn request_user_contains(request: &serde_json::Value, marker: &str) -> bool {
+    request["messages"].as_array().is_some_and(|messages| {
+        messages.iter().any(|message| {
+            message["role"] == "user"
+                && message["content"]
+                    .as_str()
+                    .is_some_and(|content| content.contains(marker))
+        })
+    })
+}
+
+async fn wait_for_user_prompt(mock: &MockLlm, marker: &str, session: &TmuxSession) {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if mock
+            .conversation_requests()
+            .iter()
+            .any(|request| request_user_contains(request, marker))
+        {
+            return;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "timed out waiting for user prompt {marker:?}; requests={:?}; server={}; pane:\n{}",
+                mock.conversation_requests(),
+                mock.server_log(),
+                session.capture()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+}
+
+async fn wait_for_subagent_records(
+    home: &Path,
+    root_session_id: &str,
+    count: usize,
+    status: pluto_engine::history::SubagentTerminalStatus,
+    session: &TmuxSession,
+) -> Vec<pluto_engine::history::SubagentRecord> {
+    let deadline = Instant::now() + TIMEOUT;
+    let history = pluto_engine::history::History::connect(home.join(".pluto/pluto.db"))
+        .await
+        .expect("open child records");
+    loop {
+        let page = history
+            .list_subagents_page(root_session_id, None, None, 32)
+            .await
+            .expect("list child records");
+        let latest = page
+            .entries
+            .into_iter()
+            .map(|entry| entry.into_record().expect("valid durable child record"))
+            .collect::<Vec<_>>();
+        if latest.len() == count
+            && latest.iter().all(|record| {
+                record.status == pluto_engine::history::SubagentRecordStatus::Terminal(status)
+            })
+        {
+            return latest;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "timed out waiting for {count} children at terminal status {status:?}; current={latest:?}; pane:\n{}",
+                session.capture()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+}
+
+async fn wait_for_subagent_records_where(
+    home: &Path,
+    root_session_id: &str,
+    session: &TmuxSession,
+    mock: &MockLlm,
+    ready: impl Fn(&[pluto_engine::history::SubagentRecord]) -> bool,
+) -> Vec<pluto_engine::history::SubagentRecord> {
+    let deadline = Instant::now() + TIMEOUT;
+    let history = pluto_engine::history::History::connect(home.join(".pluto/pluto.db"))
+        .await
+        .expect("open child records");
+    loop {
+        let page = history
+            .list_subagents_page(root_session_id, None, None, 32)
+            .await
+            .expect("list child records");
+        let records = page
+            .entries
+            .into_iter()
+            .map(|entry| entry.into_record().expect("valid durable child record"))
+            .collect::<Vec<_>>();
+        if ready(&records) {
+            return records;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "timed out waiting for subagent record state; current={records:?}; requests:\n{}\nserver log:\n{}\npane:\n{}",
+                mock_request_outline(&mock.requests()),
+                mock.server_log(),
+                session.capture(),
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+}
+
 fn assert_ordered_markers(state: &TmuxAppState, markers: &[String], context: &str) {
     assert_ordered_text_markers(&state.transcript_text(), markers, context);
 }
@@ -1879,6 +4877,33 @@ fn contains_busy_status(text: &str) -> bool {
     ]
     .iter()
     .any(|status| text.contains(status))
+}
+
+fn assert_idle_root_composer(state: &TmuxAppState, context: &str) {
+    let text = state.transcript_text();
+    assert!(
+        !contains_busy_status(&text),
+        "{context}: the transcript still shows busy status:\n{text}"
+    );
+    assert!(
+        state.cursor_visible,
+        "{context}: composer cursor is hidden: {state:?}"
+    );
+    let cursor_row = state
+        .screen
+        .get(state.cursor.1 as usize)
+        .expect("composer cursor row is on screen");
+    assert!(
+        cursor_row.contains("│ ❯"),
+        "{context}: cursor is not parked in the root composer: {state:?}"
+    );
+    let content = cursor_row
+        .split_once("│ ❯")
+        .and_then(|(_, tail)| tail.split_once('│').map(|(content, _)| content));
+    assert!(
+        content.is_some_and(|content| content.trim().is_empty()),
+        "{context}: composer is not empty: {state:?}"
+    );
 }
 
 fn assert_approval_cursor(state: &TmuxAppState, context: &str) {
@@ -2474,6 +5499,33 @@ fn wait_for_initial_composer(session: &TmuxSession) {
     assert!(
         initial.contains("│ ❯"),
         "editable composer did not appear:\n{initial}"
+    );
+}
+
+fn wait_for_initial_zen_composer(session: &TmuxSession) {
+    let initial = session.capture_state_until(TIMEOUT, zen_composer_is_idle);
+    assert!(
+        initial.is_ok(),
+        "editable Zen composer did not appear: {initial:?}"
+    );
+}
+
+fn zen_composer_is_idle(state: &TmuxAppState) -> bool {
+    if !state.cursor_visible || contains_busy_status(&state.screen.join("\n")) {
+        return false;
+    }
+    let Some(cursor_row) = state.screen.get(state.cursor.1 as usize) else {
+        return false;
+    };
+    cursor_row
+        .split_once('❯')
+        .is_some_and(|(_, content)| content.trim().is_empty())
+}
+
+fn assert_zen_idle_root_composer(state: &TmuxAppState, context: &str) {
+    assert!(
+        zen_composer_is_idle(state),
+        "{context}: cursor is not in an empty, idle Zen composer: {state:?}"
     );
 }
 

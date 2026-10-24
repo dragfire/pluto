@@ -4,21 +4,27 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use pluto_engine::agent::{
-    AgentEvent, ApprovalCall, BudgetKind, BudgetUsage, ToolBatchCall, ToolStatus,
+    AgentEvent, ApprovalCall, BudgetKind, BudgetUsage, SubagentOccupancySnapshot, ToolBatchCall,
+    ToolStatus,
 };
 use pluto_engine::config::ModelDescriptor;
+use pluto_engine::history::SubagentMode;
+use pluto_engine::history::ToolCallOccurrence;
+use pluto_engine::identity::SubagentId;
 use pluto_engine::models::{
     CacheWriteStatus, MetadataStatus, ModelsFile, ProviderOutcome, ProviderRefreshStatus,
     RefreshReason, RefreshReport, SyncSummary,
 };
+use pluto_engine::providers::ToolCallId;
 use pluto_engine::tools::ApprovalReason;
+use pluto_engine::tools::subagent::{SubagentEvent, SubagentSnapshot, SubagentStatus};
 
 use crate::ui::command::availability::AvailabilityFacts;
 use crate::ui::command::{CommandRegistry, builtin_registry};
 use crate::ui::contract::{Key, PlutoEvent, Reducer, UiEvent};
 use crate::ui::provider_setup::ProviderOption;
 use crate::ui::screen::Screen;
-use crate::ui::screen::statusline::UiLayout;
+use crate::ui::screen::statusline::{StatusLineConfig, UiLayout};
 use crate::ui::state::{ConfigDefaults, UiState};
 use crate::ui::transcript::ActivityDetail;
 use crate::ui::view;
@@ -38,6 +44,116 @@ fn set_input_with_registry(
     screen
         .composer_mut()
         .set_input_with_registry(input, registry, facts);
+}
+
+fn seed_subagent_renderer_workload(screen: &mut Screen) {
+    const ROOT: &str = "bench-root";
+    screen.start_session(ROOT);
+    let calls = (1..=3)
+        .map(|ordinal| ToolBatchCall {
+            id: format!("bench-delegate-{ordinal}"),
+            name: "delegate".to_string(),
+        })
+        .collect();
+    screen.on_event(AgentEvent::ToolBatch {
+        issuing_message_id: 90.into(),
+        calls,
+    });
+    for ordinal in 1..=3u16 {
+        let id = SubagentId::try_from(format!("sa_{ordinal:032x}"))
+            .expect("benchmark child id is canonical");
+        screen.on_subagent_event(
+            id.clone(),
+            ordinal,
+            SubagentEvent::Spawned {
+                snapshot: SubagentSnapshot {
+                    id: id.clone(),
+                    ordinal,
+                    agent: "reviewer".into(),
+                    title: format!("Review module {ordinal}"),
+                    mode: SubagentMode::Spawn,
+                    status: SubagentStatus::Working,
+                },
+                occurrence: ToolCallOccurrence {
+                    parent_session_id: ROOT.to_string(),
+                    issuing_message_id: 90.into(),
+                    call_id: ToolCallId::from(format!("bench-delegate-{ordinal}")),
+                },
+                model: "anthropic/claude-opus-5".into(),
+                child_session_id: format!("bench-child-{ordinal}"),
+            },
+        );
+    }
+    // Settle the delegate calls as well as spawning their children. A cemented
+    // subagent row parses both of its payloads to name the child, and the
+    // truncation predicate builds the whole view rather than taking the width
+    // shortcut the other tools take — both per row, per frame. A workload that
+    // only spawned children measured the child views and none of that.
+    for ordinal in 1..=3u16 {
+        screen.on_event(AgentEvent::ToolStarted {
+            id: format!("bench-delegate-{ordinal}"),
+            name: "delegate".to_string(),
+            args: serde_json::json!({
+                "agent": "reviewer",
+                "prompt": "Review the changed module and report anything its tests do not cover.",
+                "mode": "spawn",
+                "title": format!("Review module {ordinal}")
+            })
+            .to_string(),
+        });
+        screen.on_event(AgentEvent::ToolResult {
+            id: format!("bench-delegate-{ordinal}"),
+            name: "delegate".to_string(),
+            output: serde_json::json!({
+                "id": format!("sa_{ordinal:032x}"),
+                "ordinal": ordinal,
+                "outcome": serde_json::Value::Null
+            })
+            .to_string(),
+            status: ToolStatus::Ok,
+        });
+    }
+    // One steer as well: its row names its child from neither payload, so it
+    // is the shape that resolves a child record at cement time and renders the
+    // frozen result per frame. The delegate rows above cover neither.
+    screen.on_event(AgentEvent::ToolStarted {
+        id: "bench-steer".to_string(),
+        name: "subagent_send".to_string(),
+        args: serde_json::json!({
+            "id": format!("sa_{:032x}", 1),
+            "text": "Stop editing the parser and report what you have so far."
+        })
+        .to_string(),
+    });
+    screen.on_event(AgentEvent::ToolResult {
+        id: "bench-steer".to_string(),
+        name: "subagent_send".to_string(),
+        output: r#"{"route":"steered"}"#.to_string(),
+        status: ToolStatus::Ok,
+    });
+    let selected = screen.cycle_subagent_selection(true);
+    if let Some(id) = selected {
+        screen.select_subagent_for_inspection();
+        screen.on_subagent_event(
+            id,
+            1,
+            SubagentEvent::Inner(Box::new(AgentEvent::TextChunk(
+                "Checking the changed module and its tests.".into(),
+            ))),
+        );
+        screen.on_subagent_event(
+            SubagentId::try_from(format!("sa_{:032x}", 1))
+                .expect("benchmark child id is canonical"),
+            1,
+            SubagentEvent::Inner(Box::new(AgentEvent::ToolBatch {
+                issuing_message_id: 91.into(),
+                calls: vec![ToolBatchCall {
+                    id: "reused-child-call".into(),
+                    name: "read_file".into(),
+                }],
+            })),
+        );
+    }
 }
 
 /// Build the process snapshot used by standalone benchmark binaries.
@@ -106,6 +222,9 @@ pub enum Workload {
     /// connecting spinner, then the bounded reasoning window. This keeps the
     /// busy render path in the recurring renderer and allocation workloads.
     BusyPhases,
+    /// A visible root answer waiting for several owned children, followed by
+    /// the connecting render when the next model request resumes.
+    ChildrenWait,
     /// A large file tool call while its arguments are still streaming from the
     /// model. This is a distinct pre-execution phase from `ToolOutput` and
     /// from a running `write_file` row.
@@ -128,6 +247,10 @@ pub enum Workload {
     /// liveness-recovery row from the rail's normal animated tool rows.
     CompactActivityQuietModel,
     ToolOutput,
+    /// A completed collection report whose one-line child summaries exceed
+    /// the collapsed column limit, exercising clipping and the expansion hint
+    /// on every transcript render.
+    SubagentReport,
     LargeToolCancellation,
     /// An operation stopped by its budget after a completed tool batch and a
     /// partial answer. A distinct terminal shape from `LargeToolCancellation`:
@@ -179,6 +302,8 @@ pub enum Workload {
     /// production approval state rather than a normal palette-open screen.
     /// The persistent status-line state shown while host approval is automatic.
     AutoApproveStatus,
+    /// An active mixed child set overriding a hidden status-line preference.
+    SubagentOccupancy,
     /// The `/agent` overlay open over a transcript, with a filter typed into
     /// it. Same inline live-region shape as `ModelPicker`, over the simpler
     /// agent state.
@@ -399,6 +524,22 @@ impl RenderCase {
                 );
                 screen.turn_mut().set_tick(175);
             }
+            Workload::ChildrenWait => {
+                screen.set_activity_detail(ActivityDetail::Compact);
+                screen.set_model("anthropic/claude-opus-5".into());
+                seed_subagent_renderer_workload(&mut screen);
+                set_input_with_registry(
+                    &mut screen,
+                    "profile waiting for child outcomes",
+                    &registry,
+                );
+                screen.submit_input();
+                screen.on_event(AgentEvent::TextChunk(
+                    "The root answer is ready while its children finish.".into(),
+                ));
+                screen.on_event(AgentEvent::ChildrenWaitStarted);
+                screen.turn_mut().set_tick(20_225);
+            }
             Workload::FileToolPreparation => {
                 screen.set_activity_detail(ActivityDetail::Compact);
                 screen.set_model("anthropic/claude-opus-5".into());
@@ -421,6 +562,7 @@ impl RenderCase {
                 set_input_with_registry(&mut screen, "profile state-band rendering", &registry);
                 screen.submit_input();
                 screen.on_event(AgentEvent::ToolBatch {
+                    issuing_message_id: 1.into(),
                     calls: (0..5)
                         .map(|index| ToolBatchCall {
                             id: format!("bench-state-band-{index}"),
@@ -435,6 +577,7 @@ impl RenderCase {
                         args: format!(r#"{{"absolute_path":"src/module_{index}.rs"}}"#),
                     });
                 }
+                seed_subagent_renderer_workload(&mut screen);
                 set_input_with_registry(&mut screen, "draft while the batch runs", &registry);
                 screen.turn_mut().set_tick(175);
             }
@@ -512,6 +655,55 @@ impl RenderCase {
                         .map(|line| format!("diagnostic line {line}"))
                         .collect::<Vec<_>>()
                         .join("\n"),
+                    status: ToolStatus::Ok,
+                });
+            }
+            Workload::SubagentReport => {
+                screen.on_event(AgentEvent::ToolStarted {
+                    id: "bench-subagent-report".into(),
+                    name: "subagent_result".into(),
+                    args: r#"{"mode":"all"}"#.into(),
+                });
+                screen.on_event(AgentEvent::ToolResult {
+                    id: "bench-subagent-report".into(),
+                    name: "subagent_result".into(),
+                    output: subagent_report_output(),
+                    status: ToolStatus::Ok,
+                });
+                screen.on_event(AgentEvent::ToolStarted {
+                    id: "bench-awaited-delegate".into(),
+                    name: "delegate".into(),
+                    args: r#"{"agent":"reviewer","prompt":"Review the report.","mode":"await"}"#
+                        .into(),
+                });
+                screen.on_event(AgentEvent::ToolResult {
+                    id: "bench-awaited-delegate".into(),
+                    name: "delegate".into(),
+                    output: serde_json::json!({
+                        "id": "sa_00000000000000000000000000000004",
+                        "ordinal": 4,
+                        "outcome": {
+                            "status": "completed",
+                            "summary": "Completed the bounded rendering review.",
+                            "changed_files": {
+                                "tracked": [],
+                                "shared": [],
+                                "untracked_writes_possible": false,
+                                "truncated": false
+                            },
+                            "verification": [],
+                            "unresolved": [],
+                            "truncation": {
+                                "summary": false,
+                                "verification": false,
+                                "unresolved": false
+                            }
+                        },
+                        "reported_input_tokens": 37,
+                        "reported_output_tokens": 11,
+                        "elapsed_ms": 2_100
+                    })
+                    .to_string(),
                     status: ToolStatus::Ok,
                 });
             }
@@ -636,6 +828,7 @@ impl RenderCase {
                 // `⠹ Reading 6 files…` live row via `Screen::live_tool_rows`,
                 // and the cycle driver settles the rest to cement the group.
                 screen.on_event(AgentEvent::ToolBatch {
+                    issuing_message_id: 1.into(),
                     calls: batch_roster(TOOL_BATCH_SIZE),
                 });
                 for index in 0..TOOL_BATCH_SIZE {
@@ -810,6 +1003,7 @@ impl RenderCase {
             }
             Workload::Approval => {
                 screen.on_event(AgentEvent::ApprovalRequested {
+                    issuing_message_id: pluto_engine::history::MessageId::from(1),
                     request_id: "benchmark-approval".into(),
                     calls: vec![ApprovalCall {
                         id: "benchmark-approval-call".into(),
@@ -823,6 +1017,21 @@ impl RenderCase {
             Workload::AutoApproveStatus => {
                 screen.set_auto_approve(true);
                 screen.set_model("provider/model".into());
+            }
+            Workload::SubagentOccupancy => {
+                let hidden: [String; 0] = [];
+                screen
+                    .statusline_state_mut()
+                    .set_config(StatusLineConfig::from_labels_with_order(
+                        Some(&hidden),
+                        None,
+                    ));
+                let capacity = SubagentOccupancySnapshot::default().capacity;
+                screen.update_subagent_occupancy(SubagentOccupancySnapshot {
+                    capacity,
+                    operation_owned: usize::from(capacity > 0),
+                    detached: usize::from(capacity > 1),
+                });
             }
             Workload::FileMutation => {
                 screen.on_event(AgentEvent::ToolStarted {
@@ -938,6 +1147,12 @@ pub fn new_end_to_end(mut case: RenderCase) -> usize {
     }
     if case.workload == Workload::ThemeSwitch {
         return new_theme_switch_cycle(case);
+    }
+    if case.workload == Workload::SubagentOccupancy {
+        return new_subagent_occupancy_cycle(case);
+    }
+    if case.workload == Workload::ChildrenWait {
+        return new_children_wait_cycle(case);
     }
     let compiler = FrameCompiler::new(Theme::dark());
     let mut driver = FrameDriver::new(VirtualTerminal::new(case.size.width, case.size.height));
@@ -1333,6 +1548,45 @@ fn directory_listing() -> String {
     .to_string()
 }
 
+/// A completed collection report with several summaries past the collapsed
+/// column limit, exercising clipping through the production event path.
+fn subagent_report_output() -> String {
+    let finished = (1..=3)
+        .map(|ordinal| {
+            serde_json::json!([
+                format!("sa_{ordinal:032x}"),
+                {
+                    "status": "completed",
+                    "summary": format!(
+                        "Reviewed the execution path and verified the relevant behavior. {}",
+                        "Checked the reducer, renderer, and retained child snapshot. ".repeat(5)
+                    ),
+                    "changed_files": {
+                        "tracked": ["pluto-cli/src/ui/subagents.rs"],
+                        "shared": [],
+                        "untracked_writes_possible": false,
+                        "truncated": false
+                    },
+                    "verification": [],
+                    "unresolved": [],
+                    "truncation": {
+                        "summary": false,
+                        "verification": false,
+                        "unresolved": false
+                    }
+                }
+            ])
+        })
+        .collect::<Vec<_>>();
+    serde_json::json!({
+        "finished": finished,
+        "pending": [],
+        "failed": [],
+        "timed_out": false
+    })
+    .to_string()
+}
+
 /// A shell command past `toolview::MAX_TARGET_COLUMNS`, shaped like the ones
 /// that motivated the cut: a `cd`, a pipeline, and enough paths that the
 /// interesting flag sits well past the column budget.
@@ -1431,6 +1685,81 @@ fn new_tool_batch_cycle(mut case: RenderCase) -> usize {
     driver.backend().scrollback_lines().len() + driver.backend().visible_lines().len()
 }
 
+/// Repaint the production status line as admission moves between empty, owned,
+/// and detached child sets while its preference remains hidden.
+fn new_subagent_occupancy_cycle(mut case: RenderCase) -> usize {
+    let compiler = FrameCompiler::new(Theme::dark());
+    let mut driver = FrameDriver::new(VirtualTerminal::new(case.size.width, case.size.height));
+    let content_width = inline_content_width(case.size.width)
+        .expect("benchmark widths have an inline content column");
+    let mut previous = RenderFrame::default();
+    let capacity = SubagentOccupancySnapshot::default().capacity;
+
+    for total in 0..=capacity {
+        let operation_owned = total / 2;
+        case.screen
+            .update_subagent_occupancy(SubagentOccupancySnapshot {
+                capacity,
+                operation_owned,
+                detached: total - operation_owned,
+            });
+        let layout = view::normalize_with_registry(
+            &mut case.screen,
+            compiler.theme(),
+            content_width,
+            case.size.height,
+            &case.registry,
+        );
+        let frame = compiler.compile_layout(layout, case.size);
+        driver
+            .render(&frame, &previous)
+            .expect("virtual subagent occupancy frame")
+            .expect_drawn();
+        previous = frame;
+    }
+    driver.backend().scrollback_lines().len() + driver.backend().visible_lines().len()
+}
+
+/// Repaint the owned-child wait, the model connection that follows it, and
+/// the resumed answer through the ordinary append path.
+fn new_children_wait_cycle(mut case: RenderCase) -> usize {
+    let compiler = FrameCompiler::new(Theme::dark());
+    let mut driver = FrameDriver::new(VirtualTerminal::new(case.size.width, case.size.height));
+    let content_width = inline_content_width(case.size.width)
+        .expect("benchmark widths have an inline content column");
+    let mut previous = RenderFrame::default();
+
+    let mut render = |case: &mut RenderCase, previous: &mut RenderFrame| {
+        let layout = view::normalize_with_registry(
+            &mut case.screen,
+            compiler.theme(),
+            content_width,
+            case.size.height,
+            &case.registry,
+        );
+        let frame = compiler.compile_layout(layout, case.size);
+        driver
+            .render(&frame, previous)
+            .expect("virtual children-wait frame")
+            .expect_drawn();
+        *previous = frame;
+    };
+
+    render(&mut case, &mut previous);
+    case.screen.on_event(AgentEvent::ChildrenWaitEnded);
+    render(&mut case, &mut previous);
+    case.screen.on_event(AgentEvent::TextChunk(
+        "The model resumed with its answer.".into(),
+    ));
+    render(&mut case, &mut previous);
+    case.screen.on_event(AgentEvent::PromptTurnComplete {
+        response: "The model resumed with its answer.".into(),
+    });
+    render(&mut case, &mut previous);
+
+    driver.backend().scrollback_lines().len() + driver.backend().visible_lines().len()
+}
+
 /// Drives repeated turn cycles — stream a tall answer, `PromptTurnComplete`, next
 /// prompt — through the ordinary non-purge render path (`FrameDriver::render`),
 /// so each consolidated frame cements a large append while the live block
@@ -1481,7 +1810,7 @@ fn new_large_cement_append_cycle(mut case: RenderCase) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{RenderCase, Workload, benchmark_registry, new_end_to_end};
+    use super::{RenderCase, Workload, benchmark_registry, new_end_to_end, normalized_layout};
     use crate::ui::contract::PlutoEvent;
     use crate::ui::frame::ScreenCompile;
     use crate::ui::screen::Screen;
@@ -1617,6 +1946,30 @@ mod tests {
     }
 
     #[test]
+    fn children_wait_workload_renders_owned_children_and_the_resumed_model() {
+        let registry = benchmark_registry();
+        let case = RenderCase::new(
+            Workload::ChildrenWait,
+            UiLayout::Transcript,
+            Size::new(120, 40),
+            Arc::clone(&registry),
+        );
+        assert_eq!(case.screen.subagents().band_children().count(), 3);
+        assert_eq!(
+            case.screen.transcript().live(),
+            &LiveContent::WaitingChildren
+        );
+        let waiting = normalized_layout(&case)
+            .lines
+            .iter()
+            .map(|line| line.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(waiting.contains("Waiting for subagents"), "{waiting}");
+        assert!(new_end_to_end(case) > 0);
+    }
+
+    #[test]
     fn compact_activity_quiet_model_workload_exercises_the_static_wait_rail() {
         let registry = benchmark_registry();
         let rows = new_end_to_end(RenderCase::new(
@@ -1638,6 +1991,64 @@ mod tests {
             registry,
         ));
         assert!(rows > 0);
+    }
+
+    #[test]
+    fn subagent_report_workload_renders_completed_bounded_rows() {
+        let registry = benchmark_registry();
+        let case = RenderCase::new(
+            Workload::SubagentReport,
+            UiLayout::Transcript,
+            Size::new(120, 40),
+            Arc::clone(&registry),
+        );
+        assert!(case.screen.transcript().cemented().iter().any(|item| {
+            matches!(&item.content, LiveContent::ToolComplete { name, .. } if name == "subagent_result")
+        }));
+        let rendered = normalized_layout(&case)
+            .lines
+            .iter()
+            .map(|line| line.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("ctrl+o to expand"), "{rendered}");
+        assert!(rendered.contains("48 tokens · 2s"), "{rendered}");
+        assert!(
+            !rendered.contains("retained child snapshot"),
+            "collapsed reports must use the bounded form: {rendered}"
+        );
+        assert!(new_end_to_end(case) > 0);
+    }
+
+    #[test]
+    fn subagent_occupancy_workload_repaints_the_live_status_override() {
+        let registry = benchmark_registry();
+        for layout in [UiLayout::Transcript, UiLayout::Zen] {
+            let case = RenderCase::new(
+                Workload::SubagentOccupancy,
+                layout,
+                Size::new(120, 40),
+                Arc::clone(&registry),
+            );
+            let status = normalized_layout(&case)
+                .lines
+                .iter()
+                .filter(|line| line.region == pluto_tui::render::Region::Status)
+                .map(|line| line.plain_text())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let capacity = pluto_engine::agent::SubagentOccupancySnapshot::default().capacity;
+            let operation_owned = usize::from(capacity > 0);
+            let detached = usize::from(capacity > 1);
+            assert_eq!(
+                status,
+                format!(
+                    "{}/{capacity} subagents ({operation_owned} owned, {detached} detached) · Alt+j",
+                    operation_owned + detached
+                )
+            );
+            assert!(new_end_to_end(case) > 0);
+        }
     }
 
     #[test]

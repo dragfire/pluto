@@ -4,6 +4,7 @@ use serde_json::Value;
 
 use crate::ui::components::{RegionView, ViewContext};
 use crate::ui::modal::approval::{ApprovalAction, ApprovalState};
+use crate::ui::screen::subagents::clean_display;
 use pluto_tui::render::{Attributes, Region, RenderLine, Span};
 use pluto_tui::text::{styled, truncate_plain, wrap_styled};
 
@@ -34,6 +35,24 @@ fn render_approval(approval: &ApprovalState, ctx: &mut ViewContext, cement_befor
     }
     ctx.push_line(rule(width, ctx.theme.status));
     ctx.push_plain(Region::Palette, "", None);
+
+    if let Some(id) = approval.subagent_id() {
+        let child = ctx.env.screen.child(id);
+        let requester = child
+            .map(|child| clean_display(&child.snapshot.agent, 48))
+            .unwrap_or_else(|| "child".to_string());
+        ctx.push(
+            Region::Palette,
+            vec![styled(
+                &truncate_plain(
+                    &format!("Approval requested by {requester} · {id}"),
+                    width as usize,
+                ),
+                ctx.theme.muted,
+            )],
+            None,
+        );
+    }
 
     let heading = if approval.calls().len() == 1 {
         "Run this command?"

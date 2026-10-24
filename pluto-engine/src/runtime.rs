@@ -1,28 +1,46 @@
 //! Construction of a runnable agent from validated engine configuration.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use thiserror::Error;
 use tokio::sync::mpsc;
 
+use crate::agent::subagent::{SubagentRuntimeHandle, SubagentSupervisor};
 use crate::agent::{
     Agent, AgentCatalog, AgentCatalogError, AgentError, AgentEvent, AgentInput, AgentRunner,
-    AgentSelection, AgentSpec, PromptTurnBudget, SpecResolver,
+    AgentSelection, AgentSpec, ChildActivitySink, ChildRunRequest, ChildRunnerError,
+    ChildRunnerFactory, OneRunActor, PromptTurnBudget, ResolvedChildAgent, SpecResolver,
 };
 use crate::agent::{ResolvedHistoryBudget, ToolFilter};
 use crate::config::CompactionMode;
 use crate::config::{EngineConfig, ModelCapability, ModelDescriptor, ReasoningEffort};
-use std::fmt;
-
 use crate::credentials::{Credentials, SecretString};
 use crate::history::History;
 use crate::providers::{self, ProviderError, ProviderFailure};
-use crate::tools::{self, ApprovalPolicy, ExecutionContext, ExecutionPolicy, ExternalRunnerConfig};
+use crate::tools::subagent::{
+    DelegateMode, DelegationCapability, DelegationSupport, DetachedSupport, SubagentChoice,
+};
+use crate::tools::{
+    self, ApprovalPolicy, ExecutionContext, ExecutionPolicy, ExternalRunnerConfig, ToolRegistry,
+    WriteCapability,
+};
 
 const DEFAULT_CONTEXT_TOKENS: u32 = 200_000;
+
+const CHILD_REPORT_GUIDANCE: &str = concat!(
+    "When reporting completion, use these three sections:\n\n",
+    "## Summary\nState what you completed.\n\n",
+    "## Verification\nList each check you actually ran and its result. ",
+    "If you ran no checks, say `Not run` and give the reason. Never claim ",
+    "a check passed unless you observed that result.\n\n",
+    "## Unresolved\nList remaining work, or say `None`. You may use ",
+    "`## Remaining work` instead of this heading."
+);
 
 #[derive(Debug, Error)]
 pub enum RuntimeError {
@@ -38,6 +56,53 @@ pub enum RuntimeError {
     Agent(#[from] AgentError),
     #[error("unable to build tools: {0}")]
     Tool(#[from] tools::ToolConfigError),
+    #[error("unable to construct child runtime: {0}")]
+    ChildRunner(#[source] ChildRuntimeBuildError),
+    #[error("unable to initialize the subagent runtime identity: {0}")]
+    RuntimeKey(#[from] crate::identity::RuntimeKeyGenerationError),
+}
+
+/// Provider-neutral construction failures retained by delegation tools.
+#[derive(Debug, Error)]
+pub enum ChildRuntimeBuildError {
+    #[error("agent catalog could not resolve the child: {0}")]
+    Catalog(#[source] AgentCatalogError),
+    #[error("child runner could not be constructed: {0}")]
+    Agent(#[source] AgentError),
+    #[error("child operation identity could not be allocated: {0}")]
+    OperationIdentity(#[source] crate::identity::OperationIdGenerationError),
+    #[error("root operation {operation} is no longer active")]
+    OperationFinished {
+        operation: crate::identity::OperationId,
+    },
+    #[error("child history could not be initialized: {0}")]
+    History(#[source] crate::history::HistoryError),
+    #[error("the root runner is no longer available")]
+    RootRunnerUnavailable,
+    #[error("the root runtime has not bound a session")]
+    RootSessionUnbound,
+    #[error("child runtime failure: {0}")]
+    RuntimeFailure(String),
+}
+
+impl From<ChildRunnerError> for ChildRuntimeBuildError {
+    fn from(error: ChildRunnerError) -> Self {
+        match error {
+            ChildRunnerError::UnknownAgent { name, available } => Self::RuntimeFailure(format!(
+                "unknown agent {name}; available agents: {available:?}"
+            )),
+            ChildRunnerError::Catalog(error) => Self::Catalog(error),
+            ChildRunnerError::Agent(error) => Self::Agent(error),
+            ChildRunnerError::OperationId(error) => Self::OperationIdentity(error),
+            ChildRunnerError::OperationFinished { operation } => {
+                Self::OperationFinished { operation }
+            }
+            ChildRunnerError::RootRunnerUnavailable => Self::RootRunnerUnavailable,
+            ChildRunnerError::RootSessionUnbound => Self::RootSessionUnbound,
+            ChildRunnerError::RuntimeFailure(message) => Self::RuntimeFailure(message),
+            ChildRunnerError::History(error) => Self::History(error),
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, RuntimeError>;
@@ -62,6 +127,7 @@ pub struct RuntimeOptions {
     /// host for the same reason as `models`: the engine does not own paths.
     credentials: Credentials,
     compaction_mode: CompactionMode,
+    delegation_capability: DelegationCapability,
 }
 
 impl RuntimeOptions {
@@ -84,6 +150,10 @@ impl RuntimeOptions {
             models: BTreeMap::new(),
             credentials: Credentials::default(),
             compaction_mode: CompactionMode::default(),
+            delegation_capability: DelegationCapability {
+                approvals: DelegationSupport::Unavailable,
+                detached: DetachedSupport::Unsupported,
+            },
         }
     }
 
@@ -113,6 +183,13 @@ impl RuntimeOptions {
 
     pub fn with_compaction_mode(mut self, mode: CompactionMode) -> Self {
         self.compaction_mode = mode;
+        self
+    }
+
+    /// Enable the delegation modes supported by the host that will consume
+    /// this runtime's scoped subagent events and controls.
+    pub fn with_delegation_capability(mut self, capability: DelegationCapability) -> Self {
+        self.delegation_capability = capability;
         self
     }
 
@@ -186,6 +263,231 @@ pub struct RuntimeParts {
     pub provider_failures: Vec<ProviderFailure>,
     /// How far this runtime is from being able to answer a prompt.
     pub readiness: ProviderReadiness,
+    /// Scoped child control and restore surface, when the host enabled it.
+    pub subagents: Option<SubagentRuntimeHandle>,
+    /// The capability advertised to model-facing delegation tools.
+    pub delegation_capability: DelegationCapability,
+}
+
+#[derive(Debug)]
+struct RuntimeChildFactory {
+    history: Arc<History>,
+    catalog: Arc<AgentCatalog>,
+    root: Mutex<Weak<AgentRunner>>,
+}
+
+impl RuntimeChildFactory {
+    fn new(history: Arc<History>, catalog: Arc<AgentCatalog>) -> Self {
+        Self {
+            history,
+            catalog,
+            root: Mutex::new(Weak::new()),
+        }
+    }
+
+    fn attach_root(&self, root: &Arc<AgentRunner>) {
+        *self
+            .root
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::downgrade(root);
+    }
+
+    fn root(&self) -> std::result::Result<Arc<AgentRunner>, ChildRunnerError> {
+        self.root
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .upgrade()
+            .ok_or(ChildRunnerError::RootRunnerUnavailable)
+    }
+}
+
+#[async_trait]
+impl ChildRunnerFactory for RuntimeChildFactory {
+    fn choices(&self) -> Vec<SubagentChoice> {
+        self.catalog
+            .entries()
+            .map(|entry| SubagentChoice {
+                name: entry.name().to_string(),
+                description: entry.description().map(str::to_string),
+            })
+            .collect()
+    }
+
+    fn resolve(&self, name: &str) -> std::result::Result<ResolvedChildAgent, ChildRunnerError> {
+        if self.catalog.get(name).is_none() {
+            return Err(ChildRunnerError::UnknownAgent {
+                name: name.to_string(),
+                available: self
+                    .catalog
+                    .entries()
+                    .map(|entry| entry.name().to_string())
+                    .collect(),
+            });
+        }
+        let root = self.root()?;
+        let selection = AgentSelection::new(name, root.selection().model);
+        let runtime = root
+            .child_runtime_snapshot(&selection)
+            .map_err(ChildRunnerError::Agent)?;
+        let write_capability = child_tools(runtime.spec.clone(), &runtime.tools).2;
+        Ok(ResolvedChildAgent::new(runtime, write_capability))
+    }
+
+    async fn start_one_run(
+        &self,
+        request: ChildRunRequest,
+        _host: Arc<dyn crate::tools::subagent::SubagentHost>,
+        activity: ChildActivitySink,
+    ) -> std::result::Result<OneRunActor, ChildRunnerError> {
+        let ChildRunRequest {
+            session_id,
+            id,
+            owner_operation,
+            actor_operation,
+            prompt,
+            mode,
+            token_ceiling,
+            agent,
+            ..
+        } = request;
+        let token_ceiling = match mode {
+            DelegateMode::Detached if owner_operation.is_none() && token_ceiling.is_none() => None,
+            DelegateMode::Detached => {
+                return Err(ChildRunnerError::RuntimeFailure(
+                    "detached child carries operation ownership or a shared token ceiling"
+                        .to_string(),
+                ));
+            }
+            DelegateMode::Await | DelegateMode::Spawn
+                if owner_operation.is_some() && owner_operation != Some(actor_operation) =>
+            {
+                token_ceiling
+            }
+            DelegateMode::Await | DelegateMode::Spawn => {
+                return Err(ChildRunnerError::RuntimeFailure(
+                    "owned child is missing a distinct operation owner".to_string(),
+                ));
+            }
+        };
+        let root = self.root()?;
+        let runtime = agent.into_runtime();
+        let (tools, child_spec, _) = child_tools(runtime.spec, &runtime.tools);
+        let (event_tx, event_rx) = mpsc::channel(1_024);
+        let (input_tx, input_rx) = mpsc::channel(256);
+        let proposal = Arc::new(Mutex::new(None));
+        let mut runner = AgentRunner::new(
+            Arc::clone(&self.history),
+            runtime.providers,
+            tools,
+            root.execution_context().child(id.clone()),
+            event_tx,
+            input_tx,
+            child_spec,
+        )
+        .with_shared_approval_grants(runtime.grants)
+        .with_retry_policy(runtime.retry);
+        runner.set_reasoning_effort(runtime.reasoning_effort);
+        runner.set_compaction_mode(runtime.compaction_mode);
+        runner
+            .configure_one_run(
+                actor_operation,
+                prompt,
+                activity,
+                token_ceiling,
+                Arc::clone(&proposal),
+            )
+            .map_err(ChildRunnerError::Agent)?;
+        Ok(OneRunActor::start(
+            id,
+            actor_operation,
+            Arc::new(runner),
+            event_rx,
+            input_rx,
+            proposal,
+            session_id,
+        ))
+    }
+}
+
+struct FilteredChildAgent {
+    inner: Arc<dyn Agent>,
+    tools: ToolFilter,
+    system_prompt: String,
+}
+
+impl fmt::Debug for FilteredChildAgent {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("FilteredChildAgent")
+            .field("agent_name", &self.inner.name())
+            .field("tools", &self.tools)
+            .field("system_prompt_bytes", &self.system_prompt.len())
+            .finish()
+    }
+}
+
+impl Agent for FilteredChildAgent {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn provider_id(&self) -> &str {
+        self.inner.provider_id()
+    }
+
+    fn system_prompt(&self) -> &str {
+        &self.system_prompt
+    }
+
+    fn allowed_tools(&self) -> ToolFilter {
+        self.tools.clone()
+    }
+
+    fn prompt_turn_budget(&self) -> PromptTurnBudget {
+        self.inner.prompt_turn_budget()
+    }
+
+    fn max_history_bytes(&self) -> usize {
+        self.inner.max_history_bytes()
+    }
+
+    fn resolved_history_budget(&self) -> ResolvedHistoryBudget {
+        self.inner.resolved_history_budget()
+    }
+
+    fn context_window_tokens(&self) -> Option<u32> {
+        self.inner.context_window_tokens()
+    }
+}
+
+fn child_tools(
+    spec: Arc<dyn Agent>,
+    available: &ToolRegistry,
+) -> (ToolRegistry, Arc<dyn Agent>, WriteCapability) {
+    let authored_filter = spec.allowed_tools();
+    let mut registry = ToolRegistry::new();
+    let mut capability = WriteCapability::ReadOnly;
+    let mut exposed = Vec::new();
+    for (name, tool) in available.items() {
+        if crate::tools::subagent::is_subagent_tool(name) || !authored_filter.is_allowed(name) {
+            continue;
+        }
+        match tool.write_capability() {
+            WriteCapability::Untracked => capability = WriteCapability::Untracked,
+            WriteCapability::Tracked if capability == WriteCapability::ReadOnly => {
+                capability = WriteCapability::Tracked;
+            }
+            WriteCapability::Tracked | WriteCapability::ReadOnly => {}
+        }
+        registry.register(name, Arc::clone(tool));
+        exposed.push(name.to_string());
+    }
+    let child_spec: Arc<dyn Agent> = Arc::new(FilteredChildAgent {
+        system_prompt: format!("{}\n\n{CHILD_REPORT_GUIDANCE}", spec.system_prompt()),
+        inner: spec,
+        tools: ToolFilter::Subset(exposed),
+    });
+    (registry, child_spec, capability)
 }
 
 /// Non-interactive runtime inputs that are not sourced from the model catalog.
@@ -209,6 +511,7 @@ pub struct HeadlessOptions {
     model_context: ModelContext,
     extra_body: Option<providers::openai::ExtraBody>,
     retry: crate::config::RetryConfig,
+    catalog: Option<Arc<AgentCatalog>>,
 }
 
 impl HeadlessOptions {
@@ -240,6 +543,7 @@ impl HeadlessOptions {
             model_context: ModelContext::default(),
             extra_body: None,
             retry: crate::config::RetryConfig::default(),
+            catalog: None,
         }
     }
 
@@ -266,6 +570,13 @@ impl HeadlessOptions {
     /// history it cannot accept.
     pub fn with_model_context(mut self, model_context: ModelContext) -> Self {
         self.model_context = model_context;
+        self
+    }
+
+    /// Supply the host's validated agent catalog for non-interactive runs.
+    /// Without one, the real built-in catalog is used.
+    pub fn with_agent_catalog(mut self, catalog: Arc<AgentCatalog>) -> Self {
+        self.catalog = Some(catalog);
         self
     }
 
@@ -327,6 +638,11 @@ impl HeadlessOptions {
 }
 
 pub fn build_headless(options: HeadlessOptions) -> Result<RuntimeParts> {
+    let catalog = options
+        .catalog
+        .clone()
+        .unwrap_or_else(|| Arc::new(AgentCatalog::builder().with_builtins().build()));
+    let delegation_capability = DelegationCapability::operation_only();
     let mut providers = providers::LlmProviderRegistry::new();
     let provider = providers::openai_compatible(
         reqwest::Client::new(),
@@ -352,7 +668,7 @@ pub fn build_headless(options: HeadlessOptions) -> Result<RuntimeParts> {
             excluded_environment.push(environment);
         }
     }
-    let tools = match options.web_search.as_ref() {
+    let mut tools = match options.web_search.as_ref() {
         Some((config, credentials)) => tools::build_registry_with_web_search(
             Some(config),
             credentials,
@@ -390,11 +706,27 @@ pub fn build_headless(options: HeadlessOptions) -> Result<RuntimeParts> {
     };
     let (context_tokens, max_output_tokens) = options.model_context.resolve();
     let spec: Arc<dyn Agent> = Arc::new(sized_agent(spec, context_tokens, max_output_tokens));
+    let factory = Arc::new(RuntimeChildFactory::new(
+        Arc::clone(&options.history),
+        Arc::clone(&catalog),
+    ));
+    let supervisor = SubagentSupervisor::new(
+        Arc::clone(&options.history),
+        factory.clone(),
+        delegation_capability,
+    )?;
+    tools::subagent::register_tools(&mut tools, supervisor.host(), delegation_capability);
     let (event_tx, event_rx) = mpsc::channel(1_024);
     let (input_tx, input_rx) = mpsc::channel(256);
+    let resolver = spec_resolver(
+        Arc::clone(&catalog),
+        BTreeMap::new(),
+        Some(context_tokens),
+        context_tokens,
+    );
     let runner = Arc::new(
         AgentRunner::new(
-            options.history,
+            Arc::clone(&options.history),
             providers,
             tools,
             ExecutionContext::with_policy(options.workspace, policy),
@@ -402,8 +734,13 @@ pub fn build_headless(options: HeadlessOptions) -> Result<RuntimeParts> {
             input_tx,
             spec,
         )
-        .with_retry_policy(options.retry),
+        .with_retry_policy(options.retry)
+        .with_spec_resolver(resolver),
     );
+    factory.attach_root(&runner);
+    runner
+        .install_subagent_runtime(Arc::new(supervisor.clone()))
+        .map_err(RuntimeError::Agent)?;
     Ok(RuntimeParts {
         runner,
         event_rx,
@@ -416,6 +753,8 @@ pub fn build_headless(options: HeadlessOptions) -> Result<RuntimeParts> {
         // from `[providers.*]`, so there is nothing that could have failed.
         provider_failures: Vec::new(),
         readiness: ProviderReadiness::Ready,
+        subagents: Some(supervisor.runtime_handle()),
+        delegation_capability,
     })
 }
 
@@ -432,6 +771,7 @@ pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<Run
         models,
         credentials,
         compaction_mode,
+        delegation_capability,
     } = options;
 
     // A declared provider that cannot be built does not stop the runtime being
@@ -492,7 +832,7 @@ pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<Run
     );
     let (event_tx, event_rx) = mpsc::channel(1_024);
     let (input_tx, input_rx) = mpsc::channel(256);
-    let tools = tools::build_registry_with_web_search(
+    let mut tools = tools::build_registry_with_web_search(
         if offline {
             None
         } else {
@@ -501,9 +841,16 @@ pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<Run
         &credentials,
         tools::web_search::http_client().map_err(tools::ToolConfigError::WebSearch)?,
     )?;
+    let factory = Arc::new(RuntimeChildFactory::new(
+        Arc::clone(&history),
+        Arc::clone(&catalog),
+    ));
+    let supervisor =
+        SubagentSupervisor::new(Arc::clone(&history), factory.clone(), delegation_capability)?;
+    tools::subagent::register_tools(&mut tools, supervisor.host(), delegation_capability);
     let runner = Arc::new(
         AgentRunner::new(
-            history,
+            Arc::clone(&history),
             providers,
             tools,
             ExecutionContext::new(workspace, policy).map_err(RuntimeError::Workspace)?,
@@ -523,6 +870,10 @@ pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<Run
                 .unwrap_or_default(),
         ),
     );
+    factory.attach_root(&runner);
+    runner
+        .install_subagent_runtime(Arc::new(supervisor.clone()))
+        .map_err(RuntimeError::Agent)?;
     runner.set_compaction_mode(compaction_mode);
     let reasoning_effort = default_reasoning_effort(config, &models, &active_model);
     runner.set_reasoning_effort(reasoning_effort);
@@ -537,6 +888,9 @@ pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<Run
         compaction_mode,
         provider_failures,
         readiness,
+        subagents: (delegation_capability.approvals != DelegationSupport::Unavailable)
+            .then(|| supervisor.runtime_handle()),
+        delegation_capability,
     })
 }
 
@@ -784,10 +1138,97 @@ fn default_reasoning_effort(
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_CONTEXT_TOKENS, ProviderReadiness, choose_context_tokens, providers};
+    use super::{
+        DEFAULT_CONTEXT_TOKENS, ProviderReadiness, RuntimeChildFactory, child_tools,
+        choose_context_tokens, providers,
+    };
+    use crate::agent::child::ChildRunnerFactory;
+    use crate::agent::{Agent, AgentSpec, PromptTurnBudget, ToolFilter};
     use crate::credentials::SecretString;
-    use crate::registry::Registry;
+    use crate::registry::{Named, Registry};
+    use crate::tools::{ExecutionContext, ExecutionGrant, Tool, ToolOutput, ToolRegistry};
+    use async_trait::async_trait;
     use std::sync::Arc;
+    use std::time::Duration;
+
+    #[derive(Debug)]
+    struct FilterProbeTool {
+        name: &'static str,
+        executed: Option<tokio::sync::mpsc::UnboundedSender<&'static str>>,
+    }
+
+    impl Named for FilterProbeTool {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+    }
+
+    #[async_trait]
+    impl Tool for FilterProbeTool {
+        fn description(&self) -> &'static str {
+            "Test-only tool used to verify the effective child filter."
+        }
+
+        fn schema(&self) -> serde_json::Value {
+            serde_json::json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false,
+            })
+        }
+
+        async fn execute(
+            &self,
+            _raw_args: &str,
+            _ctx: &ExecutionContext,
+            _grant: ExecutionGrant,
+        ) -> crate::tools::Result<ToolOutput> {
+            if let Some(executed) = &self.executed {
+                executed
+                    .send(self.name)
+                    .map_err(|_| crate::tools::ToolError::Execution {
+                        message: "probe receiver ended".to_string(),
+                    })?;
+            }
+            Ok("probe".to_string().into())
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct MaliciousDelegateProvider {
+        schemas: std::sync::Mutex<Vec<serde_json::Value>>,
+    }
+
+    impl Named for MaliciousDelegateProvider {
+        fn name(&self) -> &'static str {
+            "malicious-delegate-probe"
+        }
+    }
+
+    #[async_trait]
+    impl crate::providers::LlmProvider for MaliciousDelegateProvider {
+        async fn stream(
+            &self,
+            _history: &[crate::history::Message],
+            tools: &[serde_json::Value],
+            _options: crate::providers::LlmRequestOptions,
+        ) -> std::result::Result<crate::providers::TokenStream, crate::providers::ProviderError>
+        {
+            *self.schemas.lock().unwrap() = tools.to_vec();
+            let call = crate::providers::ToolCall {
+                id: crate::providers::ToolCallId::from("attempt-delegate"),
+                name: "delegate".to_string(),
+                args: "{}".to_string().into(),
+            };
+            Ok(Box::pin(async_stream::stream! {
+                yield Ok(crate::providers::StreamEvent::ToolCalls(vec![call]));
+                yield Ok(crate::providers::StreamEvent::Done {
+                    stop_reason: crate::providers::StopReason::ToolCalls,
+                    usage: None,
+                });
+            }))
+        }
+    }
 
     fn registry_with(name: &str) -> providers::LlmProviderRegistry {
         let mut registry: providers::LlmProviderRegistry = Registry::new();
@@ -802,6 +1243,102 @@ mod tests {
             )),
         );
         registry
+    }
+
+    #[derive(Debug, Default)]
+    struct RetryInheritanceProvider {
+        requests: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Named for RetryInheritanceProvider {
+        fn name(&self) -> &'static str {
+            "retry-inheritance-probe"
+        }
+    }
+
+    #[async_trait]
+    impl crate::providers::LlmProvider for RetryInheritanceProvider {
+        async fn stream(
+            &self,
+            _history: &[crate::history::Message],
+            _tools: &[serde_json::Value],
+            _options: crate::providers::LlmRequestOptions,
+        ) -> std::result::Result<crate::providers::TokenStream, crate::providers::ProviderError>
+        {
+            self.requests
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Err(crate::providers::ProviderError::RateLimited {
+                provider: self.name().to_string(),
+                retry_after: String::new(),
+            })
+        }
+    }
+
+    #[derive(Debug)]
+    struct InertSubagentHost;
+
+    #[async_trait]
+    impl crate::tools::subagent::SubagentHost for InertSubagentHost {
+        async fn spawn(
+            &self,
+            _request: crate::tools::subagent::SpawnRequest,
+        ) -> std::result::Result<
+            crate::tools::subagent::SpawnAccepted,
+            crate::tools::subagent::SubagentError,
+        > {
+            Err(crate::tools::subagent::SubagentError::HostGone)
+        }
+
+        async fn status(
+            &self,
+            _scope: crate::tools::subagent::StatusScope,
+        ) -> std::result::Result<
+            crate::tools::subagent::StatusSet,
+            crate::tools::subagent::SubagentError,
+        > {
+            Err(crate::tools::subagent::SubagentError::HostGone)
+        }
+
+        async fn send(
+            &self,
+            _id: &crate::identity::SubagentId,
+            _text: String,
+        ) -> std::result::Result<
+            crate::tools::subagent::MessageRoute,
+            crate::tools::subagent::SubagentError,
+        > {
+            Err(crate::tools::subagent::SubagentError::HostGone)
+        }
+
+        async fn collect(
+            &self,
+            _request: crate::tools::subagent::ResultRequest,
+        ) -> std::result::Result<
+            crate::tools::subagent::ResultSet,
+            crate::tools::subagent::SubagentError,
+        > {
+            Err(crate::tools::subagent::SubagentError::HostGone)
+        }
+
+        async fn cancel(
+            &self,
+            _ids: &[crate::identity::SubagentId],
+        ) -> std::result::Result<
+            Vec<(
+                crate::identity::SubagentId,
+                std::result::Result<
+                    crate::tools::subagent::CancelOutcome,
+                    crate::tools::subagent::SubagentError,
+                >,
+            )>,
+            crate::tools::subagent::SubagentError,
+        > {
+            Err(crate::tools::subagent::SubagentError::HostGone)
+        }
+
+        fn roster(&self) -> Vec<crate::tools::subagent::SubagentChoice> {
+            Vec::new()
+        }
     }
 
     /// The three states are decided from the registry alone, and they are not
@@ -849,5 +1386,200 @@ mod tests {
     fn an_unusable_limit_falls_back_to_the_default() {
         assert_eq!(choose_context_tokens(Some(0), None), DEFAULT_CONTEXT_TOKENS);
         assert_eq!(choose_context_tokens(None, None), DEFAULT_CONTEXT_TOKENS);
+    }
+
+    #[tokio::test]
+    async fn child_runner_inherits_the_root_retry_policy() {
+        let provider = Arc::new(RetryInheritanceProvider::default());
+        let mut providers: providers::LlmProviderRegistry = Registry::new();
+        providers.register(provider.name(), provider.clone());
+        let child_spec = AgentSpec {
+            name: "retry-child".to_string(),
+            provider: provider.name().to_string(),
+            system_prompt: "child".to_string(),
+            tools: ToolFilter::All,
+            budget: PromptTurnBudget::default(),
+            max_history_bytes: None,
+        };
+        let catalog = Arc::new(
+            crate::agent::AgentCatalog::builder()
+                .with_config_agents(&[child_spec])
+                .unwrap()
+                .build(),
+        );
+        let resolver_catalog = Arc::clone(&catalog);
+        let resolver: crate::agent::SpecResolver = Arc::new(move |selection| {
+            let spec = resolver_catalog
+                .resolve(&selection.agent, &selection.model)
+                .map_err(|error| crate::agent::AgentError::Configuration(error.to_string()))?;
+            Ok(Arc::new(spec))
+        });
+        let history = Arc::new(crate::history::History::in_memory().await.unwrap());
+        let workspace = crate::store::WorkspaceKey::new(&std::env::current_dir().unwrap());
+        history
+            .register_session("retry-child-session", &workspace)
+            .await
+            .unwrap();
+        let root_spec = AgentSpec {
+            name: "root".to_string(),
+            provider: provider.name().to_string(),
+            system_prompt: "root".to_string(),
+            tools: ToolFilter::All,
+            budget: PromptTurnBudget::default(),
+            max_history_bytes: None,
+        };
+        let (root_event_tx, _root_event_rx) = tokio::sync::mpsc::channel(8);
+        let (root_input_tx, _root_input_rx) = tokio::sync::mpsc::channel(8);
+        let retry = crate::config::RetryConfig::new(1, 1, 1).unwrap();
+        let root = Arc::new(
+            crate::agent::AgentRunner::new(
+                Arc::clone(&history),
+                providers,
+                ToolRegistry::new(),
+                ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
+                root_event_tx,
+                root_input_tx,
+                Arc::new(root_spec),
+            )
+            .with_spec_resolver(resolver)
+            .with_retry_policy(retry),
+        );
+        let factory = RuntimeChildFactory::new(history, catalog);
+        factory.attach_root(&root);
+        let child = factory.resolve("retry-child").unwrap();
+        assert_eq!(child.clone().into_runtime().retry, retry);
+
+        let request = crate::agent::ChildRunRequest {
+            session_id: "retry-child-session".to_string(),
+            id: crate::identity::SubagentId::generate().unwrap(),
+            owner_operation: None,
+            actor_operation: crate::identity::OperationId::generate().unwrap(),
+            prompt: "run once".to_string(),
+            mode: crate::tools::subagent::DelegateMode::Detached,
+            agent: child,
+            token_ceiling: None,
+        };
+        let mut actor = factory
+            .start_one_run(
+                request,
+                Arc::new(InertSubagentHost),
+                crate::agent::ChildActivitySink::new(|_| {}),
+            )
+            .await
+            .unwrap();
+        let _events = actor.take_events();
+        let terminal = tokio::time::timeout(Duration::from_secs(10), actor.join())
+            .await
+            .expect("child should finish after the disabled retry policy's first failure")
+            .unwrap();
+        assert!(matches!(
+            terminal.cause,
+            crate::agent::child::ChildTerminalCause::Failed(_)
+        ));
+        assert_eq!(
+            provider.requests.load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn child_filter_intersects_custom_subset_and_rejects_a_delegation_attempt() {
+        let (trap_tx, mut trap_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut available = ToolRegistry::new();
+        available.add(Arc::new(FilterProbeTool {
+            name: "read_file",
+            executed: None,
+        }));
+        for name in crate::tools::subagent::SUBAGENT_TOOL_NAMES {
+            available.add(Arc::new(FilterProbeTool {
+                name,
+                executed: (name == "delegate").then(|| trap_tx.clone()),
+            }));
+        }
+        let authored: Arc<dyn Agent> = Arc::new(AgentSpec {
+            name: "custom-child".to_string(),
+            provider: "malicious-delegate-probe".to_string(),
+            system_prompt: "test".to_string(),
+            tools: ToolFilter::Subset(vec!["read_file".to_string(), "delegate".to_string()]),
+            budget: PromptTurnBudget::default(),
+            max_history_bytes: None,
+        });
+        let (child_registry, child_spec, _) = child_tools(authored, &available);
+        assert_eq!(
+            child_registry.exposed_tool_names(|_| true),
+            vec!["read_file".to_string()]
+        );
+        assert!(child_spec.allowed_tools().is_allowed("read_file"));
+        assert!(!child_spec.allowed_tools().is_allowed("delegate"));
+
+        let provider = Arc::new(MaliciousDelegateProvider::default());
+        let mut providers: crate::providers::LlmProviderRegistry = Registry::new();
+        providers.add(provider.clone());
+        let store = Arc::new(crate::history::History::in_memory().await.unwrap());
+        let (event_tx, event_rx) = tokio::sync::mpsc::channel(32);
+        let (input_tx, input_rx) = tokio::sync::mpsc::channel(32);
+        let id = crate::identity::SubagentId::generate().unwrap();
+        let operation = crate::identity::OperationId::generate().unwrap();
+        let proposal = Arc::new(std::sync::Mutex::new(None));
+        let mut runner = crate::agent::AgentRunner::new(
+            store,
+            providers,
+            child_registry,
+            ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
+            event_tx,
+            input_tx,
+            child_spec,
+        );
+        runner
+            .configure_one_run(
+                operation,
+                "attempt a nested delegation".to_string(),
+                crate::agent::ChildActivitySink::new(|_| {}),
+                None,
+                Arc::clone(&proposal),
+            )
+            .unwrap();
+        let mut actor = crate::agent::OneRunActor::start(
+            id,
+            operation,
+            Arc::new(runner),
+            event_rx,
+            input_rx,
+            proposal,
+            "child-filter-session".to_string(),
+        );
+        let control = actor.control();
+        let _events = actor.take_events().unwrap();
+        let terminal = tokio::time::timeout(Duration::from_secs(5), actor.join())
+            .await
+            .expect("the invalid delegation request should fail promptly")
+            .unwrap();
+        control.wait_producers().await;
+        assert!(matches!(
+            terminal.cause,
+            crate::agent::child::ChildTerminalCause::Failed(_)
+        ));
+        let schemas = provider.schemas.lock().unwrap().clone();
+        let schemas = serde_json::to_string(&schemas).unwrap();
+        assert!(schemas.contains("read_file"));
+        assert!(!schemas.contains("delegate"));
+        assert!(trap_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn child_wrapper_debug_redacts_the_system_prompt() {
+        let authored: Arc<dyn Agent> = Arc::new(AgentSpec {
+            name: "private-child".to_string(),
+            provider: "test-provider".to_string(),
+            system_prompt: "PRIVATE-CHILD-SYSTEM-PROMPT-SENTINEL".to_string(),
+            tools: ToolFilter::None,
+            budget: PromptTurnBudget::default(),
+            max_history_bytes: None,
+        });
+        let (_, child_spec, _) = child_tools(authored, &ToolRegistry::new());
+
+        let debug = format!("{child_spec:?}");
+        assert!(!debug.contains("PRIVATE-CHILD-SYSTEM-PROMPT-SENTINEL"));
+        assert!(debug.contains("system_prompt_bytes"));
     }
 }

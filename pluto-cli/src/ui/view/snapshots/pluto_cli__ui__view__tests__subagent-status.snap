@@ -1,0 +1,13 @@
+---
+source: pluto-cli/src/ui/view/tests.rs
+expression: joined
+---
+❯ summarize
+
+bold and code table
+
+∴ reasoning text
+
+✓ Checked  2 subagents — 1 working, 1 failed
+  #1 reviewer · "a" working
+  #2 reviewer · "b" failed

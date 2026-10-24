@@ -41,6 +41,7 @@
 
 pub mod agent_picker;
 pub mod approval;
+pub(crate) mod child_session;
 pub mod exit_confirmation;
 pub mod input;
 pub mod model_picker;
@@ -52,6 +53,7 @@ pub mod provider_setup;
 pub mod session_picker;
 pub mod state_band;
 pub mod status;
+pub(crate) mod subagent;
 pub mod task_list;
 pub mod transcript;
 

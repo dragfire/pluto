@@ -255,10 +255,16 @@ configurable.
 |---|---|---|
 | `layout` | `transcript`, `zen` | `transcript` |
 | `activity_detail` | `compact`, `verbose` | `compact` |
-| `statusline` / `statusline_order` | indicator names (`agent`, `layout`, `context`, `input`, `output`, `model`, `approval`) | all seven shown, in that order |
+| `statusline` / `statusline_order` | indicator names (`agent`, `layout`, `context`, `input`, `output`, `model`, `approval`, `subagents`) | all eight shown, in that order |
 | `resize_reflow_max_rows` | rows replayed after a resize; `0` = unlimited | `10000` |
 | `context_limit` | tokens; overrides the model context window for request sizing | catalog metadata |
 | `experiments` | opt-in experiment labels | `[]`; unknown labels warn and are ignored |
+
+The `subagents` indicator shows occupied admission slots against the engine's
+capacity, with separate owned and detached counts and the `Alt+j` selection key.
+It remains visible while slots are occupied, including in Zen and when omitted
+from `statusline`. It disappears at zero. `statusline_order` still controls its
+position.
 
 ## `[tools]`
 

@@ -1,0 +1,12 @@
+---
+source: pluto-cli/src/ui/view/tests.rs
+expression: joined
+---
+❯ summarize
+
+bold and code table
+
+∴ reasoning text
+
+✓ Cancelled  sa_00010203…
+  sa_00010203… cancelled

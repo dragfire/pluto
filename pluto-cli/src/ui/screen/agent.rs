@@ -9,7 +9,6 @@ use crate::ui::plan::{PlanExtractError, extract_plan_artifact};
 use crate::ui::toolview;
 
 use super::Screen;
-use crate::ui::modal::approval::ApprovalState;
 use crate::ui::transcript::{ActivityDetail, ActivityState, LiveContent, ToolCallPreparation};
 
 impl Screen {
@@ -46,7 +45,9 @@ impl Screen {
             AgentEvent::ToolCallPreparing { name, args_bytes } => {
                 self.on_tool_call_preparing(name, args_bytes)
             }
-            AgentEvent::ApprovalRequested { request_id, calls } => {
+            AgentEvent::ApprovalRequested {
+                request_id, calls, ..
+            } => {
                 self.transcript.clear_tool_call_preparation();
                 if self.transcript.activity_detail() == ActivityDetail::Verbose {
                     self.transcript.cement_and_replace_live(LiveContent::Empty);
@@ -57,10 +58,15 @@ impl Screen {
                     self.transcript
                         .cement_and_replace_live(LiveContent::Activity(ActivityState::new()));
                 }
-                self.modals
-                    .set_approval(ApprovalState::new(request_id, calls));
+                self.show_root_approval(request_id, calls);
             }
-            AgentEvent::ToolBatch { calls } => self.on_tool_batch(&calls),
+            AgentEvent::ToolBatch {
+                issuing_message_id,
+                calls,
+            } => {
+                self.subagents.note_tool_batch(issuing_message_id, &calls);
+                self.on_tool_batch(&calls);
+            }
             AgentEvent::ToolStarted { id, name, args } => self.on_tool_started(id, name, args),
             AgentEvent::ToolResult {
                 id,
@@ -113,6 +119,27 @@ impl Screen {
                     }
                 }
             }
+            AgentEvent::ChildrenWaitStarted => {
+                if !self.turn.is_busy() || self.turn.is_cancelling() {
+                    return;
+                }
+                self.settle_live_region();
+                self.turn.clear_reasoning_started();
+                self.transcript.replace_live(LiveContent::WaitingChildren);
+            }
+            AgentEvent::ChildrenWaitEnded => {
+                if !self.turn.is_busy()
+                    || self.turn.is_cancelling()
+                    || !matches!(self.transcript.live(), LiveContent::WaitingChildren)
+                {
+                    return;
+                }
+                self.turn.begin_model_request();
+                self.transcript.replace_live(LiveContent::Spinner {
+                    label: "Thinking".to_string(),
+                    detail: Some(self.selection.spinner_detail()),
+                });
+            }
             AgentEvent::PromptTurnCancelled => self.on_prompt_turn_cancelled(),
             AgentEvent::SteerQueued { .. } => {}
             AgentEvent::SteerApplied { id } => self.apply_steer(&id),
@@ -125,6 +152,7 @@ impl Screen {
             | AgentEvent::AgentSwitchAccepted { .. }
             | AgentEvent::AgentSwitchQueued { .. }
             | AgentEvent::AgentSwitchRejected { .. } => {}
+            AgentEvent::Subagent { .. } => {}
             AgentEvent::BudgetExhausted { kind, limit, usage } => {
                 self.cement_terminal(LiveContent::BudgetExhausted { kind, limit, usage })
             }
@@ -242,6 +270,7 @@ impl Screen {
 
     pub fn on_tool_started(&mut self, id: String, name: String, args: String) {
         self.close_compact_reasoning_window();
+        self.note_call_children(&name, &args, "");
         self.transcript.on_tool_started(id, name, args);
         self.turn.mark_busy();
     }
@@ -258,6 +287,17 @@ impl Screen {
         .then(|| serde_json::from_str(&output))
         .transpose();
         let cancelling = self.turn.is_cancelling();
+        // Before the result cements, and with the dispatched arguments the
+        // transcript is about to resolve for itself: a cancellation names its
+        // children in `ids` and its outcomes in the result, and a row joined
+        // from only one of the two would name half of them.
+        let args = self
+            .transcript
+            .running()
+            .iter()
+            .find(|tool| tool.id == id)
+            .map_or_else(String::new, |tool| tool.args.clone());
+        self.note_call_children(&name, &args, &output);
         self.transcript
             .on_tool_result(id, name, output, status, cancelling);
         match task_report {
@@ -276,16 +316,27 @@ impl Screen {
         self.end_turn();
         self.settle_task_list_if_ready();
         self.turn.finish_turn();
-        self.modals.close_approval();
+        self.settle_approval_after_root_turn();
     }
 
     pub fn on_prompt_turn_cancelled(&mut self) {
+        let detached_running = self.live_detached_subagent_count();
         self.context.finish_compaction();
         self.end_turn();
         self.transcript
             .cement(LiveContent::Notice("Interrupted by user".to_string()));
+        if detached_running > 0 {
+            self.transcript.cement(LiveContent::Notice(format!(
+                "{detached_running} detached {} still running",
+                if detached_running == 1 {
+                    "subagent is"
+                } else {
+                    "subagents are"
+                }
+            )));
+        }
         self.turn.finish_turn();
-        self.modals.close_approval();
+        self.settle_approval_after_root_turn();
     }
 
     /// A fault ends the turn, and is *cemented* rather than left live: the
@@ -312,7 +363,11 @@ impl Screen {
     /// that is still running, so clearing the live region here would report the
     /// turn as over and hand the composer back mid-stream.
     pub fn on_progress(&mut self, message: String) {
+        let waiting_for_children = matches!(self.transcript.live(), LiveContent::WaitingChildren);
         self.settle_live_region();
+        if waiting_for_children && self.turn.is_busy() && !self.turn.is_cancelling() {
+            self.transcript.replace_live(LiveContent::WaitingChildren);
+        }
         self.transcript.cement(LiveContent::Notice(message));
     }
 
@@ -325,6 +380,17 @@ impl Screen {
         self.transcript.cement(content);
         self.transcript.end_turn_dispatch();
         self.turn.finish_turn();
-        self.modals.close_approval();
+        self.settle_approval_after_root_turn();
+    }
+
+    fn settle_approval_after_root_turn(&mut self) {
+        if self
+            .modals
+            .approval()
+            .is_some_and(|approval| approval.subagent_id().is_none())
+        {
+            self.modals.close_approval();
+        }
+        self.promote_child_approval();
     }
 }

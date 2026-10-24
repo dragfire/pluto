@@ -56,6 +56,7 @@ two-face = { version = "0.5.2", default-features = false, features = ["syntect-f
 
 [dev-dependencies]
 libc = "0.2"
+sqlx = { version = "0.9.0", features = ["sqlite", "runtime-tokio"] }
 insta = "1"
 proptest = "1"
 vt100 = "0.16"

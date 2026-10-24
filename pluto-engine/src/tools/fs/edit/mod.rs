@@ -55,6 +55,10 @@ impl Named for EditFileTool {
 
 #[async_trait]
 impl Tool for EditFileTool {
+    fn write_capability(&self) -> crate::tools::WriteCapability {
+        crate::tools::WriteCapability::Tracked
+    }
+
     fn description(&self) -> &'static str {
         "Applies one or more disjoint text replacements to a regular UTF-8 file. Every hunk is \
          resolved and staged before commit, so planning or staging failure writes nothing; a \
@@ -125,7 +129,16 @@ impl Tool for EditFileTool {
         };
         let report = ctx
             .mutations()
-            .spawn(move || edit_batch(requests, workspace, expected_sha256, preview, env))
+            .spawn_with_token(move |cancel| {
+                edit_batch(
+                    requests,
+                    workspace,
+                    expected_sha256,
+                    preview,
+                    env.with_cancel_token(cancel),
+                )
+            })
+            .map_err(|error| anyhow::anyhow!("edit_file mutation could not be admitted: {error}"))?
             .await
             .context("edit_file worker failed")??;
         // A call that refreshed the read ledger must carry its artifacts the way
@@ -176,9 +189,12 @@ fn edit_batch(
 ) -> Result<String> {
     let MutationEnv {
         limit,
+        lock_timeout,
         ledger,
         changes,
         cancel,
+        writer,
+        progress,
     } = env;
     // Locked in path order, not request order. Two concurrent batches naming
     // the same two files in opposite orders would otherwise each hold what the
@@ -201,12 +217,17 @@ fn edit_batch(
         .iter()
         .map(|target| mutation_lock(target.as_path()))
         .collect();
+    let acquisition_started = std::time::Instant::now();
     let mut guards = Vec::with_capacity(locks.len());
-    for lock in &locks {
-        guards.push(
-            lock.lock()
-                .map_err(|_| anyhow::anyhow!("mutation lock poisoned"))?,
-        );
+    for (lock, target) in locks.iter().zip(&ordered) {
+        guards.push(lock.acquire(
+            &writer,
+            acquisition_started,
+            lock_timeout,
+            &cancel,
+            progress.as_ref(),
+            &target.display_relative(),
+        )?);
     }
 
     let single_file = requests.len() == 1;
@@ -265,6 +286,7 @@ fn edit_batch(
         // `previous` holds).
         record_change(
             changes.clone(),
+            &writer,
             &plan.target,
             &plan.previous,
             ChangeKind::Modified,

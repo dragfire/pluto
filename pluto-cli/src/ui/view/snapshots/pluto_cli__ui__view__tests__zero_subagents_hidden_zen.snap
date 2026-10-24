@@ -1,0 +1,5 @@
+---
+source: pluto-cli/src/ui/view/tests.rs
+expression: snapshot
+---
+<no status lines>

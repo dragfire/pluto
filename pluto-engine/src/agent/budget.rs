@@ -18,6 +18,8 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::num::{NonZeroU64, NonZeroUsize};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -27,6 +29,54 @@ use tokio::time::Instant;
 
 use crate::providers::TokenUsage;
 use crate::providers::{ToolCall, ToolCallId};
+
+/// Synchronous token accounting shared by all actors in an owned operation.
+///
+/// Each actor charges a completed response before it can request more work.
+/// The counter is deliberately separate from per-actor reporting: child usage
+/// is folded into the root's final report by the operation authority, while
+/// this object only decides whether another request may be sent.
+#[derive(Debug, Clone)]
+pub(crate) struct SharedTokenCeiling {
+    limit: NonZeroU64,
+    spent: Arc<AtomicU64>,
+}
+
+impl SharedTokenCeiling {
+    pub(crate) fn new(limit: NonZeroU64) -> Self {
+        Self {
+            limit,
+            spent: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Charge one provider response and return whether the shared cap is now
+    /// exhausted. `None` usage is intentionally not charged; the owning
+    /// per-turn tracker emits the existing unenforceable-usage warning.
+    pub(crate) fn charge(&self, usage: Option<&TokenUsage>) -> bool {
+        if let Some(usage) = usage {
+            let amount = usage.input_tokens.saturating_add(usage.output_tokens);
+            if let Err(current) =
+                self.spent
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |spent| {
+                        Some(spent.saturating_add(amount))
+                    })
+            {
+                tracing::error!(current, "shared token counter update unexpectedly declined");
+            }
+        }
+        self.is_exhausted()
+    }
+
+    pub(crate) fn is_exhausted(&self) -> bool {
+        self.spent.load(Ordering::Acquire) >= self.limit.get()
+    }
+
+    #[cfg(test)]
+    fn spent(&self) -> u64 {
+        self.spent.load(Ordering::Acquire)
+    }
+}
 
 /// Default provider model requests per prompt turn.
 ///
@@ -523,10 +573,6 @@ impl PromptTurnBudgetTracker {
             self.model_requests_without_progress.saturating_sub(1);
     }
 
-    pub(super) fn active_time_exhausted(&self, now: Instant) -> bool {
-        self.active_elapsed(now) >= self.budget.max_active_duration()
-    }
-
     /// Reserve a bounded auxiliary request before dispatch.
     ///
     /// Counted against `max_model_requests` because it is a real request the
@@ -558,9 +604,10 @@ impl PromptTurnBudgetTracker {
         &mut self,
         reservation: u64,
         usage: Option<&TokenUsage>,
+        external_token_cap: bool,
     ) -> Option<BudgetWarning> {
         self.reserved_tokens = self.reserved_tokens.saturating_sub(reservation);
-        self.record_usage(usage)
+        self.record_usage_with_external_cap(usage, external_token_cap)
     }
 
     /// Note a dispatched batch, remembering what each call asked for so its
@@ -638,7 +685,16 @@ impl PromptTurnBudgetTracker {
     /// configured — once per prompt turn, because a provider that omits usage
     /// omits it on every request and a per-model-request warning would bury the
     /// transcript.
+    #[cfg(test)]
     pub(super) fn record_usage(&mut self, usage: Option<&TokenUsage>) -> Option<BudgetWarning> {
+        self.record_usage_with_external_cap(usage, false)
+    }
+
+    pub(super) fn record_usage_with_external_cap(
+        &mut self,
+        usage: Option<&TokenUsage>,
+        external_token_cap: bool,
+    ) -> Option<BudgetWarning> {
         match usage {
             Some(usage) => {
                 self.reported_input_tokens = self
@@ -655,7 +711,9 @@ impl PromptTurnBudgetTracker {
                     .saturating_add(usage.cache_write_tokens);
                 None
             }
-            None if self.budget.max_total_tokens.is_some() && !self.token_usage_warned => {
+            None if (self.budget.max_total_tokens.is_some() || external_token_cap)
+                && !self.token_usage_warned =>
+            {
                 self.token_usage_warned = true;
                 Some(BudgetWarning::TokenUsageUnavailable)
             }
@@ -674,6 +732,20 @@ impl PromptTurnBudgetTracker {
                 .saturating_add(self.reported_output_tokens)
                 >= cap.get()
         })
+    }
+
+    pub(super) fn max_active_duration(&self) -> Duration {
+        self.budget.max_active_duration()
+    }
+
+    pub(super) fn active_time_exhausted_at(&self, elapsed: Duration) -> bool {
+        elapsed >= self.max_active_duration()
+    }
+
+    pub(super) fn usage_with_active_elapsed(&self, elapsed: Duration) -> BudgetUsage {
+        let mut usage = self.usage(Instant::now());
+        usage.active_millis = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+        usage
     }
 
     /// Start or stop charging wall time, depending on whether the FSM state
@@ -737,6 +809,29 @@ impl PromptTurnBudgetTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shared_ceiling_charges_all_actor_clones_before_admitting_more_work() {
+        let ceiling = SharedTokenCeiling::new(NonZeroU64::new(10).expect("positive cap"));
+        let child = ceiling.clone();
+        let input = TokenUsage {
+            input_tokens: 4,
+            output_tokens: 0,
+            cached_input_tokens: 0,
+            cache_write_tokens: 0,
+        };
+        let output = TokenUsage {
+            input_tokens: 0,
+            output_tokens: 6,
+            cached_input_tokens: 0,
+            cache_write_tokens: 0,
+        };
+
+        assert!(!ceiling.charge(Some(&input)));
+        assert!(child.charge(Some(&output)));
+        assert_eq!(ceiling.spent(), 10);
+        assert!(ceiling.is_exhausted());
+    }
 
     #[derive(Debug, Deserialize)]
     struct Wrapper {
@@ -828,7 +923,7 @@ mod tests {
             cached_input_tokens: 7,
             cache_write_tokens: 3,
         };
-        tracker.record_auxiliary_usage(39, Some(&usage));
+        tracker.record_auxiliary_usage(39, Some(&usage), false);
 
         assert!(tracker.tokens_exhausted());
         assert_eq!(tracker.reserved_tokens, 0);
@@ -854,7 +949,7 @@ mod tests {
         });
         assert_eq!(tracker.reserve_auxiliary_request(30), None);
         assert_eq!(
-            tracker.record_auxiliary_usage(30, None),
+            tracker.record_auxiliary_usage(30, None, false),
             Some(BudgetWarning::TokenUsageUnavailable)
         );
         assert_eq!(tracker.reserved_tokens, 0);

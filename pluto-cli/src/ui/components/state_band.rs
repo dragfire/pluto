@@ -11,7 +11,9 @@ use crate::ui::components::task_list::TaskListView;
 use crate::ui::components::{RegionView, ViewContext};
 use crate::ui::contract::format_elapsed;
 use crate::ui::screen::MODEL_UPDATE_QUIET_AFTER;
+use crate::ui::screen::subagents::{clean_display, elapsed_label, status_label};
 use crate::ui::transcript::LiveContent;
+use pluto_engine::identity::SubagentId;
 use pluto_tui::geometry::str_width;
 use pluto_tui::markdown::Row;
 use pluto_tui::render::Region;
@@ -28,25 +30,67 @@ const ACTIVITY_MARKER_HOLD_TICKS: usize = 3;
 pub struct StateBandView;
 
 impl StateBandView {
+    pub(crate) fn selected_child_target_fits(ctx: &ViewContext) -> bool {
+        ctx.env
+            .screen
+            .selected_subagent_child()
+            .is_some_and(|child| child_band_row(ctx, child, true).is_some())
+    }
+
     /// Render at most `max_rows` rows and report whether any state chrome was
     /// present. Composition computes this budget after reserving the composer,
     /// so model/provider status never evicts the editor or triggers transcript
     /// cementing merely because the band grew.
-    pub(crate) fn render_limited(ctx: &mut ViewContext, max_rows: usize) -> bool {
+    pub(crate) fn render_limited(
+        ctx: &mut ViewContext,
+        max_rows: usize,
+    ) -> (bool, Vec<SubagentId>) {
         if max_rows == 0 {
-            return false;
+            return (false, Vec::new());
         }
 
-        let rows = Self::rows(ctx);
-        let ordinary_count = rows.len().min(max_rows);
-        for row in rows.into_iter().take(ordinary_count) {
+        let ordinary = Self::rows(ctx);
+        let mut children = ctx
+            .env
+            .screen
+            .subagents()
+            .band_children()
+            .filter_map(|child| {
+                let selected = ctx.env.screen.selected_subagent() == Some(&child.snapshot.id);
+                child_band_row(ctx, child, selected)
+                    .map(|row| (child.snapshot.id.clone(), row, selected))
+            })
+            .collect::<Vec<_>>();
+        children.sort_by_key(|(_, _, selected)| !*selected);
+
+        let mut visible_children = Vec::new();
+        let mut emitted = 0usize;
+        for (id, row, _) in children.iter().filter(|(_, _, selected)| *selected) {
+            if emitted >= max_rows {
+                break;
+            }
+            ctx.push(Region::StateBand, row.clone(), None);
+            visible_children.push(id.clone());
+            emitted += 1;
+        }
+        for row in ordinary.into_iter().take(max_rows.saturating_sub(emitted)) {
             // A state-band row is always volatile chrome. In particular it may
             // never borrow a transcript item's cement id.
             ctx.push(Region::StateBand, row, None);
+            emitted += 1;
+        }
+        let ordinary_count = emitted;
+        for (id, row, _) in children.iter().filter(|(_, _, selected)| !*selected) {
+            if emitted >= max_rows {
+                break;
+            }
+            ctx.push(Region::StateBand, row.clone(), None);
+            visible_children.push(id.clone());
+            emitted += 1;
         }
         let tasks_rendered =
-            TaskListView::render_limited(ctx, max_rows - ordinary_count, ordinary_count > 0);
-        ordinary_count > 0 || tasks_rendered
+            TaskListView::render_limited(ctx, max_rows.saturating_sub(emitted), ordinary_count > 0);
+        (emitted > 0 || tasks_rendered, visible_children)
     }
 
     fn rows(ctx: &ViewContext) -> Vec<Row> {
@@ -59,6 +103,20 @@ impl StateBandView {
                     "◇ cancelling".to_string(),
                     "◇ stopping".to_string(),
                     "◇ stop".to_string(),
+                ],
+                ctx.theme.status,
+            );
+        }
+
+        if matches!(screen.transcript().live(), LiveContent::WaitingChildren)
+            && screen.turn().is_busy()
+        {
+            return ordinary_rows(
+                ctx,
+                &[
+                    "◇ Waiting for subagents".to_string(),
+                    "◇ Waiting".to_string(),
+                    "◇".to_string(),
                 ],
                 ctx.theme.status,
             );
@@ -137,6 +195,7 @@ impl StateBandView {
             | LiveContent::BudgetExhausted { .. } => Vec::new(),
             LiveContent::Empty
             | LiveContent::Spinner { .. }
+            | LiveContent::WaitingChildren
             | LiveContent::ToolCallPreparation(_)
             | LiveContent::Markdown(_)
             | LiveContent::Reasoning(_)
@@ -149,6 +208,7 @@ impl StateBandView {
             | LiveContent::ReasoningExpanded(_)
             | LiveContent::ToolGroup { .. }
             | LiveContent::ToolGroupExpanded { .. }
+            | LiveContent::ChildAttachment { .. }
             | LiveContent::Notice(_)
             | LiveContent::Echo(_)
             | LiveContent::SessionHeader { .. }
@@ -217,6 +277,56 @@ impl RegionView for StateBandView {
     fn render(&self, ctx: &mut ViewContext) {
         Self::render_limited(ctx, usize::MAX);
     }
+}
+
+fn child_band_row(
+    ctx: &ViewContext,
+    child: &crate::ui::screen::subagents::ChildView,
+    selected: bool,
+) -> Option<Row> {
+    use pluto_tui::geometry::str_width;
+
+    let number = child.snapshot.ordinal;
+    let status = clean_display(&status_label(&child.snapshot.status), 48);
+    let agent = clean_display(&child.snapshot.agent, 40);
+    let title = clean_display(&child.snapshot.title, 72);
+    let elapsed = elapsed_label(child.elapsed());
+    let tokens = child.token_spend().total();
+    let marker = if selected { "▸" } else { "◇" };
+    let full = if selected && child.live() {
+        format!(
+            "{marker} #{number} {agent} · {status} · {title} · {} · {tokens} tokens · {elapsed} · Esc cancel · Ctrl+o inspect · Alt+o open",
+            child.tool_count_label()
+        )
+    } else if selected {
+        format!(
+            "{marker} #{number} {agent} · {status} · {title} · {} · {tokens} tokens · {elapsed} · Ctrl+o inspect · Alt+o open",
+            child.tool_count_label()
+        )
+    } else {
+        format!(
+            "{marker} #{number} {agent} · {status} · {title} · {} · {tokens} tokens · {elapsed}",
+            child.tool_count_label()
+        )
+    };
+    let compact = if selected && child.live() {
+        format!("{marker} #{number} {status} · Esc cancel · Ctrl+o inspect · Alt+o open")
+    } else if selected {
+        format!("{marker} #{number} {status} · Ctrl+o inspect · Alt+o open")
+    } else {
+        format!("{marker} #{number} {status} · {}", child.tool_count_label())
+    };
+    let minimal = if selected && child.live() {
+        format!("{marker} #{number} · Esc cancel · Ctrl+o inspect")
+    } else if selected {
+        format!("{marker} #{number} · Ctrl+o inspect")
+    } else {
+        format!("{marker} #{number} {status}")
+    };
+    [full, compact, minimal]
+        .into_iter()
+        .find(|line| str_width(line) <= ctx.width.max(1))
+        .map(|line| vec![styled(&line, ctx.theme.status)])
 }
 
 fn ordinary_rows(

@@ -2,9 +2,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use pluto_engine::agent::{AgentEvent, AgentInput, AgentRunner};
+use pluto_engine::agent::{AgentEvent, AgentInput, AgentRunner, SubagentRuntimeHandle};
+use pluto_engine::agent::{SUBAGENT_DRAIN_TIMEOUT, SUBAGENT_JOIN_TIMEOUT, SupervisorDrainReport};
 use pluto_engine::runtime::RuntimeParts;
 use pluto_engine::tools::MutationDrain;
+use pluto_engine::tools::subagent::{ChildCleanupOutcome, CleanupReport};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
@@ -56,6 +58,10 @@ pub struct TaskOutcome {
 #[derive(Debug)]
 pub struct ShutdownReport {
     pub tasks: Vec<TaskOutcome>,
+    /// Outcomes for children whose ownership was closed before the root actor.
+    pub child_cleanup: Option<CleanupReport>,
+    /// What remained after the root actor and registered tasks had stopped.
+    pub retained_children: Option<SupervisorDrainReport>,
     /// Whether every file mutation had finished by the time shutdown returned.
     ///
     /// Separate from `tasks` because it is not a task outcome: the actor's
@@ -69,6 +75,8 @@ impl Default for ShutdownReport {
     fn default() -> Self {
         Self {
             tasks: Vec::new(),
+            child_cleanup: None,
+            retained_children: None,
             mutations: MutationDrain::Settled,
         }
     }
@@ -81,6 +89,22 @@ impl ShutdownReport {
     /// observed — the interesting case worth logging or asserting on.
     pub fn all_clean(&self) -> bool {
         self.mutations == MutationDrain::Settled
+            && self.child_cleanup.as_ref().is_none_or(|report| {
+                report
+                    .children
+                    .iter()
+                    .all(|child| matches!(&child.outcome, ChildCleanupOutcome::Finalized))
+            })
+            && self.retained_children.as_ref().is_none_or(|report| {
+                report
+                    .children
+                    .iter()
+                    .all(|child| matches!(&child.outcome, ChildCleanupOutcome::Finalized))
+                    && report
+                        .mutations
+                        .iter()
+                        .all(|(_, drain)| *drain == MutationDrain::Settled)
+            })
             && self.tasks.iter().all(|task| {
                 matches!(
                     task.path,
@@ -102,6 +126,7 @@ impl ShutdownReport {
 #[derive(Debug)]
 pub struct RuntimeSession {
     runner: Arc<AgentRunner>,
+    subagents: Option<SubagentRuntimeHandle>,
     event_rx: Option<mpsc::Receiver<AgentEvent>>,
     input_rx: Option<mpsc::Receiver<AgentInput>>,
     cancel_tx: watch::Sender<bool>,
@@ -143,6 +168,7 @@ impl RuntimeSession {
         let (task_tx, task_rx) = mpsc::unbounded_channel();
         Self {
             runner: parts.runner,
+            subagents: parts.subagents,
             event_rx: Some(parts.event_rx),
             input_rx: Some(parts.input_rx),
             cancel_tx: watch::Sender::new(false),
@@ -161,6 +187,10 @@ impl RuntimeSession {
 
     pub fn runner(&self) -> &Arc<AgentRunner> {
         &self.runner
+    }
+
+    pub fn subagents(&self) -> Option<&SubagentRuntimeHandle> {
+        self.subagents.as_ref()
     }
 
     /// Takes the event channel's receiving half. `None` on a second call —
@@ -227,6 +257,10 @@ impl RuntimeSession {
     /// with ownership that survives both, and it runs last so nothing is left
     /// that could start another mutation.
     pub async fn shutdown(&mut self) -> ShutdownReport {
+        let mut report = ShutdownReport::default();
+        if let Some(subagents) = &self.subagents {
+            report.child_cleanup = Some(subagents.shutdown_all(SUBAGENT_JOIN_TIMEOUT).await);
+        }
         // Best-effort: a loop whose task already died has no receiver left to
         // hear this. The join/abort below still observes its outcome.
         if let Err(error) = self.runner.shutdown().await {
@@ -238,9 +272,11 @@ impl RuntimeSession {
 
         drain_registrations(&mut self.task_rx, &mut self.tasks);
 
-        let mut report = ShutdownReport::default();
         for (name, handle) in self.tasks.drain(..) {
             report.tasks.push(join_or_abort(name, handle).await);
+        }
+        if let Some(subagents) = &self.subagents {
+            report.retained_children = Some(subagents.drain_retained(SUBAGENT_DRAIN_TIMEOUT).await);
         }
         report.mutations = self
             .runner
@@ -372,6 +408,11 @@ mod tests {
             compaction_mode: CompactionMode::default(),
             provider_failures: Vec::new(),
             readiness: ProviderReadiness::Ready,
+            subagents: None,
+            delegation_capability: pluto_engine::tools::subagent::DelegationCapability {
+                approvals: pluto_engine::tools::subagent::DelegationSupport::Unavailable,
+                detached: pluto_engine::tools::subagent::DetachedSupport::Unsupported,
+            },
         })
     }
 
@@ -388,6 +429,7 @@ mod tests {
                 std::thread::sleep(SHUTDOWN_JOIN_TIMEOUT * 4);
                 std::fs::write(&target, b"committed").expect("commit");
             })
+            .expect("mutation admission is open")
     }
 
     /// F01/R08. The actor settles the supervisor when it handles
@@ -476,10 +518,12 @@ mod tests {
                 // Inside the join bound, so the join pass is still waiting on
                 // this task when the mutation is registered.
                 tokio::time::sleep(SHUTDOWN_JOIN_TIMEOUT / 10).await;
-                mutations.spawn(move || {
-                    std::thread::sleep(SHUTDOWN_JOIN_TIMEOUT * 3);
-                    std::fs::write(&target, b"committed").expect("commit");
-                });
+                mutations
+                    .spawn(move || {
+                        std::thread::sleep(SHUTDOWN_JOIN_TIMEOUT * 3);
+                        std::fs::write(&target, b"committed").expect("commit");
+                    })
+                    .expect("mutation admission is open");
                 std::future::pending::<()>().await;
             }),
         );
@@ -511,7 +555,8 @@ mod tests {
             .mutations()
             .spawn(move || {
                 let _ = release_rx.recv_timeout(MUTATION_DRAIN_TIMEOUT * 4);
-            });
+            })
+            .expect("mutation admission is open");
 
         let report = tokio::time::timeout(MUTATION_DRAIN_TIMEOUT * 3, session.shutdown())
             .await
