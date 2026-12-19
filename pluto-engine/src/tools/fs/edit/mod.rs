@@ -40,7 +40,7 @@ use crate::tools::fs::{
     read_within_limit, revalidate_target, sha256_bytes, stage, validate_digest,
 };
 use crate::tools::session_changes::{ChangeKind, record_change};
-use crate::tools::{ExecutionContext, Tool, ToolOutput, ToolResultMetadata};
+use crate::tools::{ExecutionContext, Tool, ToolOutput, ToolResultMetadata, schema_json};
 use rejection::Rejection;
 use trust::{Trust, Verdict};
 
@@ -84,8 +84,7 @@ impl Tool for EditFileTool {
     /// are a guess about what a model attends to; the error message is read by
     /// definition.
     fn schema(&self) -> serde_json::Value {
-        serde_json::to_value(schemars::schema_for!(EditFileArgs))
-            .expect("EditFileArgs schema is derived and cannot fail to serialize")
+        schema_json::<EditFileArgs>()
     }
 
     async fn execute(

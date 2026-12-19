@@ -23,7 +23,9 @@ use tokio::sync::Semaphore;
 use crate::config::WebSearchConfig;
 use crate::credentials::{Credentials, SecretString};
 use crate::registry::Named;
-use crate::tools::{ApprovalReason, ExecutionContext, ExecutionRequirement, Tool, ToolOutput};
+use crate::tools::{
+    ApprovalReason, ExecutionContext, ExecutionRequirement, Tool, ToolOutput, schema_json,
+};
 
 /// Log a provider failure at `warn`: `kind` and `safe_detail` always, the
 /// error's own text only behind `payload_logging_enabled`. One place, so a
@@ -1733,10 +1735,7 @@ impl Tool for WebSearchTool {
     }
 
     fn schema(&self) -> serde_json::Value {
-        serde_json::to_value(schemars::schema_for!(WebSearchArgs)).unwrap_or_else(|error| {
-            tracing::error!(%error, "failed to build web_search schema");
-            serde_json::json!({"type": "object"})
-        })
+        schema_json::<WebSearchArgs>()
     }
 
     fn execution_requirement(

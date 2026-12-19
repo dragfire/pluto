@@ -25,7 +25,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::registry::Named;
-use crate::tools::{ExecutionContext, Tool, ToolOutput};
+use crate::tools::{ExecutionContext, Tool, ToolOutput, schema_json};
 
 /// Guard against a runaway list. A breakdown past this size is not a plan any
 /// reader — model or human — is tracking item by item.
@@ -181,7 +181,7 @@ impl Tool for UpdatePlanTool {
     }
 
     fn schema(&self) -> serde_json::Value {
-        serde_json::to_value(schemars::schema_for!(UpdatePlanArgs)).unwrap()
+        schema_json::<UpdatePlanArgs>()
     }
 
     async fn execute(
