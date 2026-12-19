@@ -228,10 +228,13 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
     // EventStream exists so the event reader cannot race that response.
     let (initial_cursor_col, initial_cursor_row) = crossterm::cursor::position().unwrap_or((0, 0));
     let mut terminal_events = crossterm::event::EventStream::new();
-    let _ = state.reduce(UiEvent::Resize {
-        width: initial_width,
-        height: initial_height,
-    });
+    reduce_without_effects(
+        &mut state,
+        UiEvent::Resize {
+            width: initial_width,
+            height: initial_height,
+        },
+    );
     let (width, height) = state.size();
     let mut host = HostState::new(
         ActiveRenderer::new(
@@ -506,10 +509,13 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
                 LoopTimer::Reflow if host.renderer.reflow_due(std::time::Instant::now()) => {
                     let reported = crossterm::terminal::size().unwrap_or_else(|_| state.size());
                     if reported != state.size() {
-                        let _ = state.reduce(UiEvent::Resize {
-                            width: reported.0,
-                            height: reported.1,
-                        });
+                        reduce_without_effects(
+                            &mut state,
+                            UiEvent::Resize {
+                                width: reported.0,
+                                height: reported.1,
+                            },
+                        );
                         host.renderer.observe_resize(
                             reported.0,
                             reported.1,
@@ -541,10 +547,13 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
                     let reported = crossterm::terminal::size().unwrap_or_else(|_| state.size());
                     if host.renderer.last_reflowed_size() != Some(Size::new(reported.0, reported.1))
                     {
-                        let _ = state.reduce(UiEvent::Resize {
-                            width: reported.0,
-                            height: reported.1,
-                        });
+                        reduce_without_effects(
+                            &mut state,
+                            UiEvent::Resize {
+                                width: reported.0,
+                                height: reported.1,
+                            },
+                        );
                         host.renderer.observe_resize(
                             reported.0,
                             reported.1,
@@ -1025,7 +1034,7 @@ async fn handle_terminal_event(
                 .map(|outcome| (true, outcome))
         }
         Some(TerminalEvent::Resize { width, height }) => {
-            let _ = state.reduce(UiEvent::Resize { width, height });
+            reduce_without_effects(state, UiEvent::Resize { width, height });
             host.renderer.observe_resize(
                 width,
                 height,
@@ -1089,6 +1098,23 @@ async fn handle_ui_message(
         .map(|outcome| (needs_draw, outcome))
 }
 
+/// Reduce an event whose effects this call site has nowhere to send.
+///
+/// `Resize` and `Tick` are pure view updates today, so the effects they return
+/// are empty and `let _ =` would look harmless. It is not: on the day one of
+/// them emits an effect, that effect disappears here with no diagnostic at all.
+/// The assertion states the expectation to the debug build; a release build
+/// discards exactly what the old code discarded.
+fn reduce_without_effects(state: &mut UiState, event: UiEvent) {
+    let effects = state.reduce(event);
+    debug_assert!(
+        effects.is_empty(),
+        "a reduction this call site discards produced {} effect(s)",
+        effects.len()
+    );
+    drop(effects);
+}
+
 pub(crate) fn reduce_ui_message(
     message: UiMessage,
     state: &mut UiState,
@@ -1134,7 +1160,7 @@ pub(crate) fn reduce_ui_message(
         UiMessage::Tick => {
             let needs_draw = state.screen().turn().is_busy()
                 || state.screen().composer().exit_confirmation_visible();
-            let _ = state.reduce(UiEvent::Tick);
+            reduce_without_effects(state, UiEvent::Tick);
             (Vec::new(), PromptDispatch::SubmitToRunner, needs_draw)
         }
     };
