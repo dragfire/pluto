@@ -2,7 +2,10 @@
 
 ## Completed
 
-- [x] Parallel tool execution (`futures::join_all`)
+- [x] Parallel tool execution — shipped differently: one `tokio::spawn` per call
+      (`spawn_tool_task` in `agent/runner.rs`), with `AbortOnDropHandle`s owned by
+      `ExecutingTools.pending`. `futures::join_all` survives only inside
+      `tools/web_search.rs` (`docs/ARCHITECTURE.md`, "Tool dispatch")
 - [x] Typed API parsing (structured serde structs for OpenRouter)
 - [x] TOML configuration (`config.toml`)
 - [x] Tool schemas + descriptions (OpenAI-compliant JSON envelopes)
@@ -12,7 +15,10 @@
 - [x] `BashTool` with output truncation and exit code handling
 - [x] `ExecutionContext` with `resolve_sandboxed()` path helper
 - [x] `pluto-cli` TUI built on `crossterm`, with markdown rendered via `pulldown-cmark` into `Span`s/`Style` (superseded the originally planned `rustyline`/`termimad` REPL)
-- [x] `max_iterations` guard in the agent loop
+- [x] Turn budget — shipped as `agent/budget.rs` (per-prompt-turn limits on active
+      time, model requests, and spend). There is no `max_iterations` symbol: the old
+      `max_turns` fuse was removed and a config key with that name is rejected with
+      its replacement (`config.rs`)
 - [x] Rename project from `octree` to `pluto`
 - [x] Serde derives on all domain types (`AgentState`, `ToolCall`, `Message`, `Role`)
 - [x] Bash-based directory inspection (`ls`, `find`, or `rg --files`)
@@ -20,12 +26,22 @@
 - [x] Streaming architecture — refactored `LlmProvider` to return a token stream
 - [x] `AgentEvent` enum and `tokio::sync::broadcast` event bus (in CLI)
 - [x] `SqliteStore` — replaced `MockDb` with `sqlx` + SQLite persistence
-- [x] Architecture design for `SecurityManager` (Tool permission profiles, overrides, profiles)
+- [x] Permission architecture design — `docs/ARCHITECTURE_PERMISSIONS.md`, whose
+      status section states which parts shipped (`ExecutionRequirement` →
+      `ExecutionGrant`, `PermissionRule` grants, the three grant lifetimes) and which
+      remain aspirational
 
 ## Up Next
 
-- [ ] Google Provider completion (implement `stream()` and JSON tools for Gemini)
-- [ ] Implement `SecurityManager` and `AwaitingToolConfirmation` state mechanics
+- ~~Google Provider completion~~ — not pending: `google` was removed as a provider and
+      `ProviderKind` deliberately has no variant for it (`providers/mod.rs`). Adding a
+      built-in provider means a new variant plus one arm per `impl` block
+- ~~Implement `SecurityManager` and `AwaitingToolConfirmation` state mechanics~~ —
+      superseded, not pending. Neither symbol exists: approval shipped as
+      `ExecutionRequirement::HostApproval` → `AwaitingApproval` with an
+      `ExecutionGrant`, alongside `ToolFilter`, `ExecutionContext` path confinement,
+      and the external sandbox runner. `docs/ARCHITECTURE.md` records the absence of a
+      permission-profile hierarchy as deliberate
 - [ ] Implement the "Typed + Dyn Trait Split" pattern for tools (`TypedTool` vs `DynTool`) to remove JSON schema boilerplate
 - [ ] Implement **VCR / WireMock Testing Strategy**:
   - Create a `MockProvider` (using `wiremock` pattern) for high-concurrency parallel agent stress testing.
@@ -44,7 +60,11 @@
 To confidently announce Pluto on Reddit/HN without getting ridiculed for glaring vulnerabilities or terrible UX, the following criteria must be met:
 
 ### 1. Bulletproof Security
-- [ ] **SecurityManager Implementation**: `AutoApprove`, `Ask`, and `Reject` state mechanics must be fully wired up.
+- [x] **Approval mechanics**: shipped as `ExecutionRequirement::HostApproval` →
+      `AwaitingApproval` with allow-once / session / workspace grants and deny, not as
+      a `SecurityManager` with `AutoApprove`/`Ask`/`Reject`. Headless mode has no human
+      channel and always denies. A generic permission-profile hierarchy is deliberately
+      not part of the design (`docs/ARCHITECTURE.md`, "Security posture")
 - [ ] **Workspace Trust Boundary**: Implement the Merkle hash `combined_config_hash` verification for `config.toml` and `.pluto/` so cloning a malicious repo cannot hijack the agent.
 - [ ] **Shell-less Bash Execution**: Ensure the `BashTool` parses arguments without passing through `sh -c` to eliminate injection vulnerabilities.
 
