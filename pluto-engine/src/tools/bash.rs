@@ -739,6 +739,10 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn a_seatbelt_backed_call_is_confined_to_its_workspace() {
+        if !crate::tools::sandbox::require_seatbelt("a seatbelt call is confined to its workspace")
+        {
+            return;
+        }
         let workspace = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         let policy = ExecutionPolicy::default().with_sandbox(SandboxBackend::Seatbelt);
@@ -848,6 +852,11 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn a_seatbelt_backed_call_cannot_damage_credentials_or_plant_an_executable() {
+        if !crate::tools::sandbox::require_seatbelt(
+            "a seatbelt call cannot damage credentials or plant an executable",
+        ) {
+            return;
+        }
         let home = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let cargo = home.path().join(".cargo");
@@ -915,6 +924,10 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn a_seatbelt_backed_call_cannot_read_pluto_credentials() {
+        if !crate::tools::sandbox::require_seatbelt("a seatbelt call cannot read pluto credentials")
+        {
+            return;
+        }
         let _guard = HOME_LOCK.lock().await;
         let home = tempfile::tempdir().unwrap();
         let pluto_home = home.path().join(".pluto");
