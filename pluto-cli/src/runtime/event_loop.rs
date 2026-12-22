@@ -214,15 +214,17 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
         state.restore_transcript(&resumed, super::bootstrap::RESUMED_BLOCKS_SHOWN);
     }
     crossterm::terminal::enable_raw_mode()?;
+    let mut input_modes = InputModeGuard::entered();
     // Bracketed paste keeps a paste as one payload. Without it, crossterm's
     // raw-mode parser turns each pasted LF into Ctrl-J; the ordinary key path
     // then renders that control character as `j` and repaints once per byte.
     if let Err(error) = enable_bracketed_paste() {
-        if let Err(restore) = crossterm::terminal::disable_raw_mode() {
+        if let Err(restore) = input_modes.restore_raw_mode() {
             tracing::warn!(%restore, "could not leave raw mode after enabling bracketed paste failed");
         }
         return Err(error).context("failed to enable bracketed paste");
     }
+    input_modes.paste_enabled();
     let (initial_width, initial_height) = crossterm::terminal::size().unwrap_or((80, 24));
     // Cursor position queries consume a terminal response. Perform this before
     // EventStream exists so the event reader cannot race that response.
@@ -251,10 +253,10 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
         // Best-effort: `error` is what the caller needs, but a terminal left
         // in raw mode outlives this process, so a failure to restore it is
         // worth a line of its own rather than silence.
-        if let Err(restore) = disable_bracketed_paste() {
+        if let Err(restore) = input_modes.restore_bracketed_paste() {
             tracing::warn!(%restore, "could not disable bracketed paste after a render failure");
         }
-        if let Err(restore) = crossterm::terminal::disable_raw_mode() {
+        if let Err(restore) = input_modes.restore_raw_mode() {
             tracing::warn!(%restore, "could not leave raw mode after a render failure");
         }
         return Err(error);
@@ -608,8 +610,8 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
     // `run_app` (for a resume) starts from a clean terminal. Whether the frame
     // is left behind in the scrollback depends on this being a real exit or a
     // restart.
-    let bracketed_paste_result = disable_bracketed_paste();
-    let raw_mode_result = crossterm::terminal::disable_raw_mode();
+    let bracketed_paste_result = input_modes.restore_bracketed_paste();
+    let raw_mode_result = input_modes.restore_raw_mode();
 
     if resume_next.is_some() {
         // The user resumed a different session, so this run is being rebuilt
@@ -1074,6 +1076,62 @@ fn enable_bracketed_paste() -> std::io::Result<()> {
 fn disable_bracketed_paste() -> std::io::Result<()> {
     let mut stdout = std::io::stdout();
     crossterm::execute!(stdout, crossterm::event::DisableBracketedPaste)
+}
+
+/// The terminal input modes this run turned on, and the drop that turns them
+/// off again.
+///
+/// The ordinary exits in `run_app` restore both explicitly and propagate the
+/// result, because a failed restore is worth reporting. This guard covers the
+/// path they cannot reach: a panic in a key handler unwinds straight past
+/// them, there is no `Drop` on the raw-mode itself, and a terminal left without
+/// echo outlives the process until the user types `reset`. It acts only for a
+/// mode an explicit restore did not already take back.
+struct InputModeGuard {
+    raw_mode: bool,
+    bracketed_paste: bool,
+}
+
+impl InputModeGuard {
+    /// Call immediately after `enable_raw_mode()` succeeds.
+    fn entered() -> Self {
+        Self {
+            raw_mode: true,
+            bracketed_paste: false,
+        }
+    }
+
+    /// Call after `enable_bracketed_paste()` succeeds.
+    fn paste_enabled(&mut self) {
+        self.bracketed_paste = true;
+    }
+
+    /// The explicit restore, with its error returned to the caller.
+    fn restore_raw_mode(&mut self) -> std::io::Result<()> {
+        self.raw_mode = false;
+        crossterm::terminal::disable_raw_mode()
+    }
+
+    /// The explicit restore, with its error returned to the caller.
+    fn restore_bracketed_paste(&mut self) -> std::io::Result<()> {
+        self.bracketed_paste = false;
+        disable_bracketed_paste()
+    }
+}
+
+impl Drop for InputModeGuard {
+    fn drop(&mut self) {
+        if self.bracketed_paste
+            && let Err(error) = disable_bracketed_paste()
+        {
+            tracing::warn!(%error, "could not disable bracketed paste while unwinding");
+        }
+        if self.raw_mode
+            && let Err(error) = crossterm::terminal::disable_raw_mode()
+        {
+            tracing::warn!(%error, "could not leave raw mode while unwinding");
+        }
+    }
 }
 
 async fn handle_ui_message(

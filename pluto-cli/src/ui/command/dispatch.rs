@@ -68,9 +68,12 @@ pub(crate) fn submit(screen: &mut Screen, registry: &CommandRegistry) -> Vec<UiE
                 });
             }
             CompletionItem::ArgumentValue { command, value } => {
-                let descriptor = registry
-                    .command(&command)
-                    .expect("completion command exists");
+                // See `complete()`: a completion naming a command the registry
+                // does not hold leaves the typed text alone rather than
+                // panicking inside the reducer.
+                let Some(descriptor) = registry.command(&command) else {
+                    return Vec::new();
+                };
                 let facts =
                     AvailabilityFacts::new(screen.turn().is_busy(), screen.turn().is_cancelling());
                 screen.composer_mut().set_input_with_registry(

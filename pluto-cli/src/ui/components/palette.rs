@@ -479,9 +479,12 @@ impl Behavior for PaletteBehavior {
 fn complete(screen: &mut Screen, registry: &CommandRegistry) {
     match screen.composer().palette_selected_item(registry) {
         Some(CompletionItem::Command(command)) => {
-            let descriptor = registry
-                .command(&command)
-                .expect("completion command exists");
+            // A completion item naming a command the registry does not hold is
+            // a desynchronized pair, not a reason to panic in a key handler:
+            // leave the typed text and the open palette exactly as they are.
+            let Some(descriptor) = registry.command(&command) else {
+                return;
+            };
             let facts =
                 AvailabilityFacts::new(screen.turn().is_busy(), screen.turn().is_cancelling());
             screen.composer_mut().set_input_with_registry(
@@ -492,9 +495,10 @@ fn complete(screen: &mut Screen, registry: &CommandRegistry) {
             screen.palette_dismiss();
         }
         Some(CompletionItem::ArgumentValue { command, value }) => {
-            let descriptor = registry
-                .command(&command)
-                .expect("completion command exists");
+            // Same no-op as above, and the same reason.
+            let Some(descriptor) = registry.command(&command) else {
+                return;
+            };
             let facts =
                 AvailabilityFacts::new(screen.turn().is_busy(), screen.turn().is_cancelling());
             screen.composer_mut().set_input_with_registry(
