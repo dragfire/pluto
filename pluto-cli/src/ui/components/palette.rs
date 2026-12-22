@@ -23,6 +23,14 @@ pub struct PaletteView;
 
 impl RegionView for PaletteView {
     fn render(&self, ctx: &mut ViewContext) {
+        let cement_before_palette =
+            matches!(ctx.lines.last(), Some(line) if line.region == Region::Cement);
+        Self::render_with_cement_boundary(ctx, cement_before_palette);
+    }
+}
+
+impl PaletteView {
+    pub(crate) fn render_with_cement_boundary(ctx: &mut ViewContext, cement_before_palette: bool) {
         // The status-line editor keeps its own rendering; see
         // `render_statusline_editor`.
         let unified = ctx
@@ -35,7 +43,7 @@ impl RegionView for PaletteView {
             // Palette choices are a live control surface, not continuation
             // text. Keep the same cement boundary as the legacy branch while
             // letting the shared picker draw both of its own rules.
-            if matches!(ctx.lines.last(), Some(line) if line.region == Region::Cement) {
+            if cement_before_palette {
                 ctx.push_plain(Region::Palette, "", None);
             }
             render_unified_palette(ctx);
@@ -49,7 +57,7 @@ impl RegionView for PaletteView {
         // Palette choices are a live control surface, not continuation text.
         // Give them one row of air after durable transcript content, while the
         // composer itself remains attached to the palette footer.
-        if matches!(ctx.lines.last(), Some(line) if line.region == Region::Cement) {
+        if cement_before_palette {
             ctx.push_plain(Region::Palette, "", None);
         }
         ctx.push_line(palette_top_rule(ctx.width, ctx.theme));

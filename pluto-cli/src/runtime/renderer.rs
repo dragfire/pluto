@@ -2,10 +2,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
+use crate::ui::components::transcript::TranscriptHistoryState;
 use crate::ui::state::UiState;
 use pluto_tui::backend::{Backend, CrosstermBackend};
 use pluto_tui::driver::{FrameDriver, overlay_fills_viewport};
-use pluto_tui::frame::FrameCompiler;
+use pluto_tui::frame::{FrameCompiler, PartialHistory};
 use pluto_tui::geometry::{Position, Size, inline_content_width};
 use pluto_tui::render::{FrameOutcome, ReflowOutcome, RenderFrame, RenderIntent};
 use pluto_tui::theme::Theme;
@@ -33,6 +34,39 @@ pub(crate) struct ActiveRenderer<B: Backend = CrosstermBackend<std::io::Stdout>>
     /// counting purges cannot see it. Read by the coordination tests and by
     /// `profile_blocked_reflow_workload`.
     reconstruction_entries: usize,
+    /// Facts from the last canonical frame successfully placed in the
+    /// terminal. Settled history is append-only, so ordinary frames can skip
+    /// formatting it until one of these facts changes.
+    rendered_history: Option<RenderedHistory>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RenderedHistory {
+    transcript: TranscriptHistoryState,
+    layout: crate::ui::screen::statusline::UiLayout,
+    activity_detail: crate::ui::transcript::ActivityDetail,
+    overlay_active: bool,
+    /// The terminal width these row counts were wrapped at. `transcript` is a
+    /// function of it, so a width the cache was not built at would number a
+    /// continuing block from a stale offset. That used to rest on the event
+    /// loop never drawing before its reflow landed; comparing it here is what
+    /// makes the cache answer for itself.
+    width: u16,
+}
+
+impl RenderedHistory {
+    #[cfg(test)]
+    fn live_separator_emitted(self) -> bool {
+        self.transcript.last_visible_id.is_some()
+            && self.transcript.separator_owner == self.transcript.last_visible_id
+    }
+}
+
+struct UpdateLayout {
+    layout: crate::ui::view::Frame,
+    partial_history: Option<PartialHistory>,
+    history: TranscriptHistoryState,
+    overlay_active: bool,
 }
 
 /// What the coordinator may be asked to draw.
@@ -289,6 +323,7 @@ impl<B: Backend<Error = std::io::Error>> ActiveRenderer<B> {
             reflow: TranscriptReflowState::new(),
             resize_reflow_max_rows,
             reconstruction_entries: 0,
+            rendered_history: None,
         }
     }
 
@@ -299,6 +334,7 @@ impl<B: Backend<Error = std::io::Error>> ActiveRenderer<B> {
 
     pub(super) fn set_theme(&mut self, theme: Theme) {
         self.compiler.set_theme(theme);
+        self.rendered_history = None;
         // A theme swap invalidates every cemented row, but cement is emit-once
         // (`FrameCompiler::plan_scrollback` gates on a monotonic watermark), so
         // an append-only `Update` can never revise what is already in
@@ -315,6 +351,7 @@ impl<B: Backend<Error = std::io::Error>> ActiveRenderer<B> {
     /// let the loop's reflow deadline suppress the ordinary incremental Update
     /// that would otherwise run first (see `LoopTimer::None if ...`).
     pub(super) fn request_transcript_clear(&mut self) {
+        self.rendered_history = None;
         self.reflow.schedule_immediate_reflow();
     }
 
@@ -401,23 +438,44 @@ impl<B: Backend<Error = std::io::Error>> ActiveRenderer<B> {
             return Ok(());
         }
 
-        let normalized = match request {
-            FrameRequest::ResizePreview => {
-                state.preview_frame(self.compiler.theme(), width, height)
+        let (normalized, partial_history, next_history) = match request {
+            FrameRequest::ResizePreview => (
+                state.preview_frame(self.compiler.theme(), width, height),
+                None,
+                None,
+            ),
+            FrameRequest::Update => {
+                let update = self.update_layout(state, width, height);
+                (
+                    update.layout,
+                    update.partial_history,
+                    Some((update.history, update.overlay_active)),
+                )
             }
-            FrameRequest::Update => state.render_frame(self.compiler.theme(), width, height),
         };
         let frame = self
             .compiler
             .compile_layout(normalized, Size::new(width, height));
-        let outcome =
-            self.driver
-                .render_with_intent(&frame, &self.previous, RenderIntent::from(request))?;
+        let outcome = self.driver.render_with_intent_and_prefix(
+            &frame,
+            &self.previous,
+            RenderIntent::from(request),
+            partial_history,
+        )?;
         if !overlay_fills_viewport(&frame) {
             self.reflow.observe_uncovered();
         }
         let refused = match outcome {
             FrameOutcome::Drawn => {
+                if let Some((transcript, overlay_active)) = next_history {
+                    self.rendered_history = Some(RenderedHistory {
+                        transcript,
+                        layout: state.screen().statusline_state().layout(),
+                        activity_detail: state.screen().transcript().activity_detail(),
+                        overlay_active,
+                        width,
+                    });
+                }
                 self.previous = frame;
                 return Ok(());
             }
@@ -496,6 +554,66 @@ impl<B: Backend<Error = std::io::Error>> ActiveRenderer<B> {
         }
     }
 
+    fn update_layout(&self, state: &mut UiState, width: u16, height: u16) -> UpdateLayout {
+        let screen = state.screen();
+        let canonical_required = self.rendered_history.is_none_or(|history| {
+            history.width != width
+                || history.layout != screen.statusline_state().layout()
+                || history.activity_detail != screen.transcript().activity_detail()
+                || screen.transcript().cemented().len() < history.transcript.processed_items
+        });
+        let previous = if canonical_required {
+            None
+        } else {
+            self.rendered_history.map(|history| history.transcript)
+        };
+        let tracked = state.tracked_frame(self.compiler.theme(), width, height, previous);
+        let overlay_active = tracked
+            .frame
+            .lines
+            .iter()
+            .any(|line| line.region.is_volatile_overlay());
+        let overlay_needs_canonical = !canonical_required
+            && previous.is_some_and(|history| {
+                (self
+                    .rendered_history
+                    .is_some_and(|rendered| rendered.overlay_active)
+                    && !overlay_active)
+                    || (overlay_active
+                        && (tracked.history.processed_items > history.processed_items
+                            || tracked.first_id_prefix.is_some()))
+            });
+        let (layout, history, partial_history, overlay_active) = if overlay_needs_canonical {
+            // Normalization has already run above. This read-only full layout
+            // supplies the rows the overlay repaint indexes by canonical offset;
+            // its metadata must replace the partial cache from the same pass.
+            let canonical = state.canonical_tracked_frame(self.compiler.theme(), width, height);
+            let canonical_overlay_active = canonical
+                .frame
+                .lines
+                .iter()
+                .any(|line| line.region.is_volatile_overlay());
+            (
+                canonical.frame,
+                canonical.history,
+                None,
+                canonical_overlay_active,
+            )
+        } else {
+            let partial = previous.map(|_| PartialHistory {
+                canonical_rows: tracked.history.canonical_rows,
+                first_id_prefix: tracked.first_id_prefix,
+            });
+            (tracked.frame, tracked.history, partial, overlay_active)
+        };
+        UpdateLayout {
+            layout,
+            partial_history,
+            history,
+            overlay_active,
+        }
+    }
+
     /// Replace native history with this renderer's replay.
     ///
     /// The single reconstruction owner. `reflow_frame` decides what is retained —
@@ -522,6 +640,7 @@ impl<B: Backend<Error = std::io::Error>> ActiveRenderer<B> {
         let outcome = self
             .driver
             .render_reflow_with_emission(&frame, emission, scope)?;
+        self.rendered_history = None;
         self.previous = frame;
         match outcome {
             // A deferral keeps the request: an overlay filling the viewport
@@ -719,6 +838,7 @@ mod coordination_tests {
     use pluto_engine::config::CompactionMode;
     use pluto_engine::history::MessageId;
     use pluto_tui::backend::{Backend, ClearMode, CrosstermBackend, TerminalCommand};
+    use pluto_tui::driver::FrameDriver;
     use pluto_tui::frame::{FrameCompiler, complete_emission_state};
     use pluto_tui::geometry::{Position, Size};
     use pluto_tui::render::{ReflowOutcome, Region, RenderFrame, RenderLine};
@@ -760,6 +880,458 @@ mod coordination_tests {
             Position::new(0, 0),
             max_rows,
         )
+    }
+
+    fn tall_renderer(height: u16) -> ActiveRenderer<VirtualTerminal> {
+        ActiveRenderer::with_backend(
+            VirtualTerminal::new(WIDTH, height),
+            Theme::dark(),
+            WIDTH,
+            height,
+            Position::new(0, 0),
+            None,
+        )
+    }
+
+    fn assert_matches_canonical_after_events(
+        mut fast: UiState,
+        mut canonical: UiState,
+        events: impl IntoIterator<Item = UiEvent>,
+        width: u16,
+        height: u16,
+    ) -> RenderFrame {
+        let start = Position::new(0, 0);
+        let size = Size::new(width, height);
+        let mut renderer = ActiveRenderer::with_backend(
+            VirtualTerminal::new(width, height),
+            Theme::dark(),
+            width,
+            height,
+            start,
+            None,
+        );
+        let mut driver =
+            FrameDriver::with_viewport(VirtualTerminal::new(width, height), size, start);
+        let compiler = FrameCompiler::new(Theme::dark());
+        let mut previous = RenderFrame::default();
+        for (index, event) in events.into_iter().enumerate() {
+            let event_name = format!("{event:?}");
+            fast.reduce(event);
+            *canonical.screen_mut() = fast.screen().clone();
+            let reference = compiler.compile_layout(
+                canonical.render_frame(compiler.theme(), width, height),
+                size,
+            );
+            driver
+                .render(&reference, &previous)
+                .expect("draw canonical frame")
+                .expect_drawn();
+            renderer
+                .render(&mut fast, width, height, FrameRequest::Update)
+                .expect("draw incremental frame");
+
+            assert_eq!(
+                renderer.driver.backend().visible_lines(),
+                driver.backend().visible_lines(),
+                "visible rows after event {index}: {event_name}"
+            );
+            assert_eq!(
+                renderer.driver.backend().scrollback_lines(),
+                driver.backend().scrollback_lines(),
+                "scrollback after event {index}: {event_name}"
+            );
+            assert_eq!(
+                renderer.driver.backend().cursor(),
+                driver.backend().cursor(),
+                "cursor after event {index}: {event_name}"
+            );
+            assert_eq!(
+                fast.screen(),
+                canonical.screen(),
+                "model after event {index}: {event_name}"
+            );
+            previous = reference;
+        }
+        renderer.previous
+    }
+
+    /// The fast path is a cache over settled history, and a cache is only
+    /// allowed to be wrong where a test is looking. Every other test here pins
+    /// one sequence someone thought to write down; this one draws each step
+    /// twice — once incrementally, once from the canonical full layout — and
+    /// compares what a terminal actually shows: visible rows, scrollback, and
+    /// the cursor. Width and height vary because the cached row counts are a
+    /// function of the width, and the layouts and activity details because both
+    /// change which cemented rows exist at all.
+    #[test]
+    fn incremental_frames_match_the_canonical_frame_for_random_event_sequences() {
+        use crate::ui::screen::statusline::UiLayout;
+        use pluto_engine::agent::ToolStatus;
+
+        let alphabet: Vec<UiEvent> = vec![
+            UiEvent::Key(Key::Char('a')),
+            UiEvent::Key(Key::Char(' ')),
+            UiEvent::Key(Key::Char('/')),
+            UiEvent::Key(Key::Backspace),
+            UiEvent::Key(Key::Down),
+            UiEvent::Key(Key::Up),
+            UiEvent::Key(Key::Esc),
+            UiEvent::Key(Key::Enter),
+            UiEvent::Tick,
+            UiEvent::App(PlutoEvent::Agent(AgentEvent::TextChunk(
+                "streamed answer row that wraps across the frame ".into(),
+            ))),
+            UiEvent::App(PlutoEvent::Agent(AgentEvent::ReasoningChunk(
+                "thinking about the change ".into(),
+            ))),
+            UiEvent::App(PlutoEvent::Agent(AgentEvent::ToolCallPreparing {
+                name: "write_file".into(),
+                args_bytes: 900,
+            })),
+            UiEvent::App(PlutoEvent::Agent(AgentEvent::ToolStarted {
+                id: "t-1".into(),
+                name: "read_file".into(),
+                args: r#"{"absolute_path":"src/main.rs"}"#.into(),
+            })),
+            UiEvent::App(PlutoEvent::Agent(AgentEvent::ToolResult {
+                id: "t-1".into(),
+                name: "read_file".into(),
+                output: "ok".into(),
+                status: ToolStatus::Ok,
+            })),
+            UiEvent::App(PlutoEvent::Agent(AgentEvent::PromptTurnComplete {
+                response: String::new(),
+            })),
+        ];
+
+        // A fixed seed: the sweep is a deterministic test, not a lottery. A
+        // failure names the case, its size, and the events that produced it.
+        let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
+        for case in 0..128u32 {
+            let mut events = Vec::with_capacity(16);
+            for _ in 0..16 {
+                seed = seed
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                events.push(alphabet[((seed >> 33) as usize) % alphabet.len()].clone());
+            }
+            let mut fast = UiState::new(test_registry());
+            fast.screen_mut().start_session("sweep");
+            fast.screen_mut().set_layout(if case % 2 == 0 {
+                UiLayout::Zen
+            } else {
+                UiLayout::Transcript
+            });
+            fast.screen_mut().set_activity_detail(if case % 3 == 0 {
+                crate::ui::transcript::ActivityDetail::Verbose
+            } else {
+                crate::ui::transcript::ActivityDetail::Compact
+            });
+            let canonical = UiState::new(test_registry());
+            let width = [40u16, 62, 90][case as usize % 3];
+            let height = [3u16, 12, 24][(case / 3) as usize % 3];
+            assert_matches_canonical_after_events(fast, canonical, events, width, height);
+        }
+    }
+
+    #[test]
+    fn composer_redraw_skips_settled_history_and_keeps_it_in_terminal() {
+        let mut state = session(24);
+        let mut renderer = tall_renderer(100);
+        renderer
+            .render(&mut state, WIDTH, 100, FrameRequest::Update)
+            .expect("draw canonical history");
+        assert!(
+            renderer
+                .previous
+                .lines
+                .iter()
+                .any(|line| line.region == Region::Cement)
+        );
+
+        for character in "draft".chars() {
+            state.reduce(UiEvent::Key(Key::Char(character)));
+        }
+        renderer
+            .render(&mut state, WIDTH, 100, FrameRequest::Update)
+            .expect("redraw the composer over settled history");
+
+        assert!(
+            renderer
+                .previous
+                .lines
+                .iter()
+                .all(|line| line.region != Region::Cement),
+            "ordinary composer redraw formatted cemented rows"
+        );
+        let terminal = terminal(&renderer).join("\n");
+        assert!(terminal.contains("uniquerow00"), "{terminal}");
+        assert!(terminal.contains("uniquerow23"), "{terminal}");
+        assert!(terminal.contains("draft"), "{terminal}");
+    }
+
+    #[test]
+    fn slash_palette_filtering_preserves_the_history_boundary() {
+        let mut fast = UiState::new(test_registry());
+        fast.screen_mut().start_session("palette seam");
+        fast.screen_mut()
+            .set_layout(crate::ui::screen::statusline::UiLayout::Zen);
+        let canonical = UiState::new(test_registry());
+        let frame = assert_matches_canonical_after_events(
+            fast,
+            canonical,
+            [
+                UiEvent::Tick,
+                UiEvent::Key(Key::Char('/')),
+                UiEvent::Key(Key::Char('x')),
+            ],
+            90,
+            20,
+        );
+        assert!(
+            frame.lines.iter().all(|line| line.region != Region::Cement),
+            "palette filtering draws the cached boundary without formatting history"
+        );
+    }
+
+    #[test]
+    fn preparing_tool_overlay_close_restores_the_canonical_prompt_separator() {
+        let mut fast = UiState::new(test_registry());
+        fast.screen_mut().start_session("prepare separator");
+        fast.screen_mut()
+            .set_layout(crate::ui::screen::statusline::UiLayout::Transcript);
+        fast.screen_mut()
+            .set_activity_detail(crate::ui::transcript::ActivityDetail::Verbose);
+        let canonical = UiState::new(test_registry());
+        let frame = assert_matches_canonical_after_events(
+            fast,
+            canonical,
+            [
+                UiEvent::Key(Key::Char('a')),
+                UiEvent::Key(Key::Enter),
+                UiEvent::App(PlutoEvent::Agent(AgentEvent::ToolCallPreparing {
+                    name: "write_file".into(),
+                    args_bytes: 1024,
+                })),
+                UiEvent::App(PlutoEvent::Agent(AgentEvent::PromptTurnComplete {
+                    response: String::new(),
+                })),
+                UiEvent::Key(Key::Char('/')),
+                UiEvent::Key(Key::Backspace),
+                UiEvent::Key(Key::Char('b')),
+                UiEvent::Key(Key::Enter),
+            ],
+            90,
+            24,
+        );
+        // The prompt the last Enter submitted is cemented, and the blank row
+        // that keeps it off the block above it came back with it. The
+        // incremental pass renders neither, so both are the cached boundary's.
+        let echo = frame
+            .lines
+            .iter()
+            .position(|line| line.region == Region::Cement && line.plain_text().contains("❯ b"))
+            .expect("the submitted prompt is not in the frame");
+        assert!(
+            echo > 0
+                && frame.lines[echo - 1].region == Region::Cement
+                && frame.lines[echo - 1].plain_text().is_empty(),
+            "the overlay close lost the separator before the prompt: {:?}",
+            frame
+                .lines
+                .iter()
+                .map(|line| (line.region, line.plain_text()))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn zen_hidden_reasoning_and_compact_activity_keep_the_busy_band() {
+        let mut fast = UiState::new(test_registry());
+        fast.screen_mut().start_session("zen boundary");
+        fast.screen_mut()
+            .set_layout(crate::ui::screen::statusline::UiLayout::Zen);
+        fast.screen_mut()
+            .set_activity_detail(crate::ui::transcript::ActivityDetail::Compact);
+
+        let frame = assert_matches_canonical_after_events(
+            fast,
+            UiState::new(test_registry()),
+            [
+                UiEvent::Key(Key::Char('a')),
+                UiEvent::Key(Key::Enter),
+                UiEvent::App(PlutoEvent::Agent(AgentEvent::ReasoningChunk(
+                    "checking".into(),
+                ))),
+                UiEvent::App(PlutoEvent::Agent(AgentEvent::AgentSwitchQueued {
+                    agent: "plan".into(),
+                })),
+                UiEvent::App(PlutoEvent::Agent(AgentEvent::ToolCallPreparing {
+                    name: "read_file".into(),
+                    args_bytes: 100,
+                })),
+                UiEvent::Tick,
+                UiEvent::Tick,
+            ],
+            60,
+            2,
+        );
+        assert!(
+            frame
+                .lines
+                .iter()
+                .any(|line| line.plain_text().contains("Working")),
+            "second tick keeps the busy band visible"
+        );
+        let state_band = frame
+            .lines
+            .iter()
+            .rposition(|line| line.region == Region::StateBand)
+            .expect("busy state band remains visible");
+        let composer = frame
+            .lines
+            .iter()
+            .position(|line| line.region == Region::InputContent)
+            .expect("composer remains visible");
+        assert!(state_band < composer);
+        assert!(
+            composer - state_band <= 2,
+            "state band stays one row above composer"
+        );
+    }
+
+    #[test]
+    fn unsplittable_overheight_markdown_does_not_reformat_history() {
+        let mut state = session(24);
+        let mut renderer = tall_renderer(100);
+        renderer
+            .render(&mut state, WIDTH, 100, FrameRequest::Update)
+            .expect("draw baseline history");
+        let history_len = state.screen().transcript().cemented().len();
+        state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::TextChunk(
+            "unsplittable ".repeat(1_000),
+        ))));
+
+        renderer
+            .render(&mut state, WIDTH, 100, FrameRequest::Update)
+            .expect("clip unsplittable live Markdown");
+        assert_eq!(state.screen().transcript().cemented().len(), history_len);
+        let cement_rows: Vec<_> = renderer
+            .previous
+            .lines
+            .iter()
+            .filter(|line| line.region == Region::Cement)
+            .collect();
+        assert_eq!(
+            cement_rows.len(),
+            1,
+            "only the new live separator is emitted"
+        );
+        assert!(cement_rows[0].plain_text().is_empty());
+
+        state.reduce(UiEvent::Key(Key::Char('x')));
+        renderer
+            .render(&mut state, WIDTH, 100, FrameRequest::Update)
+            .expect("redraw composer during over-height stream");
+        assert!(
+            renderer
+                .previous
+                .lines
+                .iter()
+                .all(|line| line.region != Region::Cement),
+            "an unsplittable live block keeps composer redraws off settled history"
+        );
+    }
+
+    #[test]
+    fn first_live_content_emits_its_separator_then_busy_composer_skips_history() {
+        let mut state = session(8);
+        let mut renderer = tall_renderer(100);
+        renderer
+            .render(&mut state, WIDTH, 100, FrameRequest::Update)
+            .expect("draw canonical history");
+        assert!(
+            !renderer
+                .rendered_history
+                .is_some_and(|history| history.live_separator_emitted())
+        );
+
+        state
+            .screen_mut()
+            .on_text_chunk("streaming answer".to_string());
+        renderer
+            .render(&mut state, WIDTH, 100, FrameRequest::Update)
+            .expect("draw live output and its history separator");
+        assert!(state.screen().turn().is_busy());
+        assert!(
+            renderer
+                .rendered_history
+                .is_some_and(|history| history.live_separator_emitted())
+        );
+
+        for character in "steer".chars() {
+            state.reduce(UiEvent::Key(Key::Char(character)));
+        }
+        renderer
+            .render(&mut state, WIDTH, 100, FrameRequest::Update)
+            .expect("redraw the busy composer");
+        assert!(
+            renderer
+                .previous
+                .lines
+                .iter()
+                .all(|line| line.region != Region::Cement),
+            "busy composer redraw formatted settled rows"
+        );
+    }
+
+    #[test]
+    fn newly_cemented_prompt_is_appended_after_the_fast_path() {
+        let mut state = session(0);
+        let mut renderer = tall_renderer(100);
+        renderer
+            .render(&mut state, WIDTH, 100, FrameRequest::Update)
+            .expect("draw canonical history");
+        let old_last_id = renderer
+            .rendered_history
+            .expect("initial update establishes history")
+            .transcript
+            .processed_items;
+
+        for character in "zebra".chars() {
+            state.reduce(UiEvent::Key(Key::Char(character)));
+        }
+        renderer
+            .render(&mut state, WIDTH, 100, FrameRequest::Update)
+            .expect("draw typed input before submission");
+        assert!(
+            renderer
+                .previous
+                .lines
+                .iter()
+                .all(|line| line.region != Region::Cement),
+            "typed input did not use the settled-history fast path"
+        );
+
+        state.reduce(UiEvent::Key(Key::Enter));
+        renderer
+            .render(&mut state, WIDTH, 100, FrameRequest::Update)
+            .expect("append the new prompt history");
+
+        assert!(
+            renderer
+                .rendered_history
+                .is_some_and(|history| history.transcript.processed_items > old_last_id)
+        );
+        assert!(
+            renderer
+                .previous
+                .lines
+                .iter()
+                .any(|line| line.region == Region::Cement)
+        );
+        let terminal = terminal(&renderer).join("\n");
+        assert_eq!(terminal.matches("zebra").count(), 1, "{terminal}");
     }
 
     #[test]

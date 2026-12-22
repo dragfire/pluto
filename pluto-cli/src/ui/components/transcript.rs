@@ -15,6 +15,7 @@ pub(crate) use render::{render_cemented_item, render_item, render_tool};
 
 use crate::ui::components::{RegionView, TranscriptHints, ViewContext};
 use crate::ui::transcript::LiveContent;
+use pluto_tui::frame::CementPrefix;
 use pluto_tui::render::Region;
 
 use self::render::render_running;
@@ -25,18 +26,55 @@ use self::render::render_running;
 #[derive(Debug)]
 pub struct TranscriptView;
 
+/// Bounded cursor and layout facts for append-only settled transcript history.
+/// The item index lets updates format only newly settled blocks; the visible
+/// boundary and row counts preserve separator and state-band behavior when
+/// those blocks are hidden by the current layout.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct TranscriptHistoryState {
+    pub processed_items: usize,
+    pub truncated_tools: usize,
+    pub last_visible_id: Option<u64>,
+    pub last_visible_needs_state_band_boundary: bool,
+    pub last_visible_rows: usize,
+    pub separator_owner: Option<u64>,
+    pub canonical_rows: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TranscriptRender {
+    pub hints: TranscriptHints,
+    pub history: TranscriptHistoryState,
+    pub first_id_prefix: Option<CementPrefix>,
+}
+
 impl RegionView<TranscriptHints> for TranscriptView {
     fn render(&self, ctx: &mut ViewContext) -> TranscriptHints {
-        // 1-based ordinal of each truncated tool in this frame, computed here
-        // where the whole cemented list is visible (stable within the frame;
-        // also the numbering `/expand <n>` uses — see render_tool).
-        let mut truncated_seen = 0usize;
-        let mut preceding_block_id = None;
-        let mut preceding_needs_state_band_boundary = false;
-        for item in ctx.env.screen.transcript().cemented() {
+        Self::render_tracked(ctx, None).hints
+    }
+}
+
+impl TranscriptView {
+    /// Render only settled items after `previous`, then the current volatile
+    /// tail. A separator may extend the prior id; its row offset is returned so
+    /// scrollback can append it without formatting or replaying that history.
+    pub(crate) fn render_tracked(
+        ctx: &mut ViewContext,
+        previous: Option<TranscriptHistoryState>,
+    ) -> TranscriptRender {
+        let mut history = previous.unwrap_or_default();
+        let cemented = ctx.env.screen.transcript().cemented();
+        let start = if previous.is_some() {
+            history.processed_items.min(cemented.len())
+        } else {
+            0
+        };
+        // `/expand <n>` ordinals are stable because the prior count is cached;
+        // the key path never scans the settled prefix to rediscover it.
+        for item in cemented.iter().skip(start) {
             let truncated_ordinal = item.content.is_expandable_tool().then(|| {
-                truncated_seen += 1;
-                truncated_seen
+                history.truncated_tools += 1;
+                history.truncated_tools
             });
             let spans = render_cemented_block(
                 item,
@@ -49,29 +87,48 @@ impl RegionView<TranscriptHints> for TranscriptView {
             if spans.is_empty() {
                 continue;
             }
-            // A rail is one visual unit: the usual block separator would cut
-            // its gutter in half.
-            if let Some(cement_id) = preceding_block_id.filter(|_| !item.continues_rail()) {
-                ctx.push_plain(Region::Cement, "", Some(cement_id));
+
+            // A rail is one visual unit. A live separator already emitted for
+            // the same block also owns this boundary after the live item settles.
+            if let Some(cement_id) = history
+                .last_visible_id
+                .filter(|id| !item.continues_rail() && history.separator_owner != Some(*id))
+            {
+                Self::push_separator(ctx, &mut history, cement_id);
             }
+            let row_count = spans.len();
             for row in spans {
                 ctx.push(Region::Cement, row, Some(item.id));
             }
-            preceding_block_id = Some(item.id);
-            preceding_needs_state_band_boundary =
+            history.last_visible_id = Some(item.id);
+            history.last_visible_needs_state_band_boundary =
                 !matches!(item.content, LiveContent::SessionUpdate(_));
+            history.last_visible_rows = row_count;
+            history.canonical_rows = history.canonical_rows.saturating_add(row_count);
         }
+        history.processed_items = cemented.len();
 
-        Self::render_live(
-            ctx,
-            preceding_block_id,
-            preceding_needs_state_band_boundary,
-            true,
-        )
+        let mut hints = Self::render_live(ctx, &mut history);
+        hints.cement_before_front_surface = history.last_visible_id.is_some()
+            && ctx.lines.iter().all(|line| line.region != Region::Live);
+        let first_id_prefix = previous.and_then(|previous| {
+            let first_cement = ctx
+                .lines
+                .iter()
+                .find(|line| line.region == Region::Cement)?;
+            let id = first_cement.cement_id?;
+            (Some(id) == previous.last_visible_id).then_some(CementPrefix {
+                id,
+                rows: previous.last_visible_rows,
+            })
+        });
+        TranscriptRender {
+            hints,
+            history,
+            first_id_prefix,
+        }
     }
-}
 
-impl TranscriptView {
     /// Render only volatile transcript content. Resize previews use this path
     /// so their cost and model access are independent of transcript length.
     pub(crate) fn render_live_only(ctx: &mut ViewContext) -> TranscriptHints {
@@ -89,7 +146,13 @@ impl TranscriptView {
             .cemented()
             .last()
             .is_some_and(|item| !matches!(item.content, LiveContent::SessionUpdate(_)));
-        Self::render_live(ctx, preceding, preceding_needs_state_band_boundary, false)
+        let mut history = TranscriptHistoryState {
+            last_visible_id: preceding,
+            last_visible_needs_state_band_boundary: preceding_needs_state_band_boundary,
+            separator_owner: preceding,
+            ..TranscriptHistoryState::default()
+        };
+        Self::render_live(ctx, &mut history)
     }
 
     /// The state band replaces model/provider status chrome, not detailed live
@@ -98,14 +161,9 @@ impl TranscriptView {
     /// preparation and activity are also `Region::Live`: the state band yields
     /// while they are active, and the compact rail remains the sole owner of
     /// their receipts and liveness.
-    fn render_live(
-        ctx: &mut ViewContext,
-        preceding_block_id: Option<u64>,
-        preceding_needs_state_band_boundary: bool,
-        emit_history_separator: bool,
-    ) -> TranscriptHints {
+    fn render_live(ctx: &mut ViewContext, history: &mut TranscriptHistoryState) -> TranscriptHints {
         let mut hints = TranscriptHints {
-            state_band_boundary: preceding_needs_state_band_boundary,
+            state_band_boundary: history.last_visible_needs_state_band_boundary,
             ..TranscriptHints::default()
         };
         let liveness = LiveRenderLiveness::new(
@@ -183,10 +241,10 @@ impl TranscriptView {
             );
         hints.live_activity = is_activity_live && (has_activity_live || has_activity_detail);
         if !live_spans.is_empty()
-            && let Some(cement_id) = preceding_block_id
+            && let Some(cement_id) = history.last_visible_id
         {
-            if emit_history_separator {
-                ctx.push_plain(Region::Cement, "", Some(cement_id));
+            if history.separator_owner != Some(cement_id) {
+                Self::push_separator(ctx, history, cement_id);
             }
             hints.cement_live_separator = true;
         }
@@ -194,5 +252,14 @@ impl TranscriptView {
             ctx.push(Region::Live, row, None);
         }
         hints
+    }
+
+    fn push_separator(ctx: &mut ViewContext, history: &mut TranscriptHistoryState, id: u64) {
+        ctx.push_plain(Region::Cement, "", Some(id));
+        history.canonical_rows = history.canonical_rows.saturating_add(1);
+        if history.last_visible_id == Some(id) {
+            history.last_visible_rows = history.last_visible_rows.saturating_add(1);
+        }
+        history.separator_owner = Some(id);
     }
 }

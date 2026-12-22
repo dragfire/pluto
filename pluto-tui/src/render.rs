@@ -89,12 +89,9 @@ impl FrameOutcome {
     }
 }
 
-/// Why a frame cannot be placed without replacing native history.
-///
-/// Both arms are the same underlying fact — `canonical_offset()` is `None`, so no
-/// offset describes the sequence the terminal holds — reached from the two
-/// directions that matter to a caller, because the frame it must render next
-/// differs.
+/// Why a frame cannot be placed without replacing native history, or why a
+/// caller supplied partial transcript rows where overlay placement needs the
+/// canonical frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReconstructionReason {
     /// Cement arrived while an overlay hides rows, and the repaint that would
@@ -106,6 +103,15 @@ pub enum ReconstructionReason {
     /// An overlay closed and the restore cannot tell which of the rows it owes
     /// are already in scrollback, so redrawing them would show them twice.
     OverlayCloseWithoutOffset,
+    /// A partial frame attempted to close an overlay or append cement while
+    /// one was visible. Overlay repaint indexes the complete transcript and
+    /// cannot place either transition from an omitted history prefix.
+    PartialOverlayHistory,
+    /// A partial frame's continuation prefix did not match the emitted
+    /// watermark. Its first cement block would be numbered from an offset the
+    /// driver cannot confirm, so the rows it continues would be left out of
+    /// scrollback — and scrollback is append-only, so nothing redraws them.
+    PartialHistoryMismatch,
 }
 
 /// Text attributes (independent of color).

@@ -5,7 +5,10 @@
 //! scrollback planned by the watermark in `frame::plan_scrollback`.
 
 use crate::backend::{Backend, ClearMode, TerminalCommand};
-use crate::frame::{EmissionState, complete_emission_state, plan_scrollback};
+use crate::frame::{
+    EmissionState, PartialHistory, complete_emission_state, partial_prefix_matches_watermark,
+    plan_scrollback_with_partial,
+};
 use crate::geometry::{InlineViewport, Position, Rect, Size};
 use crate::geometry::{capped_u16, live_top};
 use crate::render::{
@@ -398,6 +401,30 @@ impl<B: Backend> FrameDriver<B> {
         prev: &RenderFrame,
         intent: RenderIntent,
     ) -> Result<FrameOutcome, B::Error> {
+        self.render_with_intent_and_prefix(frame, prev, intent, None)
+    }
+
+    /// Draw a frame with optional partial-history metadata.
+    ///
+    /// The metadata supplies the complete row count for overlay coverage and
+    /// the first-id row offset for a partial cement append. A partial frame may
+    /// open an overlay or filter it while no new cement is appended. Closing an
+    /// overlay, or appending cement while one is visible, requires a canonical
+    /// frame because overlay repaint indexes the transcript by canonical row.
+    ///
+    /// The metadata is trusted, so it is checked here rather than absorbed:
+    /// a continuation the watermark cannot confirm, or a `canonical_rows` that
+    /// does not cover the cement this frame carries, is refused as a
+    /// reconstruction. Both would otherwise be silent — dropped rows from an
+    /// append-only scrollback, or a coverage record that no restore can anchor
+    /// to.
+    pub fn render_with_intent_and_prefix(
+        &mut self,
+        frame: &RenderFrame,
+        prev: &RenderFrame,
+        intent: RenderIntent,
+        partial_history: Option<PartialHistory>,
+    ) -> Result<FrameOutcome, B::Error> {
         debug_assert_ne!(
             intent,
             RenderIntent::ResizeReflow,
@@ -409,7 +436,38 @@ impl<B: Backend> FrameDriver<B> {
                 .map(|()| FrameOutcome::Drawn);
         }
 
-        let plan = plan_scrollback(frame, self.emission);
+        if let Some(partial) = partial_history {
+            // `canonical_rows` becomes `Coverage::cement_rows`, which a restore
+            // compares against the canonical transcript it is putting back. A
+            // total below the rows in this frame describes no transcript at all.
+            debug_assert!(
+                partial.canonical_rows >= cement_rows(frame),
+                "partial canonical_rows {} is below the {} cement rows this frame carries",
+                partial.canonical_rows,
+                cement_rows(frame)
+            );
+            if !partial_prefix_matches_watermark(self.emission, partial) {
+                return Ok(FrameOutcome::ReconstructionRequired(
+                    ReconstructionReason::PartialHistoryMismatch,
+                ));
+            }
+        }
+        let plan = plan_scrollback_with_partial(frame, self.emission, partial_history);
+        let prev_live = live_lines(prev);
+        let next_live = live_lines(frame);
+        let previous_overlay = prev_live
+            .iter()
+            .any(|line| line.region.is_volatile_overlay());
+        let next_overlay = next_live
+            .iter()
+            .any(|line| line.region.is_volatile_overlay());
+        if partial_history.is_some()
+            && ((previous_overlay && !next_overlay) || (next_overlay && !plan.append.is_empty()))
+        {
+            return Ok(FrameOutcome::ReconstructionRequired(
+                ReconstructionReason::PartialOverlayHistory,
+            ));
+        }
         // Asked before anything moves — not the emission watermark, not the
         // coverage record, not the viewport — because a caller that reconstructs
         // renders again from the state this frame found.
@@ -418,8 +476,6 @@ impl<B: Backend> FrameDriver<B> {
             Err(reason) => return Ok(FrameOutcome::ReconstructionRequired(reason)),
         };
 
-        let prev_live = live_lines(prev);
-        let next_live = live_lines(frame);
         // Remember where the transcript sat the moment an overlay first covers
         // it, so closing the overlay can put it back there rather than
         // wherever the canonical history would place it now.
@@ -429,22 +485,17 @@ impl<B: Backend> FrameDriver<B> {
         // the transcript, so the row to return to is still the one the overlay
         // first covered. Reconstruction is the only thing that invalidates it,
         // and `render_explicit` re-establishes it there.
-        let covers = next_live
-            .iter()
-            .any(|line| line.region.is_volatile_overlay());
+        let covers = next_overlay;
         if !covers {
             self.covered = None;
-        } else if !prev_live
-            .iter()
-            .any(|line| line.region.is_volatile_overlay())
-            && !prev_live.is_empty()
-        {
+        } else if !previous_overlay && !prev_live.is_empty() {
             // Only a surface that covers a frame already on screen has a
             // placement to put back. One that is up from the very first render
             // covered nothing, and the canonical anchor is all there is.
             self.covered = Some(Coverage {
                 top: self.viewport.area().y,
-                cement_rows: cement_rows(frame),
+                cement_rows: partial_history
+                    .map_or_else(|| cement_rows(frame), |partial| partial.canonical_rows),
             });
         }
         // A live surface that filled the viewport can move existing cement into
@@ -1514,11 +1565,11 @@ fn cement_inline_rows(history_len: usize, area_y: u16, old_area_y: u16) -> usize
 mod tests {
     use super::FrameDriver;
     use crate::backend::{Backend, ClearMode, TerminalCommand, test::TestBackend};
-    use crate::frame::{EmissionState, complete_emission_state};
+    use crate::frame::{CementPrefix, EmissionState, PartialHistory, complete_emission_state};
     use crate::geometry::{Position, Size};
     use crate::render::{
         CursorTarget, FrameOutcome, ReconstructionReason, ReflowOutcome, Region, RenderFrame,
-        RenderLine, ReplayScope,
+        RenderIntent, RenderLine, ReplayScope,
     };
     use crate::term::VirtualTerminal;
 
@@ -2377,6 +2428,151 @@ mod tests {
             cursor: None,
             viewport: size,
         }
+    }
+
+    #[test]
+    fn partial_history_cannot_close_or_append_inside_an_overlay() {
+        let size = Size::new(40, 8);
+        let idle = transcript_frame(size, 1, &["composer"], false);
+        let overlay = transcript_frame(size, 0, &["picker"], true);
+        let mut driver = FrameDriver::with_viewport(
+            VirtualTerminal::new(size.width, size.height),
+            size,
+            Position::new(0, 0),
+        );
+        driver
+            .render(&idle, &RenderFrame::default())
+            .unwrap()
+            .expect_drawn();
+        driver
+            .render_with_intent_and_prefix(
+                &overlay,
+                &idle,
+                RenderIntent::Update,
+                Some(PartialHistory {
+                    canonical_rows: 1,
+                    first_id_prefix: None,
+                }),
+            )
+            .unwrap()
+            .expect_drawn();
+
+        let terminal_before = terminal_state(&driver);
+        let emission_before = driver.emission;
+        let coverage_before = driver.covered;
+        let closed_partial = transcript_frame(size, 1, &["composer"], false);
+        assert_eq!(
+            driver
+                .render_with_intent_and_prefix(
+                    &closed_partial,
+                    &overlay,
+                    RenderIntent::Update,
+                    Some(PartialHistory {
+                        canonical_rows: 1,
+                        first_id_prefix: None,
+                    }),
+                )
+                .unwrap(),
+            FrameOutcome::ReconstructionRequired(ReconstructionReason::PartialOverlayHistory)
+        );
+        let appended_partial = transcript_frame(size, 2, &["picker"], true);
+        assert_eq!(
+            driver
+                .render_with_intent_and_prefix(
+                    &appended_partial,
+                    &overlay,
+                    RenderIntent::Update,
+                    Some(PartialHistory {
+                        canonical_rows: 2,
+                        first_id_prefix: None,
+                    }),
+                )
+                .unwrap(),
+            FrameOutcome::ReconstructionRequired(ReconstructionReason::PartialOverlayHistory)
+        );
+        assert_eq!(terminal_state(&driver), terminal_before);
+        assert_eq!(driver.emission, emission_before);
+        assert_eq!(driver.covered, coverage_before);
+    }
+
+    #[test]
+    fn a_partial_prefix_that_misses_the_watermark_is_refused_rather_than_dropping_a_row() {
+        let size = Size::new(40, 8);
+        let base = transcript_frame(size, 3, &["composer"], false);
+        let mut driver = FrameDriver::with_viewport(
+            VirtualTerminal::new(size.width, size.height),
+            size,
+            Position::new(0, 0),
+        );
+        driver
+            .render(&base, &RenderFrame::default())
+            .unwrap()
+            .expect_drawn();
+        assert_eq!(
+            driver.emission,
+            EmissionState {
+                emitted_cement: 3,
+                emitted_rows: 1,
+            }
+        );
+
+        // One separator row continuing the block already at the watermark. The
+        // planner can only place it at the offset the watermark confirms; any
+        // other offset would number it against a block that is not there and
+        // leave the row out of an append-only scrollback for good.
+        let continued = RenderFrame {
+            lines: vec![
+                RenderLine {
+                    cement_id: Some(3),
+                    ..RenderLine::new(Region::Cement, "")
+                },
+                RenderLine::new(Region::InputChrome, "composer"),
+            ],
+            cursor: None,
+            viewport: size,
+        };
+        let terminal_before = terminal_state(&driver);
+        let emission_before = driver.emission;
+        for rows in [0, 2, 9] {
+            assert_eq!(
+                driver
+                    .render_with_intent_and_prefix(
+                        &continued,
+                        &base,
+                        RenderIntent::Update,
+                        Some(PartialHistory {
+                            canonical_rows: 4,
+                            first_id_prefix: Some(CementPrefix { id: 3, rows }),
+                        }),
+                    )
+                    .unwrap(),
+                FrameOutcome::ReconstructionRequired(ReconstructionReason::PartialHistoryMismatch),
+                "a prefix of {rows} rows was placed against a watermark of 1"
+            );
+        }
+        assert_eq!(terminal_state(&driver), terminal_before);
+        assert_eq!(driver.emission, emission_before);
+
+        // The offset the watermark does confirm appends it, once.
+        driver
+            .render_with_intent_and_prefix(
+                &continued,
+                &base,
+                RenderIntent::Update,
+                Some(PartialHistory {
+                    canonical_rows: 4,
+                    first_id_prefix: Some(CementPrefix { id: 3, rows: 1 }),
+                }),
+            )
+            .unwrap()
+            .expect_drawn();
+        assert_eq!(
+            driver.emission,
+            EmissionState {
+                emitted_cement: 3,
+                emitted_rows: 2,
+            }
+        );
     }
 
     #[test]

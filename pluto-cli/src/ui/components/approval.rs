@@ -12,16 +12,24 @@ pub struct ApprovalView;
 
 impl RegionView for ApprovalView {
     fn render(&self, ctx: &mut ViewContext) {
-        let Some(approval) = ctx.env.screen.modals().approval() else {
-            return;
-        };
-        render_approval(approval, ctx);
+        let cement_before_approval =
+            matches!(ctx.lines.last(), Some(line) if line.region == Region::Cement);
+        Self::render_with_cement_boundary(ctx, cement_before_approval);
     }
 }
 
-fn render_approval(approval: &ApprovalState, ctx: &mut ViewContext) {
+impl ApprovalView {
+    pub(crate) fn render_with_cement_boundary(ctx: &mut ViewContext, cement_before_approval: bool) {
+        let Some(approval) = ctx.env.screen.modals().approval() else {
+            return;
+        };
+        render_approval(approval, ctx, cement_before_approval);
+    }
+}
+
+fn render_approval(approval: &ApprovalState, ctx: &mut ViewContext, cement_before_approval: bool) {
     let width = ctx.width.max(1);
-    if matches!(ctx.lines.last(), Some(line) if line.region == Region::Cement) {
+    if cement_before_approval {
         ctx.push_plain(Region::Palette, "", None);
     }
     ctx.push_line(rule(width, ctx.theme.status));

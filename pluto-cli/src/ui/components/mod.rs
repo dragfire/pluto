@@ -74,6 +74,9 @@ pub struct ViewEnv<'a> {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TranscriptHints {
     pub cement_live_separator: bool,
+    /// Settled transcript content immediately precedes a front palette or
+    /// approval surface, including when the rendered frame omits old history.
+    pub cement_before_front_surface: bool,
     /// The last rendered transcript block needs a visual boundary before state
     /// chrome. Compact session updates provide their own boundary.
     pub state_band_boundary: bool,

@@ -1,4 +1,4 @@
-//! Deterministic profiling of the resize-reflow path.
+//! Deterministic profiling workloads for the interactive renderer.
 //!
 //! This is intentionally an opt-in diagnostic, not a timing assertion: it
 //! counts terminal work and verifies the reflow replay stays within the cap.
@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use pluto_engine::agent::{AgentEvent, ApprovalCall, ToolBatchCall, ToolStatus};
+use pluto_engine::history::{HistoryEntry, Message, Role};
 use pluto_engine::tools::ApprovalReason;
 
 use crate::runtime::event_loop::{UiMessage, reduce_ui_message};
@@ -100,6 +101,92 @@ pub struct StreamCancellationMetrics {
     pub acknowledgement_duration: std::time::Duration,
     pub payload_bytes: usize,
     pub line_breaks: usize,
+}
+
+#[derive(Debug, Default)]
+pub struct ComposerHistoryMetrics {
+    pub frames: usize,
+    pub elapsed: std::time::Duration,
+    pub payload_bytes: usize,
+    pub line_breaks: usize,
+    pub terminal_rows: usize,
+}
+
+/// Profile repeated composer input over a resumed transcript through the
+/// production reducer and renderer. The baseline frames settle the renderer's
+/// history cache before timing the key events.
+pub fn profile_composer_history_workload(
+    registry: Arc<CommandRegistry>,
+    history_turns: usize,
+    keystrokes: usize,
+) -> Result<ComposerHistoryMetrics> {
+    anyhow::ensure!(
+        history_turns > 0,
+        "composer history needs at least one turn"
+    );
+    anyhow::ensure!(keystrokes > 0, "composer profile needs at least one key");
+
+    let size = Size::new(120, 40);
+    let mut entries = Vec::with_capacity(history_turns.saturating_mul(2));
+    for turn in 0..history_turns {
+        entries.push(HistoryEntry::Message(Message {
+            role: Role::User,
+            content: format!(
+                "profile prompt {turn:04}: {}",
+                "inspect this project ".repeat(4)
+            ),
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+            reasoning: None,
+            tool_status: None,
+        }));
+        entries.push(HistoryEntry::Message(Message {
+            role: Role::Assistant,
+            content: format!(
+                "profile response {turn:04}: {}",
+                "settled transcript row ".repeat(8)
+            ),
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+            reasoning: None,
+            tool_status: None,
+        }));
+    }
+
+    let mut state = UiState::new(Arc::clone(&registry));
+    state.restore_transcript(&entries, usize::MAX);
+    let mut renderer = ActiveRenderer::with_backend(
+        CountingBackend::new(size.width, size.height),
+        Theme::dark(),
+        size.width,
+        size.height,
+        pluto_tui::geometry::Position::new(0, 0),
+        None,
+    );
+    renderer.render(&mut state, size.width, size.height, FrameRequest::Update)?;
+    renderer.backend_mut().take_work();
+
+    let started = Instant::now();
+    for index in 0..keystrokes {
+        state.reduce(UiEvent::Key(Key::Char(if index % 2 == 0 {
+            'x'
+        } else {
+            'y'
+        })));
+        renderer.render(&mut state, size.width, size.height, FrameRequest::Update)?;
+    }
+    let elapsed = started.elapsed();
+    let backend = renderer.backend_mut();
+    let work = backend.take_work();
+    let terminal_rows =
+        backend.terminal.scrollback_lines().len() + backend.terminal.visible_lines().len();
+    Ok(ComposerHistoryMetrics {
+        frames: keystrokes,
+        elapsed,
+        payload_bytes: work.payload_bytes,
+        line_breaks: work.line_breaks,
+        terminal_rows,
+    })
 }
 
 /// Profile queued text through the runtime's production reduction and redraw
@@ -1692,6 +1779,16 @@ pub fn run_resize_profiler() -> Result<()> {
         "source-backed busy phases: frames={} max-rows={} bytes={} line-breaks={}",
         phased.frames, phased.max_frame_rows, phased.payload_bytes, phased.line_breaks,
     );
+    let composer = profile_composer_history_workload(Arc::clone(&registry), 80, 64)?;
+    println!(
+        "source-backed composer over settled history: keys={} elapsed={:.1}ms bytes={} \
+         line-breaks={} terminal-rows={}",
+        composer.frames,
+        composer.elapsed.as_secs_f64() * 1e3,
+        composer.payload_bytes,
+        composer.line_breaks,
+        composer.terminal_rows,
+    );
     let reasoning_fold = profile_reasoning_fold_workload(&registry)?;
     println!(
         "source-backed reasoning fold: frames={} max-rows={} bytes={} line-breaks={}",
@@ -1766,7 +1863,7 @@ mod tests {
         profile_approval_workload, profile_auto_approve_status_workload,
         profile_blocked_reflow_workload, profile_busy_phases_workload,
         profile_compact_activity_workload, profile_compact_read_burst_workload,
-        profile_covered_append_under_bounded_history_workload,
+        profile_composer_history_workload, profile_covered_append_under_bounded_history_workload,
         profile_large_cement_append_workload, profile_palette_coverage_append_workload,
         profile_palette_reflow_workload, profile_production_resize_workload,
         profile_reasoning_fold_workload, profile_startup_floor_append_workload,
@@ -1833,6 +1930,15 @@ mod tests {
         let metrics = profile_busy_phases_workload(&test_registry()).unwrap();
         assert_eq!(metrics.frames, 5);
         assert!(metrics.max_frame_rows > 0);
+        assert!(metrics.payload_bytes > 0);
+        assert!(metrics.line_breaks > 0);
+    }
+
+    #[test]
+    fn composer_history_profile_runs_repeated_input_over_a_resumed_transcript() {
+        let metrics = profile_composer_history_workload(test_registry(), 80, 12).unwrap();
+        assert_eq!(metrics.frames, 12);
+        assert!(metrics.terminal_rows > 0);
         assert!(metrics.payload_bytes > 0);
         assert!(metrics.line_breaks > 0);
     }

@@ -13,7 +13,7 @@ use crate::ui::components::provider_setup::ProviderSetupView;
 use crate::ui::components::session_picker::SessionPickerView;
 use crate::ui::components::state_band::StateBandView;
 use crate::ui::components::status::StatusView;
-use crate::ui::components::transcript::TranscriptView;
+use crate::ui::components::transcript::{TranscriptHistoryState, TranscriptView};
 use crate::ui::components::{RegionView, ViewContext, ViewEnv};
 use crate::ui::modal::Modal;
 use crate::ui::overlay::OverlayState;
@@ -28,6 +28,22 @@ use crate::ui::command::test_registry;
 use pluto_tui::frame::Frame;
 use pluto_tui::render::Region;
 
+use pluto_tui::frame::CementPrefix;
+
+#[derive(Debug, Clone)]
+pub(crate) struct TrackedLayout {
+    pub frame: Frame,
+    pub history: TranscriptHistoryState,
+    pub first_id_prefix: Option<CementPrefix>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum TranscriptLayoutMode {
+    Full,
+    LiveOnly,
+    Incremental(Option<TranscriptHistoryState>),
+}
+
 #[cfg(test)]
 pub fn layout(screen: &Screen, width: u16, term_height: u16, theme: &Theme) -> Frame {
     let registry = test_registry();
@@ -41,7 +57,15 @@ pub fn layout_with_registry(
     theme: &Theme,
     registry: &CommandRegistry,
 ) -> Frame {
-    layout_impl(screen, width, term_height, theme, registry, true)
+    layout_impl(
+        screen,
+        width,
+        term_height,
+        theme,
+        registry,
+        TranscriptLayoutMode::Full,
+    )
+    .frame
 }
 
 pub fn layout_live_with_registry(
@@ -51,7 +75,32 @@ pub fn layout_live_with_registry(
     theme: &Theme,
     registry: &CommandRegistry,
 ) -> Frame {
-    layout_impl(screen, width, term_height, theme, registry, false)
+    layout_impl(
+        screen,
+        width,
+        term_height,
+        theme,
+        registry,
+        TranscriptLayoutMode::LiveOnly,
+    )
+    .frame
+}
+
+pub(crate) fn layout_tracked_with_registry(
+    screen: &Screen,
+    width: u16,
+    term_height: u16,
+    theme: &Theme,
+    registry: &CommandRegistry,
+) -> TrackedLayout {
+    layout_impl(
+        screen,
+        width,
+        term_height,
+        theme,
+        registry,
+        TranscriptLayoutMode::Full,
+    )
 }
 
 fn layout_impl(
@@ -60,18 +109,35 @@ fn layout_impl(
     term_height: u16,
     theme: &Theme,
     registry: &CommandRegistry,
-    include_history: bool,
-) -> Frame {
+    mode: TranscriptLayoutMode,
+) -> TrackedLayout {
     let width = width.max(1);
     let mut ctx = ViewContext::new(ViewEnv { screen, registry }, width, theme);
 
-    let hints = if include_history {
-        TranscriptView.render(&mut ctx)
-    } else {
-        TranscriptView::render_live_only(&mut ctx)
+    let transcript = match mode {
+        TranscriptLayoutMode::Full => TranscriptView::render_tracked(&mut ctx, None),
+        TranscriptLayoutMode::Incremental(previous) => {
+            TranscriptView::render_tracked(&mut ctx, previous)
+        }
+        TranscriptLayoutMode::LiveOnly => {
+            let hints = TranscriptView::render_live_only(&mut ctx);
+            crate::ui::components::transcript::TranscriptRender {
+                hints,
+                history: TranscriptHistoryState::default(),
+                first_id_prefix: None,
+            }
+        }
     };
 
-    compose_live_tail(&mut ctx, screen, width, term_height, theme, registry, hints);
+    compose_live_tail(
+        &mut ctx,
+        screen,
+        width,
+        term_height,
+        theme,
+        registry,
+        transcript.hints,
+    );
 
     let overlay_visible = screen.modals().overlay().is_some();
 
@@ -90,7 +156,54 @@ fn layout_impl(
     let cement_live =
         !overlay_visible && has_live && transcript_live_height > term_height.max(1) as usize;
 
-    FrameBuilder::new().cement_live(cement_live).finish(ctx)
+    TrackedLayout {
+        frame: FrameBuilder::new().cement_live(cement_live).finish(ctx),
+        history: transcript.history,
+        first_id_prefix: transcript.first_id_prefix,
+    }
+}
+
+/// Normalize live overflow once and format only history that has not already
+/// been placed. An unsplittable live block may remain oversized; when the
+/// cement attempt changes nothing, its first layout is already the final one.
+pub(crate) fn normalize_tracked_with_registry(
+    screen: &mut Screen,
+    theme: &Theme,
+    width: u16,
+    term_height: u16,
+    registry: &CommandRegistry,
+    previous: Option<TranscriptHistoryState>,
+) -> TrackedLayout {
+    normalize_mode(
+        screen,
+        theme,
+        width,
+        term_height,
+        registry,
+        TranscriptLayoutMode::Incremental(previous),
+    )
+}
+
+fn normalize_mode(
+    screen: &mut Screen,
+    theme: &Theme,
+    width: u16,
+    term_height: u16,
+    registry: &CommandRegistry,
+    mode: TranscriptLayoutMode,
+) -> TrackedLayout {
+    let mut next = layout_impl(screen, width, term_height, theme, registry, mode);
+    if next.frame.cement_live {
+        let item_count = screen.transcript().cemented().len();
+        screen.cement_live_prefix();
+        // Every successful cement transition appends at least one item. The
+        // clipped activity path leaves this count unchanged, as does an
+        // unsplittable Markdown block, so both retain the first layout pass.
+        if screen.transcript().cemented().len() > item_count {
+            next = layout_impl(screen, width, term_height, theme, registry, mode);
+        }
+    }
+    next
 }
 
 /// Compose the live tail: the front modal or palette, then the pinned state
@@ -111,7 +224,7 @@ fn compose_live_tail(
     // temporarily covers the band just as it covers other live chrome.
     let (front_is_overlay, approval_is_front) = match screen.modals().top() {
         Some(Modal::Approval(_)) => {
-            ApprovalView.render(ctx);
+            ApprovalView::render_with_cement_boundary(ctx, hints.cement_before_front_surface);
             (true, true)
         }
         Some(Modal::Overlay(overlay)) => {
@@ -119,7 +232,7 @@ fn compose_live_tail(
             (true, false)
         }
         None => {
-            PaletteView.render(ctx);
+            PaletteView::render_with_cement_boundary(ctx, hints.cement_before_front_surface);
             (false, false)
         }
     };
@@ -323,12 +436,15 @@ pub fn normalize_with_registry(
     term_height: u16,
     registry: &CommandRegistry,
 ) -> Frame {
-    let mut next = layout_with_registry(screen, width, term_height, theme, registry);
-    if next.cement_live {
-        screen.cement_live_prefix();
-        next = layout_with_registry(screen, width, term_height, theme, registry);
-    }
-    next
+    normalize_mode(
+        screen,
+        theme,
+        width,
+        term_height,
+        registry,
+        TranscriptLayoutMode::Full,
+    )
+    .frame
 }
 
 pub fn normalize_live_with_registry(
@@ -338,12 +454,15 @@ pub fn normalize_live_with_registry(
     term_height: u16,
     registry: &CommandRegistry,
 ) -> Frame {
-    let mut next = layout_live_with_registry(screen, width, term_height, theme, registry);
-    if next.cement_live {
-        screen.cement_live_prefix();
-        next = layout_live_with_registry(screen, width, term_height, theme, registry);
-    }
-    next
+    normalize_mode(
+        screen,
+        theme,
+        width,
+        term_height,
+        registry,
+        TranscriptLayoutMode::LiveOnly,
+    )
+    .frame
 }
 
 #[cfg(test)]

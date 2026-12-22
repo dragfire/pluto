@@ -17,6 +17,7 @@ use crate::ui::command::CommandRegistry;
 use crate::ui::components::Behavior;
 use crate::ui::components::input::InputBehavior;
 use crate::ui::components::palette::PaletteBehavior;
+use crate::ui::components::transcript::TranscriptHistoryState;
 use crate::ui::contract::{Effects, Key, PlutoEvent, Reducer, UiCommand, UiEffect, UiEvent};
 use crate::ui::modal::Modal;
 use crate::ui::modal::approval::ApprovalAction;
@@ -249,14 +250,66 @@ impl UiState {
         )
     }
 
-    /// Read-only layout used while terminal geometry is still changing.
-    /// Unlike `render_frame`, this must never trigger the overflow-to-cement
-    /// model transition.
+    /// Read-only live-tail layout used for resize previews. Ordinary updates
+    /// use `tracked_frame` so their transcript boundary follows cached layout
+    /// metadata without formatting settled history. Unlike `render_frame`, this
+    /// never triggers the overflow-to-cement transition.
     pub fn preview_frame(&self, theme: &Theme, width: u16, height: u16) -> view::Frame {
         let Some(content_width) = inline_content_width(width) else {
             return view::Frame::default();
         };
         view::layout_live_with_registry(&self.model, content_width, height, theme, &self.registry)
+    }
+
+    /// Normalize one update while formatting only newly settled transcript
+    /// items. `None` establishes a canonical baseline after startup or replay.
+    pub(crate) fn tracked_frame(
+        &mut self,
+        theme: &Theme,
+        width: u16,
+        height: u16,
+        previous: Option<TranscriptHistoryState>,
+    ) -> view::TrackedLayout {
+        let Some(content_width) = inline_content_width(width) else {
+            return view::TrackedLayout {
+                frame: view::Frame::default(),
+                history: previous.unwrap_or_default(),
+                first_id_prefix: None,
+            };
+        };
+        view::normalize_tracked_with_registry(
+            &mut self.model,
+            theme,
+            content_width,
+            height,
+            &self.registry,
+            previous,
+        )
+    }
+
+    /// Render the normalized model with its complete cemented transcript and
+    /// corresponding history metadata. Overlay repaints index canonical rows,
+    /// so their frame and cache must come from this same layout pass.
+    pub(crate) fn canonical_tracked_frame(
+        &self,
+        theme: &Theme,
+        width: u16,
+        height: u16,
+    ) -> view::TrackedLayout {
+        let Some(content_width) = inline_content_width(width) else {
+            return view::TrackedLayout {
+                frame: view::Frame::default(),
+                history: TranscriptHistoryState::default(),
+                first_id_prefix: None,
+            };
+        };
+        view::layout_tracked_with_registry(
+            &self.model,
+            content_width,
+            height,
+            theme,
+            &self.registry,
+        )
     }
 
     /// Normalize live overflow once, then render only the capped canonical

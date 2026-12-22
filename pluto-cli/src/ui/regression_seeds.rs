@@ -11,7 +11,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use crate::ui::command::test_registry;
-use crate::ui::contract::{Key, Reducer, UiEffect, UiEvent};
+use crate::ui::contract::{Key, PlutoEvent, Reducer, UiEffect, UiEvent};
 use crate::ui::frame::ScreenCompile;
 use crate::ui::screen::Screen;
 use crate::ui::screen::test_api::ScreenTestExt;
@@ -2973,6 +2973,81 @@ fn state_band_counts_streaming_tool_arguments_as_model_activity() {
     assert!(
         !band.iter().any(|line| line.contains("Still thinking")),
         "streaming tool arguments were treated as a quiet wait: {band:#?}"
+    );
+}
+
+/// A compact tool rail can be clipped completely on a one-row terminal. Its
+/// separator still belongs to scrollback, so the next durable block cannot
+/// attach directly to the preceding prompt.
+#[test]
+fn clipped_activity_keeps_its_separator_in_terminal_scrollback() {
+    let size = Size::new(80, 1);
+    let mut state = UiState::new(test_registry());
+    state
+        .screen_mut()
+        .set_layout(crate::ui::screen::statusline::UiLayout::Zen);
+    state
+        .screen_mut()
+        .set_activity_detail(ActivityDetail::Compact);
+    state.screen_mut().start_session("clipped activity");
+    for character in "separator-marker".chars() {
+        state.reduce(UiEvent::Key(Key::Char(character)));
+    }
+    state.reduce(UiEvent::Key(Key::Enter));
+    let mut renderer = crate::runtime::renderer::ActiveRenderer::with_backend(
+        VirtualTerminal::new(size.width, size.height),
+        Theme::dark(),
+        size.width,
+        size.height,
+        Position::new(0, 0),
+        None,
+    );
+    renderer
+        .render(
+            &mut state,
+            size.width,
+            size.height,
+            crate::runtime::renderer::FrameRequest::Update,
+        )
+        .unwrap();
+
+    state.reduce(UiEvent::App(PlutoEvent::Agent(
+        AgentEvent::ToolCallPreparing {
+            name: "write_file".into(),
+            args_bytes: 64,
+        },
+    )));
+    renderer
+        .render(
+            &mut state,
+            size.width,
+            size.height,
+            crate::runtime::renderer::FrameRequest::Update,
+        )
+        .unwrap();
+
+    let terminal = renderer.backend_mut();
+    let scrollback = terminal.scrollback_lines();
+    let marker = scrollback
+        .iter()
+        .position(|row| row.contains("separator-marker"))
+        .expect("submitted prompt reached scrollback");
+    assert_eq!(
+        scrollback.get(marker + 1).map(|row| row.trim()),
+        Some(""),
+        "the clipped activity separator reached native scrollback: {scrollback:?}"
+    );
+    let visible = terminal.visible_lines();
+    assert!(
+        visible.iter().any(|row| row.contains("❯")),
+        "composer stays visible after activity clipping: {visible:?}"
+    );
+    assert!(
+        !scrollback
+            .iter()
+            .chain(visible.iter())
+            .any(|row| row.contains("Preparing write")),
+        "activity rows were clipped from the one-row viewport"
     );
 }
 
