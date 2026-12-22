@@ -97,9 +97,10 @@ impl AgentTransitionDto {
 /// Make the database and its WAL sidecars owner-only.
 ///
 /// Transcripts hold whole files from the workspace, so the store is as
-/// sensitive as the source it quotes. SQLite creates these with the process
-/// umask, which on an ordinary system is world-readable, and the sidecars are
-/// created by SQLite rather than by us — hence naming all three.
+/// sensitive as the source it quotes. The database file itself is already
+/// owner-only before SQLite sees it ([`prepare_database_file`]); this is the
+/// sweep for the `-wal` and `-shm` sidecars, which only SQLite creates and
+/// which it creates with the process umask.
 ///
 /// A failure is logged rather than fatal: a session that cannot start because
 /// a chmod failed is worse than one whose file is as private as the directory
@@ -129,6 +130,42 @@ fn restrict_database_files(path: &str) {
     let _ = path;
 }
 
+/// Create the session database owner-only *before* SQLite opens it, and tighten
+/// an existing file's mode in the same step.
+///
+/// SQLite creates a missing database with the process umask — `0644` on an
+/// ordinary system — and [`restrict_database_files`] can only tighten it after
+/// the pool has connected, switched to WAL, and migrated the schema. That
+/// window covers writes into a file that may already hold a real transcript,
+/// readable by any local user for the duration. `persist.rs` opens `config.toml`
+/// and `credentials.toml` owner-only from the first byte; the session database,
+/// the file that quotes workspace source, must not be the exception.
+///
+/// `OpenOptions::mode` applies only when the file is created, so an existing
+/// file is chmodded explicitly. Neither path truncates or writes: SQLite still
+/// owns every byte of it.
+fn prepare_database_file(path: &str) -> Result<()> {
+    if path == ":memory:" {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(crate::persist::OWNER_ONLY)
+            .open(path)
+            .map_err(sqlx::Error::from)?;
+        file.set_permissions(std::fs::Permissions::from_mode(crate::persist::OWNER_ONLY))
+            .map_err(sqlx::Error::from)?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 #[derive(Debug)]
 pub(crate) struct SqliteStore {
     pool: SqlitePool,
@@ -136,6 +173,10 @@ pub(crate) struct SqliteStore {
 
 impl SqliteStore {
     pub(crate) async fn connect(path: &str) -> Result<Self> {
+        // Before the pool opens the file, not after the migrations: see
+        // `prepare_database_file`.
+        prepare_database_file(path)?;
+
         let options = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true);
@@ -1289,6 +1330,64 @@ mod tests {
             loaded[1].rule.key(),
             &GrantKey::Argv(vec!["cargo".to_string(), "check".to_string()])
         );
+    }
+
+    /// The session database must be owner-only from the moment it exists.
+    ///
+    /// `restrict_database_files` runs only after the pool has connected and
+    /// migrated, so before it a fresh database sat at the process umask. A
+    /// transcript quotes workspace source; another local user reading it for
+    /// even the length of a migration is the bug this closes.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_new_database_is_owner_only_from_the_moment_it_exists() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pluto.db");
+        let path = path.to_str().unwrap();
+
+        let store = SqliteStore::connect(path).await.unwrap();
+        let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        drop(store);
+
+        assert_eq!(mode, crate::persist::OWNER_ONLY, "mode was {mode:o}");
+    }
+
+    /// A database an earlier run left world-readable is tightened before the
+    /// pool opens it, and keeps what it held.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_existing_world_readable_database_is_tightened_by_connect() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pluto.db");
+        let path = path.to_str().unwrap();
+        let workspace = WorkspaceKey::from("/tmp/project".to_string());
+        let now = SystemTime::now();
+
+        let store = SqliteStore::connect(path).await.unwrap();
+        store
+            .save_grant(
+                &workspace,
+                &workspace_rule("cargo test", Duration::from_secs(3600), now),
+            )
+            .await
+            .unwrap();
+        drop(store);
+
+        // Whatever an earlier run — or an older Pluto — left behind.
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let before = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(before, 0o644, "setup mode was {before:o}");
+
+        let reopened = SqliteStore::connect(path).await.unwrap();
+        let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, crate::persist::OWNER_ONLY, "mode was {mode:o}");
+
+        let loaded = reopened.load_grants(&workspace, now).await.unwrap();
+        assert_eq!(loaded.len(), 1);
     }
 
     /// A grant outlives the connection that wrote it.
