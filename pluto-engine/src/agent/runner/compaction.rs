@@ -1,11 +1,21 @@
-//! The compaction seams the runner's request path works in terms of.
-//!
-//! The attempt the pre-assembly step settled on, the continuation an actor waits
-//! for while a summary streams, and the history snapshot a summary reports
-//! against. Types and pure history helpers: the decision they describe can be
-//! read without the loop that produces them.
+use std::collections::HashSet;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
-use super::*;
+use tokio_util::sync::CancellationToken;
+
+use super::AgentRunner;
+use crate::agent::compaction::{
+    CompactionRequest, KEEP_RECENT_ENTRIES, MIN_BUDGET_FOR_SUMMARY_BYTES, ModelCompactor,
+    SUMMARY_MAX_OUTPUT_TOKENS, SUMMARY_SYSTEM_PROMPT, compaction_threshold_bytes,
+    min_reclaim_bytes,
+};
+use crate::agent::protocol::{AgentEvent, AgentInput, CompactionBudgetDecision, CompactionFailure};
+use crate::agent::{AgentError, Result};
+use crate::context::{BYTES_PER_TOKEN, message_bytes};
+use crate::history::{HistoryEntry, IdentifiedHistoryEntry, Message, MessageId, Role};
+use crate::providers::TokenUsage;
+use crate::store::{CompactedHistory, HistoryStore as _};
 
 /// What the pre-assembly compaction attempt settled on.
 pub(super) enum CompactionAttempt {
@@ -33,7 +43,7 @@ pub(super) enum CompactionContinuation {
 
 pub(super) async fn await_compaction_continuation(
     continue_rx: tokio::sync::oneshot::Receiver<bool>,
-    cancel_token: &tokio_util::sync::CancellationToken,
+    cancel_token: &CancellationToken,
 ) -> Result<CompactionContinuation> {
     tokio::select! {
         biased;
@@ -70,7 +80,7 @@ impl From<&CompactedHistory> for CompactionHistorySnapshot {
     }
 }
 
-pub(super) fn track_compaction_group(entry: &HistoryEntry, pending: &mut HashSet<String>) {
+fn track_compaction_group(entry: &HistoryEntry, pending: &mut HashSet<String>) {
     match entry {
         HistoryEntry::Message(message) => {
             for call in &message.tool_calls {
@@ -89,13 +99,13 @@ pub(super) fn track_compaction_group(entry: &HistoryEntry, pending: &mut HashSet
     }
 }
 
-pub(super) fn entry_is_user(entry: &HistoryEntry) -> bool {
+fn entry_is_user(entry: &HistoryEntry) -> bool {
     matches!(entry, HistoryEntry::Message(message) if message.role == Role::User)
 }
 
 pub(super) fn selected_user_prompts_are_pinned(
     compacted: &CompactedHistory,
-    selected: &[crate::history::IdentifiedHistoryEntry],
+    selected: &[IdentifiedHistoryEntry],
     newer_user_in_tail: bool,
 ) -> bool {
     if selected.is_empty() || !selected.iter().all(|item| entry_is_user(&item.entry)) {
@@ -110,5 +120,408 @@ pub(super) fn selected_user_prompts_are_pinned(
         (false, true) => selected.len() == 1,
         (true, false) => selected.len() == 1,
         (true, true) => false,
+    }
+}
+
+impl AgentRunner {
+    pub(super) async fn attempt_compaction(
+        &self,
+        session_id: &str,
+        budget: Option<usize>,
+        model_silence_timeout: Duration,
+        cancel_token: &CancellationToken,
+    ) -> Result<CompactionAttempt> {
+        let mode = self.compaction_mode();
+        let compacted = self.history_store.load_compacted(session_id).await?;
+        let mut history_snapshot = CompactionHistorySnapshot::from(&compacted);
+        let active = compacted.clone().into_messages();
+        let active_bytes: usize = active.iter().map(message_bytes).sum();
+        let Some(budget) = budget.filter(|_| mode.summarizes()) else {
+            return Ok(CompactionAttempt::Prepared {
+                messages: active,
+                failure: None,
+                history_snapshot,
+            });
+        };
+        // A small request budget cannot carry a useful checkpoint and its live
+        // tail, so the bounded fallback trim handles it directly.
+        if budget < MIN_BUDGET_FOR_SUMMARY_BYTES {
+            return Ok(CompactionAttempt::Prepared {
+                messages: active,
+                failure: None,
+                history_snapshot,
+            });
+        }
+
+        if active_bytes <= compaction_threshold_bytes(budget) {
+            return Ok(CompactionAttempt::Prepared {
+                messages: active,
+                failure: None,
+                history_snapshot,
+            });
+        }
+
+        // Scoped so the guard is released before the first `await` below: a
+        // `std::sync::MutexGuard` is not `Send`, and holding one across an
+        // await would make this whole task unspawnable.
+        let suppression = {
+            let mut retry = self
+                .compaction_retry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if retry.may_attempt(history_snapshot.durable_history_bytes) {
+                None
+            } else {
+                Some(
+                    retry
+                        .take_abandoned_notice()
+                        .then_some(CompactionFailure::Abandoned),
+                )
+            }
+        };
+        if let Some(failure) = suppression {
+            return Ok(CompactionAttempt::Prepared {
+                messages: active,
+                failure,
+                history_snapshot,
+            });
+        }
+
+        let Some(candidate_boundary) = self
+            .history_store
+            .checkpoint_boundary(session_id, KEEP_RECENT_ENTRIES)
+            .await?
+        else {
+            return Ok(self.compaction_deferred(active, history_snapshot, budget));
+        };
+        // A boundary that does not advance past the active checkpoint would
+        // summarize a summary and reclaim nothing.
+        if compacted
+            .checkpoint
+            .as_ref()
+            .is_some_and(|checkpoint| candidate_boundary <= checkpoint.covers_through_id)
+        {
+            return Ok(self.compaction_deferred(active, history_snapshot, budget));
+        }
+
+        let previous_cover = compacted
+            .checkpoint
+            .as_ref()
+            .map(|checkpoint| checkpoint.covers_through_id);
+        let span = self
+            .history_store
+            .load_entries_span(session_id, previous_cover, candidate_boundary)
+            .await?;
+        let summary_system = Message {
+            role: Role::System,
+            content: SUMMARY_SYSTEM_PROMPT.to_string(),
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+            reasoning: None,
+            tool_status: None,
+        };
+        let prior_checkpoint = compacted.checkpoint.as_ref().map(|checkpoint| Message {
+            role: Role::Assistant,
+            content: format!("Previous context checkpoint:\n{}", checkpoint.content),
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+            reasoning: None,
+            tool_status: None,
+        });
+        let system_and_output_bytes = message_bytes(&summary_system)
+            .saturating_add(SUMMARY_MAX_OUTPUT_TOKENS as usize * BYTES_PER_TOKEN);
+        let summary_input_limit = budget.saturating_sub(system_and_output_bytes);
+        let mut used_bytes = compacted.pinned.iter().map(message_bytes).sum::<usize>();
+        used_bytes = used_bytes.saturating_add(prior_checkpoint.as_ref().map_or(0, message_bytes));
+        let mut pending_calls = HashSet::new();
+        let mut safe_len = 0;
+        for (index, identified) in span.iter().enumerate() {
+            let message = identified.entry.clone().into_message();
+            let message_size = message_bytes(&message);
+            if used_bytes.saturating_add(message_size) > summary_input_limit {
+                break;
+            }
+            used_bytes = used_bytes.saturating_add(message_size);
+            track_compaction_group(&identified.entry, &mut pending_calls);
+            if pending_calls.is_empty() {
+                safe_len = index + 1;
+            }
+        }
+        if safe_len == 0 {
+            return Ok(self.compaction_deferred(active, history_snapshot, budget));
+        }
+        let selected = &span[..safe_len];
+        let newer_user_in_tail = span[safe_len..]
+            .iter()
+            .any(|entry| entry_is_user(&entry.entry))
+            || compacted.tail.iter().skip(span.len()).any(entry_is_user);
+        if selected_user_prompts_are_pinned(&compacted, selected, newer_user_in_tail) {
+            return Ok(self.compaction_deferred(active, history_snapshot, budget));
+        }
+        let boundary = selected.last().map(|entry| entry.id).ok_or_else(|| {
+            AgentError::Failure("bounded compaction span lost its boundary".to_string())
+        })?;
+        let covered_entries = selected.len();
+        let mut covered = Vec::with_capacity(
+            covered_entries + compacted.pinned.len() + usize::from(prior_checkpoint.is_some()),
+        );
+        covered.extend(compacted.pinned.iter().cloned());
+        if let Some(checkpoint) = prior_checkpoint {
+            covered.push(checkpoint);
+        }
+        covered.extend(
+            selected
+                .iter()
+                .map(|identified| identified.entry.clone().into_message()),
+        );
+        let summary_request_bytes = message_bytes(&summary_system)
+            .saturating_add(covered.iter().map(message_bytes).sum::<usize>());
+        let reserved_tokens = u64::try_from(summary_request_bytes.div_ceil(BYTES_PER_TOKEN))
+            .unwrap_or(u64::MAX)
+            .saturating_add(u64::from(SUMMARY_MAX_OUTPUT_TOKENS));
+        let input = CompactionRequest { covered };
+
+        let (decision_tx, decision_rx) = tokio::sync::oneshot::channel();
+        self.input_tx
+            .send(AgentInput::CompactionStarted {
+                reserved_tokens,
+                decision: Some(decision_tx),
+            })
+            .await?;
+        let decision = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => return Ok(CompactionAttempt::Cancelled),
+            decision = decision_rx => decision.map_err(|_| AgentError::InputChannelClosed)?,
+        };
+        match decision {
+            CompactionBudgetDecision::Proceed => {}
+            CompactionBudgetDecision::Declined(kind) => {
+                tracing::debug!(?kind, "summarization deferred by the prompt-turn budget");
+                return Ok(self.compaction_deferred(active, history_snapshot, budget));
+            }
+            CompactionBudgetDecision::StopTurn(_) => {
+                return Ok(CompactionAttempt::BudgetExhausted);
+            }
+        }
+
+        let provider = self
+            .provider_for(self.spec().provider_id())
+            .ok_or_else(|| {
+                AgentError::Configuration(format!(
+                    "unknown provider: {}",
+                    self.spec().provider_id()
+                ))
+            })?;
+        let compactor = ModelCompactor::new(provider, model_silence_timeout);
+        self.emit(AgentEvent::ContextCompacting).await?;
+
+        let outcome = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => return Ok(CompactionAttempt::Cancelled),
+            outcome = compactor.compact(input) => outcome,
+        };
+
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                match self
+                    .finish_compaction(reserved_tokens, None, cancel_token)
+                    .await?
+                {
+                    CompactionContinuation::Continue => {}
+                    CompactionContinuation::StopTurn => {
+                        return Ok(CompactionAttempt::BudgetExhausted);
+                    }
+                    CompactionContinuation::Cancelled => {
+                        return Ok(CompactionAttempt::Cancelled);
+                    }
+                }
+                return Ok(self.compaction_failed(
+                    session_id,
+                    active,
+                    history_snapshot,
+                    budget,
+                    CompactionFailure::Provider(error.to_string()),
+                ));
+            }
+        };
+        if let Some(usage) = &outcome.usage {
+            self.emit(AgentEvent::AuxiliaryUsage {
+                usage: Some(usage.clone()),
+            })
+            .await?;
+        }
+        match self
+            .finish_compaction(reserved_tokens, outcome.usage.as_ref(), cancel_token)
+            .await?
+        {
+            CompactionContinuation::Continue => {}
+            CompactionContinuation::StopTurn => {
+                return Ok(CompactionAttempt::BudgetExhausted);
+            }
+            CompactionContinuation::Cancelled => {
+                return Ok(CompactionAttempt::Cancelled);
+            }
+        }
+
+        // Before anything is written and before any byte count is taken: a
+        // truncated summary reclaims the most of all, by saying the least.
+        let summary = match outcome.validate() {
+            Ok(summary) => summary.to_string(),
+            Err(rejection) => {
+                return Ok(self.compaction_failed(
+                    session_id,
+                    active,
+                    history_snapshot,
+                    budget,
+                    CompactionFailure::Unusable(rejection.detail()),
+                ));
+            }
+        };
+
+        let invalidated_calls = self
+            .history_store
+            .covered_tool_call_ids(session_id, boundary)
+            .await?;
+        self.history_store
+            .save_checkpoint(session_id, boundary, &summary)
+            .await?;
+        for call in invalidated_calls {
+            self.execution_context.forget_call(&call);
+        }
+
+        let after = self.history_store.load_compacted(session_id).await?;
+        history_snapshot = CompactionHistorySnapshot::from(&after);
+        let messages = after.clone().into_messages();
+        let after_bytes: usize = messages.iter().map(message_bytes).sum();
+        let reclaimed = active_bytes.saturating_sub(after_bytes);
+        let required = min_reclaim_bytes(budget);
+        if reclaimed < required {
+            // The checkpoint stays, but the growth gap prevents repeatedly
+            // spending a summary request on marginal relief.
+            return Ok(self.compaction_failed(
+                session_id,
+                messages,
+                history_snapshot,
+                budget,
+                CompactionFailure::Ineffective {
+                    reclaimed_bytes: reclaimed,
+                    required_bytes: required,
+                },
+            ));
+        }
+
+        self.compaction_retry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record_success();
+        // The trim notice is keyed on a growing touched-count; a successful
+        // compaction resets the boundary, so the next genuine trim must be able
+        // to report itself again.
+        self.trim_reported.store(0, Ordering::Relaxed);
+
+        self.emit(AgentEvent::ContextCompacted {
+            reclaimed_bytes: reclaimed,
+            covered_entries,
+        })
+        .await?;
+
+        Ok(CompactionAttempt::Prepared {
+            messages,
+            failure: None,
+            history_snapshot,
+        })
+    }
+
+    async fn finish_compaction(
+        &self,
+        reserved_tokens: u64,
+        usage: Option<&TokenUsage>,
+        cancel_token: &CancellationToken,
+    ) -> Result<CompactionContinuation> {
+        let (continue_tx, continue_rx) = tokio::sync::oneshot::channel();
+        self.input_tx
+            .send(AgentInput::CompactionFinished {
+                reserved_tokens,
+                usage: usage.cloned(),
+                continue_turn: Some(continue_tx),
+            })
+            .await?;
+        await_compaction_continuation(continue_rx, cancel_token).await
+    }
+
+    /// Record a failed attempt and hand back the messages to assemble anyway.
+    ///
+    /// One place, so the retry bookkeeping cannot be forgotten on one of the
+    /// several failure paths — which is how an attempt comes to repeat on every
+    /// request.
+    pub(super) fn compaction_failed(
+        &self,
+        session_id: &str,
+        messages: Vec<Message>,
+        history_snapshot: CompactionHistorySnapshot,
+        budget: usize,
+        failure: CompactionFailure,
+    ) -> CompactionAttempt {
+        let mut failure = failure;
+        let failure_kind = match &failure {
+            CompactionFailure::Provider(_) => "provider",
+            CompactionFailure::Unusable(_) => "unusable_summary",
+            CompactionFailure::Ineffective { .. } => "ineffective",
+            CompactionFailure::Abandoned => "abandoned",
+        };
+        if crate::providers::payload_logging_enabled() {
+            tracing::warn!(
+                session_id,
+                failure_kind,
+                reason = %failure.message(),
+                "context summarization did not produce an effective request; trimming instead"
+            );
+        } else {
+            tracing::warn!(
+                session_id,
+                failure_kind,
+                "context summarization did not produce an effective request; trimming instead"
+            );
+        }
+        let mut retry = self
+            .compaction_retry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &failure {
+            CompactionFailure::Provider(_) | CompactionFailure::Unusable(_) => {
+                retry.record_failure(history_snapshot.durable_history_bytes, budget);
+            }
+            CompactionFailure::Ineffective { .. } => {
+                retry.record_ineffective(history_snapshot.durable_history_bytes, budget);
+            }
+            CompactionFailure::Abandoned => retry.record_abandoned(),
+        }
+        if retry.take_abandoned_notice() {
+            failure = CompactionFailure::Abandoned;
+        }
+        drop(retry);
+        CompactionAttempt::Prepared {
+            messages,
+            failure: Some(failure),
+            history_snapshot,
+        }
+    }
+
+    fn compaction_deferred(
+        &self,
+        messages: Vec<Message>,
+        history_snapshot: CompactionHistorySnapshot,
+        budget: usize,
+    ) -> CompactionAttempt {
+        self.compaction_retry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record_deferred(history_snapshot.durable_history_bytes, budget);
+        CompactionAttempt::Prepared {
+            messages,
+            failure: None,
+            history_snapshot,
+        }
     }
 }

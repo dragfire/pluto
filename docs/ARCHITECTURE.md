@@ -123,7 +123,7 @@ Verified against: `pluto-cli/src/runtime/bootstrap.rs`, `runtime/acp.rs`,
 
 `pluto-engine/src/agent/` separates what an agent *is* from how one *runs*.
 `spec.rs` (`Agent`, `AgentSpec`, `ToolFilter`), `catalog.rs`, `markdown.rs`, and
-`resolve.rs` are the definition half and are frontend-neutral; `runner.rs`,
+`resolve.rs` are the definition half and are frontend-neutral; `runner/`,
 `fsm.rs`, and `protocol.rs` are the runtime half and own channels and tasks.
 
 `AgentCatalog` is built at bootstrap from four sources, in precedence and cycle
@@ -221,7 +221,7 @@ Each `spawn_tool_task` emits `ToolStarted`, calls `ToolRegistry::execute_call` w
 
 There is no broad `SecurityManager`, permission-profile hierarchy, or workspace-trust mode. The actual gates are:
 
-1. **`ToolFilter`** (`agent/runner.rs`, `pub enum ToolFilter { All, Subset(Vec<String>), None }`) — a static, per-`AgentSpec` allowlist checked once, when the model's tool calls arrive. It answers "may this agent type call this tool at all," not "should this specific invocation be allowed to touch this path/run this command." Calls outside the filter fault the whole turn (`run_loop`'s `LlmCompleted` handling, which turns a disallowed call into `LlmFailed`).
+1. **`ToolFilter`** (`agent/spec.rs`, `pub enum ToolFilter { All, Subset(Vec<String>), None }`) — a static, per-`AgentSpec` allowlist checked once, when the model's tool calls arrive. It answers "may this agent type call this tool at all," not "should this specific invocation be allowed to touch this path/run this command." Calls outside the filter fault the whole turn (`run_loop`'s `LlmCompleted` handling, which turns a disallowed call into `LlmFailed`).
 2. **`ExecutionContext` path confinement** (`tools/context.rs`) — real and enforced for every filesystem tool. `resolve_existing` and `resolve_write_target` both canonicalize the target (`std::fs::canonicalize`), reject paths containing `..` components before that, and then require the canonical result to `starts_with(&self.workspace_root)` (`ensure_in_workspace`). All four fs tools route through this: `read.rs:87`, `edit.rs:54`, `list.rs:74` call `resolve_existing`; `write.rs:69` calls `resolve_write_target`. This is genuine sandboxing for filesystem access — it is the one place the old document's confidence was earned.
 3. **External sandbox runner** (`tools/bash.rs`, `tools/context.rs`) — `bash` defaults to `execution = "sandboxed"` and sends a versioned JSON request to the configured `[tools.sandbox_runner]` executable. The runner is the isolation boundary and may wrap a container, VM, or platform-native sandbox. Pluto supplies no permissive fallback: a missing runner is an error.
 4. **One-call host approval** — `execution = "host"` enters `AwaitingApproval`. The TUI shows the exact arguments and accepts allow-once or deny; ACP presents one exact-call permission request and also supports an explicitly session-scoped grant. Denial becomes a tool error so the model can recover, and sibling calls continue. Headless mode has no trusted human channel and always denies. Host execution still strips provider credentials and enforces timeout/output limits, but otherwise has the user's OS authority.
@@ -278,7 +278,7 @@ Verified against `pluto-cli/src/runtime/event_loop.rs`, `pluto-cli/src/runtime/e
 
 ## Request sizing, summarization, and trimming
 
-`spawn_llm_task` (`agent/runner.rs`) resolves a provenance-aware history
+`spawn_llm_task` (`agent/runner/tasks.rs`) resolves a provenance-aware history
 policy before each provider request. Automatic sizing reserves bounded output
 and safety headroom, accounts for the system prompt, enabled tool schemas, and
 plan text, then converts the remaining input allowance with the fixed
