@@ -933,22 +933,22 @@ mod coordination_tests {
             assert_eq!(
                 renderer.driver.backend().visible_lines(),
                 driver.backend().visible_lines(),
-                "visible rows after event {index}: {event_name}"
+                "visible rows after event {index} at {width}x{height}: {event_name}"
             );
             assert_eq!(
                 renderer.driver.backend().scrollback_lines(),
                 driver.backend().scrollback_lines(),
-                "scrollback after event {index}: {event_name}"
+                "scrollback after event {index} at {width}x{height}: {event_name}"
             );
             assert_eq!(
                 renderer.driver.backend().cursor(),
                 driver.backend().cursor(),
-                "cursor after event {index}: {event_name}"
+                "cursor after event {index} at {width}x{height}: {event_name}"
             );
             assert_eq!(
                 fast.screen(),
                 canonical.screen(),
-                "model after event {index}: {event_name}"
+                "model after event {index} at {width}x{height}: {event_name}"
             );
             previous = reference;
         }
@@ -1005,7 +1005,8 @@ mod coordination_tests {
         ];
 
         // A fixed seed: the sweep is a deterministic test, not a lottery. A
-        // failure names the case, its size, and the events that produced it.
+        // failure names the event that diverged and the size it was drawn at;
+        // the seed reproduces which case reached it.
         let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
         for case in 0..128u32 {
             let mut events = Vec::with_capacity(16);
@@ -1332,6 +1333,37 @@ mod coordination_tests {
         );
         let terminal = terminal(&renderer).join("\n");
         assert_eq!(terminal.matches("zebra").count(), 1, "{terminal}");
+    }
+
+    /// The cached row counts are a function of the width they were wrapped at,
+    /// so a frame drawn at another width must not number a continuing block
+    /// from them. Nothing else here renders one renderer at two widths: the
+    /// resize paths reconstruct, and the sweep builds a renderer per case.
+    #[test]
+    fn a_width_change_drops_the_settled_cache_rather_than_numbering_rows_at_the_old_one() {
+        let mut state = session(24);
+        let mut renderer = tall_renderer(100);
+        renderer
+            .render(&mut state, WIDTH, 100, FrameRequest::Update)
+            .expect("draw canonical history");
+
+        let reused = renderer.update_layout(&mut state, WIDTH, 100);
+        assert!(
+            reused.partial_history.is_some(),
+            "the settled cache was not reused at the width it was taken at"
+        );
+
+        let widened = renderer.update_layout(&mut state, WIDTH + 10, 100);
+        assert!(
+            widened.partial_history.is_none(),
+            "a width change sent a partial frame numbered from row counts \
+             wrapped at {WIDTH}"
+        );
+        assert_eq!(
+            widened.history.processed_items,
+            state.screen().transcript().cemented().len(),
+            "the canonical layout did not see the whole transcript"
+        );
     }
 
     #[test]

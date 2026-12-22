@@ -467,7 +467,14 @@ pub fn normalize_live_with_registry(
 
 #[cfg(test)]
 mod tests {
-    use super::needs_input_spacer;
+    use super::{
+        layout_tracked_with_registry, needs_input_spacer, normalize_tracked_with_registry,
+    };
+    use crate::ui::command::test_registry;
+    use crate::ui::screen::Screen;
+    use crate::ui::screen::test_api::ScreenTestExt;
+    use crate::ui::transcript::{CementedItem, LiveContent};
+    use pluto_tui::theme::Theme;
 
     #[test]
     fn input_spacer_policy_accounts_for_every_region_boundary() {
@@ -485,5 +492,45 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    /// A cache taken before the transcript shrank (`/clear`, compaction) names
+    /// items that are gone: its cursor, its row total and its visible boundary
+    /// all describe the longer transcript. Numbering a frame from that would
+    /// describe a transcript that no longer exists, so the state is dropped
+    /// and the transcript is laid out whole, as the canonical frame does.
+    #[test]
+    fn a_cache_taken_before_the_transcript_shrank_lays_it_out_whole() {
+        let registry = test_registry();
+        let theme = Theme::dark();
+        let (width, height) = (80, 24);
+        let mut screen = Screen::new();
+        for (id, text) in [(1u64, "first settled row"), (2, "second settled row")] {
+            screen
+                .transcript_mut()
+                .push_cemented_for_test(CementedItem::new(id, LiveContent::Echo(text.into())));
+        }
+        let stale = layout_tracked_with_registry(&screen, width, height, &theme, &registry).history;
+        assert_eq!(stale.processed_items, 2);
+
+        // The transcript shrinks under the cache.
+        screen.transcript_mut().pop_cemented_for_test();
+
+        let healed = normalize_tracked_with_registry(
+            &mut screen,
+            &theme,
+            width,
+            height,
+            &registry,
+            Some(stale),
+        );
+        let canonical = layout_tracked_with_registry(&screen, width, height, &theme, &registry);
+
+        assert_eq!(
+            healed.history, canonical.history,
+            "the shrunken transcript was described by the stale cache"
+        );
+        assert_eq!(healed.frame.lines, canonical.frame.lines);
+        assert!(healed.first_id_prefix.is_none());
     }
 }

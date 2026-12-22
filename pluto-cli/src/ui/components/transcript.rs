@@ -62,13 +62,18 @@ impl TranscriptView {
         ctx: &mut ViewContext,
         previous: Option<TranscriptHistoryState>,
     ) -> TranscriptRender {
-        let mut history = previous.unwrap_or_default();
         let cemented = ctx.env.screen.transcript().cemented();
-        let start = if previous.is_some() {
-            history.processed_items.min(cemented.len())
-        } else {
-            0
-        };
+        // A cursor past the end of the list means the transcript shrank since
+        // the cache was taken (`/clear`, compaction). Nothing in that state
+        // describes this transcript — `canonical_rows`, the visible boundary and
+        // the separator's owner all name items that are gone — so it is dropped
+        // and the frame is laid out whole, which is what the caller's canonical
+        // frame produces anyway.
+        let previous = previous.filter(|previous| previous.processed_items <= cemented.len());
+        let mut history = previous.unwrap_or_default();
+        // A cached cursor is inside the list by the filter above, and a fresh
+        // state starts at zero, so this is the index to render from either way.
+        let start = history.processed_items;
         // `/expand <n>` ordinals are stable because the prior count is cached;
         // the key path never scans the settled prefix to rediscover it.
         for item in cemented.iter().skip(start) {
