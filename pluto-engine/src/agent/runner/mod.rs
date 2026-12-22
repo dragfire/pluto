@@ -4163,12 +4163,15 @@ mod tests {
     #[test]
     fn compaction_provider_fault_details_stay_out_of_default_logs() {
         let (default_log, failure_detail) = capture_runner_compaction_failure(false);
-        let default_warnings: Vec<&str> = default_log
-            .lines()
-            .filter(|line| {
-                line.contains("context summarization did not produce an effective request")
-            })
-            .collect();
+        // The capture is global, so a test running beside this one that fails a
+        // summary logs the same sentence into the same buffer. Its warning
+        // carries a different session id, and counting it made this assertion a
+        // race: seen as 4 lines where the one this test emits is 1.
+        let ours = |line: &&str| {
+            line.contains("context summarization did not produce an effective request")
+                && line.contains("session_id=\"compaction-log\"")
+        };
+        let default_warnings: Vec<&str> = default_log.lines().filter(ours).collect();
         assert_eq!(default_warnings.len(), 1, "{default_log}");
         assert!(
             default_warnings[0].contains("failure_kind=\"provider\""),
@@ -4186,12 +4189,7 @@ mod tests {
         );
 
         let (payload_log, payload_failure_detail) = capture_runner_compaction_failure(true);
-        let payload_warnings: Vec<&str> = payload_log
-            .lines()
-            .filter(|line| {
-                line.contains("context summarization did not produce an effective request")
-            })
-            .collect();
+        let payload_warnings: Vec<&str> = payload_log.lines().filter(ours).collect();
         assert_eq!(payload_warnings.len(), 1, "{payload_log}");
         assert!(
             payload_warnings[0].contains(COMPACTION_PROVIDER_SENTINEL),
