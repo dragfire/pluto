@@ -321,6 +321,50 @@ fn probe(
 /// `sandbox-exec` earlier in a user's `PATH` would be an easy way to remove one.
 pub(crate) const SEATBELT_EXECUTABLE: &str = "/usr/bin/sandbox-exec";
 
+/// Whether Seatbelt may actually apply a profile in this environment.
+///
+/// `cfg(target_os = "macos")` says `sandbox-exec` exists; it does not say this
+/// process is allowed to use it. Inside a nested sandbox, a container, or a CI
+/// image without the entitlement, every invocation fails with `sandbox_apply:
+/// Operation not permitted` — and the Seatbelt tests then report an environment
+/// refusal as a regression in Pluto. One real profile applied to `/usr/bin/true`
+/// answers the only question those tests depend on.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn seatbelt_can_run() -> bool {
+    use std::process::Command;
+    use std::sync::OnceLock;
+
+    static PROBE: OnceLock<bool> = OnceLock::new();
+    *PROBE.get_or_init(|| {
+        matches!(
+            Command::new(SEATBELT_EXECUTABLE)
+                .args(["-p", "(version 1)", "/usr/bin/true"])
+                .output(),
+            Ok(output) if output.status.success()
+        )
+    })
+}
+
+/// Skip a Seatbelt test, loudly, when this environment cannot run one.
+///
+/// `CI` fails instead of skipping: an image that cannot run the platform
+/// sandbox is a configuration bug worth seeing red, not a reason to go quiet.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn require_seatbelt(test_name: &str) -> bool {
+    if seatbelt_can_run() {
+        return true;
+    }
+    assert!(
+        std::env::var_os("CI").is_none(),
+        "{test_name} requires a working Seatbelt sandbox, but sandbox-exec cannot apply a profile here"
+    );
+    eprintln!(
+        "skipping {test_name}: sandbox-exec cannot apply a profile in this environment \
+         (nested sandbox or missing entitlement)"
+    );
+    false
+}
+
 /// Resolve symlinks before a path becomes a policy rule.
 ///
 /// Seatbelt matches on the *resolved* path, so `/var/folders/x` never matches
@@ -676,6 +720,9 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn a_hostile_workspace_name_does_not_defeat_the_real_sandbox() {
+        if !require_seatbelt("a hostile workspace name does not defeat the real sandbox") {
+            return;
+        }
         use std::process::Command;
 
         let root = tempfile::tempdir().unwrap();
@@ -732,6 +779,9 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn the_generated_profile_still_permits_work_inside_the_workspace() {
+        if !require_seatbelt("the generated profile still permits work inside the workspace") {
+            return;
+        }
         use std::process::Command;
 
         let root = tempfile::tempdir().unwrap();
@@ -800,6 +850,9 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn auto_selects_seatbelt_on_macos_when_nothing_is_configured() {
+        if !require_seatbelt("auto selects seatbelt on macOS when nothing is configured") {
+            return;
+        }
         let workspace = tempfile::tempdir().unwrap();
         assert_eq!(
             detect(crate::config::SandboxMode::Auto, None, workspace.path()),

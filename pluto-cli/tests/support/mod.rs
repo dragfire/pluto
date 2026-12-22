@@ -14,17 +14,80 @@ use unicode_width::UnicodeWidthStr;
 const POLL_INTERVAL: Duration = Duration::from_millis(40);
 static NEXT_SOCKET: AtomicU64 = AtomicU64::new(0);
 
+/// Whether this environment can run the tmux suites at all.
+///
+/// `tmux -V` alone is not enough: in a nested sandbox or a locked-down
+/// container tmux ships and answers `-V` while every `new-session` fails with
+/// `fork failed: Operation not permitted`, which turns the gate red for a
+/// reason that has nothing to do with the change under test. The probe is one
+/// real detached session, created and then killed.
+fn tmux_can_run_sessions() -> bool {
+    use std::sync::OnceLock;
+
+    static PROBE: OnceLock<bool> = OnceLock::new();
+    *PROBE.get_or_init(|| {
+        let available = matches!(
+            Command::new("tmux").arg("-V").output(),
+            Ok(output) if output.status.success()
+        );
+        if !available {
+            return false;
+        }
+        // A dedicated socket, so the probe can never borrow a server that some
+        // other tmux session started outside this environment's restrictions:
+        // that server would fork the probe's window happily while every real
+        // launch — which starts its own server under the same restrictions —
+        // still failed.
+        let socket = format!("pluto-capability-probe-{}", std::process::id());
+        let marker = std::env::temp_dir().join(format!("pluto-tmux-probe-{}", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        let launched = Command::new("tmux")
+            .args([
+                "-L",
+                &socket,
+                "new-session",
+                "-d",
+                "-s",
+                "probe",
+                "sh",
+                "-c",
+            ])
+            .arg(format!("printf ok > '{}'", marker.display()))
+            .status();
+        let created = matches!(launched, Ok(status) if status.success());
+        // The pane command is what has to run. A tmux that reports a created
+        // session but cannot fork its window proves nothing, and that is
+        // exactly the failure this probe exists to catch.
+        let mut ran = false;
+        if created {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if marker.exists() {
+                    ran = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+        let _ = Command::new("tmux")
+            .args(["-L", &socket, "kill-server"])
+            .status();
+        let _ = std::fs::remove_file(&marker);
+        ran
+    })
+}
+
 pub fn require_tmux(test_name: &str) -> bool {
-    let available =
-        matches!(Command::new("tmux").arg("-V").output(), Ok(output) if output.status.success());
-    if available {
+    if tmux_can_run_sessions() {
         return true;
     }
     assert!(
         std::env::var_os("CI").is_none(),
         "{test_name} requires tmux, but tmux is unavailable in CI"
     );
-    eprintln!("skipping {test_name}: tmux is unavailable");
+    eprintln!(
+        "skipping {test_name}: tmux is unavailable or cannot create a session in this environment"
+    );
     false
 }
 

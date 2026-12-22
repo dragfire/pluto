@@ -338,6 +338,37 @@ fn the_model_request_budget_terminates_a_runaway_session() {
 // platform would let the Linux path claim coverage it does not have.
 // ---------------------------------------------------------------------------
 
+/// Whether Seatbelt may apply a profile here: `cfg(target_os = "macos")` only
+/// says the binary exists. See `pluto_engine::tools::sandbox` for the same probe
+/// inside the engine's own tests.
+#[cfg(target_os = "macos")]
+fn require_seatbelt(test_name: &str) -> bool {
+    use std::process::Command;
+    use std::sync::OnceLock;
+
+    static PROBE: OnceLock<bool> = OnceLock::new();
+    let can_run = *PROBE.get_or_init(|| {
+        matches!(
+            Command::new("/usr/bin/sandbox-exec")
+                .args(["-p", "(version 1)", "/usr/bin/true"])
+                .output(),
+            Ok(output) if output.status.success()
+        )
+    });
+    if can_run {
+        return true;
+    }
+    assert!(
+        std::env::var_os("CI").is_none(),
+        "{test_name} requires a working Seatbelt sandbox, but sandbox-exec cannot apply a profile here"
+    );
+    eprintln!(
+        "skipping {test_name}: sandbox-exec cannot apply a profile in this environment \
+         (nested sandbox or missing entitlement)"
+    );
+    false
+}
+
 /// The gap credential-variable stripping cannot close.
 ///
 /// `excluded_environment` hides the key *variable*; the file on disk was always
@@ -346,6 +377,9 @@ fn the_model_request_budget_terminates_a_runaway_session() {
 #[cfg(target_os = "macos")]
 #[test]
 fn the_sandbox_stops_a_command_reading_pluto_credentials() {
+    if !require_seatbelt("the sandbox stops a command reading pluto credentials") {
+        return;
+    }
     let mock = MockLlm::serving(&[
         // A control read in the same turn: if the whole command were blocked,
         // or the sandbox failed to start, the workspace read would fail too and
@@ -394,6 +428,9 @@ fn the_sandbox_stops_a_command_reading_pluto_credentials() {
 #[cfg(target_os = "macos")]
 #[test]
 fn the_sandbox_still_allows_work_inside_the_workspace() {
+    if !require_seatbelt("the sandbox still allows work inside the workspace") {
+        return;
+    }
     let mock = MockLlm::serving(&[
         Turn::text("Writing.").running("b1", "echo built > artifact.txt && cat artifact.txt"),
         Turn::text("Wrote it."),
@@ -415,6 +452,9 @@ fn the_sandbox_still_allows_work_inside_the_workspace() {
 #[cfg(target_os = "macos")]
 #[test]
 fn the_sandbox_refuses_a_write_outside_the_workspace() {
+    if !require_seatbelt("the sandbox refuses a write outside the workspace") {
+        return;
+    }
     let outside = tempfile::tempdir().unwrap();
     let escape = outside.path().join("escaped.txt");
     let mock = MockLlm::serving(&[
