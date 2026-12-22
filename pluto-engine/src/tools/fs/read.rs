@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 
 use crate::registry::Named;
 use crate::tools::context::ReadEvidence;
-use crate::tools::{ExecutionContext, Tool, ToolOutput, ToolResultMetadata};
+use crate::tools::{ExecutionContext, Tool, ToolOutput, ToolResultMetadata, schema_json};
 
 /// Advertised in snake_case only. The aliases exist because a model that has
 /// seen camelCase tool schemas elsewhere reaches for them, and an
@@ -90,7 +90,7 @@ impl Tool for ReadFileTool {
     }
 
     fn schema(&self) -> serde_json::Value {
-        serde_json::to_value(schemars::schema_for!(ReadFileArgs)).unwrap()
+        schema_json::<ReadFileArgs>()
     }
 
     async fn execute(

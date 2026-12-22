@@ -24,7 +24,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::registry::Named;
-use crate::tools::{ExecutionContext, Tool, ToolOutput};
+use crate::tools::{ExecutionContext, Tool, ToolOutput, schema_json};
 
 #[derive(Deserialize, JsonSchema)]
 struct SearchFilesArgs {
@@ -79,7 +79,7 @@ impl Tool for SearchFilesTool {
     }
 
     fn schema(&self) -> serde_json::Value {
-        serde_json::to_value(schemars::schema_for!(SearchFilesArgs)).unwrap()
+        schema_json::<SearchFilesArgs>()
     }
 
     async fn execute(

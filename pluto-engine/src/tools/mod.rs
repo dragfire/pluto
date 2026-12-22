@@ -358,6 +358,25 @@ impl From<String> for ToolOutput {
     }
 }
 
+/// The JSON schema a tool advertises for its arguments, derived from `T`.
+///
+/// `schemars::schema_for!` walks the derived `JsonSchema` impl and cannot fail,
+/// and serializing the `RootSchema` it returns cannot fail either: every map in
+/// it is keyed by `String` and every value is a JSON-representable `Schema`
+/// node. One helper states that once, instead of seven `schema()` impls each
+/// carrying their own `unwrap` on a production path.
+///
+/// The fallback is deliberate rather than an `unwrap` in disguise: if a future
+/// `JsonSchema` impl did produce something unserializable, the model loses a
+/// precise tool description rather than the session losing its terminal.
+pub(crate) fn schema_json<T: schemars::JsonSchema>() -> serde_json::Value {
+    let schema = schemars::schema_for!(T);
+    serde_json::to_value(schema).unwrap_or_else(|error| {
+        tracing::error!(%error, "could not serialize a tool's argument schema");
+        serde_json::json!({"type": "object"})
+    })
+}
+
 #[async_trait]
 pub trait Tool: Named + Send + Sync + fmt::Debug {
     fn description(&self) -> &'static str;
@@ -560,6 +579,26 @@ fn build_base_registry() -> ToolRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `schema_json` is the only place a tool's argument schema is serialized.
+    /// If its fallback ever fired, every tool would advertise an empty object
+    /// schema and the model would lose its argument descriptions, so assert the
+    /// derived content survives for every registered tool.
+    #[test]
+    fn every_tool_schema_carries_its_derived_properties() {
+        let registry = build_registry();
+        for schema in registry.schemas() {
+            let name = schema["function"]["name"].as_str().unwrap();
+            let parameters = &schema["function"]["parameters"];
+            let properties = parameters["properties"]
+                .as_object()
+                .unwrap_or_else(|| panic!("{name} advertises no properties: {parameters}"));
+            assert!(
+                !properties.is_empty(),
+                "{name} advertises an empty property set"
+            );
+        }
+    }
 
     #[test]
     fn a_failed_tool_call_can_carry_an_artifact_for_history_trim() {

@@ -15,7 +15,7 @@ use crate::tools::fs::{
     read_within_limit, revalidate_target, sha256_bytes, validate_digest,
 };
 use crate::tools::session_changes::{ChangeKind, record_change};
-use crate::tools::{ExecutionContext, Tool, ToolOutput, ToolResultMetadata};
+use crate::tools::{ExecutionContext, Tool, ToolOutput, ToolResultMetadata, schema_json};
 
 #[derive(Clone, Copy, Default, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -68,7 +68,7 @@ impl Tool for WriteFileTool {
     }
 
     fn schema(&self) -> serde_json::Value {
-        serde_json::to_value(schemars::schema_for!(WriteFileArgs)).unwrap()
+        schema_json::<WriteFileArgs>()
     }
 
     async fn execute(

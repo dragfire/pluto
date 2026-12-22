@@ -9,7 +9,7 @@ use crate::registry::Named;
 use crate::tools::sandbox::{self, SEATBELT_EXECUTABLE, SandboxBackend};
 use crate::tools::{
     ApprovalReason, ExecutionContext, ExecutionGrant, ExecutionRequirement, GrantKey, Tool,
-    ToolOutput,
+    ToolOutput, schema_json,
 };
 
 /// The command line a sandbox wrapper should run.
@@ -128,8 +128,7 @@ impl Tool for BashTool {
     }
 
     fn schema(&self) -> serde_json::Value {
-        let schema = schemars::schema_for!(BashArgs);
-        serde_json::to_value(&schema).unwrap()
+        schema_json::<BashArgs>()
     }
 
     fn execution_requirement(

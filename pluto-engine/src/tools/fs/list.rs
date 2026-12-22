@@ -20,7 +20,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::registry::Named;
-use crate::tools::{ExecutionContext, Tool, ToolOutput};
+use crate::tools::{ExecutionContext, Tool, ToolOutput, schema_json};
 
 /// Depth ceiling. Beyond this a listing stops being a listing — it is a
 /// `search_files` query with no pattern, at the price of the whole tree.
@@ -64,7 +64,7 @@ impl Tool for ListDirectoryTool {
     }
 
     fn schema(&self) -> serde_json::Value {
-        serde_json::to_value(schemars::schema_for!(ListDirectoryArgs)).unwrap()
+        schema_json::<ListDirectoryArgs>()
     }
 
     async fn execute(
