@@ -142,8 +142,8 @@ pub enum Workload {
     /// by `driver::cement_inline_rows`.
     LargeCementAppend,
     /// One announced batch of `read_file` calls, held and collapsed by the
-    /// grouping path: mid-batch the live region shows the collapsed
-    /// `⠹ Reading N files…` row, and settling cements a single `ToolGroup`.
+    /// grouping path: mid-batch the live region shows a railed row per call
+    /// with held results marked `✓`, and settling cements a single `ToolGroup`.
     ToolBatch,
     /// A long mixed compact segment: bounded live receipt updates followed by
     /// cementing and expansion of the deterministic activity transcript.
@@ -632,8 +632,8 @@ impl RenderCase {
             Workload::ToolBatch => {
                 // The batch starts mid-flight: the roster announced, every
                 // call started, two results already held — so the ordinary
-                // normalize/compile stages render the collapsed
-                // `⠹ Reading 6 files…` live row via `Screen::live_tool_rows`,
+                // normalize/compile stages render the live verbose tool rail
+                // with settled and running rows via `Transcript::live_tool_rows`,
                 // and the cycle driver settles the rest to cement the group.
                 screen.on_event(AgentEvent::ToolBatch {
                     calls: batch_roster(TOOL_BATCH_SIZE),
@@ -1390,9 +1390,9 @@ fn tall_answer(turn: usize) -> String {
 }
 
 /// Drives the batch workload through its two render states on the ordinary
-/// non-purge path: first the mid-batch frame (collapsed live row over held
-/// results), then the remaining results — whose final `ToolResult` triggers
-/// `Screen::flush_batch` and cements the group — and its frame.
+/// non-purge path: first the mid-batch frame (live rail with held results
+/// already marked `✓`), then the remaining results — whose final `ToolResult`
+/// triggers `Transcript::flush_batch` and cements the group — and its frame.
 fn new_tool_batch_cycle(mut case: RenderCase) -> usize {
     let compiler = FrameCompiler::new(Theme::dark());
     let mut driver = FrameDriver::new(VirtualTerminal::new(case.size.width, case.size.height));
@@ -1416,9 +1416,9 @@ fn new_tool_batch_cycle(mut case: RenderCase) -> usize {
         *previous = frame;
     };
 
-    // Mid-batch: the collapsed live row. Two results were already held by the
-    // constructor; settle the rest in completion order, so the final result
-    // flushes the roster and cements the group in dispatch order.
+    // Mid-batch: the live rail over held and running calls. Two results were
+    // already held by the constructor; settle the rest in completion order,
+    // so the final result flushes the roster and cements the group in order.
     render(&mut case, &mut previous);
     for index in [1, 4, 2, 5] {
         case.screen.on_event(batch_read_result(index));

@@ -9,8 +9,8 @@ use crate::ui::transcript::policy::{
     REASONING_WINDOW_ROWS, is_promoted_call, reasoning_body_width,
 };
 use crate::ui::transcript::{
-    ActivityCall, ActivityDetail, ActivityState, CementedItem, LiveContent, LiveToolRow,
-    PreparingCall, Rail, ReasoningState, ToolCallPreparation, ToolGroupMember,
+    ActivityCall, ActivityDetail, ActivityState, CementedItem, LiveContent, PreparingCall, Rail,
+    ReasoningState, ToolCallPreparation, ToolGroupMember,
 };
 use crossterm::style::Color;
 use pluto_engine::agent::{BudgetKind, BudgetUsage, ToolStatus};
@@ -85,39 +85,62 @@ const ORDINAL_GAP: usize = 2;
 /// in `ActivityState` and is available through expansion.
 const MAX_LIVE_ACTIVITY_ROWS: usize = 8;
 
-/// One spinner row per in-flight tool call, in dispatch order — except where a
-/// batch dispatched three or more calls to the same groupable tool, which
-/// collapse to a single `⠹ Reading 5 files…` row. `Screen::live_tool_rows`
-/// owns that decision, including counting calls that have already settled but
-/// not yet cemented, so the row does not tick down as results land.
+/// Verbose live tool rail: every in-flight call and every result still held
+/// by an open batch, in dispatch order inside one `╭─` / `│` / `╰─` frame.
 ///
-/// The marker animates on [`SPINNER_FRAMES`], the same cycle the `Thinking`
-/// label turns on, because these rows *replace* that label: `on_tool_started`
-/// empties the live region, so a static marker here would stop the only moving
-/// thing on screen at the exact moment the work started. A long call — a
-/// `write_file` of a large file, a `bash` that builds — would then be
-/// indistinguishable from a hung UI.
+/// The rail stays live until its calls settle because cement cannot be
+/// revised: a running row animates on [`SPINNER_FRAMES`], and a batch-mate's
+/// result flips that row to `✓`/`✗`/`⊘` in place. `flush_batch` then moves the
+/// whole batch into scrollback with its full output, so no call is ever frozen
+/// mid-flight or cemented twice.
 pub(crate) fn render_running(screen: &Screen, width: u16, tick: usize, theme: &Theme) -> Vec<Row> {
     if screen.transcript().activity_detail() == ActivityDetail::Compact {
         return Vec::new();
     }
-    let frame = SPINNER_FRAMES[tick % SPINNER_FRAMES.len()];
-    screen
-        .transcript()
-        .live_tool_rows()
-        .iter()
-        .flat_map(|row| {
-            let text = match row {
-                LiveToolRow::Individual { name, args } => toolview::call_label(name, args),
-                LiveToolRow::Group { name, count } => toolview::group_headline(name, *count, true),
-            };
-            rows(themed_wrapped(
-                &format!("{frame} {text}"),
-                width,
-                theme.tool_call,
-            ))
-        })
-        .collect()
+    let tool_rows = screen.transcript().live_tool_rows();
+    if tool_rows.is_empty() {
+        return Vec::new();
+    }
+
+    let header = if tool_rows.len() == 1 {
+        "╭─ 1 call".to_string()
+    } else {
+        format!("╭─ {} calls", tool_rows.len())
+    };
+    let mut rendered = vec![vec![styled(
+        &truncate_plain(&header, width as usize),
+        theme.muted,
+    )]];
+    let inner = width.saturating_sub(RAIL_WIDTH).max(1);
+    for row in &tool_rows {
+        let (marker, marker_color) = match row.status {
+            None => (SPINNER_FRAMES[tick % SPINNER_FRAMES.len()], theme.tool_call),
+            Some(ToolStatus::Ok) => ("✓", theme.tool_result),
+            Some(ToolStatus::Err) => ("✗", theme.error),
+            Some(ToolStatus::Cancelled) => ("⊘", theme.muted),
+        };
+        // Same target styling and verb family the settled block cements, so
+        // finishing a call only flips its marker (and `Searching` → `Searched`).
+        let view = toolview::tool_view(&row.name, &row.args, "");
+        let headline = tool_headline_spans(
+            &view,
+            &row.name,
+            marker,
+            marker_color,
+            theme,
+            row.status.is_none(),
+        );
+        for wrapped in wrap_styled(&headline, inner) {
+            let mut line = vec![styled("│ ", theme.muted)];
+            line.extend(wrapped);
+            rendered.push(truncate_middle_spans(&line, width as usize));
+        }
+    }
+    rendered.push(vec![styled(
+        &truncate_plain("╰─", width as usize),
+        theme.muted,
+    )]);
+    rendered
 }
 
 /// Render a cemented item inside its turn rail, or plainly when it has none.
@@ -256,7 +279,7 @@ pub(crate) fn render_tool(
     let view = tool_view(name, args, output);
     let truncated = view.is_truncated();
 
-    let mut headline = tool_headline_spans(&view, name, marker, color, theme);
+    let mut headline = tool_headline_spans(&view, name, marker, color, theme, false);
     if truncated && let Some(ordinal) = truncated_ordinal {
         push_ordinal(&mut headline, ordinal, width, theme);
     }
@@ -307,6 +330,7 @@ fn tool_headline_spans(
     marker: &str,
     color: Color,
     theme: &Theme,
+    running: bool,
 ) -> Vec<Span> {
     // Elided, not whole: a headline is scanned, and an unbounded `bash` command
     // wraps over the result it introduces. The full command stays in the
@@ -330,7 +354,12 @@ fn tool_headline_spans(
     // directly beneath the rail rows of the receipt it belongs to, so a verb in
     // the accent here put `Edited` in violet one line under an aqua `Read` and
     // `Ran`. One thing, named the same way, gets one ink.
-    match toolview::call_verb(name) {
+    let verb = if running {
+        toolview::running_call_verb(name)
+    } else {
+        toolview::call_verb(name)
+    };
+    match verb {
         Some(verb) => spans.push(styled_bold(&gap(verb), theme.status)),
         None => spans.push(styled(&gap(name), theme.muted)),
     }
@@ -472,6 +501,7 @@ fn render_expanded_group(
             "✓",
             theme.tool_result,
             theme,
+            false,
         ));
         lines.extend(wrap_styled(&headline, width));
         lines.extend(view.rows(view.len(), body_width(width), theme));
@@ -1948,7 +1978,7 @@ fn render_activity_edit(
     theme: &Theme,
 ) -> Vec<Row> {
     let view = tool_view(name, args, output);
-    let headline = tool_headline_spans(&view, name, "✓", theme.tool_result, theme);
+    let headline = tool_headline_spans(&view, name, "✓", theme.tool_result, theme, false);
     let mut rendered = vec![truncate_middle_spans(&headline, width as usize)];
     // Show the diff when it fits the budget `tool_view` already sizes for a
     // mutation; fall back to the diffstat alone when it does not. `+66 -0` is
@@ -3540,6 +3570,7 @@ mod tests {
                 "✓",
                 theme.tool_result,
                 &theme,
+                false,
             ))
         };
 

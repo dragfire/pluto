@@ -1470,10 +1470,13 @@ fn an_in_flight_tool_row_animates_its_marker() {
 
     let marker = |screen: &Screen| {
         let rows = lines_in(&layout(screen, 60, 40, &Theme::dark()), Region::Live);
-        assert_eq!(rows.len(), 1, "{rows:?}");
-        let row = rows.into_iter().next().unwrap();
-        assert!(row.ends_with(" write_file(src/ui/view.rs)"), "{row}");
-        row.chars().next().unwrap()
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert_eq!(rows[0], "╭─ 1 call");
+        assert_eq!(rows[2], "╰─");
+        let body = &rows[1];
+        assert!(body.starts_with("│ "), "{rows:?}");
+        assert!(body.ends_with("Wrote  src/ui/view.rs"), "{rows:?}");
+        body.chars().nth(2).unwrap()
     };
 
     // Ticks only advance while the screen is busy, which a running call is.

@@ -35,7 +35,7 @@ pub(crate) use self::content::{
     SpinnerDetail, ToolCallPreparation, ToolGroupMember, expansion_of, paragraph_boundary,
 };
 use self::policy::is_promoted_call;
-use super::toolview::{GROUP_MIN, is_groupable};
+use super::toolview::GROUP_MIN;
 
 /// The transcript's state: cemented scrollback, the live region, and the
 /// bookkeeping that governs what may cross between them.
@@ -580,8 +580,82 @@ impl Transcript {
         if self.activity_detail == detail {
             return false;
         }
-        self.cement_activity_segment();
-        self.activity_detail = detail;
+        match detail {
+            ActivityDetail::Compact => {
+                // Verbose held results live only in `settled`, which Compact
+                // rendering never reads and compact `flush_batch` clears. Move
+                // them beside the still-running calls into one live compact
+                // rail; `running` stays populated so compact `on_tool_result`
+                // pairs each remaining result with its row by id.
+                self.cement_live();
+                let mut rows: Vec<(u64, ActivityCall)> = self
+                    .running
+                    .iter()
+                    .map(|tool| {
+                        (
+                            tool.seq,
+                            ActivityCall {
+                                id: tool.id.clone(),
+                                name: tool.name.clone(),
+                                args: tool.args.clone(),
+                                output: String::new(),
+                                status: None,
+                                workspace_root: self.workspace_root.clone(),
+                            },
+                        )
+                    })
+                    .chain(self.settled.iter().map(|tool| {
+                        (
+                            tool.seq,
+                            ActivityCall {
+                                id: tool.id.clone(),
+                                name: tool.name.clone(),
+                                args: tool.args.clone(),
+                                output: tool.output.clone(),
+                                status: Some(tool.status),
+                                workspace_root: self.workspace_root.clone(),
+                            },
+                        )
+                    }))
+                    .collect();
+                rows.sort_by_key(|(seq, _)| *seq);
+                self.settled.clear();
+                self.batch = None;
+                if rows.is_empty() {
+                    self.live = LiveContent::Empty;
+                } else {
+                    let mut activity = ActivityState::new();
+                    activity.calls = rows.into_iter().map(|(_, row)| row).collect();
+                    for call in &activity.calls {
+                        self.railed.insert(call.id.clone());
+                    }
+                    self.live = LiveContent::Activity(activity);
+                }
+                self.activity_detail = detail;
+            }
+            ActivityDetail::Verbose => {
+                // Cementing an unresolved compact rail freezes `•` rows that
+                // also render live from `running`, then re-render on result.
+                // Only resolved rows may cement; unresolved ones stay in
+                // `running`. Clearing `batch` lets late results take the
+                // immediate cement path instead of waiting on a partial roster.
+                self.batch = None;
+                if matches!(self.live, LiveContent::Activity(_)) {
+                    if let LiveContent::Activity(activity) = &mut self.live {
+                        activity.preparing = None;
+                        activity.calls.retain(|call| call.status.is_some());
+                    }
+                    self.cement_activity_segment();
+                }
+                self.activity_detail = detail;
+                if matches!(self.live, LiveContent::Empty)
+                    && self.running.is_empty()
+                    && self.settled.is_empty()
+                {
+                    self.settle_live();
+                }
+            }
+        }
         true
     }
 
@@ -941,6 +1015,7 @@ impl Transcript {
                 None => (u64::MAX, name, String::new(), false),
             };
             self.settled.push(SettledTool {
+                id: id.to_string(),
                 seq,
                 name,
                 args,
@@ -987,52 +1062,50 @@ impl Transcript {
         }
     }
 
-    /// The in-flight tool rows, in dispatch order, collapsed by the same rule
-    /// the batch flush uses.
+    /// The live verbose tool rail's rows, in dispatch order: one visible row
+    /// per call so a held batch result flips its own row's marker as it lands.
+    /// Grouping stays a cement-time decision in `flush_batch`, once the roster
+    /// is whole; hidden `update_plan` rows are excluded just as they are there.
     pub(crate) fn live_tool_rows(&self) -> Vec<LiveToolRow> {
-        let mut calls: Vec<(u64, &str, &str)> = self
+        let mut calls: Vec<(u64, LiveToolRow)> = self
             .running
             .iter()
-            .map(|tool| (tool.seq, tool.name.as_str(), tool.args.as_str()))
+            .filter(|tool| !content::is_hidden_task_update(&tool.name, None))
+            .map(|tool| {
+                (
+                    tool.seq,
+                    LiveToolRow {
+                        name: tool.name.clone(),
+                        args: tool.args.clone(),
+                        status: None,
+                    },
+                )
+            })
             .chain(
                 self.settled
                     .iter()
-                    .map(|tool| (tool.seq, tool.name.as_str(), tool.args.as_str())),
+                    .filter(|tool| !content::is_hidden_task_update(&tool.name, Some(tool.status)))
+                    .map(|tool| {
+                        (
+                            tool.seq,
+                            LiveToolRow {
+                                name: tool.name.clone(),
+                                args: tool.args.clone(),
+                                status: Some(tool.status),
+                            },
+                        )
+                    }),
             )
             .collect();
-        calls.sort_by_key(|&(seq, _, _)| seq);
-
-        let mut counts: HashMap<&str, usize> = HashMap::new();
-        for &(_, name, _) in &calls {
-            if is_groupable(name) {
-                *counts.entry(name).or_default() += 1;
-            }
-        }
-
-        let mut rows = Vec::new();
-        let mut emitted: HashSet<&str> = HashSet::new();
-        for &(_, name, args) in &calls {
-            let count = counts.get(name).copied().unwrap_or(0);
-            if count < GROUP_MIN {
-                rows.push(LiveToolRow::Individual {
-                    name: name.to_string(),
-                    args: args.to_string(),
-                });
-            } else if emitted.insert(name) {
-                rows.push(LiveToolRow::Group {
-                    name: name.to_string(),
-                    count,
-                });
-            }
-        }
-        rows
+        calls.sort_by_key(|(seq, _)| *seq);
+        calls.into_iter().map(|(_, row)| row).collect()
     }
 
     /// Number of dispatched calls the live tool presentation still owns.
     ///
-    /// This is deliberately a call count rather than live_tool_rows().len():
-    /// a grouped row can represent several calls, and state summaries need
-    /// progress over the actual work rather than over its collapsed rows.
+    /// Counts every in-flight and held call, including hidden `update_plan`
+    /// calls that `live_tool_rows` omits, so work is never reported as settled
+    /// while a dispatch is still outstanding.
     pub(crate) fn live_tool_count(&self) -> usize {
         self.running.len() + self.settled.len()
     }

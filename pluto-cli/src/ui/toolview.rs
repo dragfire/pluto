@@ -41,9 +41,9 @@ pub const MAX_TASK_BODY_LINES: usize = 16;
 /// still takes three rows; the alternative was ordinals that renumber when the
 /// terminal moves.
 ///
-/// Only the *cemented* form elides. `render_expanded_tool` and the live spinner
-/// row both build their text from an unelided [`call_target`], so the full
-/// command is always one `ctrl+o` away and always visible while it runs.
+/// Only the expanded form is unelided. `render_expanded_tool` builds its text
+/// from an unelided [`call_target`]; both the live tool rail and the cemented
+/// headline use `elided_target`, so a long command never pushes its rail open.
 pub(crate) const MAX_TARGET_COLUMNS: u16 = 120;
 
 /// The tools this CLI knows how to describe, as one closed set.
@@ -401,12 +401,6 @@ pub(crate) fn group_verb(name: &str) -> Option<GroupVerb> {
     }
 }
 
-/// Whether calls to this tool collapse into a group when a batch holds
-/// [`GROUP_MIN`] or more of them.
-pub(crate) fn is_groupable(name: &str) -> bool {
-    group_verb(name).is_some()
-}
-
 /// How one completed call to `name` reads: `Read`, `Searched`, `Listed`,
 /// `Bash`, `Edited`, `Wrote`.
 ///
@@ -428,11 +422,21 @@ pub(crate) fn call_verb(name: &str) -> Option<&'static str> {
     }
 }
 
+/// Verb for an in-flight row. `Searching` claims progress rather than the
+/// finished result `Searched` asserts beside a still-turning spinner; `Bash`
+/// and `Read` already read cleanly while running.
+pub(crate) fn running_call_verb(name: &str) -> Option<&'static str> {
+    if KnownTool::parse(name) == Some(KnownTool::SearchFiles) {
+        return Some(call_class(name).present());
+    }
+    call_verb(name)
+}
+
 /// The headline for a group of `count` calls to `name`: `Reading 5 files…`
 /// while they are in flight, `Read 5 files` once they have all settled.
 ///
 /// Falls back to the mechanical `name × count` for a tool with no verb, which
-/// no caller should reach — grouping is gated on [`is_groupable`] — but which
+/// no caller should reach — grouping is gated on [`group_verb`] — but which
 /// keeps the function total rather than panicking inside a renderer.
 pub(crate) fn group_headline(name: &str, count: usize, running: bool) -> String {
     let Some(verb) = group_verb(name) else {
