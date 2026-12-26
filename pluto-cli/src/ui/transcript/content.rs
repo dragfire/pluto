@@ -731,6 +731,7 @@ pub(crate) struct RunningTool {
 /// here until the roster is complete and `flush_batch` can decide what collapses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SettledTool {
+    pub(crate) id: String,
     pub(crate) seq: u64,
     pub(crate) name: String,
     pub(crate) args: String,
@@ -742,10 +743,12 @@ pub(crate) struct SettledTool {
     pub(crate) groupable: bool,
 }
 
-/// One row of the in-flight tool display: either a single call, or a collapsed
-/// count of calls to the same tool.
+/// One call in the live verbose tool rail. `status` is `None` while the call
+/// is still running and `Some` once a held batch result has arrived, so the
+/// row's marker updates in place before the batch cements.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum LiveToolRow {
-    Individual { name: String, args: String },
-    Group { name: String, count: usize },
+pub(crate) struct LiveToolRow {
+    pub(crate) name: String,
+    pub(crate) args: String,
+    pub(crate) status: Option<ToolStatus>,
 }

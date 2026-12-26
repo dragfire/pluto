@@ -3254,7 +3254,7 @@ fn state_band_names_safe_tool_activity_instead_of_count_only_progress() {
 }
 
 /// A held verbose batch owns both unresolved calls and already-completed
-/// results. The activity rail exposes its safe grouped progress; the state band
+/// results. The live tool rail shows each call's current status; the state band
 /// must yield instead of restating the batch as a second progress surface.
 #[test]
 fn state_band_reports_active_and_completed_tool_work_without_fraction_only_copy() {
@@ -3297,14 +3297,174 @@ fn state_band_reports_active_and_completed_tool_work_without_fraction_only_copy(
         state_band.is_empty(),
         "batch progress was duplicated in state chrome: {state_band:#?}"
     );
+    let live: Vec<String> = frame
+        .lines
+        .iter()
+        .filter(|line| line.region == pluto_tui::render::Region::Live)
+        .map(|line| line.plain_text())
+        .collect();
+    assert_eq!(
+        live.len(),
+        7,
+        "expected a framed rail of five calls: {live:#?}"
+    );
+    assert_eq!(live.first().map(String::as_str), Some("╭─ 5 calls"));
+    assert_eq!(live.last().map(String::as_str), Some("╰─"));
+    assert_eq!(
+        live[1..6]
+            .iter()
+            .filter(|row| row.starts_with("│ ✓ "))
+            .count(),
+        2
+    );
     assert!(
-        frame
+        live[1..6]
+            .iter()
+            .all(|row| row.starts_with("│ ") && row.contains("Read"))
+    );
+}
+
+/// Manual repro: in verbose mode a finished batch cemented as `╭─ 3 calls`,
+/// then the next assistant batch's running calls rendered as loose spinner
+/// rows above the composer and kept spinning until every batch-mate settled.
+/// The live batch must sit inside a rail and flip each row's marker on result.
+#[test]
+fn verbose_running_tools_live_in_a_rail_and_update_status_per_call() {
+    let mut screen = Screen::new();
+    screen.set_activity_detail(ActivityDetail::Verbose);
+
+    let first: Vec<ToolBatchCall> = ["read_file", "bash", "search_files"]
+        .iter()
+        .enumerate()
+        .map(|(index, name)| ToolBatchCall {
+            id: format!("first-{index}"),
+            name: (*name).to_string(),
+        })
+        .collect();
+    screen.on_event(AgentEvent::ToolBatch { calls: first });
+    for (index, name) in ["read_file", "bash", "search_files"].iter().enumerate() {
+        screen.on_event(AgentEvent::ToolStarted {
+            id: format!("first-{index}"),
+            name: (*name).to_string(),
+            args: "src/lib.rs".to_string(),
+        });
+        screen.on_event(AgentEvent::ToolResult {
+            id: format!("first-{index}"),
+            name: (*name).to_string(),
+            output: "first batch done".to_string(),
+            status: ToolStatus::Ok,
+        });
+    }
+    screen.on_event(AgentEvent::ReasoningChunk("Let's run it now.".to_string()));
+    screen.on_event(AgentEvent::TextChunk("Setting up the project.".to_string()));
+
+    let second: Vec<ToolBatchCall> = [
+        ("bash-2", "bash"),
+        ("read-2", "read_file"),
+        ("search-2", "search_files"),
+    ]
+    .into_iter()
+    .map(|(id, name)| ToolBatchCall {
+        id: id.to_string(),
+        name: name.to_string(),
+    })
+    .collect();
+    screen.on_event(AgentEvent::ToolBatch { calls: second });
+    for (id, name, args) in [
+        ("bash-2", "bash", "python3 nawa.py idea"),
+        ("read-2", "read_file", "studio/server/studio.ts"),
+        ("search-2", "search_files", "question|choices|file"),
+    ] {
+        screen.on_event(AgentEvent::ToolStarted {
+            id: id.to_string(),
+            name: name.to_string(),
+            args: args.to_string(),
+        });
+    }
+
+    let live_rows = |screen: &Screen| -> Vec<String> {
+        view::layout(screen, 100, 40, &Theme::dark())
             .lines
             .iter()
-            .filter(|line| line.region == pluto_tui::render::Region::Live)
-            .any(|line| line.plain_text().contains("Reading 5 files")),
-        "batch progress did not reach the activity rail: {frame:#?}"
+            .filter(|line| line.region == Region::Live)
+            .map(|line| line.plain_text())
+            .collect()
+    };
+
+    let running_live = live_rows(&screen);
+    assert_eq!(running_live.len(), 5, "{running_live:#?}");
+    assert_eq!(running_live[0], "╭─ 3 calls");
+    assert!(
+        running_live[1].starts_with("│ ") && running_live[1].contains("Bash  python3 nawa.py idea")
     );
+    assert!(
+        running_live[2].starts_with("│ ")
+            && running_live[2].contains("Read  studio/server/studio.ts")
+    );
+    assert!(
+        running_live[3].starts_with("│ ")
+            && running_live[3].contains("Searching  question|choices|file")
+    );
+    assert_eq!(running_live[4], "╰─");
+    let running_read_tail: String = running_live[2].chars().skip(4).collect();
+
+    screen.on_event(AgentEvent::ToolResult {
+        id: "read-2".to_string(),
+        name: "read_file".to_string(),
+        output: "STUDIO_CONTENT_SENTINEL".to_string(),
+        status: ToolStatus::Ok,
+    });
+
+    let partial_live = live_rows(&screen);
+    assert_eq!(partial_live.len(), 5, "{partial_live:#?}");
+    assert_eq!(partial_live[0], "╭─ 3 calls");
+    assert!(partial_live[1].starts_with("│ ") && !partial_live[1].contains('✓'));
+    assert_eq!(partial_live[2], format!("│ ✓ {running_read_tail}"));
+    assert!(partial_live[3].starts_with("│ ") && !partial_live[3].contains('✓'));
+    assert_eq!(partial_live[4], "╰─");
+
+    screen.on_event(AgentEvent::ToolResult {
+        id: "search-2".to_string(),
+        name: "search_files".to_string(),
+        output: "done search-2".to_string(),
+        status: ToolStatus::Ok,
+    });
+    let search_done_live = live_rows(&screen);
+    assert_eq!(search_done_live[3], "│ ✓ Searched  question|choices|file");
+    assert!(search_done_live[1].contains("Bash  python3 nawa.py idea"));
+
+    screen.on_event(AgentEvent::ToolResult {
+        id: "bash-2".to_string(),
+        name: "bash".to_string(),
+        output: "done bash-2".to_string(),
+        status: ToolStatus::Ok,
+    });
+
+    let settled_frame = view::layout(&screen, 100, 40, &Theme::dark());
+    let live_after: Vec<String> = settled_frame
+        .lines
+        .iter()
+        .filter(|line| line.region == Region::Live)
+        .map(|line| line.plain_text())
+        .collect();
+    assert!(
+        !live_after.iter().any(|row| row.contains("Bash  python3")),
+        "{live_after:#?}"
+    );
+    let cement_text: Vec<String> = settled_frame
+        .lines
+        .iter()
+        .filter(|line| line.region == Region::Cement)
+        .map(|line| line.plain_text())
+        .collect();
+    assert_eq!(
+        cement_text
+            .iter()
+            .filter(|row| row.contains("STUDIO_CONTENT_SENTINEL"))
+            .count(),
+        1
+    );
+    assert!(cement_text.windows(2).any(|pair| pair[0] == "╭─ 3 calls"));
 }
 
 /// A compact activity remains live after a completed read while the agent waits

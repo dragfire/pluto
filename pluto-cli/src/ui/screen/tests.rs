@@ -1642,41 +1642,208 @@ fn mixed_batch_groups_only_the_groupable_calls() {
     }
 }
 
-/// Mid-batch the live region shows one collapsed row for the groupable
-/// calls, and settling a call does not tick the count down.
+/// A held batch keeps one row per call in dispatch order, and each result
+/// flips its own row's status while the remaining calls are still running.
 #[test]
-fn live_rows_collapse_and_do_not_tick_down_as_results_land() {
+fn live_rows_update_status_as_batch_results_land() {
     let mut screen = Screen::new();
     let ids = dispatch_batch(&mut screen, "read_file", 5);
 
-    assert_eq!(
-        screen.transcript().live_tool_rows(),
-        vec![LiveToolRow::Group {
-            name: "read_file".to_string(),
-            count: 5,
-        }]
-    );
+    let initial = screen.transcript().live_tool_rows();
+    assert_eq!(initial.len(), 5);
+    assert!(initial.iter().all(|row| row.status.is_none()));
 
-    resolve(&mut screen, &ids[0], "read_file", ToolStatus::Ok);
-    resolve(&mut screen, &ids[1], "read_file", ToolStatus::Ok);
-    assert_eq!(
-        screen.transcript().live_tool_rows(),
-        vec![LiveToolRow::Group {
-            name: "read_file".to_string(),
-            count: 5,
-        }]
-    );
+    resolve(&mut screen, &ids[3], "read_file", ToolStatus::Ok);
+    resolve(&mut screen, &ids[0], "read_file", ToolStatus::Err);
+
+    let rows = screen.transcript().live_tool_rows();
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows[0].args, r#"{"path": "src/file_0.rs"}"#);
+    assert_eq!(rows[0].status, Some(ToolStatus::Err));
+    assert_eq!(rows[1].status, None);
+    assert_eq!(rows[3].status, Some(ToolStatus::Ok));
+    assert_eq!(rows[4].status, None);
 }
 
-/// Below the collapse threshold the live region shows one row per call.
 #[test]
-fn live_rows_below_threshold_stay_individual() {
+fn live_rows_hold_one_row_per_call() {
     let mut screen = Screen::new();
     dispatch_batch(&mut screen, "read_file", 2);
 
     let rows = screen.transcript().live_tool_rows();
-    assert_eq!(rows.len(), 2);
-    assert!(matches!(rows[0], LiveToolRow::Individual { .. }));
+    assert_eq!(
+        rows,
+        vec![
+            LiveToolRow {
+                name: "read_file".to_string(),
+                args: r#"{"path": "src/file_0.rs"}"#.to_string(),
+                status: None,
+            },
+            LiveToolRow {
+                name: "read_file".to_string(),
+                args: r#"{"path": "src/file_1.rs"}"#.to_string(),
+                status: None,
+            },
+        ]
+    );
+}
+
+#[test]
+fn verbose_to_compact_switch_keeps_held_batch_results() {
+    let mut screen = Screen::new();
+    screen.set_activity_detail(ActivityDetail::Verbose);
+    let ids = dispatch_batch(&mut screen, "read_file", 3);
+    resolve(&mut screen, &ids[0], "read_file", ToolStatus::Ok);
+    resolve(&mut screen, &ids[1], "read_file", ToolStatus::Ok);
+    assert!(screen.transcript().has_held_results());
+
+    assert!(screen.set_activity_detail(ActivityDetail::Compact));
+    assert!(!screen.transcript().has_held_results());
+
+    resolve(&mut screen, &ids[2], "read_file", ToolStatus::Ok);
+    screen.on_event(AgentEvent::PromptTurnComplete {
+        response: String::new(),
+    });
+
+    let receipts: Vec<&ActivityState> = screen
+        .transcript()
+        .cemented()
+        .iter()
+        .filter_map(|item| match &item.content {
+            LiveContent::ActivityReceipt(activity) => Some(activity),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        receipts.len(),
+        1,
+        "expected one compact receipt: {receipts:?}"
+    );
+    let calls = &receipts[0].calls;
+    assert_eq!(calls.len(), 3);
+    for (index, call) in calls.iter().enumerate() {
+        assert_eq!(call.id, ids[index]);
+        assert_eq!(call.status, Some(ToolStatus::Ok));
+        assert_eq!(call.output, format!("output of {}", ids[index]));
+    }
+    assert!(screen.transcript().running().is_empty());
+}
+
+#[test]
+fn compact_to_verbose_switch_does_not_freeze_or_duplicate_unresolved_calls() {
+    let mut screen = Screen::new();
+    screen.set_activity_detail(ActivityDetail::Compact);
+    let ids = dispatch_batch(&mut screen, "read_file", 2);
+    resolve(&mut screen, &ids[0], "read_file", ToolStatus::Ok);
+
+    assert!(screen.set_activity_detail(ActivityDetail::Verbose));
+
+    let receipts: Vec<&ActivityState> = screen
+        .transcript()
+        .cemented()
+        .iter()
+        .filter_map(|item| match &item.content {
+            LiveContent::ActivityReceipt(activity) => Some(activity),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].calls.len(), 1);
+    assert_eq!(receipts[0].calls[0].id, ids[0]);
+    assert_eq!(receipts[0].calls[0].status, Some(ToolStatus::Ok));
+    assert_eq!(screen.transcript().running().len(), 1);
+    assert_eq!(screen.transcript().live_tool_rows().len(), 1);
+
+    resolve(&mut screen, &ids[1], "read_file", ToolStatus::Ok);
+
+    let completed: Vec<(&str, &str)> = screen
+        .transcript()
+        .cemented()
+        .iter()
+        .filter_map(|item| match &item.content {
+            LiveContent::ToolComplete { args, output, .. } => {
+                Some((args.as_str(), output.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        completed,
+        vec![(r#"{"path": "src/file_1.rs"}"#, "output of batch-1")]
+    );
+    assert!(screen.transcript().live_tool_rows().is_empty());
+    assert!(screen.transcript().running().is_empty());
+}
+
+#[test]
+fn verbose_live_rows_hide_update_plan() {
+    use pluto_tui::render::Region;
+    use pluto_tui::theme::Theme;
+
+    let live_rows = |screen: &Screen| -> Vec<String> {
+        crate::ui::view::layout(screen, 100, 30, &Theme::dark())
+            .lines
+            .iter()
+            .filter(|line| line.region == Region::Live)
+            .map(|line| line.plain_text())
+            .collect()
+    };
+
+    let mut lone = Screen::new();
+    lone.set_activity_detail(ActivityDetail::Verbose);
+    lone.on_event(AgentEvent::ToolStarted {
+        id: "plan-solo".to_string(),
+        name: "update_plan".to_string(),
+        args: "{}".to_string(),
+    });
+    assert!(lone.transcript().live_tool_rows().is_empty());
+    assert!(live_rows(&lone).iter().all(|row| !row.starts_with("╭─")));
+
+    let mut screen = Screen::new();
+    screen.set_activity_detail(ActivityDetail::Verbose);
+    screen.on_event(AgentEvent::ToolBatch {
+        calls: vec![
+            ToolBatchCall {
+                id: "plan-batch".to_string(),
+                name: "update_plan".to_string(),
+            },
+            ToolBatchCall {
+                id: "read-batch".to_string(),
+                name: "read_file".to_string(),
+            },
+        ],
+    });
+    for (id, name, args) in [
+        ("plan-batch", "update_plan", "{}"),
+        ("read-batch", "read_file", "src/lib.rs"),
+    ] {
+        screen.on_event(AgentEvent::ToolStarted {
+            id: id.to_string(),
+            name: name.to_string(),
+            args: args.to_string(),
+        });
+    }
+    resolve(&mut screen, "plan-batch", "update_plan", ToolStatus::Ok);
+
+    assert_eq!(screen.transcript().live_tool_rows().len(), 1);
+    let live = live_rows(&screen);
+    assert_eq!(
+        live.first().map(String::as_str),
+        Some("╭─ 1 call"),
+        "{live:?}"
+    );
+    assert!(
+        live.iter().all(|row| !row.contains("Updated plan")),
+        "held Ok update_plan leaked into the live rail: {live:?}"
+    );
+
+    resolve(&mut screen, "read-batch", "read_file", ToolStatus::Ok);
+    assert!(screen.transcript().live_tool_rows().is_empty());
+    assert!(
+        live_rows(&screen)
+            .iter()
+            .all(|row| !row.contains("Updated plan"))
+    );
 }
 
 /// A turn that ends with the roster incomplete must still cement the held
