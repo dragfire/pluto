@@ -659,6 +659,7 @@ mod tests {
             .register_subagent(pluto_engine::history::SubagentRegistration {
                 id: child_id.clone(),
                 child_session_id: format!("subagent-{child_id}"),
+                continuation_of: None,
                 occurrence: occurrence.clone(),
                 operation_id: Some("op-restored".to_string()),
                 runtime_key: pluto_engine::identity::RuntimeKey::generate()
@@ -1234,7 +1235,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn acp_runtime_advertises_operation_modes_and_rejects_detached_calls() {
+    async fn acp_runtime_omits_modes_and_rejects_legacy_detached_calls() {
         let workspace = tempfile::tempdir().expect("workspace");
         let server = MockServer::start().await;
         let delegate_stream = concat!(
@@ -1262,8 +1263,9 @@ mod tests {
                 };
                 tools.iter().any(|tool| {
                     tool["function"]["name"] == "delegate"
-                        && tool["function"]["parameters"]["properties"]["mode"]["enum"]
-                            == serde_json::json!(["await", "spawn"])
+                        && tool["function"]["parameters"]["properties"]
+                            .get("mode")
+                            .is_none()
                 })
             })
             .respond_with(
@@ -1937,7 +1939,7 @@ mod tests {
             "type": "function",
             "function": {
                 "name": "delegate",
-                "arguments": "{\"agent\":\"build\",\"prompt\":\"wait for approval\",\"mode\":\"await\"}"
+                "arguments": "{\"agent\":\"build\",\"prompt\":\"wait for approval\",\"mode\":\"spawn\"}"
             }
         })]);
         let child_first = tool_calls_stream(vec![serde_json::json!({
@@ -1949,6 +1951,7 @@ mod tests {
                 "arguments": "{\"command\":\"printf never-run\"}"
             }
         })]);
+        let root_after_spawn = text_completion_stream("The child has started.");
         Mock::given(method("POST"))
             .and(path("/chat/completions"))
             .and(|request: &wiremock::Request| {
@@ -1973,6 +1976,18 @@ mod tests {
                     .set_body_string(child_first),
             )
             .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(|request: &wiremock::Request| {
+                request_has_delegate(request) && request_has_tool_result(request)
+            })
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(root_after_spawn),
+            )
             .mount(&server)
             .await;
 

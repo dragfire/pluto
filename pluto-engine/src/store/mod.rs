@@ -72,6 +72,12 @@ pub enum HistoryError {
         "subagent registration conflicts with an existing id or child session: {subagent_id:?}"
     )]
     SubagentIdentityConflict { subagent_id: String },
+    #[error("subagent continuation target {subagent_id:?} is unavailable in this parent session")]
+    SubagentContinuationUnavailable { subagent_id: String },
+    #[error("subagent continuation target {subagent_id:?} has not finished")]
+    SubagentContinuationNotFinished { subagent_id: String },
+    #[error("child session for subagent {subagent_id:?} already has an active run")]
+    SubagentContinuationInProgress { subagent_id: String },
     #[error("could not confirm terminal persistence for subagent {subagent_id:?}")]
     SubagentTerminalCommitUnconfirmed { subagent_id: String },
     #[error("unknown completion notice {notice_id:?}")]
@@ -690,6 +696,8 @@ pub enum SubagentRecordStatus {
 pub struct SubagentRegistration {
     pub id: SubagentId,
     pub child_session_id: String,
+    /// Finished run whose child conversation this occurrence continues.
+    pub continuation_of: Option<SubagentId>,
     pub occurrence: crate::history::ToolCallOccurrence,
     pub operation_id: Option<String>,
     /// The registering root runtime. It is stored beside `operation_id`
@@ -718,6 +726,10 @@ pub struct SubagentRecord {
     pub id: SubagentId,
     pub parent_session_id: String,
     pub child_session_id: String,
+    /// Immediate preceding run in this child conversation, when continued.
+    pub continuation_of: Option<SubagentId>,
+    /// Last durable history row before this run was registered.
+    pub history_start_message_id: MessageId,
     pub ordinal: u16,
     pub occurrence: crate::history::ToolCallOccurrence,
     pub operation_id: Option<String>,

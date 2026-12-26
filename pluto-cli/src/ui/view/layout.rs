@@ -16,6 +16,7 @@ use crate::ui::components::session_picker::SessionPickerView;
 use crate::ui::components::state_band::StateBandView;
 use crate::ui::components::status::StatusView;
 use crate::ui::components::subagent::SubagentInspectionView;
+use crate::ui::components::subagent_picker::SubagentPickerView;
 use crate::ui::components::transcript::{TranscriptHistoryState, TranscriptView};
 use crate::ui::components::{RegionView, ViewContext, ViewEnv};
 use crate::ui::modal::Modal;
@@ -432,6 +433,9 @@ fn render_overlay(
         OverlayState::PlanHandoff(_) => PlanHandoffView.render(ctx),
         OverlayState::ChildSession(state) => {
             return Some(ChildSessionView::render_limited(ctx, state, rows));
+        }
+        OverlayState::SubagentPicker(_) => {
+            SubagentPickerView.render_limited(ctx, rows);
         }
     }
     None

@@ -234,6 +234,7 @@ impl TranscriptView {
             | LiveContent::ToolGroupExpanded { .. }
             | LiveContent::SessionHeader { .. }
             | LiveContent::ChildAttachment { .. }
+            | LiveContent::ChildOutcome { .. }
             | LiveContent::SessionUpdate(_) => Vec::new(),
         };
         let has_activity_detail = !activity_detail.is_empty();

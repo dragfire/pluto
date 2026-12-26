@@ -86,17 +86,32 @@ impl ChildSessionView {
         let start = state.top(&shape);
         let end = start.saturating_add(body_rows).min(body.len());
         let below = body.len() - end;
+        let back = if state.returns_to_subagent_picker() {
+            "Esc back"
+        } else {
+            "Esc close"
+        };
         let hints = if below == 0 {
+            let compact = if state.returns_to_subagent_picker() {
+                "Esc back · Alt+j/k switch"
+            } else {
+                "Esc · Alt+j/k switch"
+            };
             [
-                "Esc close · Alt+j/k switch · ↑↓ PgUp PgDn scroll".to_string(),
-                "Esc · Alt+j/k switch".to_string(),
-                "Esc close".to_string(),
+                format!("{back} · Alt+j/k switch · ↑↓ PgUp PgDn scroll"),
+                compact.to_string(),
+                back.to_string(),
             ]
         } else {
+            let compact = if state.returns_to_subagent_picker() {
+                format!("Esc back · End · {below} below")
+            } else {
+                format!("Esc · End · {below} below")
+            };
             [
-                format!("Esc close · End follow newest · {below} newer rows below"),
-                format!("Esc · End · {below} below"),
-                "Esc close".to_string(),
+                format!("{back} · End follow newest · {below} newer rows below"),
+                compact,
+                back.to_string(),
             ]
         };
         let hint = hints
@@ -105,7 +120,7 @@ impl ChildSessionView {
             .unwrap_or_else(|| "Esc".to_string());
         let title = format!(
             "#{} {} · {} · {} · {}",
-            child.snapshot.ordinal,
+            ctx.env.screen.subagent_conversation_ordinal(child),
             clean(&child.snapshot.agent),
             clean(&child.snapshot.title),
             status_label(&child.snapshot.status),

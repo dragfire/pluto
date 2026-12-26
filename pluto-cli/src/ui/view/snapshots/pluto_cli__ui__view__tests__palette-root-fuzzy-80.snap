@@ -8,6 +8,7 @@ Command palette /t
 
 SESSION
   context     show the latest request sizing and compaction pressure
+  subagents   list and open subagent conversations  ▸
   quit        exit pluto
 CONFIGURE
 › theme       choose a theme  ▸

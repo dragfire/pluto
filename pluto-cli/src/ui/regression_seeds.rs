@@ -11,7 +11,10 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use crate::ui::command::test_registry;
-use crate::ui::contract::{Key, PlutoEvent, Reducer, UiEffect, UiEvent};
+use crate::ui::contract::{
+    Key, PlutoEvent, Reducer, SubagentAction, SubagentActionKind, SubagentActionRequestId,
+    UiCommand, UiEffect, UiEvent,
+};
 use crate::ui::frame::ScreenCompile;
 use crate::ui::screen::Screen;
 use crate::ui::screen::test_api::ScreenTestExt;
@@ -20,7 +23,7 @@ use crate::ui::test_utils::{Fixture, Step, apply, norm};
 use crate::ui::transcript::{ActivityDetail, LiveContent};
 use crate::ui::view;
 use pluto_engine::agent::{
-    AgentEvent, ApprovalCall, SubagentOccupancySnapshot, ToolBatchCall, ToolStatus,
+    AgentEvent, ApprovalCall, BudgetUsage, SubagentOccupancySnapshot, ToolBatchCall, ToolStatus,
 };
 use pluto_engine::history::{
     HistoryEntry, IdentifiedHistoryEntry, Message, MessageId, Role, SubagentMode,
@@ -30,7 +33,8 @@ use pluto_engine::identity::SubagentId;
 use pluto_engine::providers::ToolCallId;
 use pluto_engine::tools::ApprovalReason;
 use pluto_engine::tools::subagent::{
-    SubagentEvent, SubagentSnapshot, SubagentStatus, TerminalStatus,
+    ChangedFiles, OutcomeTruncation, SubagentEvent, SubagentOutcome, SubagentSnapshot,
+    SubagentStatus, TerminalStatus,
 };
 use pluto_tui::backend::CrosstermBackend;
 use pluto_tui::driver::FrameDriver;
@@ -58,15 +62,11 @@ fn active_subagent_occupancy_overrides_zen_and_hidden_statusline_preferences() {
         crate::ui::screen::statusline::StatusLineConfig::from_labels_with_order(Some(&[]), None),
     );
     let capacity = SubagentOccupancySnapshot::default().capacity;
-    let operation_owned = usize::from(capacity > 0);
-    let detached = usize::from(capacity > 1);
+    let operation_owned = capacity.min(2);
     let mut fixture = Fixture::default();
     apply(
         &mut screen,
-        &Step::SubagentOccupancy {
-            operation_owned,
-            detached,
-        },
+        &Step::SubagentOccupancy { operation_owned },
         0,
         &mut fixture,
     );
@@ -82,17 +82,19 @@ fn active_subagent_occupancy_overrides_zen_and_hidden_statusline_preferences() {
     assert_eq!(
         status,
         format!(
-            "{}/{capacity} subagents ({operation_owned} owned, {detached} detached) · Alt+j",
-            operation_owned + detached
+            "{} {} · Alt+a list",
+            operation_owned,
+            if operation_owned == 1 {
+                "subagent"
+            } else {
+                "subagents"
+            }
         )
     );
 
     apply(
         &mut screen,
-        &Step::SubagentOccupancy {
-            operation_owned: 0,
-            detached: 0,
-        },
+        &Step::SubagentOccupancy { operation_owned: 0 },
         1,
         &mut fixture,
     );
@@ -102,6 +104,353 @@ fn active_subagent_occupancy_overrides_zen_and_hidden_statusline_preferences() {
         "an empty snapshot must leave Zen status hidden: {:?}",
         empty.lines
     );
+}
+
+#[test]
+fn pending_subagent_report_lookup_uses_generic_progress_and_yields_to_other_work() {
+    for detail in [ActivityDetail::Verbose, ActivityDetail::Compact] {
+        let mut screen = Screen::new();
+        screen.set_activity_detail(detail);
+        screen.set_input("wait for child reports");
+        assert!(screen.submit_input().is_some());
+        screen.on_event(AgentEvent::ToolStarted {
+            id: "report-call".into(),
+            name: "subagent_result".into(),
+            args: r#"{"mode":"all"}"#.into(),
+        });
+
+        let only_report = view::layout(&screen, 80, 24, &Theme::dark());
+        let only_report_live = only_report
+            .lines
+            .iter()
+            .filter(|line| line.region == Region::Live)
+            .map(|line| line.plain_text())
+            .collect::<Vec<_>>();
+        assert!(
+            only_report_live
+                .iter()
+                .any(|line| line.ends_with(" Working")),
+            "detail {detail:?} needs one generic progress row: {only_report_live:?}"
+        );
+        assert!(
+            only_report_live
+                .iter()
+                .all(|line| !line.contains("subagent_result") && !line.contains("Collecting")),
+            "detail {detail:?} exposed report retrieval: {only_report_live:?}"
+        );
+
+        screen.on_event(AgentEvent::ToolStarted {
+            id: "read-call".into(),
+            name: "read_file".into(),
+            args: r#"{"absolute_path":"src/main.rs"}"#.into(),
+        });
+        let mixed = view::layout(&screen, 80, 24, &Theme::dark());
+        let mixed_live = mixed
+            .lines
+            .iter()
+            .filter(|line| line.region == Region::Live)
+            .map(|line| line.plain_text())
+            .collect::<Vec<_>>();
+        assert!(
+            mixed_live.iter().any(|line| line.contains("src/main.rs")),
+            "detail {detail:?} lost the useful tool row: {mixed_live:?}"
+        );
+        assert!(
+            mixed_live.iter().all(|line| !line.ends_with(" Working")),
+            "detail {detail:?} added generic progress beside meaningful work: {mixed_live:?}"
+        );
+        assert!(
+            mixed_live
+                .iter()
+                .all(|line| !line.contains("subagent_result") && !line.contains("Collecting")),
+            "detail {detail:?} exposed report retrieval beside other work: {mixed_live:?}"
+        );
+
+        if detail == ActivityDetail::Compact {
+            screen.on_event(AgentEvent::ToolResult {
+                id: "read-call".into(),
+                name: "read_file".into(),
+                output: "permission denied".into(),
+                status: ToolStatus::Err,
+            });
+            let after_failure = view::layout(&screen, 80, 24, &Theme::dark());
+            let after_failure_live = after_failure
+                .lines
+                .iter()
+                .filter(|line| line.region == Region::Live)
+                .map(|line| line.plain_text())
+                .collect::<Vec<_>>();
+            let after_failure_text = after_failure
+                .lines
+                .iter()
+                .map(|line| line.plain_text())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                after_failure_text.contains("✗") && after_failure_text.contains("src/main.rs"),
+                "settled tool failure disappeared while lookup remained pending: {after_failure_text}"
+            );
+            assert!(
+                after_failure_live
+                    .iter()
+                    .any(|line| line.ends_with(" Working")),
+                "report-only progress disappeared after a peer failure: {after_failure_live:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn parent_transcript_shows_one_named_child_outcome_and_hides_success_receipts() {
+    let id = SubagentId::try_from(format!("sa_{:032x}", 93)).unwrap();
+    let mut state = UiState::new(test_registry());
+    state.start_session("root");
+    state
+        .screen_mut()
+        .set_activity_detail(ActivityDetail::Compact);
+    let issuing_message = MessageId::from(93);
+    register_unspawned_delegate(&mut state, &id, 1, issuing_message, "delegate-review");
+    reduce_agent(
+        &mut state,
+        AgentEvent::Subagent {
+            id: id.clone(),
+            ordinal: 1,
+            event: Box::new(SubagentEvent::Spawned {
+                snapshot: SubagentSnapshot {
+                    id: id.clone(),
+                    ordinal: 1,
+                    agent: "reviewer".to_string(),
+                    title: "Review parser ownership".to_string(),
+                    mode: SubagentMode::Spawn,
+                    status: SubagentStatus::Working,
+                },
+                occurrence: ToolCallOccurrence {
+                    parent_session_id: "root".to_string(),
+                    issuing_message_id: issuing_message,
+                    call_id: ToolCallId::from("delegate-review"),
+                },
+                model: "test/model".to_string(),
+                child_session_id: "review-thread".to_string(),
+            }),
+        },
+    );
+    reduce_agent(
+        &mut state,
+        AgentEvent::Subagent {
+            id: id.clone(),
+            ordinal: 1,
+            event: Box::new(SubagentEvent::Terminal {
+                snapshot: SubagentSnapshot {
+                    id: id.clone(),
+                    ordinal: 1,
+                    agent: "reviewer".to_string(),
+                    title: "Review parser ownership".to_string(),
+                    mode: SubagentMode::Spawn,
+                    status: SubagentStatus::Finished(TerminalStatus::Completed),
+                },
+                outcome: SubagentOutcome {
+                    status: TerminalStatus::Completed,
+                    summary: "Full child report lives in the child transcript.".to_string(),
+                    changed_files: ChangedFiles::default(),
+                    verification: Vec::new(),
+                    unresolved: Vec::new(),
+                    truncation: OutcomeTruncation::default(),
+                },
+                usage: BudgetUsage::default(),
+            }),
+        },
+    );
+    reduce_agent(
+        &mut state,
+        AgentEvent::ToolBatch {
+            issuing_message_id: MessageId::from(94),
+            calls: vec![ToolBatchCall {
+                id: "collect-review".to_string(),
+                name: "subagent_result".to_string(),
+            }],
+        },
+    );
+    reduce_agent(
+        &mut state,
+        AgentEvent::ToolStarted {
+            id: "collect-review".to_string(),
+            name: "subagent_result".to_string(),
+            args: r#"{"mode":"all","ids":["sa_0000000000000000000000000000005d"]}"#.to_string(),
+        },
+    );
+    reduce_agent(
+        &mut state,
+        AgentEvent::ToolResult {
+            id: "collect-review".to_string(),
+            name: "subagent_result".to_string(),
+            output: serde_json::json!({
+                "finished": [[id.as_str(), {
+                    "status": "completed",
+                    "summary": "Full child report lives in the child transcript.",
+                    "changed_files": {"tracked": [], "shared": []}
+                }]],
+                "pending": [],
+                "failed": [],
+                "timed_out": false
+            })
+            .to_string(),
+            status: ToolStatus::Ok,
+        },
+    );
+    reduce_agent(
+        &mut state,
+        AgentEvent::PromptTurnComplete {
+            response: String::new(),
+        },
+    );
+
+    let frame = view::layout(state.screen(), 100, 24, &Theme::dark());
+    let rendered = frame
+        .lines
+        .iter()
+        .map(|line| line.plain_text())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        rendered.contains("#1 Review parser ownership · completed"),
+        "{rendered}"
+    );
+    assert!(
+        !rendered.contains(id.as_str()),
+        "raw child ID leaked into the parent transcript: {rendered}"
+    );
+    assert!(
+        !rendered.contains("Delegated"),
+        "the spawn acknowledgement remained visible: {rendered}"
+    );
+    assert!(
+        !rendered.contains("Collected"),
+        "successful report lookup remained visible: {rendered}"
+    );
+    assert!(
+        !rendered.contains("Full child report lives in the child transcript."),
+        "the detailed child report was duplicated in the parent: {rendered}"
+    );
+    assert_eq!(
+        state
+            .screen()
+            .transcript()
+            .cemented()
+            .iter()
+            .filter(|item| matches!(item.content, LiveContent::ChildOutcome { .. }))
+            .count(),
+        1
+    );
+    let compact_receipts = state
+        .screen()
+        .transcript()
+        .cemented()
+        .iter()
+        .filter(|item| matches!(item.content, LiveContent::ActivityReceipt(_)))
+        .collect::<Vec<_>>();
+    assert!(
+        !compact_receipts.is_empty(),
+        "the compact activity was not settled"
+    );
+    assert!(
+        compact_receipts
+            .iter()
+            .all(|item| !item.is_expandable_tool()),
+        "successful child bookkeeping should not consume an /expand ordinal: {compact_receipts:?}"
+    );
+}
+
+#[test]
+fn delivered_completion_count_is_hidden_while_retry_warnings_stay_visible() {
+    let mut state = UiState::new(test_registry());
+    state.start_session("root");
+    state.screen_mut().set_input("wait for review");
+    state.reduce(UiEvent::Key(Key::Enter));
+    reduce_agent(
+        &mut state,
+        AgentEvent::Progress(
+            "Added 1 spawned completion notice(s) to conversation history. \
+             Could not confirm delivery for 2 completion notice slot(s); malformed or unconfirmed slots will be retried. \
+             More pending completion notices remain and will be checked at the next request boundary."
+                .to_string(),
+        ),
+    );
+
+    let rendered = ui_state_frame(&state, 100, 24);
+    assert!(!rendered.contains("Added 1 spawned"), "{rendered}");
+    assert!(
+        rendered.contains("Could not confirm delivery for 2 completion notice slot(s)"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("More pending completion notices remain"),
+        "{rendered}"
+    );
+    assert!(state.screen().turn().is_busy());
+}
+
+#[test]
+fn selected_child_band_keeps_identity_and_cancel_access_without_activity_counters() {
+    let id = SubagentId::try_from(format!("sa_{:032x}", 41)).unwrap();
+    let mut screen = Screen::new();
+    screen.start_session("root");
+    screen.on_subagent_event(
+        id.clone(),
+        1,
+        SubagentEvent::Spawned {
+            snapshot: SubagentSnapshot {
+                id,
+                ordinal: 1,
+                agent: "reviewer".into(),
+                title: "Review parser ownership".into(),
+                mode: SubagentMode::Spawn,
+                status: SubagentStatus::Working,
+            },
+            occurrence: ToolCallOccurrence {
+                parent_session_id: "root".into(),
+                issuing_message_id: MessageId::from(1),
+                call_id: ToolCallId::from("delegate-review"),
+            },
+            model: "test/model".into(),
+            child_session_id: "review-session".into(),
+        },
+    );
+    assert!(screen.cycle_subagent_selection(true).is_some());
+
+    let wide = view::layout(&screen, 120, 24, &Theme::dark());
+    let wide_band = wide
+        .lines
+        .iter()
+        .filter(|line| line.region == Region::StateBand)
+        .map(|line| line.plain_text())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        wide_band.contains("#1 reviewer · Working · Review parser ownership"),
+        "child identity is hard to scan: {wide_band}"
+    );
+    assert!(wide_band.contains("Esc cancel"), "{wide_band}");
+    assert!(!wide_band.contains("Ctrl+o inspect"), "{wide_band}");
+    assert!(!wide_band.contains("Alt+o open"), "{wide_band}");
+    assert!(!wide_band.contains("tokens"), "{wide_band}");
+    assert!(!wide_band.contains("tools"), "{wide_band}");
+    assert!(!wide_band.contains("0s"), "{wide_band}");
+
+    let narrow = view::layout(&screen, 72, 24, &Theme::dark());
+    let narrow_band = narrow
+        .lines
+        .iter()
+        .filter(|line| line.region == Region::StateBand)
+        .map(|line| line.plain_text())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        narrow_band.contains("#1 reviewer · Working"),
+        "narrow child row lost the role or state: {narrow_band}"
+    );
+    assert!(narrow_band.contains("Esc cancel"), "{narrow_band}");
+    assert!(!narrow_band.contains("Ctrl+o inspect"), "{narrow_band}");
+    assert!(!narrow_band.contains("Alt+o open"), "{narrow_band}");
 }
 
 #[test]
@@ -570,7 +919,7 @@ fn cancelling_file_argument_assembly_clears_the_preparation_receipt() {
 fn palette_group_headers_do_not_shift_reducer_selection() {
     let mut state = UiState::new(test_registry());
     state.screen_mut().set_input("/");
-    for _ in 0..14 {
+    for _ in 0..15 {
         state.reduce(UiEvent::Key(Key::Down));
     }
 
@@ -2804,6 +3153,211 @@ fn ctrl_r_seed_catches_an_unhandled_reasoning_fold_key() {
 }
 
 #[test]
+fn subagent_follow_up_keeps_the_conversation_number_and_opens_the_latest_run() {
+    let first = SubagentId::try_from(format!("sa_{:032x}", 91)).unwrap();
+    let other = SubagentId::try_from(format!("sa_{:032x}", 92)).unwrap();
+    let latest = SubagentId::try_from(format!("sa_{:032x}", 93)).unwrap();
+    let mut state = UiState::new(test_registry());
+    state.start_session("root");
+    for (id, ordinal, session, title, status) in [
+        (
+            &first,
+            1,
+            "review",
+            "Review",
+            SubagentStatus::Finished(TerminalStatus::Completed),
+        ),
+        (&other, 2, "build", "Build", SubagentStatus::Working),
+        (&latest, 3, "review", "Review", SubagentStatus::Working),
+    ] {
+        reduce_agent(
+            &mut state,
+            AgentEvent::Subagent {
+                id: id.clone(),
+                ordinal,
+                event: Box::new(SubagentEvent::Spawned {
+                    snapshot: SubagentSnapshot {
+                        id: id.clone(),
+                        ordinal,
+                        agent: "review".to_string(),
+                        title: title.to_string(),
+                        mode: SubagentMode::Spawn,
+                        status,
+                    },
+                    occurrence: ToolCallOccurrence {
+                        parent_session_id: "root".to_string(),
+                        issuing_message_id: MessageId::from(i64::from(ordinal)),
+                        call_id: ToolCallId::from(format!("delegate-{ordinal}")),
+                    },
+                    model: "test/model".to_string(),
+                    child_session_id: session.to_string(),
+                }),
+            },
+        );
+    }
+
+    state.reduce(UiEvent::Key(Key::Alt('a')));
+    let rows = view::layout(state.screen(), 80, 24, &Theme::dark())
+        .lines
+        .iter()
+        .filter(|line| line.region == Region::Palette)
+        .map(|line| line.plain_text())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rows.contains("#1 Working · Review"), "{rows}");
+    assert!(rows.contains("#2 Working · Build"), "{rows}");
+    assert_eq!(rows.matches(" · Review").count(), 1, "{rows}");
+    assert!(state.reduce(UiEvent::Paste("c".to_string())).is_empty());
+    assert!(matches!(
+        state.reduce(UiEvent::Key(Key::Enter)).as_slice(),
+        [UiEffect::LoadSubagentTranscript { id, .. }] if id == &latest
+    ));
+
+    for (id, ordinal, session) in [(&first, 1, "review"), (&latest, 3, "review")] {
+        reduce_agent(
+            &mut state,
+            AgentEvent::Subagent {
+                id: id.clone(),
+                ordinal,
+                event: Box::new(SubagentEvent::Terminal {
+                    snapshot: SubagentSnapshot {
+                        id: id.clone(),
+                        ordinal,
+                        agent: "review".to_string(),
+                        title: "Review".to_string(),
+                        mode: SubagentMode::Spawn,
+                        status: SubagentStatus::Finished(TerminalStatus::Completed),
+                    },
+                    outcome: SubagentOutcome {
+                        status: TerminalStatus::Completed,
+                        summary: format!("{session} run {ordinal} completed"),
+                        changed_files: ChangedFiles::default(),
+                        verification: Vec::new(),
+                        unresolved: Vec::new(),
+                        truncation: OutcomeTruncation::default(),
+                    },
+                    usage: BudgetUsage::default(),
+                }),
+            },
+        );
+    }
+    let outcomes = ui_state_frame(&state, 100, 24);
+    assert!(outcomes.contains("#1 Review · completed"), "{outcomes}");
+    assert!(
+        outcomes.contains("#1 Review · follow-up completed"),
+        "{outcomes}"
+    );
+}
+
+#[test]
+fn follow_up_started_notice_clears_when_its_successor_finishes() {
+    let source = SubagentId::try_from(format!("sa_{:032x}", 101)).unwrap();
+    let continuation = SubagentId::try_from(format!("sa_{:032x}", 102)).unwrap();
+    let unrelated = SubagentId::try_from(format!("sa_{:032x}", 105)).unwrap();
+    let mut state = UiState::new(test_registry());
+    state.start_session("root");
+    reduce_agent(
+        &mut state,
+        subagent_spawned_run(
+            &source,
+            2,
+            "review-session",
+            SubagentStatus::Finished(TerminalStatus::Completed),
+        ),
+    );
+
+    let (action_id, display_ordinal, request) = start_picker_follow_up(&mut state);
+    assert_eq!(action_id, source);
+    reduce_agent(
+        &mut state,
+        subagent_spawned_run(&continuation, 7, "review-session", SubagentStatus::Working),
+    );
+    state.reduce(UiEvent::App(PlutoEvent::Command(
+        UiCommand::SubagentActionFinished {
+            id: source,
+            ordinal: display_ordinal,
+            request,
+            kind: SubagentActionKind::FollowUp,
+            result: Ok(()),
+        },
+    )));
+    let active = ui_state_frame(&state, 100, 24);
+    assert!(active.contains("Follow-up started for #2."), "{active}");
+
+    reduce_agent(
+        &mut state,
+        subagent_spawned_run(&unrelated, 8, "other-session", SubagentStatus::Working),
+    );
+    reduce_agent(
+        &mut state,
+        subagent_terminal_run(&unrelated, 8, "other-session"),
+    );
+    let after_unrelated_finish = ui_state_frame(&state, 100, 24);
+    assert!(
+        after_unrelated_finish.contains("Follow-up started for #2."),
+        "{after_unrelated_finish}"
+    );
+
+    reduce_agent(
+        &mut state,
+        AgentEvent::Subagent {
+            id: continuation.clone(),
+            ordinal: 7,
+            event: Box::new(SubagentEvent::State(SubagentSnapshot {
+                id: continuation,
+                ordinal: 7,
+                agent: "reviewer".to_string(),
+                title: "Review".to_string(),
+                mode: SubagentMode::Spawn,
+                status: SubagentStatus::Finished(TerminalStatus::Completed),
+            })),
+        },
+    );
+    let finished = ui_state_frame(&state, 100, 24);
+    assert!(!finished.contains("Follow-up started"), "{finished}");
+}
+
+#[test]
+fn follow_up_finishing_before_its_ack_does_not_leave_a_started_notice() {
+    let source = SubagentId::try_from(format!("sa_{:032x}", 103)).unwrap();
+    let continuation = SubagentId::try_from(format!("sa_{:032x}", 104)).unwrap();
+    let mut state = UiState::new(test_registry());
+    state.start_session("root");
+    reduce_agent(
+        &mut state,
+        subagent_spawned_run(
+            &source,
+            3,
+            "build-session",
+            SubagentStatus::Finished(TerminalStatus::Completed),
+        ),
+    );
+
+    let (action_id, display_ordinal, request) = start_picker_follow_up(&mut state);
+    assert_eq!(action_id, source);
+    reduce_agent(
+        &mut state,
+        subagent_spawned_run(&continuation, 9, "build-session", SubagentStatus::Working),
+    );
+    reduce_agent(
+        &mut state,
+        subagent_terminal_run(&continuation, 9, "build-session"),
+    );
+    state.reduce(UiEvent::App(PlutoEvent::Command(
+        UiCommand::SubagentActionFinished {
+            id: source,
+            ordinal: display_ordinal,
+            request,
+            kind: SubagentActionKind::FollowUp,
+            result: Ok(()),
+        },
+    )));
+
+    let finished = ui_state_frame(&state, 100, 24);
+    assert!(!finished.contains("Follow-up started"), "{finished}");
+}
+
+#[test]
 fn terminal_child_state_invalidates_an_older_session_view_snapshot() {
     let id = SubagentId::try_from(format!("sa_{:032x}", 90)).unwrap();
     let mut state = UiState::new(test_registry());
@@ -4309,6 +4863,79 @@ fn reduce_agent(state: &mut UiState, event: AgentEvent) {
     state.reduce(UiEvent::App(PlutoEvent::Agent(event)));
 }
 
+fn start_picker_follow_up(state: &mut UiState) -> (SubagentId, u16, SubagentActionRequestId) {
+    state.reduce(UiEvent::Key(Key::Alt('a')));
+    state.reduce(UiEvent::Key(Key::Char('f')));
+    state.reduce(UiEvent::Paste("Continue this work.".to_string()));
+    let effects = state.reduce(UiEvent::Key(Key::Enter));
+    match effects.as_slice() {
+        [
+            UiEffect::ExecuteSubagentAction {
+                id,
+                ordinal,
+                request,
+                action: SubagentAction::FollowUp(text),
+            },
+        ] if text == "Continue this work." => (id.clone(), *ordinal, *request),
+        effects => panic!("expected follow-up action, got {effects:?}"),
+    }
+}
+
+fn subagent_spawned_run(
+    id: &SubagentId,
+    ordinal: u16,
+    child_session_id: &str,
+    status: SubagentStatus,
+) -> AgentEvent {
+    AgentEvent::Subagent {
+        id: id.clone(),
+        ordinal,
+        event: Box::new(SubagentEvent::Spawned {
+            snapshot: SubagentSnapshot {
+                id: id.clone(),
+                ordinal,
+                agent: "reviewer".to_string(),
+                title: "Review".to_string(),
+                mode: SubagentMode::Spawn,
+                status,
+            },
+            occurrence: ToolCallOccurrence {
+                parent_session_id: "root".to_string(),
+                issuing_message_id: MessageId::from(i64::from(ordinal)),
+                call_id: ToolCallId::from(format!("delegate-{ordinal}")),
+            },
+            model: "test/model".to_string(),
+            child_session_id: child_session_id.to_string(),
+        }),
+    }
+}
+
+fn subagent_terminal_run(id: &SubagentId, ordinal: u16, child_session_id: &str) -> AgentEvent {
+    AgentEvent::Subagent {
+        id: id.clone(),
+        ordinal,
+        event: Box::new(SubagentEvent::Terminal {
+            snapshot: SubagentSnapshot {
+                id: id.clone(),
+                ordinal,
+                agent: "reviewer".to_string(),
+                title: "Review".to_string(),
+                mode: SubagentMode::Spawn,
+                status: SubagentStatus::Finished(TerminalStatus::Completed),
+            },
+            outcome: SubagentOutcome {
+                status: TerminalStatus::Completed,
+                summary: format!("{child_session_id} completed"),
+                changed_files: ChangedFiles::default(),
+                verification: Vec::new(),
+                unresolved: Vec::new(),
+                truncation: OutcomeTruncation::default(),
+            },
+            usage: BudgetUsage::default(),
+        }),
+    }
+}
+
 fn ui_state_frame(state: &UiState, width: u16, height: u16) -> String {
     view::layout(state.screen(), width, height, &Theme::dark())
         .lines
@@ -4472,6 +5099,7 @@ fn a_late_spawn_updates_a_held_send_row_before_batch_cement() {
 #[test]
 fn a_late_spawn_preserves_cemented_send_cancel_rows_and_cancel_expansion() {
     let child_id = SubagentId::try_from(format!("sa_{:032x}", 4)).unwrap();
+    let child_id_text = child_id.to_string();
     let mut state = UiState::new(test_registry());
     state.start_session("root");
     let delegate_message = pluto_engine::history::MessageId::from(65);
@@ -4553,8 +5181,15 @@ fn a_late_spawn_preserves_cemented_send_cancel_rows_and_cancel_expansion() {
         !after_spawn.contains("FROZEN_EXPANSION_SENTINEL"),
         "{after_spawn}"
     );
-    assert!(after_spawn.contains("child #4 ["), "{after_spawn}");
-    assert!(after_spawn.contains("late child arrival"), "{after_spawn}");
+    assert!(
+        !after_spawn.contains("child #4 ["),
+        "the launch attachment was duplicated after child status became visible: {after_spawn}"
+    );
+    assert!(
+        after_spawn.contains("#4 reviewer · Working · late child arrival"),
+        "the active child title and task remain visible: {after_spawn}"
+    );
+    assert!(!after_spawn.contains(&child_id_text), "{after_spawn}");
 
     state.reduce(UiEvent::Key(Key::Ctrl('o')));
     let expanded = ui_state_frame(&state, 120, 32);
@@ -4567,8 +5202,15 @@ fn a_late_spawn_preserves_cemented_send_cancel_rows_and_cancel_expansion() {
         "{expanded}"
     );
     assert!(expanded.contains("FROZEN_EXPANSION_SENTINEL"), "{expanded}");
-    assert!(expanded.contains("child #4 ["), "{expanded}");
-    assert!(expanded.contains("late child arrival"), "{expanded}");
+    assert!(
+        !expanded.contains("child #4 ["),
+        "expansion reintroduced the redundant launch attachment: {expanded}"
+    );
+    assert!(
+        expanded.contains("#4 reviewer · Working · late child arrival"),
+        "expansion lost the active child title and task: {expanded}"
+    );
+    assert!(!expanded.contains(&child_id_text), "{expanded}");
 }
 
 // Long report rows stay one bounded collapsed line while `ctrl+o` reaches

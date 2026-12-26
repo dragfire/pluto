@@ -385,6 +385,7 @@ impl Harness {
                 prompt: "inspect the fixture".to_string(),
                 title: format!("child {number}"),
                 started_at: SystemTime::now(),
+                continuation_of: None,
             })
             .await
             .unwrap();

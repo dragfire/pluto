@@ -228,25 +228,28 @@ typed tool failure. The root receives five provider-neutral tools:
 `subagent_cancel`. The child receives its own session, model, budget, and
 transcript, but none of those five tools, so delegation has depth one.
 
-`delegate` has three modes. `await` waits for the child's bounded result before
-the tool call completes. `spawn` returns the stable child id and lets the root
-continue, while the child remains owned by that root prompt operation. Both
-operation-owned modes are cancelled and finalized when the prompt operation
-ends. `detached` survives that operation boundary and is available only where
-the host can show and cancel a selected child; headless fixes its capability to
-`await`/`spawn`, and ACP keeps Detached unavailable. A result timeout stops only
-the waiter, never the child.
+`delegate` returns the stable child ID and lets the root continue. The
+current prompt operation owns the child and waits for it before completing
+normally. Cancelling the operation cancels its children. A result timeout
+stops the waiter while the child keeps running. History retains `await` and
+`detached` for existing child records and receipts.
 
-When a Detached child finishes, history leaves one bounded completion notice
-pending for the root. Before a later accepted model request, the runner
-atomically inserts up to 32 pending notices as system messages and marks each
-delivered. A notice contains the stable child id, bounded title, terminal
-status, and `subagent_result` retrieval instruction. It never copies the child
-report into root history or resumes child work; overflow and unusable rows
-remain pending and are reported as progress.
+Continuing a finished child starts a new operation-owned run in the same
+child session. The child reads the existing conversation. Each run has
+its own ID, parent occurrence, outcome, and completion notice. The store
+admits one active run per child session.
+
+History stores bounded completion notices for spawned children and retains
+pending notices from older detached children. Before an accepted model
+request, the runner atomically inserts up to 32 pending notices as system
+messages and marks each delivered. Each notice contains the child ID,
+bounded title, terminal status, and `subagent_result` retrieval instruction.
+Overflow and unusable rows remain pending and are reported as progress.
 
 The TUI keeps each child's text, reasoning, tool rows, plan, usage, approval,
-status, and restored transcript in a separate bounded view. `Alt+j`/`Alt+k`
+status, and restored transcript in a separate bounded view. `Alt+a` opens a
+list of child conversations and targets the selected conversation's latest
+run for live messaging or cancellation. `Alt+j`/`Alt+k`
 select root or child work; `Esc` cancels the selected live child only when its
 row is visible, while `Esc` with no child selected keeps its normal root-turn
 meaning. `Ctrl+o` inspects the selected child transcript. A child approval is
@@ -284,7 +287,7 @@ ACP v1 has no native nested-agent record. Its adapter represents the parent
 delegate occurrence and each child run with ordinary tool-call updates, using
 `_meta` for the issuing message, parent scope, and stable child id; child
 messages, tools, approvals, and notices keep that child scope. ACP enables
-operation-owned delegation and host approvals, but keeps Detached unavailable.
+operation-owned delegation and host approvals.
 
 ## Security posture — read this before assuming isolation
 
@@ -360,7 +363,7 @@ Verified against `pluto-cli/src/runtime/event_loop.rs`, `pluto-cli/src/runtime/e
 
 ## Data flow: headless (`pluto run`)
 
-`pluto-cli/src/runtime/headless.rs` obtains the same engine runtime through `runtime::build_headless` but replaces the terminal frontend with a JSONL event sink and reads the prompt from a file. Provider, tool, execution-policy, and runner construction remain inside `pluto-engine`. Because headless mode has no authenticated human interaction channel, it records and denies root and child `ApprovalRequested` events rather than silently authorizing host execution. Its delegation capability advertises only operation-owned `await` and `spawn`; Detached is absent from the advertised schema and rejected by both the tool adapter and supervisor host boundary. Event records use `pluto.events/v5`, whose child events retain the shared root sequence while carrying their own session/model and parent scope.
+`pluto-cli/src/runtime/headless.rs` obtains the engine runtime through `runtime::build_headless`, uses a JSONL event sink, and reads the prompt from a file. Provider, tool, execution-policy, and runner construction remain inside `pluto-engine`. Because headless mode has no authenticated human interaction channel, it records and denies root and child `ApprovalRequested` events. Event records use `pluto.events/v5`, whose child events retain the shared root sequence while carrying their own session/model and parent scope.
 
 ## Request sizing, summarization, and trimming
 

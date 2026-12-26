@@ -248,23 +248,14 @@ impl StatusLine {
             Self::Approval => vec![styled(&format!("{GAP}auto"), theme.status)],
             Self::Subagents => {
                 let occupancy = screen.subagent_occupancy();
-                let total = occupancy.total();
+                let total = occupancy.total().max(screen.subagent_conversation_count());
                 if total == 0 {
                     Vec::new()
                 } else {
+                    let noun = if total == 1 { "subagent" } else { "subagents" };
                     vec![
-                        styled(
-                            &format!("{GAP}{total}/{} subagents", occupancy.capacity),
-                            theme.foreground,
-                        ),
-                        styled(
-                            &format!(
-                                " ({} owned, {} detached)",
-                                occupancy.operation_owned, occupancy.detached
-                            ),
-                            theme.muted,
-                        ),
-                        styled(&format!("{GAP}Alt+j"), theme.status),
+                        styled(&format!("{GAP}{total} {noun}"), theme.foreground),
+                        styled(&format!("{GAP}Alt+a list"), theme.status),
                     ]
                 }
             }

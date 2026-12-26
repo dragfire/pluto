@@ -22,9 +22,7 @@ use crate::config::{EngineConfig, ModelCapability, ModelDescriptor, ReasoningEff
 use crate::credentials::{Credentials, SecretString};
 use crate::history::History;
 use crate::providers::{self, ProviderError, ProviderFailure};
-use crate::tools::subagent::{
-    DelegateMode, DelegationCapability, DelegationSupport, DetachedSupport, SubagentChoice,
-};
+use crate::tools::subagent::{DelegationCapability, DelegationSupport, SubagentChoice};
 use crate::tools::{
     self, ApprovalPolicy, ExecutionContext, ExecutionPolicy, ExternalRunnerConfig, ToolRegistry,
     WriteCapability,
@@ -152,7 +150,6 @@ impl RuntimeOptions {
             compaction_mode: CompactionMode::default(),
             delegation_capability: DelegationCapability {
                 approvals: DelegationSupport::Unavailable,
-                detached: DetachedSupport::Unsupported,
             },
         }
     }
@@ -345,25 +342,13 @@ impl ChildRunnerFactory for RuntimeChildFactory {
             owner_operation,
             actor_operation,
             prompt,
-            mode,
             token_ceiling,
             agent,
             ..
         } = request;
-        let token_ceiling = match mode {
-            DelegateMode::Detached if owner_operation.is_none() && token_ceiling.is_none() => None,
-            DelegateMode::Detached => {
-                return Err(ChildRunnerError::RuntimeFailure(
-                    "detached child carries operation ownership or a shared token ceiling"
-                        .to_string(),
-                ));
-            }
-            DelegateMode::Await | DelegateMode::Spawn
-                if owner_operation.is_some() && owner_operation != Some(actor_operation) =>
-            {
-                token_ceiling
-            }
-            DelegateMode::Await | DelegateMode::Spawn => {
+        let token_ceiling = match owner_operation {
+            Some(owner) if owner != actor_operation => token_ceiling,
+            _ => {
                 return Err(ChildRunnerError::RuntimeFailure(
                     "owned child is missing a distinct operation owner".to_string(),
                 ));
@@ -710,11 +695,7 @@ pub fn build_headless(options: HeadlessOptions) -> Result<RuntimeParts> {
         Arc::clone(&options.history),
         Arc::clone(&catalog),
     ));
-    let supervisor = SubagentSupervisor::new(
-        Arc::clone(&options.history),
-        factory.clone(),
-        delegation_capability,
-    )?;
+    let supervisor = SubagentSupervisor::new(Arc::clone(&options.history), factory.clone())?;
     tools::subagent::register_tools(&mut tools, supervisor.host(), delegation_capability);
     let (event_tx, event_rx) = mpsc::channel(1_024);
     let (input_tx, input_rx) = mpsc::channel(256);
@@ -845,8 +826,7 @@ pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<Run
         Arc::clone(&history),
         Arc::clone(&catalog),
     ));
-    let supervisor =
-        SubagentSupervisor::new(Arc::clone(&history), factory.clone(), delegation_capability)?;
+    let supervisor = SubagentSupervisor::new(Arc::clone(&history), factory.clone())?;
     tools::subagent::register_tools(&mut tools, supervisor.host(), delegation_capability);
     let runner = Arc::new(
         AgentRunner::new(
@@ -1452,10 +1432,9 @@ mod tests {
         let request = crate::agent::ChildRunRequest {
             session_id: "retry-child-session".to_string(),
             id: crate::identity::SubagentId::generate().unwrap(),
-            owner_operation: None,
+            owner_operation: Some(crate::identity::OperationId::generate().unwrap()),
             actor_operation: crate::identity::OperationId::generate().unwrap(),
             prompt: "run once".to_string(),
-            mode: crate::tools::subagent::DelegateMode::Detached,
             agent: child,
             token_ceiling: None,
         };

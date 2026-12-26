@@ -10,7 +10,7 @@ use pluto_engine::history::{
     IdentifiedHistoryEntry, MAX_SUBAGENT_PAGE_SIZE, SessionSelector, WorkspaceKey,
 };
 use pluto_engine::runtime::{self, RuntimeOptions};
-use pluto_engine::tools::subagent::{DelegationCapability, DelegationSupport, DetachedSupport};
+use pluto_engine::tools::subagent::{DelegationCapability, DelegationSupport};
 use tokio_util::sync::CancellationToken;
 
 use crate::AcpServeOptions;
@@ -319,7 +319,6 @@ impl AcpState {
         .with_credentials(self.options.credentials.clone())
         .with_delegation_capability(DelegationCapability {
             approvals: DelegationSupport::Full,
-            detached: DetachedSupport::Unsupported,
         });
 
         runtime::build(&self.options.config, options)
@@ -379,7 +378,6 @@ mod tests {
             runtime.delegation_capability,
             DelegationCapability {
                 approvals: DelegationSupport::Full,
-                detached: DetachedSupport::Unsupported,
             }
         );
         assert!(runtime.subagents.is_some());

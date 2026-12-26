@@ -174,6 +174,59 @@ pub(crate) fn named_children(tool: KnownTool, args: &str, output: &str) -> Vec<S
     ids
 }
 
+/// Successful spawn acknowledgements and fully collected reports are summarized
+/// by child lifecycle rows. Keep partial, failed, timed-out, and unknown rows.
+pub(crate) fn is_successful_subagent_receipt(
+    name: &str,
+    args: &str,
+    output: &str,
+    children: &ChildIndex,
+) -> bool {
+    match KnownTool::parse(name) {
+        Some(KnownTool::Delegate) => {
+            let Ok(output) = serde_json::from_str::<DelegateOutput>(output) else {
+                return false;
+            };
+            output.outcome.is_none()
+                && output.id.as_deref().is_some_and(|id| {
+                    pluto_engine::identity::SubagentId::try_from(id.to_owned()).is_ok()
+                })
+                && output.ordinal.is_some()
+                && serde_json::from_str::<DelegateArgs>(args).is_ok()
+        }
+        Some(KnownTool::SubagentResult) => {
+            let Ok(output) = serde_json::from_str::<ResultOutput>(output) else {
+                return false;
+            };
+            !output.finished.is_empty()
+                && output.pending.is_empty()
+                && output.failed.is_empty()
+                && output.failed_rows.is_empty()
+                && !output.timed_out
+                && output.next_cursor.is_none()
+                && output
+                    .finished
+                    .iter()
+                    .all(|entry| finished_result_is_known(entry, children))
+        }
+        _ => false,
+    }
+}
+
+fn finished_result_is_known(entry: &serde_json::Value, children: &ChildIndex) -> bool {
+    let Some(id) = entry.get(0).and_then(serde_json::Value::as_str) else {
+        return false;
+    };
+    if children.get(id).is_none() {
+        return false;
+    }
+    entry
+        .get(1)
+        .cloned()
+        .and_then(|value| serde_json::from_value::<Outcome>(value).ok())
+        .is_some_and(|outcome| outcome.status.is_some())
+}
+
 /// The leading id of each `[id, …]` entry.
 fn entry_ids(entries: &[serde_json::Value]) -> Vec<String> {
     entries
@@ -705,6 +758,8 @@ struct ResultOutput {
     failed_rows: Vec<FailedRow>,
     #[serde(default)]
     timed_out: bool,
+    #[serde(default)]
+    next_cursor: Option<String>,
 }
 
 /// `Collected 2 of 5 outcomes — 1 pending, 1 failed, 1 unreadable, timed out`,
@@ -1081,6 +1136,63 @@ mod tests {
                 "sa_d Gone: m".to_owned(),
             ])
         );
+    }
+
+    #[test]
+    fn only_fully_collected_known_child_receipts_can_be_hidden() {
+        let children = index(&[(FIRST, facts(1, "reviewer"))]);
+        let complete = serde_json::json!({
+            "finished": [[FIRST, outcome("completed", "done", &[])]],
+            "pending": [],
+            "failed": [],
+            "timed_out": false
+        })
+        .to_string();
+        assert!(is_successful_subagent_receipt(
+            "subagent_result",
+            r#"{"mode":"all"}"#,
+            &complete,
+            &children
+        ));
+
+        for output in [
+            serde_json::json!({
+                "finished": [[FIRST, {"summary": "missing terminal status"}]],
+                "pending": [], "failed": [], "timed_out": false
+            }),
+            serde_json::json!({
+                "finished": [[FIRST, outcome("completed", "done", &[])]],
+                "pending": [], "failed": [], "timed_out": false,
+                "next_cursor": "sr1_next_page"
+            }),
+            serde_json::json!({
+                "finished": [[SECOND, outcome("completed", "done", &[])]],
+                "pending": [], "failed": [], "timed_out": false
+            }),
+        ] {
+            assert!(
+                !is_successful_subagent_receipt(
+                    "subagent_result",
+                    r#"{"mode":"all"}"#,
+                    &output.to_string(),
+                    &children
+                ),
+                "receipt was hidden without a complete known outcome: {output}"
+            );
+        }
+
+        assert!(is_successful_subagent_receipt(
+            "delegate",
+            r#"{"continue_from":"sa_000102030405060708090a0b0c0d0e0f","prompt":"follow up"}"#,
+            &delegate_output(1, serde_json::Value::Null),
+            &ChildIndex::default()
+        ));
+        assert!(!is_successful_subagent_receipt(
+            "delegate",
+            r#"{"agent":"reviewer","prompt":"review"}"#,
+            r#"{"id":"invalid","ordinal":1,"outcome":null}"#,
+            &ChildIndex::default()
+        ));
     }
 
     /// An operation page's unreadable rows are outcomes the call asked for and

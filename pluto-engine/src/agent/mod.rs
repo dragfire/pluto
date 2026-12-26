@@ -48,7 +48,8 @@ pub use protocol::{
     AgentCapabilitySnapshot, AgentEvent, AgentInput, AgentState, AgentTransition, ApprovalCall,
     ApprovalDecision, CompactionBudgetDecision, CompactionFailure, ContextBudgetSource,
     ContextSnapshot, LlmPhase, MAX_PENDING_STEER_BYTES, MAX_PENDING_STEERS, SteerId,
-    SteerRejection, SteerRequest, SubagentSteerAck, ToolBatchCall, ToolStatus, WORKSPACE_GRANT_TTL,
+    SteerRejection, SteerRequest, SubagentContinuationRequest, SubagentSteerAck, ToolBatchCall,
+    ToolStatus, WORKSPACE_GRANT_TTL,
 };
 pub use resolve::resolve_agent;
 pub use runner::{AgentRunner, AgentSelection, SpecResolver};

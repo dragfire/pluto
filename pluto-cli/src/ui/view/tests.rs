@@ -531,29 +531,26 @@ fn occupied_subagents_override_hidden_segment_and_zen_layout() {
     let single_owned = SubagentOccupancySnapshot {
         capacity,
         operation_owned: usize::from(capacity > 0),
-        detached: 0,
     };
     assert!(screen.update_subagent_occupancy(single_owned));
     let single_status =
         lines_in(&layout(&screen, 80, 20, &Theme::dark()), Region::Status).join(" ");
     assert!(
-        single_status.contains(&format!("1/{capacity} subagents (1 owned, 0 detached)")),
+        single_status.contains("1 subagent · Alt+a list"),
         "status: {single_status}"
     );
 
-    let operation_owned = usize::from(capacity > 0);
-    let detached = usize::from(capacity > 1);
+    let operation_owned = capacity.min(2);
     let occupancy = SubagentOccupancySnapshot {
         capacity,
         operation_owned,
-        detached,
     };
     assert!(screen.update_subagent_occupancy(occupancy));
     assert!(!screen.update_subagent_occupancy(occupancy));
 
     let status = lines_in(&layout(&screen, 80, 20, &Theme::dark()), Region::Status).join(" ");
     insta::assert_snapshot!("occupied_subagents_hidden_zen", status);
-    assert_eq!(status.matches("Alt+j").count(), 1, "status: {status}");
+    assert_eq!(status.matches("Alt+a").count(), 1, "status: {status}");
 }
 
 #[test]
@@ -573,7 +570,7 @@ fn zero_occupancy_stays_hidden_in_zen() {
     };
     insta::assert_snapshot!("zero_subagents_hidden_zen", snapshot);
     assert!(!status.contains("subagents"), "status: {status}");
-    assert!(!status.contains("Alt+j"), "status: {status}");
+    assert!(!status.contains("Alt+a"), "status: {status}");
 }
 
 #[test]
@@ -581,7 +578,7 @@ fn empty_occupancy_does_not_add_a_subagent_segment() {
     let screen = Screen::new();
     let status = lines_in(&layout(&screen, 80, 20, &Theme::dark()), Region::Status).join(" ");
     assert!(!status.contains("subagents"), "status: {status}");
-    assert!(!status.contains("Alt+j"), "status: {status}");
+    assert!(!status.contains("Alt+a"), "status: {status}");
 }
 
 #[test]
@@ -590,14 +587,13 @@ fn visible_subagent_segment_joins_the_default_status_line() {
     let capacity = SubagentOccupancySnapshot::default().capacity;
     screen.update_subagent_occupancy(SubagentOccupancySnapshot {
         capacity,
-        operation_owned: usize::from(capacity > 0),
-        detached: usize::from(capacity > 1),
+        operation_owned: capacity.min(2),
     });
 
     let status = lines_in(&layout(&screen, 100, 20, &Theme::dark()), Region::Status).join(" ");
     assert!(status.contains("[build]"), "status: {status}");
     assert!(status.contains("subagents"), "status: {status}");
-    assert_eq!(status.matches("Alt+j").count(), 1, "status: {status}");
+    assert_eq!(status.matches("Alt+a").count(), 1, "status: {status}");
     insta::assert_snapshot!("occupied_subagents_transcript_mixed", status);
 }
 
@@ -616,17 +612,15 @@ fn occupied_subagents_remain_visible_while_the_state_band_yields_to_tool_activit
         args: r#"{"absolute_path":"src/main.rs"}"#.into(),
     });
     let capacity = SubagentOccupancySnapshot::default().capacity;
-    let operation_owned = usize::from(capacity > 0);
     screen.update_subagent_occupancy(SubagentOccupancySnapshot {
         capacity,
-        operation_owned,
-        detached: usize::from(capacity > operation_owned),
+        operation_owned: capacity.min(2),
     });
 
     let frame = layout(&screen, 80, 20, &Theme::dark());
     let status = lines_in(&frame, Region::Status).join(" ");
     assert!(
-        status.contains("2/") && status.contains("subagents"),
+        status.contains("2 subagents · Alt+a list"),
         "status: {status}"
     );
     assert!(
@@ -3761,6 +3755,8 @@ fn expanded_restored_child_renders_its_transcript_rows() {
         id: id.clone(),
         parent_session_id: "root-session".to_string(),
         child_session_id: "private-child-session".to_string(),
+        continuation_of: None,
+        history_start_message_id: 0.into(),
         ordinal: 1,
         occurrence: ToolCallOccurrence {
             parent_session_id: "root-session".to_string(),

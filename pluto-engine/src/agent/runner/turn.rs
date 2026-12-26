@@ -120,6 +120,9 @@ pub(super) struct TurnState {
     pub(super) pending_agent: Option<String>,
     pub(super) steers: SteerQueue,
     pub(super) deferred: VecDeque<AgentInput>,
+    /// Actor-generated protocol input that must reach the FSM before external
+    /// control can overtake its durable history occurrence.
+    pub(super) owner_protocol: Option<AgentInput>,
     /// Calls whose cancellation records could not be written, and which the
     /// durable state therefore still lists as pending.
     ///
@@ -163,6 +166,7 @@ impl TurnState {
             pending_agent: None,
             steers: SteerQueue::default(),
             deferred: VecDeque::new(),
+            owner_protocol: None,
             unreconciled: Vec::new(),
             activity: None,
             token_ceiling: None,
@@ -203,6 +207,9 @@ impl TurnState {
                 .map(|activity| activity.active_deadline(budget.max_active_duration()))
                 .unwrap_or_else(|| budget.active_deadline())
         });
+        if let Some(input) = self.owner_protocol.take() {
+            return Wake::Input(Box::new(input));
+        }
         let wake = match self.deferred.pop_front() {
             Some(input) => Wake::Input(Box::new(input)),
             None => {
@@ -640,6 +647,7 @@ pub(super) fn preempts_budget(input: &AgentInput) -> bool {
         | AgentInput::SubagentApprovalWithdrawn { .. }
         | AgentInput::SubagentActivityChanged { .. } => true,
         AgentInput::Prompt(_)
+        | AgentInput::ContinueSubagent { .. }
         | AgentInput::ApprovalResolved { .. }
         | AgentInput::ApprovalCallResolved { .. }
         | AgentInput::StreamingStarted
@@ -804,6 +812,7 @@ pub(super) fn survives_cleanup(input: &AgentInput) -> bool {
         | AgentInput::ShutdownRequested
         | AgentInput::AgentSwitchRequested { .. } => true,
         AgentInput::Prompt(_)
+        | AgentInput::ContinueSubagent { .. }
         | AgentInput::ApprovalResolved { .. }
         | AgentInput::ApprovalCallResolved { .. }
         | AgentInput::Steer(_)

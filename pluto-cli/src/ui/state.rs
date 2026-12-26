@@ -613,6 +613,10 @@ impl UiState {
             Key::Alt('o') if !self.model.composer().palette_visible() => {
                 self.model.open_child_session().into_iter().collect()
             }
+            Key::Alt('a') if !self.model.composer().palette_visible() => {
+                self.model.open_subagent_picker();
+                Vec::new()
+            }
             Key::Ctrl('l') => {
                 let layout = self.model.statusline_state().layout().cycle();
                 self.model.set_layout(layout);
@@ -653,6 +657,13 @@ impl UiState {
     }
 
     fn reduce_paste(&mut self, text: String) -> Effects {
+        if let Some(Modal::Overlay(overlay)) = self.model.modals().top()
+            && overlay
+                .subagent_picker_ref()
+                .is_some_and(|picker| picker.editing().is_none())
+        {
+            return Vec::new();
+        }
         if matches!(self.model.modals().top(), Some(Modal::Overlay(_))) {
             // Bracketed paste arrives as one event rather than a stream of
             // `Key::Char`s. Route it through the active overlay or a pasted
@@ -739,6 +750,17 @@ impl UiState {
             } => {
                 self.model
                     .install_subagent_transcript(&id, request, entries);
+                Vec::new()
+            }
+            UiCommand::SubagentActionFinished {
+                id,
+                ordinal,
+                request,
+                kind,
+                result,
+            } => {
+                self.model
+                    .finish_subagent_action(&id, ordinal, request, kind, result);
                 Vec::new()
             }
             UiCommand::ModelCatalogRefreshed(report) => {
@@ -2117,6 +2139,77 @@ mod tests {
     }
 
     #[test]
+    fn escape_from_picker_opened_child_session_returns_to_the_viewed_conversation() {
+        let (mut state, _) = state_with_live_children(2);
+        state.reduce(UiEvent::Key(Key::Alt('a')));
+        let conversations = state.screen().subagent_conversations();
+        assert_eq!(conversations.len(), 2);
+        let selected_session = state
+            .screen()
+            .overlay()
+            .and_then(crate::ui::overlay::OverlayState::subagent_picker_ref)
+            .and_then(crate::ui::subagent_picker::SubagentPickerState::selected_session_id)
+            .expect("initial picker selection")
+            .to_string();
+        let initial = conversations
+            .iter()
+            .find(|conversation| conversation.session_id == selected_session)
+            .expect("initial selected conversation")
+            .clone();
+        let switched = conversations
+            .iter()
+            .find(|conversation| conversation.id != initial.id)
+            .expect("second conversation")
+            .clone();
+
+        let request = transcript_load(state.reduce(UiEvent::Key(Key::Enter)), &initial.id);
+        state.reduce(UiEvent::App(PlutoEvent::Command(
+            UiCommand::SubagentTranscriptLoaded {
+                id: initial.id.clone(),
+                request,
+                entries: Ok(vec![history_message(
+                    701,
+                    Role::Assistant,
+                    "initial child transcript",
+                    None,
+                    &[],
+                )]),
+            },
+        )));
+        assert!(child_session_open(&state));
+        assert!(child_session_rows(&mut state).contains("Esc back"));
+
+        let request = transcript_load(state.reduce(UiEvent::Key(Key::Alt('j'))), &switched.id);
+        state.reduce(UiEvent::App(PlutoEvent::Command(
+            UiCommand::SubagentTranscriptLoaded {
+                id: switched.id.clone(),
+                request,
+                entries: Ok(vec![history_message(
+                    702,
+                    Role::Assistant,
+                    "switched child transcript",
+                    None,
+                    &[],
+                )]),
+            },
+        )));
+        assert!(child_session_rows(&mut state).contains("switched child transcript"));
+
+        assert!(state.reduce(UiEvent::Key(Key::Esc)).is_empty());
+        assert!(!child_session_open(&state));
+        let picker = state
+            .screen()
+            .overlay()
+            .and_then(crate::ui::overlay::OverlayState::subagent_picker_ref)
+            .expect("Escape returns to the picker");
+        assert_eq!(
+            picker.selected_session_id(),
+            Some(switched.session_id.as_str())
+        );
+        assert_eq!(state.screen().selected_subagent(), Some(&switched.id));
+    }
+
+    #[test]
     fn a_child_approval_stacks_over_the_child_session_view_and_returns_to_it() {
         let (mut state, ids) = state_with_live_children(1);
         state.reduce(UiEvent::Key(Key::Alt('j')));
@@ -3259,6 +3352,8 @@ mod tests {
             id: id.clone(),
             parent_session_id: "root".to_string(),
             child_session_id: "child-1".to_string(),
+            continuation_of: None,
+            history_start_message_id: 0.into(),
             ordinal: 1,
             occurrence: ToolCallOccurrence {
                 parent_session_id: "root".to_string(),
@@ -4267,6 +4362,8 @@ mod tests {
                 id: id.clone(),
                 parent_session_id: "root".to_string(),
                 child_session_id: format!("child-{ordinal}"),
+                continuation_of: None,
+                history_start_message_id: 0.into(),
                 ordinal,
                 occurrence: ToolCallOccurrence {
                     parent_session_id: "root".to_string(),
@@ -4405,6 +4502,8 @@ mod tests {
             id: id.clone(),
             parent_session_id: "root".to_string(),
             child_session_id: "child-77".to_string(),
+            continuation_of: None,
+            history_start_message_id: 0.into(),
             ordinal: 1,
             occurrence: ToolCallOccurrence {
                 parent_session_id: "root".to_string(),
@@ -4454,7 +4553,23 @@ mod tests {
             .map(|line| line.plain_text())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(initial_rows.contains("tools unknown"), "{initial_rows}");
+        let initial_band = initial_frame
+            .lines
+            .iter()
+            .filter(|line| line.region == pluto_tui::render::Region::StateBand)
+            .map(|line| line.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            initial_band.contains("#1 review · Finished"),
+            "{initial_band}"
+        );
+        assert!(!initial_band.contains("Ctrl+o inspect"), "{initial_band}");
+        assert!(!initial_band.contains("Alt+o open"), "{initial_band}");
+        assert!(!initial_band.contains("tools unknown"), "{initial_band}");
+        assert!(!initial_band.contains("tokens"), "{initial_band}");
+        assert!(!initial_band.contains("elapsed"), "{initial_band}");
+        assert!(initial_rows.contains("Review the patch"), "{initial_rows}");
         let request = transcript_load(state.reduce(UiEvent::Key(Key::Ctrl('o'))), &id);
 
         let mut child_history = vec![
@@ -4542,16 +4657,17 @@ mod tests {
             &before_load_root_plan
         );
         let loaded_frame = state.render_frame(&Theme::dark(), 140, 32);
-        let loaded_rows = loaded_frame
+        let loaded_inspection = loaded_frame
             .lines
             .iter()
+            .filter(|line| line.region == pluto_tui::render::Region::Live)
             .map(|line| line.plain_text())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(loaded_rows.contains("3 tools"), "{loaded_rows}");
+        assert!(loaded_inspection.contains("3 tools"), "{loaded_inspection}");
         assert!(
-            loaded_rows.contains("plan: 1 of 2 steps complete"),
-            "{loaded_rows}"
+            loaded_inspection.contains("plan: 1 of 2 steps complete"),
+            "{loaded_inspection}"
         );
     }
 
@@ -5169,81 +5285,9 @@ mod tests {
         )));
         assert!(!state.screen().turn().is_busy());
         assert!(!state.screen().turn().is_cancelling());
-        assert!(!state.screen().transcript().cemented().iter().any(|item| {
-            matches!(&item.content, LiveContent::Notice(message) if message.contains("detached subagent"))
-        }));
-
         state.screen_mut().set_input("retry");
         let effects = state.reduce(UiEvent::Key(Key::Enter));
         assert_eq!(effects, vec![UiEffect::SubmitPrompt("retry".to_string())]);
-    }
-
-    #[test]
-    fn root_cancellation_reports_live_detached_children_and_keeps_them_working() {
-        let mut state = UiState::new(test_registry());
-        state.start_session("root");
-        state.screen_mut().set_input("root work");
-        state.screen_mut().submit_input();
-
-        let id = SubagentId::try_from(format!("sa_{:032x}", 91)).unwrap();
-        let issuing_message_id = MessageId::from(92);
-        let call_id = ToolCallId::from("detached-call");
-        state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::ToolBatch {
-            issuing_message_id,
-            calls: vec![pluto_engine::agent::ToolBatchCall {
-                id: call_id.as_str().to_string(),
-                name: "delegate".to_string(),
-            }],
-        })));
-        state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::Subagent {
-            id: id.clone(),
-            ordinal: 1,
-            event: Box::new(SubagentEvent::Spawned {
-                snapshot: SubagentSnapshot {
-                    id: id.clone(),
-                    ordinal: 1,
-                    agent: "review".to_string(),
-                    title: "Inspect the patch".to_string(),
-                    mode: SubagentMode::Detached,
-                    status: SubagentStatus::Working,
-                },
-                occurrence: ToolCallOccurrence {
-                    parent_session_id: "root".to_string(),
-                    issuing_message_id,
-                    call_id,
-                },
-                model: "test/model".to_string(),
-                child_session_id: "detached-child-session".to_string(),
-            }),
-        })));
-
-        assert_eq!(
-            state.reduce(UiEvent::Key(Key::Esc)),
-            vec![UiEffect::CancelAgent],
-            "with no child selected, Esc keeps targeting the root operation"
-        );
-        state.reduce(UiEvent::App(PlutoEvent::Agent(
-            AgentEvent::PromptTurnCancelled,
-        )));
-
-        let notices = state
-            .screen()
-            .transcript()
-            .cemented()
-            .iter()
-            .filter_map(|item| match &item.content {
-                LiveContent::Notice(message) => Some(message.as_str()),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        assert!(notices.contains(&"Interrupted by user"));
-        assert!(notices.contains(&"1 detached subagent is still running"));
-        let child = state
-            .screen()
-            .child(&id)
-            .expect("detached child remains visible");
-        assert_eq!(child.snapshot.mode, SubagentMode::Detached);
-        assert_eq!(child.snapshot.status, SubagentStatus::Working);
     }
 
     #[test]
@@ -6138,6 +6182,34 @@ mod tests {
     }
 
     #[test]
+    fn subagents_command_opens_empty_picker_from_the_palette_while_idle_or_busy() {
+        for busy in [false, true] {
+            let mut state = UiState::new(test_registry());
+            if busy {
+                state.screen_mut().set_input("root turn is running");
+                assert!(state.screen_mut().submit_input().is_some());
+            }
+            let command = if busy { "/subagents" } else { "/suba" };
+            for character in command.chars() {
+                state.reduce(UiEvent::Key(Key::Char(character)));
+            }
+
+            let effects = state.reduce(UiEvent::Key(Key::Enter));
+
+            assert!(effects.is_empty(), "busy={busy}: no provider effect");
+            let overlay = state.screen().overlay().expect("subagent picker overlay");
+            assert!(overlay.subagent_picker_ref().is_some(), "busy={busy}");
+            assert!(state.screen().composer().text().is_empty(), "busy={busy}");
+            assert_eq!(state.screen().turn().is_busy(), busy, "busy={busy}");
+            let rendered = visible_text(&state, 100).join("\n");
+            assert!(
+                rendered.contains("No subagent conversations yet."),
+                "busy={busy}: empty picker message should render:\n{rendered}"
+            );
+        }
+    }
+
+    #[test]
     fn picker_commands_open_their_picker_on_right_before_enum_completion() {
         for (command, agent) in [("/agent", true), ("/model", false)] {
             let mut state = UiState::new(test_registry());
@@ -6154,7 +6226,7 @@ mod tests {
         }
     }
 
-    /// Headers are presentation-only. Five selectable session entries and
+    /// Headers are presentation-only. Six selectable session entries and
     /// nine configure entries precede `/yolo`, so this fixed key sequence
     /// crosses the inserted headers and must dispatch the selected command,
     /// not the row above it.
@@ -6162,7 +6234,7 @@ mod tests {
     fn palette_root_selection_crosses_a_header_and_dispatches_the_selected_command() {
         let mut state = UiState::new(test_registry());
         state.screen_mut().set_input("/");
-        for _ in 0..14 {
+        for _ in 0..15 {
             state.reduce(UiEvent::Key(Key::Down));
         }
 
@@ -6188,21 +6260,21 @@ mod tests {
                 .expect("palette open")
                 .selected
         };
-        assert_eq!(selected(&state), 2);
+        assert_eq!(selected(&state), 3);
         assert!(matches!(
             state.screen().palette_candidates().get(selected(&state)),
             Some(CompletionItem::Command(id)) if id.as_str() == THEME_SELECT_COMMAND
         ));
 
         state.reduce(UiEvent::Key(Key::Down));
-        assert_eq!(selected(&state), 3);
+        assert_eq!(selected(&state), 4);
         assert!(matches!(
             state.screen().palette_candidates().get(selected(&state)),
             Some(CompletionItem::Command(id)) if id.as_str() == AGENT_SELECT_COMMAND
         ));
 
         state.reduce(UiEvent::Key(Key::Down));
-        assert_eq!(selected(&state), 4);
+        assert_eq!(selected(&state), 5);
         assert!(matches!(
             state.screen().palette_candidates().get(selected(&state)),
             Some(CompletionItem::Command(id)) if id.as_str() == LAYOUT_COMMAND
@@ -6461,12 +6533,11 @@ mod tests {
             .join("\n")
     }
 
-    /// Driven through the reducer rather than `tool_view` because the defect
-    /// was not in either payload: `delegate`'s arguments reached the row
-    /// unclassified, and `call_target`'s opaque fallback made the whole prompt
-    /// the target. Only the rendered frame shows what the reader got.
+    /// Driven through the reducer because prompt privacy must hold on the live
+    /// argument surface, and the completed successful acknowledgement must be
+    /// absent from the ordinary transcript.
     #[test]
-    fn a_delegate_row_renders_its_child_identity_and_never_its_prompt() {
+    fn a_successful_delegate_receipt_is_hidden_without_its_prompt() {
         let prompt = "Review the finalization retry cap in supervisor.rs and confirm the \
                       two-phase enum releases its slot on every arm.";
         let mut state = UiState::new(test_registry());
@@ -6481,10 +6552,8 @@ mod tests {
             })
             .to_string(),
         })));
-        // In flight first: the live row and the activity rail reach the target
-        // through `call_target`, which has no result to read, while the
-        // cemented row below is built from both payloads. Two surfaces, and
-        // the prompt must be absent from each.
+        // In flight first: the title is available from arguments, but the
+        // prompt is not a user-facing target.
         let in_flight = rendered_frame(&state, 120, 24);
         assert!(in_flight.contains("supervisor review"), "{in_flight}");
         assert!(!in_flight.contains("Review the"), "{in_flight}");
@@ -6504,14 +6573,13 @@ mod tests {
 
         let rendered = rendered_frame(&state, 120, 24);
 
-        assert!(rendered.contains("Delegated"), "{rendered}");
-        assert!(rendered.contains("#2 reviewer"), "{rendered}");
-        assert!(rendered.contains("supervisor review"), "{rendered}");
+        assert!(!rendered.contains("Delegated"), "{rendered}");
+        assert!(!rendered.contains("#2 reviewer"), "{rendered}");
+        assert!(!rendered.contains("supervisor review"), "{rendered}");
         assert!(!rendered.contains("finalization retry cap"), "{rendered}");
         assert!(!rendered.contains("two-phase enum"), "{rendered}");
-        // Not merely elided mid-sentence: no fragment of the brief is on the
-        // row at all, which an elision of the whole-args target would leave.
         assert!(!rendered.contains("Review the"), "{rendered}");
+        assert!(!rendered.contains("sa_00010203"), "{rendered}");
     }
 
     /// Spawn one child through the reducer, so a row that names it by id has
@@ -6717,6 +6785,8 @@ mod tests {
             id: id.clone(),
             parent_session_id: "root".to_string(),
             child_session_id: "child-9".to_string(),
+            continuation_of: None,
+            history_start_message_id: 0.into(),
             ordinal: 3,
             occurrence: ToolCallOccurrence {
                 parent_session_id: "root".to_string(),

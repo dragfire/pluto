@@ -54,6 +54,7 @@ pub mod session_picker;
 pub mod state_band;
 pub mod status;
 pub(crate) mod subagent;
+pub(crate) mod subagent_picker;
 pub mod task_list;
 pub mod transcript;
 

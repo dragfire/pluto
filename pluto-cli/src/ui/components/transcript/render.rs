@@ -108,9 +108,12 @@ pub(crate) fn render_running(
         return Vec::new();
     }
     let frame = SPINNER_FRAMES[tick % SPINNER_FRAMES.len()];
-    transcript
-        .live_tool_rows()
+    let calls = transcript.live_tool_rows();
+    let rendered = calls
         .iter()
+        .filter(
+            |row| !matches!(row, LiveToolRow::Individual { name, .. } if is_subagent_result(name)),
+        )
         .flat_map(|row| {
             let text = match row {
                 LiveToolRow::Individual { name, args } => {
@@ -124,7 +127,14 @@ pub(crate) fn render_running(
                 theme.tool_call,
             ))
         })
-        .collect()
+        .collect::<Vec<_>>();
+    if rendered.is_empty() && !calls.is_empty() {
+        return vec![vec![styled(
+            &truncate_middle(&format!("{frame} Working"), width as usize),
+            theme.tool_call,
+        )]];
+    }
+    rendered
 }
 
 /// Render a cemented item inside its turn rail, or plainly when it has none.
@@ -194,13 +204,14 @@ pub(crate) fn render_cemented_item(
         LiveContent::ToolGroupExpanded { name, members } => {
             render_expanded_group(name, members, width, theme)
         }
-        LiveContent::ChildAttachment {
-            id,
+        LiveContent::ChildAttachment { .. } => Vec::new(),
+        LiveContent::ChildOutcome {
             ordinal,
-            agent,
             title,
+            follow_up,
+            status,
             ..
-        } => render_child_attachment(id, *ordinal, agent, title, width, theme),
+        } => render_child_outcome(*ordinal, title, *follow_up, *status, width, theme),
         LiveContent::ActivityReceipt(activity) => {
             render_activity_receipt(activity, width, theme, &item.children)
         }
@@ -267,6 +278,11 @@ pub(crate) fn render_tool(
         } => (name.as_str(), args.as_str(), *status),
         _ => ("?", "", ToolStatus::Ok),
     };
+    if status == ToolStatus::Ok
+        && toolview::subagent::is_successful_subagent_receipt(name, args, output, &item.children)
+    {
+        return Vec::new();
+    }
     let (color, marker) = match status {
         ToolStatus::Ok => (theme.tool_result, "✓"),
         ToolStatus::Err => (theme.error, "✗"),
@@ -1077,7 +1093,8 @@ fn render_item_with_policy_mode(
         // renderer makes that invariant explicit.
         LiveContent::SessionHeader { .. }
         | LiveContent::SessionUpdate { .. }
-        | LiveContent::ChildAttachment { .. } => Vec::new(),
+        | LiveContent::ChildAttachment { .. }
+        | LiveContent::ChildOutcome { .. } => Vec::new(),
         LiveContent::Empty => Vec::new(),
         // This is a distinct lifecycle signal, not a model spinner; render it
         // directly so a quiet request cannot replace it with model-wait copy.
@@ -1202,18 +1219,36 @@ fn render_waiting_children(width: u16, theme: &Theme) -> Vec<Row> {
     rows(themed_wrapped(line, width, theme.status))
 }
 
-fn render_child_attachment(
-    id: &pluto_engine::identity::SubagentId,
+fn render_child_outcome(
     ordinal: u16,
-    agent: &str,
     title: &str,
+    follow_up: bool,
+    status: pluto_engine::history::SubagentTerminalStatus,
     width: u16,
     theme: &Theme,
 ) -> Vec<Row> {
+    use pluto_engine::history::SubagentTerminalStatus;
+    let (marker, label, color) = match status {
+        SubagentTerminalStatus::Completed => ("✓", "completed", theme.tool_result),
+        SubagentTerminalStatus::Cancelled => ("⊘", "cancelled", theme.muted),
+        SubagentTerminalStatus::Killed => ("✗", "stopped", theme.error),
+        SubagentTerminalStatus::Failed => ("✗", "failed", theme.error),
+        SubagentTerminalStatus::BudgetExhausted => ("■", "budget exhausted", theme.prompt),
+    };
+    let title = if title.trim().is_empty() {
+        "Subagent"
+    } else {
+        title.trim()
+    };
+    let label = if follow_up {
+        format!("follow-up {label}")
+    } else {
+        label.to_string()
+    };
     rows(themed_wrapped(
-        &format!("↳ child #{ordinal} [{id}] {agent} · {title} · Alt+j/k select · Ctrl+o inspect"),
+        &format!("{marker} #{ordinal} {title} · {label}"),
         width,
-        theme.muted,
+        color,
     ))
 }
 
@@ -1251,6 +1286,10 @@ fn render_echo(text: &str, width: u16, theme: &Theme) -> Vec<Row> {
 
 fn activity_call_label(call: &ActivityCall, children: &ChildIndex) -> String {
     toolview::call_label(&call.name, &call.args, children)
+}
+
+fn is_subagent_result(name: &str) -> bool {
+    toolview::KnownTool::parse(name) == Some(toolview::KnownTool::SubagentResult)
 }
 
 /// A rail row's label, split at the ink boundary rather than pre-joined.
@@ -1389,7 +1428,11 @@ struct FoldedActivityRow<'a> {
     calls: &'a [ActivityCall],
 }
 
-fn fold_activity_calls(calls: &[ActivityCall]) -> Vec<FoldedActivityRow<'_>> {
+fn fold_activity_calls<'a>(
+    calls: &'a [ActivityCall],
+    children: &ChildIndex,
+    settled: bool,
+) -> Vec<FoldedActivityRow<'a>> {
     let mut folded = Vec::new();
     let mut start = 0;
     while start < calls.len() {
@@ -1397,13 +1440,13 @@ fn fold_activity_calls(calls: &[ActivityCall]) -> Vec<FoldedActivityRow<'_>> {
         // absorbed into one. Skipping it here is what keeps the runs on either
         // side separate: this loop walks a contiguous window, and folding
         // across a hidden call would merge two runs that were never adjacent.
-        if !calls[start].is_rail_visible() {
+        if !activity_call_is_visible(&calls[start], children, settled) {
             start += 1;
             continue;
         }
         let mut end = start + 1;
         while end < calls.len()
-            && calls[end].is_rail_visible()
+            && activity_call_is_visible(&calls[end], children, settled)
             && can_join_activity_calls(&calls[start], &calls[end])
         {
             end += 1;
@@ -1414,6 +1457,20 @@ fn fold_activity_calls(calls: &[ActivityCall]) -> Vec<FoldedActivityRow<'_>> {
         start = end;
     }
     folded
+}
+
+fn activity_call_is_visible(call: &ActivityCall, children: &ChildIndex, settled: bool) -> bool {
+    // Keep live progress cheap and complete; compact receipt suppression only
+    // applies after a terminal child row has become the durable summary.
+    if settled {
+        call.is_compact_visible(children)
+    } else {
+        call.is_rail_visible() && !is_pending_subagent_result(call)
+    }
+}
+
+fn is_pending_subagent_result(call: &ActivityCall) -> bool {
+    call.status.is_none() && is_subagent_result(&call.name)
 }
 
 fn can_join_activity_calls(first: &ActivityCall, next: &ActivityCall) -> bool {
@@ -1779,7 +1836,7 @@ fn render_activity_rail(
     let visible_call_count = activity
         .calls
         .iter()
-        .filter(|call| call.is_rail_visible())
+        .filter(|call| activity_call_is_visible(call, children, settled))
         .count();
     // A tool may run for a long time without a provider update, which is
     // expected: its own animated row is the liveness signal. The quiet model
@@ -1852,6 +1909,21 @@ fn render_activity_rail(
         )]];
     }
 
+    let report_lookup_only_live_work = !settled
+        && activity.calls.iter().any(is_pending_subagent_result)
+        && activity.calls.iter().all(|call| {
+            call.status.is_some() || !activity_call_is_visible(call, children, settled)
+        });
+    if visible_call_count == 0 && report_lookup_only_live_work {
+        return vec![vec![styled(
+            &truncate_middle(
+                &format!("{} Working", SPINNER_FRAMES[tick % SPINNER_FRAMES.len()]),
+                width as usize,
+            ),
+            theme.tool_call,
+        )]];
+    }
+
     // Every call in this segment is hidden, so there are no rows to frame. A
     // `╭─ ╰─` around nothing is not an acceptable rendering; the reasoning
     // heading, if there is one, still stands on its own.
@@ -1864,7 +1936,7 @@ fn render_activity_rail(
         });
     }
 
-    let folded = fold_activity_calls(&activity.calls);
+    let folded = fold_activity_calls(&activity.calls, children, settled);
     // While live, every call gets a row: the rail is the only feedback there
     // is, and hiding an edit or a failure until the segment settles would leave
     // a long turn silent about exactly the events that matter most. Once
@@ -1922,6 +1994,13 @@ fn render_activity_rail(
             theme,
         ));
     }
+    if report_lookup_only_live_work {
+        rendered.push(railed_activity_row(
+            &format!("{} Working", SPINNER_FRAMES[tick % SPINNER_FRAMES.len()]),
+            width,
+            theme.tool_call,
+        ));
+    }
     if model_wait.is_some() && !settled && activity.calls.iter().all(|call| call.status.is_some()) {
         let (marker, label, color) = if let Some(wait_label) = quiet_wait_label.as_deref() {
             ("·", wait_label.to_owned(), theme.muted)
@@ -1973,19 +2052,19 @@ fn render_activity_receipt(
     let promoted: Vec<&ActivityCall> = activity
         .calls
         .iter()
-        .filter(|call| call.is_rail_visible() && is_promoted_call(call))
+        .filter(|call| activity_call_is_visible(call, children, true) && is_promoted_call(call))
         .collect();
     let visible_call_count = activity
         .calls
         .iter()
-        .filter(|call| call.is_rail_visible())
+        .filter(|call| activity_call_is_visible(call, children, true))
         .count();
     let lone_call = visible_call_count == 1 && activity.heading.is_none();
     // A heading is part of the receipt once reasoning has established it, even
     // when the turn made only one call. Legacy/no-heading one-call receipts
     // retain their bare row so native scrollback and reflow stay unchanged.
     if lone_call && promoted.is_empty() {
-        let folded = fold_activity_calls(&activity.calls);
+        let folded = fold_activity_calls(&activity.calls, children, true);
         if let [row] = folded.as_slice() {
             let spans = activity_row_spans(row, true, 0, theme, children);
             return vec![truncate_middle_spans(&spans, width as usize)];
@@ -2049,6 +2128,9 @@ fn render_activity_expanded(
         );
     }
     for call in &activity.calls {
+        if !activity_call_is_visible(call, children, true) {
+            continue;
+        }
         // The expansion is where argv lives in full, so a shell call is inked
         // by the same highlighter the rail uses rather than shown as a raw
         // `bash({…})` payload. Nothing competes for colour here — the outcome
@@ -2178,6 +2260,7 @@ mod tests {
         render_cemented_item, render_item,
     };
     use crate::ui::screen::statusline::UiLayout;
+    use crate::ui::toolview::subagent::ChildFacts;
     use crate::ui::transcript::{
         ActivityCall, ActivityState, CementedItem, LiveContent, ReasoningState, SpinnerDetail,
     };
@@ -3340,6 +3423,159 @@ mod tests {
         );
         let text: String = rendered[0].iter().map(|span| span.text()).collect();
         assert_eq!(text, "✓ Ran $ cargo test -p pluto-tui --all-targets");
+    }
+
+    #[test]
+    fn compact_activity_hides_successful_child_receipts_and_keeps_mixed_work() {
+        let id = "sa_0000000000000000000000000000005d";
+        let mut children = ChildIndex::default();
+        children.note(
+            id,
+            ChildFacts {
+                ordinal: 1,
+                agent: "reviewer".into(),
+            },
+        );
+        let delegate = ActivityCall {
+            id: "delegate".into(),
+            name: "delegate".into(),
+            args: r#"{"agent":"reviewer","title":"Review parser ownership"}"#.into(),
+            output: serde_json::json!({
+                "id": id,
+                "ordinal": 1,
+                "outcome": serde_json::Value::Null
+            })
+            .to_string(),
+            status: Some(ToolStatus::Ok),
+            workspace_root: None,
+        };
+        let result = ActivityCall {
+            id: "result".into(),
+            name: "subagent_result".into(),
+            args: r#"{"mode":"all"}"#.into(),
+            output: serde_json::json!({
+                "finished": [[id, {
+                    "status": "completed",
+                    "summary": "The child report is available in its conversation.",
+                    "changed_files": {"tracked": [], "shared": []}
+                }]],
+                "pending": [],
+                "failed": [],
+                "timed_out": false
+            })
+            .to_string(),
+            status: Some(ToolStatus::Ok),
+            workspace_root: None,
+        };
+        let hidden_only = ActivityState {
+            reasoning: ReasoningState::new(String::new()),
+            calls: vec![delegate.clone(), result.clone()],
+            preparing: None,
+            heading: None,
+        };
+        assert!(
+            super::render_activity_receipt(&hidden_only, 120, &Theme::dark(), &children).is_empty()
+        );
+        assert!(!LiveContent::ActivityReceipt(hidden_only).is_expandable_tool(&children));
+
+        let mixed = ActivityState {
+            reasoning: ReasoningState::new(String::new()),
+            calls: vec![
+                ActivityCall {
+                    id: "first-read".into(),
+                    name: "read_file".into(),
+                    args: r#"{"absolute_path":"src/first.rs"}"#.into(),
+                    output: "first contents".into(),
+                    status: Some(ToolStatus::Ok),
+                    workspace_root: None,
+                },
+                delegate,
+                ActivityCall {
+                    id: "second-read".into(),
+                    name: "read_file".into(),
+                    args: r#"{"absolute_path":"src/second.rs"}"#.into(),
+                    output: "second contents".into(),
+                    status: Some(ToolStatus::Ok),
+                    workspace_root: None,
+                },
+                result,
+            ],
+            preparing: None,
+            heading: None,
+        };
+        let rendered = super::render_activity_receipt(&mixed, 120, &Theme::dark(), &children)
+            .iter()
+            .map(|row| row.iter().map(|span| span.text()).collect::<String>())
+            .collect::<Vec<_>>();
+        let text = rendered.join("\n");
+        assert!(text.contains("Working · 2 tools"), "{text}");
+        assert!(text.contains("src/first.rs"), "{text}");
+        assert!(text.contains("src/second.rs"), "{text}");
+        assert!(!text.contains("Delegated"), "{text}");
+        assert!(!text.contains("Collected"), "{text}");
+        assert!(!text.contains(id), "{text}");
+        assert!(!text.contains("The child report is available"), "{text}");
+        assert!(LiveContent::ActivityReceipt(mixed.clone()).is_expandable_tool(&children));
+
+        let expanded = super::render_activity_expanded(&mixed, 120, &Theme::dark(), &children)
+            .iter()
+            .map(|row| row.iter().map(|span| span.text()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(expanded.contains("src/first.rs"), "{expanded}");
+        assert!(expanded.contains("src/second.rs"), "{expanded}");
+        assert!(!expanded.contains("Delegated"), "{expanded}");
+        assert!(!expanded.contains("Collected"), "{expanded}");
+        assert!(!expanded.contains(id), "{expanded}");
+
+        let pending_id = "sa_0000000000000000000000000000005e";
+        children.note(
+            pending_id,
+            ChildFacts {
+                ordinal: 2,
+                agent: "builder".into(),
+            },
+        );
+        let partial = ActivityState {
+            reasoning: ReasoningState::new(String::new()),
+            calls: vec![ActivityCall {
+                id: "partial-result".into(),
+                name: "subagent_result".into(),
+                args: r#"{"mode":"all"}"#.into(),
+                output: serde_json::json!({
+                    "finished": [[id, {
+                        "status": "completed",
+                        "summary": "The parser review is complete.",
+                        "changed_files": {"tracked": [], "shared": []}
+                    }]],
+                    "pending": [pending_id],
+                    "failed": [],
+                    "timed_out": false
+                })
+                .to_string(),
+                status: Some(ToolStatus::Ok),
+                workspace_root: None,
+            }],
+            preparing: None,
+            heading: None,
+        };
+        let partial_text = super::render_activity_receipt(&partial, 120, &Theme::dark(), &children)
+            .iter()
+            .map(|row| row.iter().map(|span| span.text()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            partial_text.contains("Collected 1 of 2 outcomes"),
+            "{partial_text}"
+        );
+        assert!(LiveContent::ActivityReceipt(partial.clone()).is_expandable_tool(&children));
+        let expanded_partial =
+            super::render_activity_expanded(&partial, 120, &Theme::dark(), &children)
+                .iter()
+                .map(|row| row.iter().map(|span| span.text()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n");
+        assert!(expanded_partial.contains("pending"), "{expanded_partial}");
     }
 
     #[test]

@@ -30,6 +30,7 @@ pub mod provider_setup;
 pub mod screen;
 pub mod session_picker;
 pub mod state;
+pub mod subagent_picker;
 pub mod task_list;
 #[cfg(test)]
 pub mod test_utils;

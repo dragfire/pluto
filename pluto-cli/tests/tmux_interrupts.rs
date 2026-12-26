@@ -637,30 +637,6 @@ fn mock_fixture_diagnostics(mock: &MockLlm) -> String {
     )
 }
 
-fn terminal_history_block_contains(history: &[String], headline: &str, detail: &str) -> bool {
-    history.iter().enumerate().any(|(index, row)| {
-        row.contains(headline)
-            && history
-                .iter()
-                .skip(index + 1)
-                .take(5)
-                .any(|row| row.contains(detail))
-    })
-}
-
-fn awaited_delegate_elapsed_label(history: &[String], child_label: &str) -> Option<String> {
-    history
-        .iter()
-        .find(|row| {
-            row.contains("Delegated") && row.contains(child_label) && row.contains("48 tokens · ")
-        })
-        .and_then(|row| {
-            row.split_once("48 tokens · ")
-                .map(|(_, elapsed)| elapsed.trim().to_owned())
-        })
-        .filter(|elapsed| !elapsed.is_empty())
-}
-
 fn restored_transcript_block_count(entries: &[pluto_engine::history::HistoryEntry]) -> usize {
     entries
         .iter()
@@ -1940,136 +1916,6 @@ async fn escape_at_approval_rejects_the_call_and_allows_the_turn_to_finish() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn alt_j_escape_cancels_only_the_selected_detached_child_while_root_is_idle() {
-    if !require_tmux("tmux selected child cancellation regression") {
-        return;
-    }
-
-    let mock = MockLlm::serving_in_order(&[
-        Turn::text("Started a detached child.").calling(
-            "delegate",
-            "cancel-child",
-            serde_json::json!({
-                "agent": "build",
-                "prompt": "CHILD-CANCEL-PROMPT-PIN: wait until selected for cancellation",
-                "mode": "detached",
-                "title": "Cancelable child"
-            }),
-        ),
-        Turn::text("ROOT-CANCEL-ROOT-DONE"),
-        Turn::text("Child provider work is still open.")
-            .wait_for_disconnect(60_000)
-            .when_user_contains_once("CHILD-CANCEL-PROMPT-PIN"),
-        Turn::text("ROOT-CANCEL-FOLLOWUP-ANSWER")
-            .when_user_contains_once("ROOT-CANCEL-FOLLOWUP-PIN"),
-    ]);
-    let workspace = tempfile::tempdir().expect("workspace");
-    let home = isolated_mock_home(&mock);
-    let session = TmuxSession::start(
-        home.clone(),
-        LaunchSpec {
-            binary: Path::new(env!("CARGO_BIN_EXE_pluto")),
-            args: Vec::new(),
-            workspace: workspace.path(),
-            width: 100,
-            height: 30,
-            linger_after_exit: false,
-        },
-    )
-    .expect("launch Pluto");
-
-    wait_for_initial_composer(&session);
-    session
-        .send_text("ROOT-CANCEL-PROMPT-PIN: start one detached worker")
-        .unwrap();
-    session.send_enter().unwrap();
-    let root_idle = session.capture_until(TIMEOUT, |pane| {
-        pane.contains("ROOT-CANCEL-ROOT-DONE")
-            && pane.contains("│ ❯")
-            && !pane.contains("Thinking")
-            && !pane.contains("Cancelling")
-    });
-    assert!(
-        root_idle.contains("ROOT-CANCEL-ROOT-DONE") && root_idle.contains("│ ❯"),
-        "root operation did not return to idle:\n{root_idle}"
-    );
-    wait_for_user_prompt(&mock, "CHILD-CANCEL-PROMPT-PIN", &session).await;
-
-    session.send_key("M-j").unwrap();
-    let selected = session.capture_until(TIMEOUT, |pane| {
-        pane.contains("Esc cancel") && pane.contains("Ctrl+o inspect")
-    });
-    assert!(
-        selected.contains("Esc cancel"),
-        "selected child cancellation target was not visibly rendered:\n{selected}"
-    );
-    session.send_escape().unwrap();
-    let cancelled = session.capture_until(TIMEOUT, |pane| {
-        pane.contains("Cancelled")
-            && pane.contains("ROOT-CANCEL-ROOT-DONE")
-            && pane.contains("│ ❯")
-            && !pane.contains("Thinking")
-            && !pane.contains("Cancelling")
-    });
-    assert!(
-        cancelled.contains("Cancelled")
-            && !cancelled.contains("Interrupted")
-            && cancelled.contains("│ ❯"),
-        "Escape did not cancel only the selected child:\n{cancelled}"
-    );
-
-    let (root_session_id, _) = load_only_session(home.path()).await;
-    let records = wait_for_subagent_records(
-        home.path(),
-        &root_session_id,
-        1,
-        pluto_engine::history::SubagentTerminalStatus::Cancelled,
-        &session,
-    )
-    .await;
-    assert_eq!(
-        records[0].mode,
-        pluto_engine::history::SubagentMode::Detached
-    );
-    let child_requests = mock
-        .conversation_requests()
-        .iter()
-        .filter(|request| request_user_contains(request, "CHILD-CANCEL-PROMPT-PIN"))
-        .count();
-    assert_eq!(child_requests, 1, "the cancelled child was restarted");
-
-    session.send_key("M-k").unwrap();
-    let before_followup = mock.conversation_requests().len();
-    session
-        .send_text("ROOT-CANCEL-FOLLOWUP-PIN: continue the root session")
-        .unwrap();
-    session.send_enter().unwrap();
-    let followup = session.capture_until(TIMEOUT, |pane| {
-        pane.contains("ROOT-CANCEL-FOLLOWUP-ANSWER")
-            && pane.contains("│ ❯")
-            && !pane.contains("Thinking")
-    });
-    assert!(
-        followup.contains("ROOT-CANCEL-FOLLOWUP-ANSWER")
-            && followup.contains("│ ❯")
-            && !followup.contains("Interrupted"),
-        "the root could not continue after child cancellation:\n{followup}"
-    );
-    assert_eq!(
-        mock.conversation_requests().len(),
-        before_followup + 1,
-        "the root follow-up did not produce exactly one provider request"
-    );
-    let child_requests_after_followup = mock
-        .conversation_requests()
-        .iter()
-        .filter(|request| request_user_contains(request, "CHILD-CANCEL-PROMPT-PIN"))
-        .count();
-    assert_eq!(child_requests_after_followup, 1);
-    exit_cleanly(&session);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn runtime_subagent_occupancy_is_live_ephemeral_and_cancellation_aware_in_zen() {
     if !require_tmux("tmux runtime subagent occupancy regression") {
         return;
@@ -2079,33 +1925,31 @@ async fn runtime_subagent_occupancy_is_live_ephemeral_and_cancellation_aware_in_
         Turn::text("Starting both workers.")
             .calling(
                 "delegate",
-                "occupancy-owned-child",
+                "occupancy-first-child",
                 serde_json::json!({
                     "agent": "build",
-                    "prompt": "OCCUPANCY-OWNED-PROMPT-PIN: hold until the root turn is cancelled",
-                    "mode": "spawn",
-                    "title": "Owned occupancy worker"
+                    "prompt": "OCCUPANCY-FIRST-PROMPT-PIN: hold until the root turn is cancelled",
+                    "title": "First occupancy worker"
                 }),
             )
             .calling(
                 "delegate",
-                "occupancy-detached-child",
+                "occupancy-second-child",
                 serde_json::json!({
                     "agent": "build",
-                    "prompt": "OCCUPANCY-DETACHED-PROMPT-PIN: hold until selected for cancellation",
-                    "mode": "detached",
-                    "title": "Detached occupancy worker"
+                    "prompt": "OCCUPANCY-SECOND-PROMPT-PIN: hold until the root turn is cancelled",
+                    "title": "Second occupancy worker"
                 }),
             ),
         Turn::text("").wait_for_disconnect(60_000),
         Turn::text("ROOT-OCCUPANCY-FOLLOWUP-ANSWER")
             .when_user_contains_once("ROOT-OCCUPANCY-FOLLOWUP-PIN"),
-        Turn::text("The owned child provider request remains open.")
+        Turn::text("The first child provider request remains open.")
             .wait_for_disconnect(60_000)
-            .when_user_contains_once("OCCUPANCY-OWNED-PROMPT-PIN"),
-        Turn::text("The detached child provider request remains open.")
+            .when_user_contains_once("OCCUPANCY-FIRST-PROMPT-PIN"),
+        Turn::text("The second child provider request remains open.")
             .wait_for_disconnect(60_000)
-            .when_user_contains_once("OCCUPANCY-DETACHED-PROMPT-PIN"),
+            .when_user_contains_once("OCCUPANCY-SECOND-PROMPT-PIN"),
     ]);
     let workspace = tempfile::tempdir().expect("workspace");
     let home = isolated_mock_home_with_zen_and_hidden_statusline(&mock);
@@ -2124,11 +1968,11 @@ async fn runtime_subagent_occupancy_is_live_ephemeral_and_cancellation_aware_in_
 
     wait_for_initial_zen_composer(&session);
     session
-        .send_text("ROOT-OCCUPANCY-OPENING-PIN: start one owned and one detached worker")
+        .send_text("ROOT-OCCUPANCY-OPENING-PIN: start two workers")
         .unwrap();
     session.send_enter().unwrap();
-    wait_for_user_prompt(&mock, "OCCUPANCY-OWNED-PROMPT-PIN", &session).await;
-    wait_for_user_prompt(&mock, "OCCUPANCY-DETACHED-PROMPT-PIN", &session).await;
+    wait_for_user_prompt(&mock, "OCCUPANCY-FIRST-PROMPT-PIN", &session).await;
+    wait_for_user_prompt(&mock, "OCCUPANCY-SECOND-PROMPT-PIN", &session).await;
     wait_for_mock_server_log_count(&mock, "disconnect_hold_started", 3, &session).await;
 
     let root_continuation = mock
@@ -2150,12 +1994,8 @@ async fn runtime_subagent_occupancy_is_live_ephemeral_and_cancellation_aware_in_
     let ready_children =
         wait_for_subagent_records_where(home.path(), &session_id, &session, &mock, |records| {
             records.len() == 2
-                && records.iter().any(|record| {
+                && records.iter().all(|record| {
                     record.mode == pluto_engine::history::SubagentMode::Spawn
-                        && record.status == pluto_engine::history::SubagentRecordStatus::Running
-                })
-                && records.iter().any(|record| {
-                    record.mode == pluto_engine::history::SubagentMode::Detached
                         && record.status == pluto_engine::history::SubagentRecordStatus::Running
                 })
         })
@@ -2175,38 +2015,24 @@ async fn runtime_subagent_occupancy_is_live_ephemeral_and_cancellation_aware_in_
 
     let owned_child = ready_children
         .iter()
-        .find(|record| record.mode == pluto_engine::history::SubagentMode::Spawn)
-        .expect("operation-owned child record");
-    let detached_child = ready_children
+        .find(|record| record.occurrence.call_id.as_str() == "occupancy-first-child")
+        .expect("first operation-owned child record");
+    let second_child = ready_children
         .iter()
-        .find(|record| record.mode == pluto_engine::history::SubagentMode::Detached)
-        .expect("detached child record");
+        .find(|record| record.occurrence.call_id.as_str() == "occupancy-second-child")
+        .expect("second operation-owned child record");
     assert_eq!(
         owned_child.occurrence.call_id.as_str(),
-        "occupancy-owned-child"
+        "occupancy-first-child"
     );
     assert_eq!(
-        detached_child.occurrence.call_id.as_str(),
-        "occupancy-detached-child"
+        second_child.occurrence.call_id.as_str(),
+        "occupancy-second-child"
     );
-    let detached_ordinal = detached_child.ordinal;
-    let detached_selection_key_presses = {
-        let mut ordinals = ready_children
-            .iter()
-            .map(|record| record.ordinal)
-            .collect::<Vec<_>>();
-        ordinals.sort_unstable();
-        ordinals
-            .iter()
-            .position(|ordinal| *ordinal == detached_ordinal)
-            .expect("detached child ordinal is in the ready record set")
-            + 1
-    };
-    let capacity = pluto_engine::agent::SubagentOccupancySnapshot::default().capacity;
-    let both_occupied = format!("2/{capacity} subagents (1 owned, 1 detached) · Alt+j");
+    let both_occupied = "2 subagents · Alt+a list";
     let occupied = session
         .capture_state_until(TIMEOUT, |state| {
-            state.screen.join("\n").contains(&both_occupied)
+            state.screen.join("\n").contains(both_occupied)
         })
         .unwrap_or_else(|error| {
             panic!(
@@ -2215,8 +2041,8 @@ async fn runtime_subagent_occupancy_is_live_ephemeral_and_cancellation_aware_in_
             )
         });
     assert!(
-        occupied.screen.join("\n").contains(&both_occupied),
-        "live screen omitted the explicit total 2 and owned/detached breakdown:\n{}",
+        occupied.screen.join("\n").contains(both_occupied),
+        "live screen omitted the occupied subagent count:\n{}",
         occupied.screen.join("\n")
     );
     let occupied_screen = occupied.screen.join("\n");
@@ -2246,29 +2072,24 @@ async fn runtime_subagent_occupancy_is_live_ephemeral_and_cancellation_aware_in_
     let requests_before_root_cancel = mock.conversation_requests().len();
 
     session.send_escape().unwrap();
-    wait_for_mock_server_log_count(&mock, "disconnect_hold_ended peer_eof", 2, &session).await;
+    wait_for_mock_server_log_count(&mock, "disconnect_hold_ended peer_eof", 3, &session).await;
     assert_eq!(
         mock_disconnect_log(&mock)
             .lines()
             .filter(|line| line.contains("disconnect_hold_ended peer_eof"))
             .count(),
-        2,
-        "root Escape should close its provider request and owned child's request while leaving the detached request held:\n{}",
+        3,
+        "root Escape should close its provider request and both owned child requests:\n{}",
         mock_disconnect_log(&mock)
     );
     let root_cancelled =
         wait_for_subagent_records_where(home.path(), &session_id, &session, &mock, |records| {
             records.len() == 2
-                && records.iter().any(|record| {
-                    record.mode == pluto_engine::history::SubagentMode::Spawn
-                        && record.status
-                            == pluto_engine::history::SubagentRecordStatus::Terminal(
-                                pluto_engine::history::SubagentTerminalStatus::Cancelled,
-                            )
-                })
-                && records.iter().any(|record| {
-                    record.mode == pluto_engine::history::SubagentMode::Detached
-                        && record.status == pluto_engine::history::SubagentRecordStatus::Running
+                && records.iter().all(|record| {
+                    record.status
+                        == pluto_engine::history::SubagentRecordStatus::Terminal(
+                            pluto_engine::history::SubagentTerminalStatus::Cancelled,
+                        )
                 })
         })
         .await;
@@ -2281,95 +2102,31 @@ async fn runtime_subagent_occupancy_is_live_ephemeral_and_cancellation_aware_in_
     assert_eq!(
         mock.conversation_requests().len(),
         requests_before_root_cancel,
-        "cancelling the root implicitly started another provider request"
+        "root cancellation implicitly started provider work"
     );
-    let one_detached = format!("1/{capacity} subagents (0 owned, 1 detached) · Alt+j");
-    let idle_with_detached = session
-        .capture_state_until(TIMEOUT, |state| {
-            let screen = state.screen.join("\n");
-            screen.contains(&one_detached) && zen_composer_is_idle(state)
-        })
-        .unwrap_or_else(|error| {
-            panic!(
-                "root cancellation did not leave one detached child and an idle composer: {error}\n{}",
-                mock_fixture_diagnostics(&mock)
-            )
-        });
-    assert_zen_idle_root_composer(&idle_with_detached, "after cancelling the root-owned child");
-    assert!(
-        idle_with_detached.screen.join("\n").contains(&one_detached),
-        "live screen omitted the explicit total 1 after root cancellation:\n{}",
-        idle_with_detached.screen.join("\n")
-    );
-    assert!(
-        !idle_with_detached.history.join("\n").contains("subagents"),
-        "ephemeral occupancy leaked into native terminal scrollback after root cancellation:\n{}",
-        idle_with_detached.history.join("\n")
-    );
-
-    for _ in 0..detached_selection_key_presses {
-        session.send_key("M-j").unwrap();
-    }
-    let selected_detached = session.capture_until(TIMEOUT, |pane| {
-        pane.contains(&format!("▸ #{detached_ordinal}")) && pane.contains("Esc cancel")
-    });
-    assert!(
-        selected_detached.contains(&format!("▸ #{detached_ordinal}"))
-            && selected_detached.contains("Esc cancel"),
-        "the still-running detached child was not selected as the Escape target:\n{selected_detached}\n{}",
-        mock_fixture_diagnostics(&mock)
-    );
-    session.send_escape().unwrap();
-    wait_for_mock_server_log_count(&mock, "disconnect_hold_ended peer_eof", 3, &session).await;
-    let all_cancelled =
-        wait_for_subagent_records_where(home.path(), &session_id, &session, &mock, |records| {
-            records.len() == 2
-                && records.iter().all(|record| {
-                    record.status
-                        == pluto_engine::history::SubagentRecordStatus::Terminal(
-                            pluto_engine::history::SubagentTerminalStatus::Cancelled,
-                        )
-                })
-        })
-        .await;
-    assert_eq!(all_cancelled.len(), 2);
-    assert_eq!(
-        mock_disconnect_log(&mock)
-            .lines()
-            .filter(|line| line.contains("disconnect_hold_ended peer_eof"))
-            .count(),
-        3,
-        "root cancellation plus both child cancellations should close exactly three held requests:\n{}",
-        mock_disconnect_log(&mock)
-    );
-    assert_eq!(
-        mock.conversation_requests().len(),
-        requests_before_root_cancel,
-        "child cancellation implicitly started provider work"
-    );
-    let zero_occupancy = format!("0/{capacity} subagents");
     let requests_before_followup = mock.conversation_requests().len();
     let no_occupancy = session
         .capture_state_until(TIMEOUT, |state| {
             let screen = state.screen.join("\n");
-            !screen.contains("subagents")
-                && !screen.contains(&zero_occupancy)
-                && zen_composer_is_idle(state)
+            !screen.contains("Alt+a list") && zen_composer_is_idle(state)
         })
         .unwrap_or_else(|error| {
             panic!(
-                "statusline did not disappear when occupancy reached zero: {error}\n{}",
+                "statusline did not disappear when both children were cancelled: {error}\n{}",
                 mock_fixture_diagnostics(&mock)
             )
         });
-    assert_zen_idle_root_composer(&no_occupancy, "after both children are cancelled");
+    assert_zen_idle_root_composer(
+        &no_occupancy,
+        "after the root and both children are cancelled",
+    );
     assert!(
-        !no_occupancy.screen.join("\n").contains(&zero_occupancy),
-        "zero occupancy should not render a 0/{capacity} segment:\n{}",
+        !no_occupancy.screen.join("\n").contains("Alt+a list"),
+        "zero occupancy should not render a count:\n{}",
         no_occupancy.screen.join("\n")
     );
     assert!(
-        !no_occupancy.history.join("\n").contains("subagents"),
+        !no_occupancy.history.join("\n").contains("Alt+a list"),
         "ephemeral occupancy leaked into native terminal scrollback at zero:\n{}",
         no_occupancy.history.join("\n")
     );
@@ -2397,10 +2154,7 @@ async fn runtime_subagent_occupancy_is_live_ephemeral_and_cancellation_aware_in_
         "a fresh prompt should issue exactly one new root request"
     );
     let child_requests = mock.conversation_requests();
-    for marker in [
-        "OCCUPANCY-OWNED-PROMPT-PIN",
-        "OCCUPANCY-DETACHED-PROMPT-PIN",
-    ] {
+    for marker in ["OCCUPANCY-FIRST-PROMPT-PIN", "OCCUPANCY-SECOND-PROMPT-PIN"] {
         assert_eq!(
             child_requests
                 .iter()
@@ -2420,7 +2174,7 @@ async fn runtime_subagent_occupancy_is_live_ephemeral_and_cancellation_aware_in_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn resumed_subagent_tool_rows_rejoin_child_identity_in_native_scrollback() {
+async fn resumed_subagent_outcomes_rejoin_child_identity_in_native_scrollback() {
     if !require_tmux("tmux subagent transcript rejoin across process restart regression") {
         return;
     }
@@ -2429,6 +2183,9 @@ async fn resumed_subagent_tool_rows_rejoin_child_identity_in_native_scrollback()
         "CHILD-RESULT-SUMMARY-START {} CHILD-RESULT-TAIL-PIN",
         "inspection detail ".repeat(24)
     );
+    let gates = tempfile::tempdir().expect("child response gate directory");
+    let release_send_gate = gates.path().join("release-send-response");
+    let release_result_gate = gates.path().join("release-result-child");
     let mock = MockLlm::serving_in_order(&[
         Turn::text("")
             .calling(
@@ -2437,7 +2194,6 @@ async fn resumed_subagent_tool_rows_rejoin_child_identity_in_native_scrollback()
                 serde_json::json!({
                     "agent": "build",
                     "prompt": "CHILD-RESULT-PROMPT-PIN: inspect the persisted session",
-                    "mode": "await",
                     "title": "Result child"
                 }),
             )
@@ -2447,34 +2203,32 @@ async fn resumed_subagent_tool_rows_rejoin_child_identity_in_native_scrollback()
                 serde_json::json!({
                     "agent": "build",
                     "prompt": "CHILD-CANCEL-PROMPT-PIN: stay available for cancellation",
-                    "mode": "detached",
                     "title": "Cancel child"
                 }),
-            ),
-        Turn::text("ROOT-RESTART-START-ANSWER"),
-        Turn::text("")
+            )
+            .when_user_contains_once("ROOT-RESTART-OPENING-PIN"),
+        Turn::text("Sending a follow-up to the second child.")
             .calling_raw(
                 "subagent_send",
                 "restart-send",
                 r#"{"id":"{{subagent_id:restart-cancel-child}}","text":"Continue and report the durable result."}"#,
             )
-            .when_user_contains_once("ROOT-RESTART-SEND-PIN"),
-        Turn::text("").when_user_contains_once("ROOT-RESTART-SEND-PIN"),
-        Turn::text("")
+            .hold_until_file_or_disconnect(&release_send_gate, 60_000)
+            .when_user_contains_once("ROOT-RESTART-OPENING-PIN"),
+        Turn::text("Stopping the second child.")
             .calling_raw(
                 "subagent_cancel",
                 "restart-cancel",
                 r#"{"ids":["{{subagent_id:restart-cancel-child}}"]}"#,
             )
-            .when_user_contains_once("ROOT-RESTART-CANCEL-PIN"),
-        Turn::text("").when_user_contains_once("ROOT-RESTART-CANCEL-PIN"),
+            .when_user_contains_once("ROOT-RESTART-OPENING-PIN"),
         Turn::text("Collecting both terminal outcomes.")
             .calling_raw(
                 "subagent_result",
                 "restart-result",
                 r#"{"ids":["{{subagent_id:restart-result-child}}","{{subagent_id:restart-cancel-child}}"],"mode":"all"}"#,
             )
-            .when_user_contains_once("ROOT-RESTART-RESULT-PIN"),
+            .when_user_contains_once("ROOT-RESTART-OPENING-PIN"),
         Turn::text(format!(
             "ROOT-RESTART-ARCHIVE-PIN\n{}",
             (0..64)
@@ -2482,10 +2236,11 @@ async fn resumed_subagent_tool_rows_rejoin_child_identity_in_native_scrollback()
                 .collect::<Vec<_>>()
                 .join("\n")
         ))
-            .when_user_contains_once("ROOT-RESTART-RESULT-PIN"),
+            .when_user_contains_once("ROOT-RESTART-OPENING-PIN"),
         Turn::text("ROOT-RESTART-FOLLOWUP-ANSWER")
             .when_user_contains_once("ROOT-RESTART-FOLLOWUP-PIN"),
         Turn::text(report)
+            .hold_until_file_or_disconnect(&release_result_gate, 60_000)
             .with_usage(37, 11)
             .when_user_contains_once("CHILD-RESULT-PROMPT-PIN"),
         Turn::text("The cancel child provider request remains open.")
@@ -2512,79 +2267,79 @@ async fn resumed_subagent_tool_rows_rejoin_child_identity_in_native_scrollback()
         .send_text("ROOT-RESTART-OPENING-PIN: start the two child workers")
         .unwrap();
     first.send_enter().unwrap();
-    let root_idle = first.capture_until(TIMEOUT, |pane| {
-        pane.contains("ROOT-RESTART-START-ANSWER")
-            && pane.contains("│ ❯")
-            && !pane.contains("Thinking")
-            && !pane.contains("Cancelling")
-    });
-    assert!(
-        root_idle.contains("ROOT-RESTART-START-ANSWER") && root_idle.contains("│ ❯"),
-        "the initial root operation did not return to the composer:\n{root_idle}\n{}",
-        mock_fixture_diagnostics(&mock)
-    );
     wait_for_user_prompt(&mock, "CHILD-RESULT-PROMPT-PIN", &first).await;
     wait_for_user_prompt(&mock, "CHILD-CANCEL-PROMPT-PIN", &first).await;
     wait_for_mock_server_log(&mock, "disconnect_hold_started", &first).await;
+    wait_for_mock_server_log_count(&mock, "file_gate_started", 2, &first).await;
 
     let (session_id, _) = load_only_session(home.path()).await;
     let ready_children =
         wait_for_subagent_records_where(home.path(), &session_id, &first, &mock, |records| {
-            records.iter().any(|record| {
-                record.occurrence.call_id.as_str() == "restart-result-child"
-                    && record.status
-                        == pluto_engine::history::SubagentRecordStatus::Terminal(
-                            pluto_engine::history::SubagentTerminalStatus::Completed,
-                        )
-            }) && records.iter().any(|record| {
-                record.occurrence.call_id.as_str() == "restart-cancel-child"
-                    && record.status == pluto_engine::history::SubagentRecordStatus::Running
-            })
+            records.len() == 2
+                && records.iter().all(|record| {
+                    record.status == pluto_engine::history::SubagentRecordStatus::Running
+                })
+                && records
+                    .iter()
+                    .any(|record| record.occurrence.call_id.as_str() == "restart-result-child")
+                && records
+                    .iter()
+                    .any(|record| record.occurrence.call_id.as_str() == "restart-cancel-child")
         })
         .await;
     assert_eq!(ready_children.len(), 2);
     let result_call = ready_children
         .iter()
         .find(|record| record.occurrence.call_id.as_str() == "restart-result-child")
-        .expect("result child record is durable after completion");
+        .expect("result child record is durable while its provider is held");
     let cancel_call = ready_children
         .iter()
         .find(|record| record.occurrence.call_id.as_str() == "restart-cancel-child")
         .expect("cancel child record is durable while it runs");
     let result_id = result_call.id.clone();
     let cancel_id = cancel_call.id.clone();
-    let result_label = format!("#{} {}", result_call.ordinal, result_call.agent);
     let cancel_label = format!("#{} {}", cancel_call.ordinal, cancel_call.agent);
+    let result_outcome_label =
+        format!("#{} {} · completed", result_call.ordinal, result_call.title);
+    let cancel_outcome_label =
+        format!("#{} {} · cancelled", cancel_call.ordinal, cancel_call.title);
 
-    first
-        .send_text("ROOT-RESTART-SEND-PIN: steer the held cancel child")
-        .unwrap();
-    first.send_enter().unwrap();
-    let sent = first.capture_until(TIMEOUT, |pane| {
-        pane.contains("Sent to") && pane.contains("│ ❯") && !pane.contains("Thinking")
+    std::fs::write(&release_send_gate, "release").expect("release subagent_send response");
+    let child_terminal =
+        wait_for_subagent_records_where(home.path(), &session_id, &first, &mock, |records| {
+            records.iter().any(|record| {
+                record.id == cancel_id
+                    && record.status
+                        == pluto_engine::history::SubagentRecordStatus::Terminal(
+                            pluto_engine::history::SubagentTerminalStatus::Cancelled,
+                        )
+            }) && records.iter().any(|record| {
+                record.id == result_id
+                    && record.status == pluto_engine::history::SubagentRecordStatus::Running
+            })
+        })
+        .await;
+    assert_eq!(child_terminal.len(), 2);
+    wait_for_mock_server_log(&mock, "disconnect_hold_ended peer_eof", &first).await;
+    assert_eq!(
+        mock_disconnect_log(&mock)
+            .lines()
+            .filter(|line| line.contains("disconnect_hold_ended peer_eof"))
+            .count(),
+        1,
+        "subagent_cancel did not close exactly the held child provider request:\n{}",
+        mock_disconnect_log(&mock)
+    );
+    let collecting = first.capture_until(TIMEOUT, |pane| {
+        pane.contains("Collecting both terminal outcomes.")
     });
     assert!(
-        sent.contains("Sent to") && sent.contains(&cancel_label),
-        "subagent_send did not render the joined child identity:\n{sent}\n{}",
+        collecting.contains("Collecting both terminal outcomes."),
+        "the root did not enter explicit result collection before the child was released:\n{collecting}\n{}",
         mock_fixture_diagnostics(&mock)
     );
-    first
-        .send_text("ROOT-RESTART-CANCEL-PIN: cancel the other child")
-        .unwrap();
-    first.send_enter().unwrap();
-    let cancelled = first.capture_until(TIMEOUT, |pane| {
-        pane.contains("Cancelled")
-            && pane.contains("│ ❯")
-            && !pane.contains("Thinking")
-            && !pane.contains("Cancelling")
-    });
-    assert!(
-        cancelled.contains("Cancelled")
-            && cancelled.contains(&cancel_label)
-            && !cancelled.contains("Interrupted"),
-        "subagent_cancel did not render the joined child identity or settle the root:\n{cancelled}\n{}",
-        mock_fixture_diagnostics(&mock)
-    );
+    std::fs::write(&release_result_gate, "release").expect("release collected child result");
+
     let terminal =
         wait_for_subagent_records_where(home.path(), &session_id, &first, &mock, |records| {
             records.iter().any(|record| {
@@ -2603,36 +2358,12 @@ async fn resumed_subagent_tool_rows_rejoin_child_identity_in_native_scrollback()
         })
         .await;
     assert_eq!(terminal.len(), 2);
-    wait_for_mock_server_log(&mock, "disconnect_hold_ended peer_eof", &first).await;
-    assert_eq!(
-        mock_disconnect_log(&mock)
-            .lines()
-            .filter(|line| line.contains("disconnect_hold_ended peer_eof"))
-            .count(),
-        1,
-        "subagent_cancel did not close exactly the held child provider request:\n{}",
-        mock_disconnect_log(&mock)
-    );
-
-    first
-        .send_text("ROOT-RESTART-RESULT-PIN: collect both terminal outcomes")
-        .unwrap();
-    first.send_enter().unwrap();
-    let collected = first.capture_until(TIMEOUT, |pane| {
-        pane.contains("ROOT-RESTART-ARCHIVE-PIN")
-            && pane.contains("Collected")
-            && pane.contains("│ ❯")
-            && !pane.contains("Thinking")
-    });
-    assert!(
-        collected.contains("ROOT-RESTART-ARCHIVE-PIN") && collected.contains("Collected"),
-        "subagent_result did not collect the terminal children:\n{collected}\n{}",
-        mock_fixture_diagnostics(&mock)
-    );
     let first_state = first
         .capture_state_when_stable(TIMEOUT, |state| {
             let text = state.transcript_text();
             text.contains("ROOT-RESTART-ARCHIVE-PIN")
+                && text.contains(&cancel_outcome_label)
+                && text.contains(&result_outcome_label)
                 && state.screen.iter().any(|row| row.contains("│ ❯"))
                 && !contains_busy_status(&text)
         })
@@ -2644,6 +2375,7 @@ async fn resumed_subagent_tool_rows_rejoin_child_identity_in_native_scrollback()
         });
     assert_idle_root_composer(&first_state, "first process after archived tool rows");
     let first_history = first_state.history.join("\n");
+    let first_text = first_state.transcript_text();
     for (verb, label) in [
         ("Sent to", cancel_label.as_str()),
         ("Cancelled", cancel_label.as_str()),
@@ -2658,12 +2390,18 @@ async fn resumed_subagent_tool_rows_rejoin_child_identity_in_native_scrollback()
         );
     }
     assert!(
-        terminal_history_block_contains(&first_state.history, "Collected", &result_label),
-        "first process terminal scrollback omitted the joined result row for {result_label}:\n{first_history}\n{}",
+        first_text.contains(&cancel_outcome_label) && first_text.contains(&result_outcome_label),
+        "first process capture omitted named child outcomes:\n{first_text}\n{}",
         mock_fixture_diagnostics(&mock)
     );
-    let first_elapsed_label = awaited_delegate_elapsed_label(&first_state.history, &result_label)
-        .expect("the awaited delegate row should show reported usage and elapsed time");
+    assert!(
+        !first_history.contains("Delegated") && !first_history.contains("Collected"),
+        "successful bookkeeping receipts remained in parent scrollback:\n{first_history}"
+    );
+    assert!(
+        !first_history.contains(result_id.as_str()) && !first_history.contains(cancel_id.as_str()),
+        "a raw child ID leaked into ordinary parent rows:\n{first_history}"
+    );
     let (stored_session_id, before_restart) = load_only_session(home.path()).await;
     assert_eq!(stored_session_id, session_id);
     let restored_blocks = restored_transcript_block_count(&before_restart);
@@ -2708,6 +2446,8 @@ async fn resumed_subagent_tool_rows_rejoin_child_identity_in_native_scrollback()
         .capture_state_when_stable(TIMEOUT, |state| {
             let text = state.transcript_text();
             text.contains("ROOT-RESTART-ARCHIVE-PIN")
+                && text.contains(&cancel_outcome_label)
+                && text.contains(&result_outcome_label)
                 && state.screen.iter().any(|row| row.contains("│ ❯"))
                 && !contains_busy_status(&text)
         })
@@ -2719,6 +2459,7 @@ async fn resumed_subagent_tool_rows_rejoin_child_identity_in_native_scrollback()
         });
     assert_idle_root_composer(&resumed, "resumed process before a fresh prompt");
     let resumed_history = resumed.history.join("\n");
+    let resumed_text = resumed.transcript_text();
     for (verb, label) in [
         ("Sent to", cancel_label.as_str()),
         ("Cancelled", cancel_label.as_str()),
@@ -2733,24 +2474,10 @@ async fn resumed_subagent_tool_rows_rejoin_child_identity_in_native_scrollback()
         );
     }
     assert!(
-        terminal_history_block_contains(&resumed.history, "Collected", &result_label),
-        "resumed native terminal scrollback omitted the joined result row for {result_label}:\n{resumed_history}\n{}",
+        resumed_text.contains(&cancel_outcome_label)
+            && resumed_text.contains(&result_outcome_label),
+        "resumed native capture omitted named child outcomes:\n{resumed_text}\n{}",
         mock_fixture_diagnostics(&mock)
-    );
-    let resumed_elapsed_label =
-        awaited_delegate_elapsed_label(&resumed.history, &result_label).unwrap_or_else(|| {
-            panic!(
-                "the resumed awaited delegate row omitted reported usage or elapsed time; first elapsed={first_elapsed_label:?}, resumed transcript contains delegate row={}, history_size={}, history_limit={}\nfirst:\n{first_history}\nresumed native history:\n{resumed_history}\nresumed live screen:\n{}\n{}",
-                resumed.transcript_text().contains(&format!("Delegated {result_label}")),
-                resumed.history_size,
-                resumed.history_limit,
-                resumed.screen.join("\n"),
-                mock_fixture_diagnostics(&mock)
-            )
-        });
-    assert_eq!(
-        resumed_elapsed_label, first_elapsed_label,
-        "the awaited delegate's elapsed label changed across process restart:\nfirst:\n{first_history}\nresumed:\n{resumed_history}"
     );
     assert_eq!(
         mock.conversation_requests().len(),
@@ -2765,28 +2492,31 @@ async fn resumed_subagent_tool_rows_rejoin_child_identity_in_native_scrollback()
     );
 
     second.send_key("C-o").unwrap();
-    let expanded = second
+    let after_expand = second
         .capture_state_when_stable(TIMEOUT, |state| {
             let text = state.transcript_text();
-            text.contains("↳ Collected 2 of 2 outcomes — full output")
-                && text.contains("CHILD-RESULT-TAIL-PIN")
-                && text.contains(&result_label)
+            text.contains("ROOT-RESTART-ARCHIVE-PIN")
                 && state.screen.iter().any(|row| row.contains("│ ❯"))
+                && !contains_busy_status(&text)
         })
         .unwrap_or_else(|error| {
             panic!(
-                "the resumed result row should expand to its complete child summary: {error}\n{}",
+                "the resumed compact transcript should remain idle after expansion: {error}\n{}",
                 mock_fixture_diagnostics(&mock)
             )
         });
-    let expanded_text = expanded.transcript_text();
     assert!(
-        expanded_text.contains("↳ Collected 2 of 2 outcomes — full output")
-            && expanded_text.contains("CHILD-RESULT-TAIL-PIN")
-            && expanded_text.contains(&result_label),
-        "the expanded resumed result omitted its child label or full report tail:\n{expanded_text}"
+        !after_expand.transcript_text().contains("↳ Collected")
+            && !after_expand
+                .transcript_text()
+                .contains("CHILD-RESULT-TAIL-PIN"),
+        "Ctrl+o exposed a redundant successful result receipt:\n{}",
+        after_expand.transcript_text()
     );
-    assert_idle_root_composer(&expanded, "resumed process after expanding the result row");
+    assert_idle_root_composer(
+        &after_expand,
+        "resumed process after checking hidden receipt expansion",
+    );
     assert_eq!(
         mock.conversation_requests().len(),
         requests_before_restart,
@@ -2872,14 +2602,13 @@ async fn root_approval_preempts_two_child_approvals_and_finished_children_resume
         second_marker.display()
     );
     let mock = MockLlm::serving_in_order(&[
-        Turn::text("Started two detached children.")
+        Turn::text("Started two children.")
             .calling(
                 "delegate",
                 "delegate-one",
                 serde_json::json!({
                     "agent": "build",
                     "prompt": "CHILD-ONE-APPROVAL-PROMPT-PIN: request host execution",
-                    "mode": "detached",
                     "title": "First approval child"
                 }),
             )
@@ -2889,18 +2618,27 @@ async fn root_approval_preempts_two_child_approvals_and_finished_children_resume
                 serde_json::json!({
                     "agent": "build",
                     "prompt": "CHILD-TWO-APPROVAL-PROMPT-PIN: request host execution",
-                    "mode": "detached",
                     "title": "Second approval child"
                 }),
-            ),
+            )
+            .when_user_contains_once("ROOT-APPROVAL-PROMPT-PIN"),
         Turn::text("Root requests host approval.")
             .calling(
                 "bash",
                 "root-host-call",
                 serde_json::json!({"command": root_command, "execution": "host"}),
             )
-            .delay_ms(1_500),
-        Turn::text("ROOT-APPROVAL-ROOT-DONE"),
+            .delay_ms(1_500)
+            .when_user_contains_once("ROOT-APPROVAL-PROMPT-PIN"),
+        Turn::text("Collecting the finished reports.")
+            .calling_raw(
+                "subagent_result",
+                "resume-subagent-results",
+                r#"{"ids":["{{subagent_id:delegate-one}}","{{subagent_id:delegate-two}}"],"mode":"all"}"#,
+            )
+            .when_user_contains_once("ROOT-APPROVAL-PROMPT-PIN"),
+        Turn::text("ROOT-APPROVAL-ROOT-DONE")
+            .when_user_contains_once("ROOT-APPROVAL-PROMPT-PIN"),
         Turn::text("Child one requests host approval.")
             .calling(
                 "bash",
@@ -2920,13 +2658,6 @@ async fn root_approval_preempts_two_child_approvals_and_finished_children_resume
             .when_user_contains_once("CHILD-TWO-APPROVAL-PROMPT-PIN"),
         Turn::text("CHILD-TWO-APPROVAL-FOLLOWUP-PIN: continued after denial")
             .when_user_contains_once("CHILD-TWO-APPROVAL-PROMPT-PIN"),
-        Turn::text("Collecting the finished reports.")
-            .calling_raw(
-                "subagent_result",
-                "resume-subagent-results",
-                r#"{"ids":["{{subagent_id:delegate-one}}","{{subagent_id:delegate-two}}"],"mode":"all"}"#,
-            )
-            .when_user_contains_once("ROOT-RESUME-FOLLOWUP-PIN"),
         Turn::text("ROOT-RESUME-FOLLOWUP-ANSWER")
             .when_user_contains_once("ROOT-RESUME-FOLLOWUP-PIN"),
     ]);
@@ -2968,14 +2699,13 @@ async fn root_approval_preempts_two_child_approvals_and_finished_children_resume
     );
     first.send_text("1").unwrap();
     let first_child_restored = first.capture_until(TIMEOUT, |pane| {
-        pane.contains("ROOT-APPROVAL-ROOT-DONE")
-            && pane.contains("Run this command?")
+        pane.contains("Run this command?")
             && pane.contains("CHILD_ONE_APPROVAL_PIN")
+            && root_marker.exists()
     });
     assert!(
-        first_child_restored.contains("ROOT-APPROVAL-ROOT-DONE")
-            && first_child_restored.contains("CHILD_ONE_APPROVAL_PIN"),
-        "the queued first child approval did not survive root completion:\n{first_child_restored}"
+        first_child_restored.contains("CHILD_ONE_APPROVAL_PIN"),
+        "the queued first child approval did not follow the root approval:\n{first_child_restored}"
     );
     assert!(root_marker.exists(), "approved root command did not run");
 
@@ -2988,17 +2718,17 @@ async fn root_approval_preempts_two_child_approvals_and_finished_children_resume
         "the second queued child approval did not follow the first:\n{second_child_modal}"
     );
     first.send_escape().unwrap();
-    let root_idle = first.capture_until(TIMEOUT, |pane| {
+    let root_final = first.capture_until(TIMEOUT, |pane| {
         pane.contains("ROOT-APPROVAL-ROOT-DONE")
             && pane.contains("│ ❯")
             && !pane.contains("Run this command?")
             && !pane.contains("Thinking")
     });
     assert!(
-        root_idle.contains("ROOT-APPROVAL-ROOT-DONE")
-            && root_idle.contains("│ ❯")
-            && !root_idle.contains("Interrupted"),
-        "rejecting child approvals interrupted or blocked the root:\n{root_idle}"
+        root_final.contains("ROOT-APPROVAL-ROOT-DONE")
+            && root_final.contains("│ ❯")
+            && !root_final.contains("Interrupted"),
+        "the root did not finish after both child approvals were rejected:\n{root_final}"
     );
     assert!(!first_marker.exists(), "rejected first child command ran");
     assert!(!second_marker.exists(), "rejected second child command ran");
@@ -3054,13 +2784,13 @@ async fn root_approval_preempts_two_child_approvals_and_finished_children_resume
 
     first.send_key("M-j").unwrap();
     let selected_first = first.capture_until(TIMEOUT, |pane| {
-        pane.contains("▸ #1")
-            && pane.contains("Finished")
-            && pane.contains("Ctrl+o")
-            && pane.contains("inspect")
+        pane.lines()
+            .any(|row| row.contains("▸ #1") && row.contains("Finished"))
     });
     assert!(
-        selected_first.contains("▸ #1") && selected_first.contains("Finished"),
+        selected_first
+            .lines()
+            .any(|row| row.contains("▸ #1") && row.contains("Finished")),
         "{selected_first}"
     );
     first.send_key("C-o").unwrap();
@@ -3127,16 +2857,49 @@ async fn root_approval_preempts_two_child_approvals_and_finished_children_resume
         requests_before_resume.len(),
         "resume restarted root or child model work implicitly"
     );
+    let result_request = requests_before_resume
+        .iter()
+        .find(|request| {
+            request["messages"].as_array().is_some_and(|messages| {
+                messages.iter().any(|message| {
+                    message["role"] == "tool"
+                        && message["tool_call_id"] == "resume-subagent-results"
+                })
+            })
+        })
+        .expect("the original root turn collected the child reports before it finished");
+    let result_content = result_request["messages"]
+        .as_array()
+        .and_then(|messages| {
+            messages.iter().find(|message| {
+                message["role"] == "tool" && message["tool_call_id"] == "resume-subagent-results"
+            })
+        })
+        .and_then(|message| message["content"].as_str())
+        .expect("the initial root turn contains the subagent_result response");
+    for record in &records {
+        assert!(
+            result_content.contains(record.id.as_str()),
+            "subagent_result did not return the finished child {} to the root:\n{result_content}",
+            record.id
+        );
+    }
+    assert!(result_content.contains("completed"), "{result_content}");
+    assert!(
+        result_content.contains("CHILD-ONE-APPROVAL-FOLLOWUP-PIN")
+            && result_content.contains("CHILD-TWO-APPROVAL-FOLLOWUP-PIN"),
+        "the collected reports omitted a child's post-approval response:\n{result_content}"
+    );
     second.send_key("M-j").unwrap();
     second.send_key("M-j").unwrap();
     let second_selected = second.capture_until(TIMEOUT, |pane| {
-        pane.contains("▸ #2")
-            && pane.contains("Finished")
-            && pane.contains("Ctrl+o")
-            && pane.contains("inspect")
+        pane.lines()
+            .any(|row| row.contains("▸ #2") && row.contains("Finished"))
     });
     assert!(
-        second_selected.contains("▸ #2") && second_selected.contains("Finished"),
+        second_selected
+            .lines()
+            .any(|row| row.contains("▸ #2") && row.contains("Finished")),
         "{second_selected}"
     );
     second.send_key("C-o").unwrap();
@@ -3165,49 +2928,22 @@ async fn root_approval_preempts_two_child_approvals_and_finished_children_resume
     );
     assert_eq!(
         mock.conversation_requests().len(),
-        before_followup + 2,
-        "the resumed result collection and final answer should each use one provider request"
+        before_followup + 1,
+        "the resumed fresh prompt should use one provider request"
     );
     let requests = mock.conversation_requests();
-    let result_request = &requests[before_followup + 1];
-    let result_content = result_request["messages"]
-        .as_array()
-        .and_then(|messages| {
-            messages.iter().find(|message| {
-                message["role"] == "tool" && message["tool_call_id"] == "resume-subagent-results"
-            })
-        })
-        .and_then(|message| message["content"].as_str())
-        .expect("resumed provider request contains the subagent_result response");
-    for record in &records {
-        assert!(
-            result_content.contains(record.id.as_str()),
-            "subagent_result did not return the finished child {} to the resumed root:\n{result_content}",
-            record.id
-        );
-    }
-    assert!(result_content.contains("completed"), "{result_content}");
     assert!(
-        result_content.contains("CHILD-ONE-APPROVAL-FOLLOWUP-PIN")
-            && result_content.contains("CHILD-TWO-APPROVAL-FOLLOWUP-PIN"),
-        "the persisted reports were not returned to the resumed root:\n{result_content}"
-    );
-    assert!(
-        result_request["messages"]
-            .as_array()
-            .is_some_and(|messages| {
+        requests.last().is_some_and(|request| {
+            request["messages"].as_array().is_some_and(|messages| {
                 messages
                     .iter()
                     .rev()
-                    .find(|message| message["role"] == "assistant")
-                    .and_then(|message| message["tool_calls"].as_array())
-                    .is_some_and(|calls| {
-                        calls
-                            .iter()
-                            .any(|call| call["function"]["name"] == "subagent_result")
-                    })
-            }),
-        "the resumed root did not request the stored results"
+                    .find(|message| message["role"] == "user")
+                    .and_then(|message| message["content"].as_str())
+                    .is_some_and(|content| content.contains("ROOT-RESUME-FOLLOWUP-PIN"))
+            })
+        }),
+        "the resumed fresh prompt did not reach the provider"
     );
     for (marker, expected_count) in child_prompt_markers
         .into_iter()
@@ -3237,19 +2973,18 @@ async fn spawned_child_wait_keeps_root_steerable_then_delivers_its_notice_once()
     let mock = MockLlm::serving_in_order(&[
         Turn::text("").calling(
             "delegate",
-            "await-spawn-child",
+            "spawn-result-child",
             serde_json::json!({
                 "agent": "build",
                 "prompt": "CHILD-WAIT-PROMPT-PIN: inspect the requested state",
-                "mode": "spawn",
                 "title": "Held spawn"
             }),
         ),
         Turn::text("ROOT-PRELIMINARY-ANSWER-PIN: the child is still working."),
         Turn::text("Collecting the spawned report.").calling_raw(
             "subagent_result",
-            "await-spawn-results",
-            r#"{"ids":["{{subagent_id:await-spawn-child}}"],"mode":"all"}"#,
+            "spawn-result-results",
+            r#"{"ids":["{{subagent_id:spawn-result-child}}"],"mode":"all"}"#,
         ),
         Turn::text("ROOT-AFTER-CHILD-ANSWER-PIN: the report is available."),
         Turn::text(child_report)
@@ -3451,7 +3186,7 @@ async fn spawned_child_wait_keeps_root_steerable_then_delivers_its_notice_once()
         .iter()
         .flat_map(|request| request["messages"].as_array().into_iter().flatten())
         .find(|message| {
-            message["role"] == "tool" && message["tool_call_id"] == "await-spawn-results"
+            message["role"] == "tool" && message["tool_call_id"] == "spawn-result-results"
         })
         .expect("subagent_result reply reached the root provider");
     let result_content = result_message["content"].as_str().unwrap_or_default();
@@ -3541,7 +3276,6 @@ async fn escaping_during_spawned_child_wait_cancels_root_without_delivering_noti
             serde_json::json!({
                 "agent": "build",
                 "prompt": "CHILD-ESC-PROMPT-PIN: remain held while root waits",
-                "mode": "spawn",
                 "title": "Escaped wait"
             }),
         ),
@@ -3733,7 +3467,6 @@ async fn selected_child_escape_during_root_wait_does_not_cancel_the_root() {
             serde_json::json!({
                 "agent": "build",
                 "prompt": "CHILD-SELECTED-ESC-PROMPT-PIN: remain held until selected",
-                "mode": "spawn",
                 "title": "Selected wait child"
             }),
         ),
@@ -3794,10 +3527,12 @@ async fn selected_child_escape_during_root_wait_does_not_cancel_the_root() {
 
     session.send_key("M-j").unwrap();
     let selected = session.capture_until(TIMEOUT, |pane| {
-        pane.contains("Esc cancel") && pane.contains("Ctrl+o inspect")
+        pane.contains("Esc cancel") && pane.contains("Selected wait child")
     });
     assert!(
-        selected.contains("Esc cancel") && selected.contains("Ctrl+o inspect"),
+        selected.contains("Esc cancel")
+            && selected.contains("Selected wait child")
+            && selected.contains("Working"),
         "the child was not selectable while the root waited:\n{selected}"
     );
     session.send_escape().unwrap();
@@ -3906,7 +3641,6 @@ async fn process_ended_during_spawn_wait_reconciles_pending_notice_on_resume() {
             serde_json::json!({
                 "agent": "build",
                 "prompt": "CHILD-RESTART-PROMPT-PIN: remain open through root process exit",
-                "mode": "spawn",
                 "title": "Interrupted spawn"
             }),
         ),
@@ -4198,7 +3932,6 @@ async fn child_approval_can_complete_while_root_waits_for_spawned_child() {
             serde_json::json!({
                 "agent": "build",
                 "prompt": "CHILD-APPROVAL-WAIT-PROMPT-PIN: request host approval",
-                "mode": "spawn",
                 "title": "Approval during wait"
             }),
         ),
@@ -4398,15 +4131,17 @@ async fn escape_closes_the_child_session_view_and_leaves_the_child_running() {
             serde_json::json!({
                 "agent": "build",
                 "prompt": "CHILD-VIEW-PROMPT-PIN: remain held while viewed",
-                "mode": "spawn",
                 "title": "Viewed child"
             }),
         ),
         Turn::text("ROOT-VIEW-PRELIMINARY-PIN"),
         Turn::text("ROOT-VIEW-FINAL-PIN: the viewed child finished."),
+        Turn::text("ROOT-FOLLOWUP-SETTLED-PIN: the same child finished its follow-up."),
         Turn::text("CHILD-VIEW-REPORT-PIN")
             .hold_until_file_or_disconnect(&release_gate, 60_000)
             .when_user_contains_once("CHILD-VIEW-PROMPT-PIN"),
+        Turn::text("CHILD-FOLLOWUP-REPORT-PIN")
+            .when_user_contains_once("CHILD-FOLLOWUP-PROMPT-PIN"),
     ]);
     let workspace = tempfile::tempdir().expect("workspace");
     let home = isolated_mock_home(&mock);
@@ -4443,7 +4178,13 @@ async fn escape_closes_the_child_session_view_and_leaves_the_child_running() {
     wait_for_mock_server_log(&mock, "file_gate_started", &session).await;
 
     session.send_key("M-j").unwrap();
-    session.capture_until(TIMEOUT, |pane| pane.contains("Alt+o open"));
+    let selected = session.capture_until(TIMEOUT, |pane| {
+        pane.contains("Esc cancel") && pane.contains("Viewed child")
+    });
+    assert!(
+        selected.contains("Esc cancel") && selected.contains("Viewed child"),
+        "the child was not selected before opening its session:\n{selected}"
+    );
     session.send_key("M-o").unwrap();
     let open = session.capture_until(TIMEOUT, |pane| {
         pane.contains("Esc close") && pane.contains("Viewed child")
@@ -4503,6 +4244,77 @@ async fn escape_closes_the_child_session_view_and_leaves_the_child_running() {
         })
         .await;
     assert_eq!(terminal.len(), 1);
+    session.send_key("M-a").unwrap();
+    session.capture_until(TIMEOUT, |pane| {
+        pane.contains("Subagents") && pane.contains("Finished · Viewed child")
+    });
+    session.send_enter().unwrap();
+    session.capture_until(TIMEOUT, |pane| {
+        pane.contains("Esc back") && pane.contains("CHILD-VIEW-REPORT-PIN")
+    });
+    session.send_escape().unwrap();
+    let returned_to_picker = session.capture_until(TIMEOUT, |pane| {
+        pane.contains("Subagents")
+            && pane.contains("Finished · Viewed child")
+            && pane.contains("f follow up")
+    });
+    assert!(
+        returned_to_picker.contains("Subagents")
+            && returned_to_picker.contains("Finished · Viewed child"),
+        "Escape did not return to the selected child conversation:\n{returned_to_picker}"
+    );
+    session.send_key("f").unwrap();
+    session.capture_until(TIMEOUT, |pane| pane.contains("Follow up #1"));
+    session
+        .send_text("CHILD-FOLLOWUP-PROMPT-PIN: revisit your report")
+        .unwrap();
+    session.send_enter().unwrap();
+
+    let continued =
+        wait_for_subagent_records_where(home.path(), &session_id, &session, &mock, |records| {
+            records.iter().any(|record| {
+                record.continuation_of.as_ref() == Some(&terminal[0].id)
+                    && record.status
+                        == pluto_engine::history::SubagentRecordStatus::Terminal(
+                            pluto_engine::history::SubagentTerminalStatus::Completed,
+                        )
+            })
+        })
+        .await;
+    assert_eq!(continued.len(), 2);
+    assert!(
+        continued
+            .iter()
+            .all(|record| record.child_session_id == terminal[0].child_session_id)
+    );
+    assert!(mock.conversation_requests().iter().any(|request| {
+        let Some(messages) = request["messages"].as_array() else {
+            return false;
+        };
+        messages.iter().any(|message| {
+            message["role"] == "user"
+                && message["content"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("CHILD-FOLLOWUP-PROMPT-PIN"))
+        }) && messages.iter().any(|message| {
+            message["role"] == "assistant" && message["content"] == "CHILD-VIEW-REPORT-PIN"
+        })
+    }));
+    session.capture_until(TIMEOUT, |pane| {
+        pane.contains("ROOT-FOLLOWUP-SETTLED-PIN") && pane.contains("#1 Finished · Viewed child")
+    });
+    session.send_enter().unwrap();
+    let continued_view = session.capture_until(TIMEOUT, |pane| {
+        pane.contains("Esc back")
+            && pane.contains("CHILD-VIEW-REPORT-PIN")
+            && pane.contains("CHILD-FOLLOWUP-REPORT-PIN")
+    });
+    assert!(
+        continued_view.contains("CHILD-VIEW-REPORT-PIN")
+            && continued_view.contains("CHILD-FOLLOWUP-REPORT-PIN"),
+        "reopened picker transcript omitted a report:\n{continued_view}"
+    );
+    session.send_escape().unwrap();
     exit_cleanly(&session);
 }
 

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use pluto_engine::agent::{AgentEvent, BudgetUsage, ToolBatchCall, ToolStatus};
 use pluto_engine::history::{
-    HistoryEntry, Message, MessageId, Role, SubagentMode, SubagentRecord, SubagentRecordStatus,
+    HistoryEntry, Message, MessageId, Role, SubagentRecord, SubagentRecordStatus,
     SubagentTerminalStatus, ToolOutcome,
 };
 use pluto_engine::history::{IdentifiedHistoryEntry, ToolCallOccurrence};
@@ -86,7 +86,34 @@ pub(crate) struct ChildView {
     phase_started_at: Instant,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SubagentConversation {
+    pub(crate) session_id: String,
+    pub(crate) id: SubagentId,
+    /// First run number. This stays stable across follow-up runs.
+    pub(crate) ordinal: u16,
+    /// Current run number, paired with `id` for runtime operations.
+    pub(crate) target_ordinal: u16,
+    pub(crate) agent: String,
+    pub(crate) title: String,
+    pub(crate) status: SubagentStatus,
+}
+
+impl SubagentConversation {
+    pub(crate) fn is_live(&self) -> bool {
+        !matches!(&self.status, SubagentStatus::Finished(_))
+    }
+}
+
 impl ChildView {
+    pub(crate) fn conversation_session_id(&self) -> &str {
+        if self.child_session_id.is_empty() {
+            self.snapshot.id.as_str()
+        } else {
+            &self.child_session_id
+        }
+    }
+
     fn spawned(
         snapshot: SubagentSnapshot,
         occurrence: ToolCallOccurrence,
@@ -648,6 +675,7 @@ impl ChildView {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct SubagentUiState {
     children: BTreeMap<SubagentId, ChildView>,
+    conversation_ordinals: BTreeMap<String, u16>,
     order: Vec<SubagentId>,
     live_order: Vec<SubagentId>,
     selected: Option<SubagentId>,
@@ -873,6 +901,10 @@ impl SubagentUiState {
     }
 
     fn insert(&mut self, child: ChildView) {
+        self.conversation_ordinals
+            .entry(child.conversation_session_id().to_owned())
+            .and_modify(|ordinal| *ordinal = (*ordinal).min(child.snapshot.ordinal))
+            .or_insert(child.snapshot.ordinal);
         let id = child.snapshot.id.clone();
         self.order.push(id.clone());
         self.children.insert(id, child);
@@ -893,16 +925,6 @@ impl SubagentUiState {
             .collect();
     }
 
-    fn live_detached_count(&self) -> usize {
-        self.live_order
-            .iter()
-            .filter_map(|id| self.children.get(id))
-            .filter(|child| {
-                child.live() && child.snapshot.mode == pluto_engine::history::SubagentMode::Detached
-            })
-            .count()
-    }
-
     pub(crate) fn get(&self, id: &SubagentId) -> Option<&ChildView> {
         self.children.get(id)
     }
@@ -910,6 +932,75 @@ impl SubagentUiState {
     /// Every child this session knows about, in ordinal order.
     pub(crate) fn ids(&self) -> impl Iterator<Item = &SubagentId> {
         self.order.iter()
+    }
+
+    /// Collapse repeated runs of one child session into a single conversation
+    /// row. The latest ordinal supplies the current state and action target.
+    pub(crate) fn conversations(&self) -> Vec<SubagentConversation> {
+        let mut latest = BTreeMap::<&str, &ChildView>::new();
+        for id in &self.order {
+            let Some(child) = self.children.get(id) else {
+                continue;
+            };
+            let key = child.conversation_session_id();
+            latest.insert(key, child);
+        }
+        let mut conversations = latest
+            .into_iter()
+            .map(|(session_id, child)| SubagentConversation {
+                session_id: session_id.to_owned(),
+                id: child.snapshot.id.clone(),
+                ordinal: self.conversation_ordinal(child),
+                target_ordinal: child.snapshot.ordinal,
+                agent: child.snapshot.agent.clone(),
+                title: child.snapshot.title.clone(),
+                status: child.snapshot.status.clone(),
+            })
+            .collect::<Vec<_>>();
+        conversations.sort_by(|left, right| {
+            left.ordinal
+                .cmp(&right.ordinal)
+                .then_with(|| left.session_id.cmp(&right.session_id))
+        });
+        conversations
+    }
+
+    fn continuation_after(&self, source_id: &SubagentId) -> Option<&ChildView> {
+        let source = self.children.get(source_id)?;
+        let conversation_session_id = source.conversation_session_id();
+        self.order
+            .iter()
+            .filter_map(|id| self.children.get(id))
+            .find(|child| {
+                child.snapshot.ordinal > source.snapshot.ordinal
+                    && child.conversation_session_id() == conversation_session_id
+            })
+    }
+
+    pub(crate) fn continuation_finished_after(&self, source_id: &SubagentId) -> bool {
+        self.continuation_after(source_id)
+            .is_some_and(|continuation| !continuation.live())
+    }
+
+    pub(crate) fn is_finished_continuation(
+        &self,
+        source_id: &SubagentId,
+        terminal_id: &SubagentId,
+        terminal_run_ordinal: u16,
+    ) -> bool {
+        self.continuation_after(source_id)
+            .is_some_and(|continuation| {
+                continuation.snapshot.id == *terminal_id
+                    && continuation.snapshot.ordinal == terminal_run_ordinal
+                    && !continuation.live()
+            })
+    }
+
+    fn conversation_ordinal(&self, child: &ChildView) -> u16 {
+        self.conversation_ordinals
+            .get(child.conversation_session_id())
+            .copied()
+            .unwrap_or(child.snapshot.ordinal)
     }
 
     pub(crate) fn band_children(&self) -> impl Iterator<Item = &ChildView> {
@@ -921,6 +1012,14 @@ impl SubagentUiState {
 
     pub(crate) fn selected(&self) -> Option<&SubagentId> {
         self.selected.as_ref()
+    }
+
+    pub(crate) fn select(&mut self, id: &SubagentId) -> bool {
+        if !self.children.contains_key(id) {
+            return false;
+        }
+        self.selected = Some(id.clone());
+        true
     }
 
     pub(crate) fn selected_child(&self) -> Option<&ChildView> {
@@ -1054,12 +1153,20 @@ impl super::Screen {
         self.subagents.selected()
     }
 
-    pub(crate) fn selected_subagent_is_live(&self) -> bool {
-        self.subagents.selected_child().is_some_and(ChildView::live)
+    pub(crate) fn subagent_conversations(&self) -> Vec<SubagentConversation> {
+        self.subagents.conversations()
     }
 
-    pub(crate) fn live_detached_subagent_count(&self) -> usize {
-        self.subagents.live_detached_count()
+    pub(crate) fn subagent_conversation_count(&self) -> usize {
+        self.subagents.conversation_ordinals.len()
+    }
+
+    pub(crate) fn subagent_conversation_ordinal(&self, child: &ChildView) -> u16 {
+        self.subagents.conversation_ordinal(child)
+    }
+
+    pub(crate) fn selected_subagent_is_live(&self) -> bool {
+        self.subagents.selected_child().is_some_and(ChildView::live)
     }
 
     /// Whether a child is still working, so its rows keep animating.
@@ -1124,6 +1231,19 @@ impl super::Screen {
             _ => None,
         };
         let terminal = matches!(&event, SubagentEvent::Terminal { .. });
+        let terminal_run_ordinal = match &event {
+            SubagentEvent::State(snapshot)
+                if matches!(&snapshot.status, SubagentStatus::Finished(_)) =>
+            {
+                Some(snapshot.ordinal)
+            }
+            SubagentEvent::Terminal { snapshot, .. } => Some(snapshot.ordinal),
+            _ => None,
+        };
+        let had_terminal_outcome = self
+            .subagents
+            .get(&id)
+            .is_some_and(|child| child.outcome().is_some());
         let is_new =
             matches!(&event, SubagentEvent::Spawned { .. }) && !self.subagents.contains(&id);
         let spawn_attachment = match &event {
@@ -1181,6 +1301,12 @@ impl super::Screen {
             {
                 self.modals.close_approval();
             }
+            if !had_terminal_outcome {
+                self.cement_child_outcome(&id);
+            }
+        }
+        if let Some(terminal_run_ordinal) = terminal_run_ordinal {
+            self.clear_finished_follow_up_notice(&id, terminal_run_ordinal);
         }
         self.promote_child_approval();
     }
@@ -1220,6 +1346,25 @@ impl super::Screen {
             title: clean_display(title, 120),
             issuing_message_id: occurrence.issuing_message_id,
             call_id: occurrence.call_id.clone(),
+        });
+    }
+
+    fn cement_child_outcome(&mut self, id: &SubagentId) {
+        let Some(child) = self.subagents.get(id) else {
+            return;
+        };
+        if child.outcome().is_none() {
+            return;
+        }
+        let SubagentStatus::Finished(status) = &child.snapshot.status else {
+            return;
+        };
+        let ordinal = self.subagents.conversation_ordinal(child);
+        self.transcript.cement(LiveContent::ChildOutcome {
+            ordinal,
+            title: clean_display(&child.snapshot.title, 120),
+            follow_up: child.snapshot.ordinal != ordinal,
+            status: *status,
         });
     }
 
@@ -1265,6 +1410,7 @@ impl super::Screen {
                     .workspace_root()
                     .map(|root| root.to_path_buf()),
             );
+            self.cement_child_outcome(&id);
             self.tokens
                 .record_auxiliary_usage(restored_usage.0, restored_usage.1);
         }
@@ -1431,33 +1577,25 @@ fn child_facts(child: &ChildView) -> crate::ui::toolview::subagent::ChildFacts {
     }
 }
 
-pub(crate) fn status_label(status: &SubagentStatus) -> String {
+pub(crate) fn status_label(status: &SubagentStatus) -> &'static str {
     match status {
-        SubagentStatus::Working => "Working".to_string(),
-        SubagentStatus::WaitingApproval => "WaitingApproval".to_string(),
-        SubagentStatus::WaitingWriter { holder } => format!("WaitingWriter {holder}"),
-        SubagentStatus::Cancelling => "Cancelling".to_string(),
+        SubagentStatus::Working => "Working",
+        SubagentStatus::WaitingApproval => "Waiting for approval",
+        SubagentStatus::WaitingWriter { .. } => "Waiting to write",
+        SubagentStatus::Cancelling => "Cancelling",
         SubagentStatus::Finished(status) => match status {
-            SubagentTerminalStatus::Completed => "Finished".to_string(),
-            SubagentTerminalStatus::Cancelled => "Cancelled".to_string(),
-            SubagentTerminalStatus::Killed => "Killed".to_string(),
-            SubagentTerminalStatus::Failed => "Failed".to_string(),
-            SubagentTerminalStatus::BudgetExhausted => "BudgetExhausted".to_string(),
+            SubagentTerminalStatus::Completed => "Finished",
+            SubagentTerminalStatus::Cancelled => "Cancelled",
+            SubagentTerminalStatus::Killed => "Killed",
+            SubagentTerminalStatus::Failed => "Failed",
+            SubagentTerminalStatus::BudgetExhausted => "Budget exhausted",
         },
-    }
-}
-
-pub(crate) fn mode_label(mode: SubagentMode) -> &'static str {
-    match mode {
-        SubagentMode::Await => "await",
-        SubagentMode::Spawn => "spawn",
-        SubagentMode::Detached => "detached",
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ChildView, SubagentUiState};
+    use super::{ChildView, SubagentUiState, status_label};
     use crate::ui::screen::Screen;
     use crate::ui::transcript::ActivityDetail;
     use crate::ui::transcript::LiveContent;
@@ -1471,6 +1609,26 @@ mod tests {
     use pluto_engine::providers::{ToolCall, ToolCallId};
     use pluto_engine::tools::subagent::{SubagentSnapshot, SubagentStatus};
     use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn child_status_labels_hide_internal_writer_identity() {
+        assert_eq!(
+            status_label(&SubagentStatus::WaitingApproval),
+            "Waiting for approval"
+        );
+        assert_eq!(
+            status_label(&SubagentStatus::WaitingWriter {
+                holder: pluto_engine::identity::WriterId::Root,
+            }),
+            "Waiting to write"
+        );
+        assert_eq!(
+            status_label(&SubagentStatus::Finished(
+                SubagentTerminalStatus::BudgetExhausted,
+            )),
+            "Budget exhausted"
+        );
+    }
 
     fn child(ordinal: u16) -> ChildView {
         let id = SubagentId::try_from(format!("sa_{ordinal:032x}")).unwrap();
@@ -1531,6 +1689,8 @@ mod tests {
                 id: restored_id.clone(),
                 parent_session_id: "root".into(),
                 child_session_id: "child-5".into(),
+                continuation_of: None,
+                history_start_message_id: 0.into(),
                 ordinal: 5,
                 occurrence: ToolCallOccurrence {
                     parent_session_id: "root".into(),
@@ -1570,6 +1730,8 @@ mod tests {
                 id: id.clone(),
                 parent_session_id: "root".to_string(),
                 child_session_id: format!("child-{ordinal}"),
+                continuation_of: None,
+                history_start_message_id: 0.into(),
                 ordinal,
                 occurrence: ToolCallOccurrence {
                     parent_session_id: "root".to_string(),

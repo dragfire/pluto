@@ -219,6 +219,75 @@ impl EffectDeps {
                 }
                 ExecutionOutcome::Continue
             }
+            UiEffect::ExecuteSubagentAction {
+                id,
+                ordinal,
+                request,
+                action,
+            } => {
+                let handle = self.subagents.clone();
+                let runner = self.runner.clone();
+                let control = self.control.clone();
+                self.tasks.register(
+                    "subagent_action",
+                    tokio::spawn(async move {
+                        let kind = action.kind();
+                        let result = match action {
+                            crate::ui::contract::SubagentAction::Message(text) => {
+                                match handle {
+                                    Some(handle) => handle
+                                        .send_to_child(&id, text)
+                                        .await
+                                        .map(|_| ())
+                                        .map_err(subagent_action_error),
+                                    None => Err("Subagent runtime is unavailable.".to_string()),
+                                }
+                            }
+                            crate::ui::contract::SubagentAction::Cancel => {
+                                match handle {
+                                    Some(handle) => handle
+                                        .cancel_selected(std::slice::from_ref(&id))
+                                        .await
+                                        .into_iter()
+                                        .find(|(child_id, _)| child_id == &id)
+                                        .map(|(_, result)| match result {
+                                            Ok(
+                                                pluto_engine::tools::subagent::CancelOutcome::Cancelled
+                                                | pluto_engine::tools::subagent::CancelOutcome::Killed,
+                                            ) => Ok(()),
+                                            Ok(pluto_engine::tools::subagent::CancelOutcome::AlreadyFinished) => {
+                                                Err("Child has finished. Press f to follow up.".to_string())
+                                            }
+                                            Err(error) => Err(subagent_action_error(error)),
+                                        })
+                                        .unwrap_or_else(|| {
+                                            Err("Child is no longer available.".to_string())
+                                        }),
+                                    None => Err("Subagent runtime is unavailable.".to_string()),
+                                }
+                            }
+                            crate::ui::contract::SubagentAction::FollowUp(prompt) => runner
+                                .continue_subagent(id.clone(), prompt)
+                                .await
+                                .map_err(|error| format!("Follow-up failed: {error:#}")),
+                        };
+                        if control
+                            .send(crate::ui::contract::UiCommand::SubagentActionFinished {
+                                id,
+                                ordinal,
+                                request,
+                                kind,
+                                result,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            tracing::debug!("subagent action result arrived after the UI ended");
+                        }
+                    }),
+                );
+                ExecutionOutcome::Continue
+            }
             UiEffect::LoadSubagentTranscript { id, request } => {
                 if let Some(handle) = self.subagents.clone() {
                     let control = self.control.clone();
@@ -585,6 +654,37 @@ impl EffectDeps {
         work: impl std::future::Future<Output = ()> + Send + 'static,
     ) {
         self.tasks.register(name, tokio::spawn(work));
+    }
+}
+
+fn subagent_action_error(error: SubagentError) -> String {
+    match error {
+        SubagentError::UnknownSubagent(_) => "Child is no longer available.".to_string(),
+        SubagentError::SubagentFinished(_) => {
+            "Child has finished. Press f to follow up.".to_string()
+        }
+        SubagentError::SubagentStopping(_) => "Child is stopping.".to_string(),
+        SubagentError::MessageRejected { reason, .. } => match reason {
+            pluto_engine::tools::subagent::MessageRejectionReason::QueueFull => {
+                "Child message queue is full.".to_string()
+            }
+            pluto_engine::tools::subagent::MessageRejectionReason::PayloadTooLarge => {
+                "Message is too long for the child.".to_string()
+            }
+            pluto_engine::tools::subagent::MessageRejectionReason::DuplicatePending => {
+                "A message is already queued for the child.".to_string()
+            }
+            pluto_engine::tools::subagent::MessageRejectionReason::AdmissionClosed => {
+                "Child is stopping.".to_string()
+            }
+            pluto_engine::tools::subagent::MessageRejectionReason::PersistenceFailed => {
+                "Could not save the child message.".to_string()
+            }
+        },
+        SubagentError::MessagePersistenceFailed(_) => {
+            "Could not save the child message.".to_string()
+        }
+        other => format!("Subagent action failed: {other}"),
     }
 }
 

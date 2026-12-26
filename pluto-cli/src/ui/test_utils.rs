@@ -129,7 +129,6 @@ pub enum Step {
     /// Update the cached runtime occupancy shown in the status line.
     SubagentOccupancy {
         operation_owned: usize,
-        detached: usize,
     },
     /// Move the slash-command palette selection (no-op when closed).
     PaletteUp,
@@ -176,12 +175,8 @@ pub fn step_strategy() -> impl Strategy<Value = Step> {
         Just('\u{301}'),
     ];
     let capacity = SubagentOccupancySnapshot::default().capacity;
-    let occupancy = (0..=capacity)
-        .prop_flat_map(|total| (Just(total), 0..=total))
-        .prop_map(|(total, operation_owned)| Step::SubagentOccupancy {
-            operation_owned,
-            detached: total - operation_owned,
-        });
+    let occupancy =
+        (0..=capacity).prop_map(|operation_owned| Step::SubagentOccupancy { operation_owned });
     prop_oneof![
         characters.prop_map(Step::Push).boxed(),
         Just(Step::Pop).boxed(),
@@ -620,14 +615,10 @@ pub fn apply(screen: &mut Screen, step: &Step, seq: usize, fixture: &mut Fixture
                 status: ToolStatus::Ok,
             });
         }
-        Step::SubagentOccupancy {
-            operation_owned,
-            detached,
-        } => {
+        Step::SubagentOccupancy { operation_owned } => {
             screen.update_subagent_occupancy(SubagentOccupancySnapshot {
                 capacity: SubagentOccupancySnapshot::default().capacity,
                 operation_owned: *operation_owned,
-                detached: *detached,
             });
         }
         Step::PaletteUp => screen.palette_up(),

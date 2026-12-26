@@ -239,10 +239,22 @@ impl AgentRunner {
         let previous = state.clone();
         // Ahead of the transition, because accepting the prompt persists a new
         // state over the `ExecutingTools` the outstanding records depend on.
-        if matches!(input, AgentInput::Prompt(_))
-            && turn.has_unreconciled()
+        if matches!(
+            input,
+            AgentInput::Prompt(_) | AgentInput::ContinueSubagent { .. }
+        ) && turn.has_unreconciled()
             && let Err(error) = self.settle_unreconciled(session_id, turn).await
         {
+            if let AgentInput::ContinueSubagent { ack, .. } = &mut input
+                && let Some(ack) = ack.take()
+                && ack
+                    .send(Err(AgentError::Failure(format!(
+                        "cannot continue a subagent while previous tool calls remain unreconciled: {error}"
+                    ))))
+                    .is_err()
+            {
+                tracing::debug!("continuation admission receiver ended before rejection");
+            }
             self.emit(AgentEvent::Error(format!(
                 "cannot start a new prompt turn: the previous turn left tool calls \
                  unanswered and they still cannot be closed ({error}). Restarting \
@@ -251,7 +263,12 @@ impl AgentRunner {
             .await?;
             return Ok(());
         }
-        if let AgentInput::Prompt(text) = &input
+        let prompt_text = match &input {
+            AgentInput::Prompt(text) => Some(text.as_str()),
+            AgentInput::ContinueSubagent { request, .. } => Some(request.prompt()),
+            _ => None,
+        };
+        if let Some(text) = prompt_text
             && matches!(state, AgentState::Idle | AgentState::Faulted(_))
         {
             turn.reset_operation_children_state();
@@ -636,6 +653,7 @@ impl AgentRunner {
             // `AgentSwitchRequested` never reach here — both are handled
             // above and `continue`/`break` out of the body.
             AgentInput::Prompt(_)
+            | AgentInput::ContinueSubagent { .. }
             | AgentInput::Steer(_)
             | AgentInput::SubagentSteer { .. }
             | AgentInput::ContinueAfterChildren { .. }
@@ -694,7 +712,7 @@ impl AgentRunner {
             steer_boundary,
             budget_stop: None,
         };
-        self.dispatch_transition(session_id, turn, &previous, &plan, &input)
+        self.dispatch_transition(session_id, turn, &previous, &plan, &mut input)
             .await?;
 
         let state = turn.snapshot();
@@ -960,6 +978,35 @@ impl AgentRunner {
                 return Ok(ControlDisposition::Protocol(input));
             }
             return Ok(ControlDisposition::Handled);
+        }
+
+        if let AgentInput::ContinueSubagent { ack, .. } = &mut input {
+            let rejection = if self.one_run.is_some() {
+                Some(AgentError::Failure(
+                    "a one-run child cannot continue a subagent".to_string(),
+                ))
+            } else if !matches!(state, AgentState::Idle | AgentState::Faulted(_)) {
+                Some(AgentError::Failure(
+                    "cannot continue a subagent while the parent turn is active".to_string(),
+                ))
+            } else if !self.spec().allowed_tools().is_allowed("delegate")
+                || self.tools.get("delegate").is_none()
+            {
+                Some(AgentError::Configuration(
+                    "the active agent does not expose the delegate tool required to continue a subagent"
+                        .to_string(),
+                ))
+            } else {
+                None
+            };
+            if let Some(error) = rejection {
+                if let Some(ack) = ack.take()
+                    && ack.send(Err(error)).is_err()
+                {
+                    tracing::debug!("continuation admission receiver ended before rejection");
+                }
+                return Ok(ControlDisposition::Handled);
+            }
         }
 
         if self.one_run.is_some() && matches!(input, AgentInput::Prompt(_)) {
@@ -1440,7 +1487,7 @@ impl AgentRunner {
         turn: &mut TurnState,
         previous: &AgentState,
         plan: &TransitionPlan,
-        input: &AgentInput,
+        input: &mut AgentInput,
     ) -> Result<()> {
         let TransitionPlan {
             next,
@@ -1449,6 +1496,7 @@ impl AgentRunner {
             ..
         } = plan;
         let starting_llm = *starting_llm;
+        let input_is_prompt = matches!(&*input, AgentInput::Prompt(_));
         match (previous, next, input) {
             (
                 _,
@@ -1460,7 +1508,7 @@ impl AgentRunner {
                 | AgentInput::ToolFailed { .. },
             ) if starting_llm => {
                 if self.one_run.is_none() {
-                    if !matches!(input, AgentInput::Prompt(_)) {
+                    if !input_is_prompt {
                         turn.completion_notice_boundary_remaining =
                             Some(usize::from(MAX_COMPLETION_NOTICE_PAGE_SIZE));
                     }
@@ -1500,6 +1548,61 @@ impl AgentRunner {
                     self.finish_one_run(turn, ChildTerminalCause::Cancelled, true);
                 }
             }
+            (_, AgentState::AwaitingLlm { .. }, AgentInput::ContinueSubagent { request, ack }) => {
+                if self.one_run.is_some() {
+                    return Err(AgentError::Failure(
+                        "a one-run child cannot continue a subagent".to_string(),
+                    ));
+                }
+                let operation_id = turn.operation_id.ok_or_else(|| {
+                    AgentError::Failure(
+                        "subagent continuation has no active parent operation id".to_string(),
+                    )
+                })?;
+                let call = ToolCall {
+                    id: ToolCallId::from(format!(
+                        "continue-{}-{operation_id}",
+                        request.id().as_str()
+                    )),
+                    name: "delegate".to_string(),
+                    args: serde_json::json!({
+                        "continue_from": request.id().as_str(),
+                        "prompt": request.prompt(),
+                    })
+                    .to_string()
+                    .into(),
+                };
+                let issuing_message_id = self
+                    .history_store
+                    .append_message_identified(
+                        session_id,
+                        Message {
+                            role: Role::Assistant,
+                            content: String::new(),
+                            tool_call_id: None,
+                            tool_calls: vec![call.clone()],
+                            reasoning: None,
+                            tool_status: None,
+                        },
+                    )
+                    .await?;
+                turn.issuing_message_id = Some(issuing_message_id);
+                turn.owner_protocol = Some(AgentInput::LlmCompleted {
+                    calls: vec![call],
+                    issuing_message_id: Some(issuing_message_id),
+                    response: String::new(),
+                    stop_reason: Some(StopReason::ToolCalls),
+                    produced_text: false,
+                    usage: None,
+                });
+                if let Some(ack) = ack.take()
+                    && ack.send(Ok(())).is_err()
+                {
+                    tracing::debug!(
+                        "continuation admission receiver ended after tool occurrence was queued"
+                    );
+                }
+            }
             (
                 AgentState::AwaitingLlm { .. },
                 AgentState::ExecutingTools { .. },
@@ -1535,7 +1638,7 @@ impl AgentRunner {
                     batch_size = calls.len(),
                     "dispatching tool batch concurrently"
                 );
-                let mut admit_calls = || -> Result<()> {
+                let admit_calls = || -> Result<()> {
                     if let Some(budget) = turn.tracker.as_mut() {
                         budget.record_dispatched_calls(calls);
                     }
@@ -1889,7 +1992,8 @@ impl AgentRunner {
 
         let entering_llm = !matches!(previous, AgentState::AwaitingLlm { .. })
             && matches!(next, AgentState::AwaitingLlm { .. });
-        let starting_llm = entering_llm || steer_boundary;
+        let starting_llm = (entering_llm && !matches!(input, AgentInput::ContinueSubagent { .. }))
+            || steer_boundary;
         if starting_llm && budget_stop.is_none() {
             // `get_or_insert_with` rather than an `if let`: entering
             // `AwaitingLlm` always happens inside a prompt turn, so a
@@ -2463,6 +2567,17 @@ impl AgentRunner {
                 AgentInput::SubagentSteer { operation, ack, .. } => {
                     if ack.send(SubagentSteerAck::Rejected(reason)).is_err() {
                         tracing::debug!(%operation, ?reason, "subagent steer acknowledgement receiver ended during cleanup");
+                    }
+                }
+                AgentInput::ContinueSubagent { request, mut ack } => {
+                    let error = AgentError::Failure(format!(
+                        "cannot continue subagent {} because the parent turn ended",
+                        request.id().as_str()
+                    ));
+                    if let Some(ack) = ack.take()
+                        && ack.send(Err(error)).is_err()
+                    {
+                        tracing::debug!(subagent_id = %request.id().as_str(), "continuation admission receiver ended during cleanup");
                     }
                 }
                 AgentInput::SubagentApprovalResolved { operation, ack, .. }

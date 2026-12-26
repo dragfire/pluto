@@ -69,13 +69,6 @@ pub fn is_subagent_tool(name: &str) -> bool {
     SUBAGENT_TOOL_NAMES.contains(&name)
 }
 
-/// Whether the caller can deliver a completion notice after the current turn.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DetachedSupport {
-    Supported,
-    Unsupported,
-}
-
 /// Whether the host can mediate delegated approval requests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DelegationSupport {
@@ -84,25 +77,22 @@ pub enum DelegationSupport {
     Unavailable,
 }
 
-/// Capabilities that affect which delegation modes the tool advertises.
+/// Capabilities that affect whether delegation tools are registered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DelegationCapability {
     pub approvals: DelegationSupport,
-    pub detached: DetachedSupport,
 }
 
 impl DelegationCapability {
     pub const fn full() -> Self {
         Self {
             approvals: DelegationSupport::Full,
-            detached: DetachedSupport::Supported,
         }
     }
 
     pub const fn operation_only() -> Self {
         Self {
             approvals: DelegationSupport::DenyHostCalls,
-            detached: DetachedSupport::Unsupported,
         }
     }
 }
@@ -561,10 +551,15 @@ fn json_char_encoded_len(character: char) -> usize {
 pub struct SpawnRequest {
     pub occurrence: ToolCallOccurrence,
     pub operation_id: Option<OperationId>,
-    pub agent: String,
+    pub target: SpawnTarget,
     pub prompt: String,
-    pub mode: DelegateMode,
     pub title: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SpawnTarget {
+    Agent(String),
+    Continue(SubagentId),
 }
 
 impl fmt::Debug for SpawnRequest {
@@ -573,9 +568,8 @@ impl fmt::Debug for SpawnRequest {
             .debug_struct("SpawnRequest")
             .field("occurrence", &self.occurrence)
             .field("operation_id", &self.operation_id)
-            .field("agent", &self.agent)
+            .field("target", &self.target)
             .field("prompt_bytes", &self.prompt.len())
-            .field("mode", &self.mode)
             .field("has_title", &self.title.is_some())
             .finish()
     }
@@ -821,8 +815,14 @@ pub enum SubagentError {
     MessagePersistenceFailed(SubagentId),
     #[error("subagent cleanup is incomplete: {reason:?}")]
     CleanupIncomplete { reason: CleanupIncompleteReason },
-    #[error("detached subagents are unavailable in this runtime")]
+    #[error(
+        "detached mode has been removed. Omit mode and call subagent_result to retrieve the report."
+    )]
     DetachedUnavailable,
+    #[error(
+        "await mode has been removed. Omit mode and call subagent_result to retrieve the report."
+    )]
+    AwaitUnsupported,
     #[error("subagent startup failed")]
     Spawn(#[source] Arc<crate::runtime::RuntimeError>),
     #[error("subagent result persistence failed")]
@@ -835,6 +835,14 @@ pub enum SubagentError {
     MissingOperation,
     #[error("the subagent prompt must not be empty")]
     EmptyPrompt,
+    #[error("delegate requires either agent or continue_from, but not both")]
+    InvalidContinuationRequest,
+    #[error("subagent {0} is not an available finished continuation target")]
+    ContinuationUnavailable(SubagentId),
+    #[error("subagent {0} has not finished and cannot be continued yet")]
+    ContinuationNotFinished(SubagentId),
+    #[error("subagent conversation already has an active run {0}")]
+    ContinuationInProgress(SubagentId),
     #[error("the steering message must not be empty or whitespace")]
     EmptyMessage,
     #[error("the host returned an invalid response")]
@@ -867,12 +875,17 @@ impl SubagentError {
             Self::MessagePersistenceFailed(_) => "MessagePersistenceFailed",
             Self::CleanupIncomplete { .. } => "CleanupIncomplete",
             Self::DetachedUnavailable => "DetachedUnavailable",
+            Self::AwaitUnsupported => "AwaitUnsupported",
             Self::Spawn(_) => "Spawn",
             Self::Persistence(_) => "Persistence",
             Self::HostGone => "HostGone",
             Self::MissingOccurrence => "MissingOccurrence",
             Self::MissingOperation => "MissingOperation",
             Self::EmptyPrompt => "EmptyPrompt",
+            Self::InvalidContinuationRequest => "InvalidContinuationRequest",
+            Self::ContinuationUnavailable(_) => "ContinuationUnavailable",
+            Self::ContinuationNotFinished(_) => "ContinuationNotFinished",
+            Self::ContinuationInProgress(_) => "ContinuationInProgress",
             Self::EmptyMessage => "EmptyMessage",
             Self::InvalidHostResponse => "InvalidHostResponse",
         }
@@ -969,7 +982,6 @@ pub fn register_tools(
     }
     registry.add(Arc::new(DelegateTool {
         host: Arc::clone(&host),
-        capability,
     }));
     registry.add(Arc::new(SubagentStatusTool {
         host: Arc::clone(&host),
@@ -986,7 +998,6 @@ pub fn register_tools(
 #[derive(Debug)]
 struct DelegateTool {
     host: Arc<dyn SubagentHost>,
-    capability: DelegationCapability,
 }
 
 impl Named for DelegateTool {
@@ -997,20 +1008,27 @@ impl Named for DelegateTool {
 
 #[derive(Debug, Deserialize)]
 struct DelegateArgs {
-    agent: String,
+    agent: Option<String>,
     prompt: String,
-    #[serde(default = "default_delegate_mode")]
-    mode: DelegateMode,
+    // Older callers can still pass the former spawn mode explicitly.
+    #[serde(default)]
+    mode: DelegateRequestMode,
     title: Option<String>,
+    continue_from: Option<SubagentId>,
 }
 
-fn default_delegate_mode() -> DelegateMode {
-    DelegateMode::Await
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum DelegateRequestMode {
+    Await,
+    #[default]
+    Spawn,
+    Detached,
 }
 
 fn agent_schema_description(choices: &[SubagentChoice]) -> String {
     let mut description = String::from(
-        "Choose one name from the enum. Catalog descriptions are hints; each line is bounded.",
+        "Choose one agent for a new child, or use continue_from to continue a finished child conversation. Catalog descriptions are hints; each line is bounded.",
     );
     let mut included = 0;
     for choice in choices {
@@ -1039,7 +1057,7 @@ fn agent_schema_description(choices: &[SubagentChoice]) -> String {
 #[async_trait]
 impl Tool for DelegateTool {
     fn description(&self) -> &'static str {
-        "Runs a named subagent with the given prompt. `await` returns its outcome inline. `spawn` returns an ID; normal completion waits for operation-owned children and adds a notice pointing to each stored report, which `subagent_result` retrieves in full. Cancelling or exhausting the operation budget cancels its owned children. `detached` survives the operation when available."
+        "Runs a named subagent with the given prompt and returns its ID. To continue a finished subagent conversation, pass continue_from and a follow-up prompt instead of agent. Each follow-up gets a new ID and report while sharing that conversation history. Normal completion waits for operation-owned children and adds a notice pointing to each stored report, which subagent_result retrieves in full. Cancelling or exhausting the operation budget cancels its owned children."
     }
 
     fn schema(&self) -> serde_json::Value {
@@ -1047,10 +1065,6 @@ impl Tool for DelegateTool {
         choices.sort_by(|left, right| left.name.cmp(&right.name));
         choices.dedup_by(|left, right| left.name == right.name);
         let agent_description = agent_schema_description(&choices);
-        let modes = match self.capability.detached {
-            DetachedSupport::Supported => vec!["await", "spawn", "detached"],
-            DetachedSupport::Unsupported => vec!["await", "spawn"],
-        };
         serde_json::json!({
             "type": "object",
             "properties": {
@@ -1060,10 +1074,16 @@ impl Tool for DelegateTool {
                     "description": agent_description
                 },
                 "prompt": {"type": "string", "minLength": 1},
-                "mode": {"type": "string", "enum": modes, "default": "await"},
-                "title": {"type": "string", "maxLength": MAX_TITLE_BYTES}
+                "title": {"type": "string", "maxLength": MAX_TITLE_BYTES},
+                "continue_from": {
+                    "type": "string",
+                    "description": "Finished subagent id whose existing conversation should continue"
+                }
             },
-            "required": ["agent", "prompt"],
+            "oneOf": [
+                {"required": ["agent", "prompt"], "not": {"required": ["continue_from"]}},
+                {"required": ["continue_from", "prompt"], "not": {"required": ["agent"]}}
+            ],
             "additionalProperties": false
         })
     }
@@ -1089,17 +1109,26 @@ impl Tool for DelegateTool {
         if args.prompt.trim().is_empty() {
             return Err(tool_error(SubagentError::EmptyPrompt));
         }
+        let target = match (args.agent, args.continue_from) {
+            (Some(agent), None) => SpawnTarget::Agent(agent),
+            (None, Some(id)) => SpawnTarget::Continue(id),
+            _ => return Err(tool_error(SubagentError::InvalidContinuationRequest)),
+        };
+        match args.mode {
+            DelegateRequestMode::Await => {
+                return Err(tool_error(SubagentError::AwaitUnsupported));
+            }
+            DelegateRequestMode::Detached => {
+                return Err(tool_error(SubagentError::DetachedUnavailable));
+            }
+            DelegateRequestMode::Spawn => {}
+        }
         let occurrence = invocation
             .occurrence
             .clone()
             .ok_or_else(|| tool_error(SubagentError::MissingOccurrence))?;
         if invocation.operation_id.is_none() {
             return Err(tool_error(SubagentError::MissingOperation));
-        }
-        if args.mode == DelegateMode::Detached
-            && self.capability.detached == DetachedSupport::Unsupported
-        {
-            return Err(tool_error(SubagentError::DetachedUnavailable));
         }
         let title = args
             .title
@@ -1109,9 +1138,8 @@ impl Tool for DelegateTool {
             .spawn(SpawnRequest {
                 occurrence,
                 operation_id: invocation.operation_id,
-                agent: args.agent,
+                target,
                 prompt: args.prompt,
-                mode: args.mode,
                 title,
             })
             .await
@@ -1121,32 +1149,11 @@ impl Tool for DelegateTool {
             .as_ref()
             .map(|completion| completion.outcome.clone().bounded())
             .transpose()?;
-        let mut output = serde_json::json!({
+        let output = serde_json::json!({
             "id": accepted.id,
             "ordinal": accepted.ordinal,
             "outcome": outcome
         });
-        if args.mode == DelegateMode::Await
-            && let Some(metrics) = accepted
-                .completion
-                .and_then(|completion| completion.metrics)
-        {
-            let Some(fields) = output.as_object_mut() else {
-                return Err(tool_error(SubagentError::InvalidHostResponse));
-            };
-            fields.insert(
-                "reported_input_tokens".to_string(),
-                serde_json::json!(metrics.reported_input_tokens),
-            );
-            fields.insert(
-                "reported_output_tokens".to_string(),
-                serde_json::json!(metrics.reported_output_tokens),
-            );
-            fields.insert(
-                "elapsed_ms".to_string(),
-                serde_json::json!(metrics.elapsed_ms),
-            );
-        }
         output_json(output)
     }
 }
@@ -2112,7 +2119,6 @@ mod tests {
             &host,
             DelegationCapability {
                 approvals: DelegationSupport::Unavailable,
-                detached: DetachedSupport::Unsupported,
             },
         );
         assert!(unavailable.is_empty());
@@ -2139,9 +2145,17 @@ mod tests {
             serde_json::json!(["implement", "review"])
         );
         assert_eq!(
-            schema["properties"]["mode"]["enum"],
-            serde_json::json!(["await", "spawn"])
+            schema["oneOf"].as_array().map(Vec::len),
+            Some(2),
+            "new children and continuations have distinct required fields"
         );
+        assert!(schema["properties"].get("continue_from").is_some());
+        assert!(schema["properties"].get("mode").is_none());
+        let full_schema = build_registry(&host, DelegationCapability::full())
+            .get("delegate")
+            .unwrap()
+            .schema();
+        assert!(full_schema["properties"].get("mode").is_none());
         let description = schema["properties"]["agent"]["description"]
             .as_str()
             .unwrap();
@@ -2166,6 +2180,30 @@ mod tests {
             panic!("detached runtime rejection must be a tool execution failure");
         };
         assert!(message.starts_with("DetachedUnavailable:"), "{message}");
+        assert!(message.contains("Omit mode"), "{message}");
+        assert!(message.contains("subagent_result"), "{message}");
+        assert!(host.spawn_request.lock().unwrap().is_none());
+
+        let await_call = call(
+            "delegate",
+            serde_json::json!({"agent": "review", "prompt": "work", "mode": "await"}),
+        );
+        let error = registry
+            .execute_call_at(
+                &await_call,
+                occurrence("await-call"),
+                Some(operation),
+                &ctx,
+                ExecutionGrant::sandboxed(),
+            )
+            .await
+            .unwrap_err();
+        let ToolError::Execution { message } = error else {
+            panic!("unsupported await mode must be a tool execution failure");
+        };
+        assert!(message.starts_with("AwaitUnsupported:"), "{message}");
+        assert!(message.contains("Omit mode"), "{message}");
+        assert!(message.contains("subagent_result"), "{message}");
         assert!(host.spawn_request.lock().unwrap().is_none());
 
         let spawn = call(
@@ -2187,14 +2225,73 @@ mod tests {
         let request = host.spawn_request.lock().unwrap().take().unwrap();
         assert_eq!(request.occurrence, occurrence("spawn-call"));
         assert_eq!(request.operation_id, Some(operation));
-        assert_eq!(request.agent, "review");
-        assert_eq!(request.mode, DelegateMode::Spawn);
+        assert_eq!(request.target, SpawnTarget::Agent("review".to_string()));
         assert_eq!(request.title.as_deref(), Some("review pass"));
         assert_eq!(request.prompt, "do the work");
+
+        let default = call(
+            "delegate",
+            serde_json::json!({"agent": "review", "prompt": "work without a mode"}),
+        );
+        registry
+            .execute_call_at(
+                &default,
+                occurrence("default-mode-call"),
+                Some(operation),
+                &ctx,
+                ExecutionGrant::sandboxed(),
+            )
+            .await
+            .unwrap();
+        let request = host.spawn_request.lock().unwrap().take().unwrap();
+        assert_eq!(request.occurrence, occurrence("default-mode-call"));
+        assert_eq!(request.operation_id, Some(operation));
+
+        let continuation_id = test_id(7);
+        let continuation = call(
+            "delegate",
+            serde_json::json!({
+                "continue_from": continuation_id,
+                "prompt": "check the earlier result"
+            }),
+        );
+        registry
+            .execute_call_at(
+                &continuation,
+                occurrence("continuation-call"),
+                Some(operation),
+                &ctx,
+                ExecutionGrant::sandboxed(),
+            )
+            .await
+            .unwrap();
+        let request = host.spawn_request.lock().unwrap().take().unwrap();
+        assert_eq!(
+            request.target,
+            SpawnTarget::Continue(test_id(7)),
+            "continuation does not require a second agent selection"
+        );
+        assert_eq!(request.prompt, "check the earlier result");
+
+        let invalid = call("delegate", serde_json::json!({"prompt": "missing target"}));
+        let error = registry
+            .execute_call_at(
+                &invalid,
+                occurrence("invalid-continuation-call"),
+                Some(operation),
+                &ctx,
+                ExecutionGrant::sandboxed(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ToolError::Execution { message } if message.starts_with("InvalidContinuationRequest:"))
+        );
+        assert!(host.spawn_request.lock().unwrap().is_none());
     }
 
     #[tokio::test]
-    async fn delegate_only_emits_available_metrics_for_awaited_completions() {
+    async fn delegate_keeps_completion_metrics_out_of_inline_output() {
         let host = Arc::new(FakeHost::default());
         let registry = build_registry(&host, DelegationCapability::full());
         let operation = OperationId::generate().unwrap();
@@ -2213,24 +2310,24 @@ mod tests {
             ordinal: 5,
             completion: Some(completion),
         });
-        let awaited = registry
+        let spawned = registry
             .execute_call_at(
                 &call(
                     "delegate",
                     serde_json::json!({"agent":"review","prompt":"work"}),
                 ),
-                occurrence("await-metrics"),
+                occurrence("spawn-metrics"),
                 Some(operation),
                 &ctx,
                 ExecutionGrant::sandboxed(),
             )
             .await
             .unwrap();
-        let awaited: serde_json::Value = serde_json::from_str(&awaited.content).unwrap();
-        assert_eq!(awaited["outcome"]["summary"], "finished");
-        assert_eq!(awaited["reported_input_tokens"], 37);
-        assert_eq!(awaited["reported_output_tokens"], 11);
-        assert_eq!(awaited["elapsed_ms"], 2_500);
+        let spawned: serde_json::Value = serde_json::from_str(&spawned.content).unwrap();
+        assert_eq!(spawned["outcome"]["summary"], "finished");
+        assert!(spawned.get("reported_input_tokens").is_none());
+        assert!(spawned.get("reported_output_tokens").is_none());
+        assert!(spawned.get("elapsed_ms").is_none());
 
         *host.spawn_response.lock().unwrap() = Some(SpawnAccepted {
             id: test_id(92),
@@ -2246,7 +2343,7 @@ mod tests {
                     "delegate",
                     serde_json::json!({"agent":"review","prompt":"work"}),
                 ),
-                occurrence("await-legacy"),
+                occurrence("spawn-legacy"),
                 Some(operation),
                 &ctx,
                 ExecutionGrant::sandboxed(),
@@ -2267,98 +2364,50 @@ mod tests {
                 metrics: Some(metrics),
             }),
         });
-        let spawned = registry
+        let replayed = registry
             .execute_call_at(
                 &call(
                     "delegate",
                     serde_json::json!({"agent":"review","prompt":"work","mode":"spawn"}),
                 ),
-                occurrence("spawn-no-metrics"),
+                occurrence("spawn-replay"),
                 Some(operation),
                 &ctx,
                 ExecutionGrant::sandboxed(),
             )
             .await
             .unwrap();
-        let spawned: serde_json::Value = serde_json::from_str(&spawned.content).unwrap();
-        assert_eq!(spawned["outcome"]["summary"], "already terminal");
-        assert!(spawned.get("reported_input_tokens").is_none());
-        assert!(spawned.get("reported_output_tokens").is_none());
-        assert!(spawned.get("elapsed_ms").is_none());
+        let replayed: serde_json::Value = serde_json::from_str(&replayed.content).unwrap();
+        assert_eq!(replayed["outcome"]["summary"], "already terminal");
+        assert!(replayed.get("reported_input_tokens").is_none());
+        assert!(replayed.get("reported_output_tokens").is_none());
+        assert!(replayed.get("elapsed_ms").is_none());
     }
 
     #[tokio::test]
-    async fn detached_spawn_requires_operation_metadata_before_host_dispatch() {
-        let host = Arc::new(FakeHost::default());
-        let registry = build_registry(
-            &host,
-            DelegationCapability {
-                approvals: DelegationSupport::Full,
-                detached: DetachedSupport::Supported,
-            },
-        );
-        let (_root, ctx) = context();
-        let detached = call(
-            "delegate",
-            serde_json::json!({"agent": "review", "prompt": "work", "mode": "detached"}),
-        );
-
-        let error = registry
-            .execute_call_at(
-                &detached,
-                occurrence("detached-missing-operation"),
-                None,
-                &ctx,
-                ExecutionGrant::sandboxed(),
-            )
-            .await
-            .unwrap_err();
-        let ToolError::Execution { message } = error else {
-            panic!("missing detached operation must be a tool execution failure");
-        };
-        assert!(message.starts_with("MissingOperation:"), "{message}");
-        assert!(host.spawn_request.lock().unwrap().is_none());
-
-        let operation = OperationId::generate().unwrap();
-        registry
-            .execute_call_at(
-                &detached,
-                occurrence("detached-with-operation"),
-                Some(operation),
-                &ctx,
-                ExecutionGrant::sandboxed(),
-            )
-            .await
-            .unwrap();
-        let request = host.spawn_request.lock().unwrap().take().unwrap();
-        assert_eq!(request.mode, DelegateMode::Detached);
-        assert_eq!(request.operation_id, Some(operation));
-    }
-
-    #[tokio::test]
-    async fn unsupported_detached_mode_is_rejected_before_accepting_host_dispatch() {
+    async fn unknown_delegate_mode_is_rejected_before_host_dispatch() {
         let host = Arc::new(FakeHost::default());
         let registry = build_registry(&host, DelegationCapability::operation_only());
         let (_root, ctx) = context();
-        let detached = call(
+        let invalid = call(
             "delegate",
-            serde_json::json!({"agent": "review", "prompt": "work", "mode": "detached"}),
+            serde_json::json!({"agent": "review", "prompt": "work", "mode": "future"}),
         );
 
         let error = registry
             .execute_call_at(
-                &detached,
-                occurrence("detached-tool-boundary"),
+                &invalid,
+                occurrence("invalid-mode"),
                 Some(OperationId::generate().unwrap()),
                 &ctx,
                 ExecutionGrant::sandboxed(),
             )
             .await
             .unwrap_err();
-        let ToolError::Execution { message } = error else {
-            panic!("unsupported detached mode must be a tool execution failure");
+        let ToolError::InvalidArguments(message) = error else {
+            panic!("unknown legacy mode must be an invalid argument: {error:?}");
         };
-        assert!(message.starts_with("DetachedUnavailable:"), "{message}");
+        assert!(message.contains("unknown variant `future`"), "{message}");
         assert!(host.spawn_request.lock().unwrap().is_none());
     }
 

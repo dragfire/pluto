@@ -23,7 +23,7 @@ use crate::history::HistoryError;
 use crate::identity::{OperationId, OperationIdGenerationError, RuntimeKey, SubagentId};
 use crate::tools::{
     ChangeLedgerHandle, MutationSupervisor, WriteCapability,
-    subagent::{ApprovalRouteOutcome, DelegateMode, SubagentChoice, SubagentCleanup, SubagentHost},
+    subagent::{ApprovalRouteOutcome, SubagentChoice, SubagentCleanup, SubagentHost},
 };
 
 #[derive(Debug, Error)]
@@ -91,7 +91,6 @@ pub(crate) struct ChildRunRequest {
     pub(crate) owner_operation: Option<OperationId>,
     pub(crate) actor_operation: OperationId,
     pub(crate) prompt: String,
-    pub(crate) mode: DelegateMode,
     pub(crate) agent: ResolvedChildAgent,
     pub(crate) token_ceiling: Option<SharedTokenCeiling>,
 }

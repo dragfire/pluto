@@ -11,7 +11,7 @@ use crate::ui::components::task_list::TaskListView;
 use crate::ui::components::{RegionView, ViewContext};
 use crate::ui::contract::format_elapsed;
 use crate::ui::screen::MODEL_UPDATE_QUIET_AFTER;
-use crate::ui::screen::subagents::{clean_display, elapsed_label, status_label};
+use crate::ui::screen::subagents::{clean_display, status_label};
 use crate::ui::transcript::LiveContent;
 use pluto_engine::identity::SubagentId;
 use pluto_tui::geometry::str_width;
@@ -209,6 +209,7 @@ impl StateBandView {
             | LiveContent::ToolGroup { .. }
             | LiveContent::ToolGroupExpanded { .. }
             | LiveContent::ChildAttachment { .. }
+            | LiveContent::ChildOutcome { .. }
             | LiveContent::Notice(_)
             | LiveContent::Echo(_)
             | LiveContent::SessionHeader { .. }
@@ -287,43 +288,24 @@ fn child_band_row(
     use pluto_tui::geometry::str_width;
 
     let number = child.snapshot.ordinal;
-    let status = clean_display(&status_label(&child.snapshot.status), 48);
+    let status = status_label(&child.snapshot.status);
     let agent = clean_display(&child.snapshot.agent, 40);
     let title = clean_display(&child.snapshot.title, 72);
-    let elapsed = elapsed_label(child.elapsed());
-    let tokens = child.token_spend().total();
     let marker = if selected { "▸" } else { "◇" };
-    let full = if selected && child.live() {
-        format!(
-            "{marker} #{number} {agent} · {status} · {title} · {} · {tokens} tokens · {elapsed} · Esc cancel · Ctrl+o inspect · Alt+o open",
-            child.tool_count_label()
-        )
-    } else if selected {
-        format!(
-            "{marker} #{number} {agent} · {status} · {title} · {} · {tokens} tokens · {elapsed} · Ctrl+o inspect · Alt+o open",
-            child.tool_count_label()
-        )
+    let cancel = if selected && child.live() {
+        " · Esc cancel"
     } else {
-        format!(
-            "{marker} #{number} {agent} · {status} · {title} · {} · {tokens} tokens · {elapsed}",
-            child.tool_count_label()
-        )
+        ""
     };
-    let compact = if selected && child.live() {
-        format!("{marker} #{number} {status} · Esc cancel · Ctrl+o inspect · Alt+o open")
-    } else if selected {
-        format!("{marker} #{number} {status} · Ctrl+o inspect · Alt+o open")
+    let full = format!("{marker} #{number} {agent} · {status} · {title}{cancel}");
+    let compact = format!("{marker} #{number} {agent} · {status}{cancel}");
+    let minimal = format!("{marker} #{number} · {status}{cancel}");
+    let smallest = if selected && child.live() {
+        format!("{marker} #{number} · Esc cancel")
     } else {
-        format!("{marker} #{number} {status} · {}", child.tool_count_label())
+        format!("{marker} #{number}")
     };
-    let minimal = if selected && child.live() {
-        format!("{marker} #{number} · Esc cancel · Ctrl+o inspect")
-    } else if selected {
-        format!("{marker} #{number} · Ctrl+o inspect")
-    } else {
-        format!("{marker} #{number} {status}")
-    };
-    [full, compact, minimal]
+    [full, compact, minimal, smallest]
         .into_iter()
         .find(|line| str_width(line) <= ctx.width.max(1))
         .map(|line| vec![styled(&line, ctx.theme.status)])

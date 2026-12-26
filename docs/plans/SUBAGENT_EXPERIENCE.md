@@ -1,6 +1,6 @@
 # Subagent experience plan
 
-> **Status: PHASES 0–4 SHIPPED EXCEPT THE PHASE 3 SWEEP EARLY-OUT; REMAINING WORK PROPOSED.**
+> **Status: Phases 0–6 shipped. The Phase 3 sweep early-out remains proposed.**
 > This plan covers delivery correctness,
 > tool-call presentation, a persistent background count, a switchable child
 > session view, and human steering of a live child. Operation-scoped collection
@@ -14,11 +14,17 @@
 > restores full report expansion, and covers child identity across two processes.
 > Phase 2 adds supervisor-owned capacity accounting and a persistent statusline
 > count that remains visible while slots are occupied.
+> The Phase 2 statusline's former capacity and ownership breakdown is superseded
+> by the current subagent count and `Alt+a` list hint. The section
+> below retains the original design and rationale.
 > Every section is kept for the rationale and the review lessons; see
 > [Phase 1](#phase-1--subagent-tool-calls-render-as-raw-json). Phase 3 pushes
 > spawn completion notices to the root and defers the root's final answer;
 > its sweep early-out remains proposed. Phase 4 ships the switchable child
-> session view. Phase 5 is an open decision. Phase 6 is deferred.
+> session view. Phase 5 removes launch modes from new delegation and retains
+> existing `await` and `detached` history. Phase 6 adds direct conversation
+> controls. Earlier
+> sections retain the design and rationale of their respective phases.
 
 ## Boundary
 
@@ -28,12 +34,9 @@ contract: the awaited result carries confirmed terminal usage and elapsed time,
 without waiting for UI event delivery. Phase 2 is presentation plus one narrow
 engine snapshot of admission occupancy and capacity (see that phase).
 Phase 3 is engine delivery. Phases 1, 2, and 4 affect renderer invariants and need
-the heavy proptest sweep. Phase 5 is a decision, not code.
-Phase 6 is deferred: humans steer children through the root.
-
-The `delegate` mode surface (`await` / `spawn` / `detached`) does not change
-here. Removing `await` is deferred to Phase 5 and is explicitly out of scope
-until Phase 3 is measured.
+the heavy proptest sweep. Phase 5 changes which modes new calls can select.
+Phase 6 adds a direct conversation list, live child messaging and interruption,
+and follow-up in a finished child's existing conversation.
 
 ## Phase 0 — `subagent_status` rejects its own cursors — **SHIPPED (`245d8fd`)**
 
@@ -468,11 +471,12 @@ indicator. A future consolidation must match the exact occurrence and prove
 that its child row is actually emitted, rather than testing mode or child
 existence. That frame-visibility change is outside this completion work.
 
-## Phase 2 — Persistent background count — **SHIPPED**
+## Phase 2 — Persistent background count — **SHIPPED; ORIGINAL DISPLAY WORDING SUPERSEDED**
 
-> **SHIPPED.** Occupied capacity remains visible in Zen and when the status
-> segment is hidden, as explicitly selected by the user. One total/capacity
-> indicator includes an owned/detached breakdown and names `Alt+j` once.
+> **SHIPPED.** Occupied child count remains visible in Zen and when the status
+> segment is hidden. The original capacity and ownership wording is superseded
+> by a count with an `Alt+j` selection hint. The detail below documents the
+> shipped phase's original rationale.
 
 Before this phase, there was no persistent count. The only count was a cement
 notice emitted on cancellation, and only for detached children
@@ -1757,46 +1761,25 @@ documented. Add a distinct binding to open the full view on the selected child,
 and make exit explicit. Both bindings must be discoverable from the band row,
 which already names its own keys (`state_band.rs:283-310`).
 
-## Phase 5 — Revisit `await` (decision, not code)
+## Phase 5 — Remove launch modes from new delegation — **SHIPPED**
 
-Deferred deliberately. `await` currently carries one property nothing else does:
-its outcome cannot be lost. It is also the default
-(`default_delegate_mode`), so it is what a weak model gets.
+`delegate` returns the child ID and lets the parent continue working or
+accept steering. Phase 3 waits for operation-owned children before
+normal completion and delivers a notice pointing to each stored report. The
+parent can explicitly wait for reports through `subagent_result`.
 
-Its cost is a steering dead zone. While the parent blocks inside the tool call
-the FSM sits in `ExecutingTools`, so no steer boundary occurs
-(`runner.rs:4212-4222`) and queued input cannot be delivered. That is not
-fixable: a steer is appended as a `Role::User` message
-(`runner.rs:4277-4287`), and an assistant message carrying `tool_calls` must be
-followed by a result for each, so no user message can be interleaved. The dead
-zone is a provider-contract consequence of blocking in a tool call, and any
-long `bash` call has it too.
+The former `await` mode blocked inside the delegation call, leaving the parent
+without a boundary for applying queued user steering. The former `detached`
+mode let a child outlive its turn. Existing rows, receipts, and completion
+notices from these modes remain readable.
 
-Re-evaluate only after Phase 3 is measured. If push delivery makes `spawn`
-reliable, the honest options are to drop `await`, or to relocate the block from
-`delegate` to `subagent_result(mode: all)` — one delegate mode plus `detached`,
-with the wait in a call whose purpose is waiting. Relocation costs one extra
-model request per batch, not per child.
+## Phase 6 — Direct child conversation controls
 
-Do not remove `await` before Phase 3 lands. Today it is the only mechanism that
-guarantees a child's work reaches the model.
-
-## Phase 6 — Human steering of a live child — **DEFERRED**
-
-> **DEFERRED.** A human steers a child through the root. A root steer is
-> applied while the root waits for children, and the root relays it with
-> `subagent_send`. That path already records who steered, informs the parent,
-> reports rejections to the model, and reuses the composer. It answers
-> questions 2, 3, 4 and 6 below without new code.
->
-> A direct path SHOULD NOT be built while the root path suffices. It would
-> let a human redirect a child behind the parent, which then collects work
-> it did not ask for.
->
-> Revisit only if Phase 5 keeps `await` blocking without steering. That is
-> the one case where the root cannot relay a steer in time. A cheaper
-> affordance MAY come first: a key in the child view that closes it and
-> prefills the root composer with the child's ordinal.
+> `Alt+a` lists child conversations. Enter opens the selected transcript.
+> Press `m` to send a message or `c` to interrupt an active child. When
+> the root is idle, `f` continues a finished child's existing conversation.
+> Each continuation is a separate run under the current root turn and keeps
+> the same child session and conversation number.
 >
 > The analysis below is kept as the design record.
 

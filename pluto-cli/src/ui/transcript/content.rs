@@ -107,6 +107,13 @@ pub enum LiveContent {
         issuing_message_id: MessageId,
         call_id: ToolCallId,
     },
+    /// One concise outcome for a child run, shown in the parent transcript.
+    ChildOutcome {
+        ordinal: u16,
+        title: String,
+        follow_up: bool,
+        status: pluto_engine::history::SubagentTerminalStatus,
+    },
     Error(String),
     /// The result of rejecting a tool call, kept live until the agent emits
     /// the next durable event so the composer can show the compact feedback
@@ -192,6 +199,27 @@ impl ActivityCall {
     /// not update, so the row is the only report of it.
     pub(crate) fn is_rail_visible(&self) -> bool {
         !is_hidden_task_update(&self.name, self.status)
+    }
+
+    /// Whether this call has useful information in the settled compact rail.
+    /// Successful child receipts are represented by the child lifecycle row;
+    /// incomplete and failed receipts remain actionable here.
+    pub(crate) fn is_compact_visible(&self, children: &ChildIndex) -> bool {
+        if !self.is_rail_visible() {
+            return false;
+        }
+        if self.status.is_none()
+            && toolview::KnownTool::parse(&self.name) == Some(toolview::KnownTool::SubagentResult)
+        {
+            return false;
+        }
+        self.status != Some(ToolStatus::Ok)
+            || !toolview::subagent::is_successful_subagent_receipt(
+                &self.name,
+                &self.args,
+                &self.output,
+                children,
+            )
     }
 }
 
@@ -599,6 +627,7 @@ impl LiveContent {
                 call_id,
                 ..
             } => id.to_string().len() + agent.len() + title.len() + call_id.as_str().len(),
+            Self::ChildOutcome { title, .. } => title.len(),
             Self::ApprovalRejected { name, args } => name.len() + args.len(),
             Self::BudgetExhausted { .. } => 0,
             Self::SessionHeader(header) => header.tip.text().len() + header.workspace.len(),
@@ -644,6 +673,7 @@ impl LiveContent {
             | Self::ToolCallPreparation(_)
             | Self::BudgetExhausted { .. }
             | Self::ChildAttachment { .. }
+            | Self::ChildOutcome { .. }
             | Self::SessionHeader(_) => false,
         }
     }
@@ -757,10 +787,28 @@ impl LiveContent {
     pub(crate) fn is_expandable_tool(&self, children: &ChildIndex) -> bool {
         match self {
             LiveContent::ToolComplete {
+                name,
+                args,
+                output,
+                status,
+            } if *status == pluto_engine::agent::ToolStatus::Ok
+                && crate::ui::toolview::subagent::is_successful_subagent_receipt(
+                    name, args, output, children,
+                ) =>
+            {
+                false
+            }
+            LiveContent::ToolComplete {
                 name, args, output, ..
             } => is_truncated(name, args, output, children),
             LiveContent::ToolGroup { .. } => true,
-            LiveContent::ActivityReceipt(_) => true,
+            LiveContent::ActivityReceipt(activity) => {
+                activity.has_reasoning()
+                    || activity
+                        .calls
+                        .iter()
+                        .any(|call| call.is_compact_visible(children))
+            }
             _ => false,
         }
     }

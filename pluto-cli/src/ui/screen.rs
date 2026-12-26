@@ -91,6 +91,8 @@ pub struct Screen {
     subagents: subagents::SubagentUiState,
     /// Last admission snapshot copied from the runtime for status rendering.
     subagent_occupancy: SubagentOccupancySnapshot,
+    /// Direct child action IDs stay unique across picker close/reopen cycles.
+    subagent_action_request: crate::ui::contract::SubagentActionRequestId,
 }
 
 pub(crate) const IMPLEMENTATION_HANDOFF_INSTRUCTION: &str = "Implement the approved plan from the preceding plan response. Use the available build tools, make the changes, and carry the work through verification.";
@@ -153,6 +155,13 @@ impl Screen {
         true
     }
 
+    pub(crate) fn next_subagent_action_request(
+        &mut self,
+    ) -> crate::ui::contract::SubagentActionRequestId {
+        self.subagent_action_request = self.subagent_action_request.next();
+        self.subagent_action_request
+    }
+
     pub(crate) fn context_report(&self) -> String {
         self.context.report()
     }
@@ -213,6 +222,7 @@ impl Screen {
             turn: turn::TurnState::new(),
             subagents: subagents::SubagentUiState::default(),
             subagent_occupancy: SubagentOccupancySnapshot::default(),
+            subagent_action_request: crate::ui::contract::SubagentActionRequestId::default(),
         }
     }
 }

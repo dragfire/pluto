@@ -1029,8 +1029,7 @@ impl RenderCase {
                 let capacity = SubagentOccupancySnapshot::default().capacity;
                 screen.update_subagent_occupancy(SubagentOccupancySnapshot {
                     capacity,
-                    operation_owned: usize::from(capacity > 0),
-                    detached: usize::from(capacity > 1),
+                    operation_owned: capacity.min(2),
                 });
             }
             Workload::FileMutation => {
@@ -1696,12 +1695,10 @@ fn new_subagent_occupancy_cycle(mut case: RenderCase) -> usize {
     let capacity = SubagentOccupancySnapshot::default().capacity;
 
     for total in 0..=capacity {
-        let operation_owned = total / 2;
         case.screen
             .update_subagent_occupancy(SubagentOccupancySnapshot {
                 capacity,
-                operation_owned,
-                detached: total - operation_owned,
+                operation_owned: total,
             });
         let layout = view::normalize_with_registry(
             &mut case.screen,
@@ -2037,16 +2034,7 @@ mod tests {
                 .map(|line| line.plain_text())
                 .collect::<Vec<_>>()
                 .join(" ");
-            let capacity = pluto_engine::agent::SubagentOccupancySnapshot::default().capacity;
-            let operation_owned = usize::from(capacity > 0);
-            let detached = usize::from(capacity > 1);
-            assert_eq!(
-                status,
-                format!(
-                    "{}/{capacity} subagents ({operation_owned} owned, {detached} detached) · Alt+j",
-                    operation_owned + detached
-                )
-            );
+            assert_eq!(status, "2 subagents · Alt+a list");
             assert!(new_end_to_end(case) > 0);
         }
     }

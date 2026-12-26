@@ -47,11 +47,23 @@ pub struct ChildSessionState {
     viewport: Viewport,
     /// The body of the last rendered frame.
     body: ChildSessionBody,
+    return_to_picker: bool,
 }
 
 impl ChildSessionState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn from_subagent_picker() -> Self {
+        Self {
+            return_to_picker: true,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn returns_to_subagent_picker(&self) -> bool {
+        self.return_to_picker
     }
 
     /// The first row of `body` to show.

@@ -288,6 +288,27 @@ impl AgentRunner {
         Ok(())
     }
 
+    /// Continue one finished child conversation as a new parent prompt turn.
+    ///
+    /// The actor returns after it has persisted the user prompt and queued the
+    /// exact `delegate` tool occurrence. A parent that became busy before the
+    /// actor admitted the request returns a visible error instead of dropping
+    /// the follow-up.
+    pub async fn continue_subagent(
+        &self,
+        id: crate::identity::SubagentId,
+        prompt: String,
+    ) -> Result<()> {
+        let (ack, response) = tokio::sync::oneshot::channel();
+        self.input_tx
+            .send(AgentInput::ContinueSubagent {
+                request: super::protocol::SubagentContinuationRequest::new(id, prompt),
+                ack: Some(ack),
+            })
+            .await?;
+        response.await.map_err(|_| AgentError::InputChannelClosed)?
+    }
+
     /// Queue a user message for the active prompt turn's next model request.
     pub async fn steer(&self, request: SteerRequest) -> Result<()> {
         self.input_tx.send(AgentInput::Steer(request)).await?;

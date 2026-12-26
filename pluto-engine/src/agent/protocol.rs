@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
@@ -87,6 +88,42 @@ impl From<&str> for SteerId {
 pub struct SteerRequest {
     pub id: SteerId,
     pub text: String,
+}
+
+/// A direct follow-up request for an existing child conversation.
+///
+/// The prompt is user content and must not appear in diagnostic formatting.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SubagentContinuationRequest {
+    id: SubagentId,
+    prompt: String,
+}
+
+impl SubagentContinuationRequest {
+    pub fn new(id: SubagentId, prompt: impl Into<String>) -> Self {
+        Self {
+            id,
+            prompt: prompt.into(),
+        }
+    }
+
+    pub fn id(&self) -> &SubagentId {
+        &self.id
+    }
+
+    pub fn prompt(&self) -> &str {
+        &self.prompt
+    }
+}
+
+impl fmt::Debug for SubagentContinuationRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SubagentContinuationRequest")
+            .field("id", &self.id)
+            .field("prompt_bytes", &self.prompt.len())
+            .finish()
+    }
 }
 
 impl SteerRequest {
@@ -200,6 +237,13 @@ pub enum AgentInput {
     /// A prompt from any source (CLI, CI, web, test). In `Idle` this begins a
     /// prompt turn; in `Faulted` this recovers; in other states it is dropped+logged.
     Prompt(String),
+    /// Continue one finished child conversation as the next action of a new
+    /// parent prompt turn. The actor persists this as a normal `delegate` tool
+    /// occurrence and acknowledges admission after that occurrence is queued.
+    ContinueSubagent {
+        request: SubagentContinuationRequest,
+        ack: Option<tokio::sync::oneshot::Sender<std::result::Result<(), AgentError>>>,
+    },
     /// The frontend requested to cancel the current prompt turn.
     CancelRequested,
     /// The owning runtime is shutting down. Unlike cancellation, shutdown

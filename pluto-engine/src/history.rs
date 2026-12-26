@@ -1050,6 +1050,7 @@ mod tests {
                 .register_subagent(SubagentRegistration {
                     id: ids[number - 1].clone(),
                     child_session_id: child_session_id.clone(),
+                    continuation_of: None,
                     occurrence: ToolCallOccurrence {
                         parent_session_id: "root".to_string(),
                         issuing_message_id: message_id,
@@ -1282,6 +1283,7 @@ mod tests {
                 .register_subagent(SubagentRegistration {
                     id: ids[number - 1].clone(),
                     child_session_id: format!("child-{number}"),
+                    continuation_of: None,
                     occurrence: ToolCallOccurrence {
                         parent_session_id: "root".to_string(),
                         issuing_message_id: message_id,
@@ -1457,6 +1459,7 @@ mod tests {
             id: SubagentId::try_from("sa_00000000000000000000000000000001")
                 .expect("fixture id is canonical"),
             child_session_id: "child".to_string(),
+            continuation_of: None,
             occurrence: ToolCallOccurrence {
                 parent_session_id: "root".to_string(),
                 issuing_message_id: message_id,
@@ -1566,6 +1569,7 @@ mod completion_notice_tests {
             let registration = SubagentRegistration {
                 id: id.clone(),
                 child_session_id,
+                continuation_of: None,
                 occurrence: ToolCallOccurrence {
                     parent_session_id: root.to_string(),
                     issuing_message_id,
@@ -1655,6 +1659,7 @@ mod completion_notice_tests {
                 .register_subagent(SubagentRegistration {
                     id,
                     child_session_id: format!("{root}-child-{number}"),
+                    continuation_of: None,
                     occurrence: ToolCallOccurrence {
                         parent_session_id: root.to_string(),
                         issuing_message_id,
@@ -1706,6 +1711,242 @@ mod completion_notice_tests {
             .await
             .unwrap()
             .unwrap()
+    }
+
+    async fn append_delegate_occurrence(
+        history: &History,
+        root: &str,
+        call_id: &str,
+    ) -> ToolCallOccurrence {
+        let call_id = ToolCallId::from(call_id);
+        let issuing_message_id = history
+            .append_message_identified(
+                root,
+                message(
+                    Role::Assistant,
+                    "continuing a child",
+                    vec![ToolCall {
+                        id: call_id.clone(),
+                        name: "delegate".to_string(),
+                        args: "{}".to_string().into(),
+                    }],
+                ),
+            )
+            .await
+            .unwrap();
+        ToolCallOccurrence {
+            parent_session_id: root.to_string(),
+            issuing_message_id,
+            call_id,
+        }
+    }
+
+    #[tokio::test]
+    async fn continuations_reuse_history_and_register_only_after_the_thread_head_finishes() {
+        let history = History::in_memory().await.unwrap();
+        let source_id = create_detached_children(&history, ROOT, 1, "worker")
+            .await
+            .remove(0);
+        let source = history
+            .get_subagent(ROOT, &source_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let prior_message_id = history
+            .append_message_identified(
+                &source.child_session_id,
+                message(Role::Assistant, "earlier answer", Vec::new()),
+            )
+            .await
+            .unwrap();
+        let occurrence = append_delegate_occurrence(&history, ROOT, "continue_1").await;
+        let first_follow_up_id = subagent_id(20);
+        let registration = SubagentRegistration {
+            id: first_follow_up_id.clone(),
+            child_session_id: source.child_session_id.clone(),
+            continuation_of: Some(source_id.clone()),
+            occurrence,
+            operation_id: Some("follow-up-op-1".to_string()),
+            runtime_key: crate::identity::RuntimeKey::generate().unwrap(),
+            agent: source.agent.clone(),
+            model: source.model.clone(),
+            mode: SubagentMode::Spawn,
+            prompt: "check the earlier answer".to_string(),
+            title: source.title.clone(),
+            started_at: SystemTime::now(),
+        };
+
+        let first_follow_up = history
+            .register_subagent(registration.clone())
+            .await
+            .unwrap();
+        assert!(first_follow_up.created);
+        assert_eq!(
+            first_follow_up.record.continuation_of,
+            Some(source_id.clone())
+        );
+        assert_eq!(
+            first_follow_up.record.child_session_id,
+            source.child_session_id
+        );
+        assert_eq!(
+            first_follow_up.record.history_start_message_id,
+            prior_message_id
+        );
+        let replay = history.register_subagent(registration).await.unwrap();
+        assert!(!replay.created);
+        assert_eq!(replay.record.id, first_follow_up_id);
+
+        let overlapping = SubagentRegistration {
+            id: subagent_id(21),
+            child_session_id: source.child_session_id.clone(),
+            continuation_of: Some(source_id.clone()),
+            occurrence: append_delegate_occurrence(&history, ROOT, "continue_2").await,
+            operation_id: Some("follow-up-op-2".to_string()),
+            runtime_key: crate::identity::RuntimeKey::generate().unwrap(),
+            agent: source.agent.clone(),
+            model: source.model.clone(),
+            mode: SubagentMode::Spawn,
+            prompt: "another follow-up".to_string(),
+            title: source.title.clone(),
+            started_at: SystemTime::now(),
+        };
+        assert!(matches!(
+            history.register_subagent(overlapping).await,
+            Err(HistoryError::SubagentContinuationInProgress { subagent_id })
+                if subagent_id == first_follow_up_id.as_str()
+        ));
+
+        finish_completed_child(&history, &first_follow_up.record).await;
+        let newest_message_id = history
+            .append_message_identified(
+                &source.child_session_id,
+                message(Role::Assistant, "follow-up answer", Vec::new()),
+            )
+            .await
+            .unwrap();
+        let second_follow_up = history
+            .register_subagent(SubagentRegistration {
+                id: subagent_id(22),
+                child_session_id: source.child_session_id.clone(),
+                continuation_of: Some(source_id),
+                occurrence: append_delegate_occurrence(&history, ROOT, "continue_3").await,
+                operation_id: Some("follow-up-op-3".to_string()),
+                runtime_key: crate::identity::RuntimeKey::generate().unwrap(),
+                agent: source.agent,
+                model: source.model,
+                mode: SubagentMode::Spawn,
+                prompt: "check the follow-up".to_string(),
+                title: source.title,
+                started_at: SystemTime::now(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            second_follow_up.record.continuation_of,
+            Some(first_follow_up_id)
+        );
+        assert_eq!(
+            second_follow_up.record.history_start_message_id,
+            newest_message_id
+        );
+        let child_history = history
+            .load_entries(&second_follow_up.record.child_session_id)
+            .await
+            .unwrap();
+        assert!(
+            child_history
+                .iter()
+                .any(|entry| { entry.clone().into_message().content == "earlier answer" })
+        );
+        assert!(
+            child_history
+                .iter()
+                .any(|entry| { entry.clone().into_message().content == "follow-up answer" })
+        );
+    }
+
+    #[tokio::test]
+    async fn continuation_targets_must_be_finished_and_belong_to_the_parent() {
+        let history = History::in_memory().await.unwrap();
+        history
+            .register_session(
+                ROOT,
+                &WorkspaceKey::new(Path::new("/tmp/continuation-tests")),
+            )
+            .await
+            .unwrap();
+        let source_id = subagent_id(30);
+        let source = history
+            .register_subagent(SubagentRegistration {
+                id: source_id.clone(),
+                child_session_id: "continuation-source-child".to_string(),
+                continuation_of: None,
+                occurrence: append_delegate_occurrence(&history, ROOT, "source-call").await,
+                operation_id: None,
+                runtime_key: crate::identity::RuntimeKey::generate().unwrap(),
+                agent: "build".to_string(),
+                model: "test-model".to_string(),
+                mode: SubagentMode::Spawn,
+                prompt: "initial task".to_string(),
+                title: "worker".to_string(),
+                started_at: SystemTime::now(),
+            })
+            .await
+            .unwrap()
+            .record;
+        let unfinished = history
+            .register_subagent(SubagentRegistration {
+                id: subagent_id(31),
+                child_session_id: source.child_session_id.clone(),
+                continuation_of: Some(source_id.clone()),
+                occurrence: append_delegate_occurrence(&history, ROOT, "unfinished-call").await,
+                operation_id: None,
+                runtime_key: crate::identity::RuntimeKey::generate().unwrap(),
+                agent: source.agent.clone(),
+                model: source.model.clone(),
+                mode: SubagentMode::Spawn,
+                prompt: "follow up too early".to_string(),
+                title: source.title.clone(),
+                started_at: SystemTime::now(),
+            })
+            .await;
+        assert!(matches!(
+            unfinished,
+            Err(HistoryError::SubagentContinuationNotFinished { subagent_id })
+                if subagent_id == source_id.as_str()
+        ));
+
+        let source = finish_completed_child(&history, &source).await;
+        history
+            .register_session(
+                "other-root",
+                &WorkspaceKey::new(Path::new("/tmp/continuation-tests")),
+            )
+            .await
+            .unwrap();
+        let cross_root = history
+            .register_subagent(SubagentRegistration {
+                id: subagent_id(32),
+                child_session_id: source.child_session_id,
+                continuation_of: Some(source_id.clone()),
+                occurrence: append_delegate_occurrence(&history, "other-root", "foreign-call")
+                    .await,
+                operation_id: None,
+                runtime_key: crate::identity::RuntimeKey::generate().unwrap(),
+                agent: source.agent,
+                model: source.model,
+                mode: SubagentMode::Spawn,
+                prompt: "follow up from another root".to_string(),
+                title: source.title,
+                started_at: SystemTime::now(),
+            })
+            .await;
+        assert!(matches!(
+            cross_root,
+            Err(HistoryError::SubagentContinuationUnavailable { subagent_id })
+                if subagent_id == source_id.as_str()
+        ));
     }
 
     async fn pending_notice(
@@ -2801,6 +3042,7 @@ mod completion_notice_tests {
             .register_subagent(SubagentRegistration {
                 id: running_id.clone(),
                 child_session_id: "notice-root-running-child".to_string(),
+                continuation_of: None,
                 occurrence: ToolCallOccurrence {
                     parent_session_id: ROOT.to_string(),
                     issuing_message_id,
@@ -3095,6 +3337,7 @@ mod completion_notice_tests {
         let registration = SubagentRegistration {
             id: id.clone(),
             child_session_id: "commit-child".to_string(),
+            continuation_of: None,
             occurrence: ToolCallOccurrence {
                 parent_session_id: ROOT.to_string(),
                 issuing_message_id,
@@ -3187,6 +3430,7 @@ mod completion_notice_tests {
                 .register_subagent(SubagentRegistration {
                     id: id.clone(),
                     child_session_id: format!("{ROOT}-terminal-child-{number}"),
+                    continuation_of: None,
                     occurrence: ToolCallOccurrence {
                         parent_session_id: ROOT.to_string(),
                         issuing_message_id,
@@ -3321,6 +3565,7 @@ mod completion_notice_tests {
             .register_subagent(SubagentRegistration {
                 id: id.clone(),
                 child_session_id: format!("{ROOT}-interruption-child"),
+                continuation_of: None,
                 occurrence: ToolCallOccurrence {
                     parent_session_id: ROOT.to_string(),
                     issuing_message_id,

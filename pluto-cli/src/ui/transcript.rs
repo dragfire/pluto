@@ -574,6 +574,7 @@ impl Transcript {
             | LiveContent::ToolGroup { .. }
             | LiveContent::ToolGroupExpanded { .. }
             | LiveContent::ChildAttachment { .. }
+            | LiveContent::ChildOutcome { .. }
             | LiveContent::Error(_)
             | LiveContent::ApprovalRejected { .. }
             | LiveContent::BudgetExhausted { .. }

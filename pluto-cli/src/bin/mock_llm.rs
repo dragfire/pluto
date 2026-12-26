@@ -865,7 +865,11 @@ fn expand_subagent_references(
 ) -> String {
     let mut expanded = arguments.to_owned();
     if expanded.contains("{{unknown_subagent_id}}") {
-        if let Some(id) = unknown_subagent_id(last_ids) {
+        let mut known_ids = ids_by_call.values().cloned().collect::<Vec<_>>();
+        known_ids.extend_from_slice(last_ids);
+        known_ids.sort_unstable();
+        known_ids.dedup();
+        if let Some(id) = unknown_subagent_id(&known_ids) {
             expanded = expanded.replace("{{unknown_subagent_id}}", &id);
         } else {
             eprintln!("mock-llm: unresolved fixture reference {{unknown_subagent_id}}");

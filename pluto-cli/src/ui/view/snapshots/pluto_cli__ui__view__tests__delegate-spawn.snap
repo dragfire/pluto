@@ -1,5 +1,6 @@
 ---
 source: pluto-cli/src/ui/view/tests.rs
+assertion_line: 2087
 expression: joined
 ---
 ❯ summarize
@@ -7,5 +8,3 @@ expression: joined
 bold and code table
 
 ∴ reasoning text
-
-✓ Delegated  #2 reviewer · "supervisor review"

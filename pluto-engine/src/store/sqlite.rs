@@ -36,6 +36,8 @@ struct RawSubagent {
     id: String,
     parent_session_id: String,
     child_session_id: String,
+    continuation_of_id: Option<String>,
+    history_start_message_id: i64,
     ordinal: i64,
     issuing_message_id: i64,
     delegate_call_id: String,
@@ -616,7 +618,8 @@ async fn append_message_identified_to(
 
 macro_rules! subagent_columns {
     () => {
-        "id, parent_session_id, child_session_id, ordinal, issuing_message_id, \
+        "id, parent_session_id, child_session_id, continuation_of_id, \
+         history_start_message_id, ordinal, issuing_message_id, \
          delegate_call_id, operation_id, agent, model, mode, prompt, title, status, outcome, \
          input_tokens, output_tokens, started_at, ended_at, retired_at, notice_id, notified_at"
     };
@@ -759,6 +762,24 @@ fn decode_subagent(raw: RawSubagent) -> Result<SubagentRecord> {
     if ordinal == 0 {
         return Err(invalid_subagent(&id_text, "ordinal must be positive"));
     }
+    let continuation_of = raw
+        .continuation_of_id
+        .as_deref()
+        .map(|continuation_id| {
+            SubagentId::try_from(continuation_id.to_string())
+                .map_err(|_| invalid_subagent(&id_text, "continuation id is not canonical"))
+        })
+        .transpose()?;
+    if continuation_of.as_ref() == Some(&id) {
+        return Err(invalid_subagent(&id_text, "run cannot continue itself"));
+    }
+    if raw.history_start_message_id < 0 {
+        return Err(invalid_subagent(
+            &id_text,
+            "history start message id is negative",
+        ));
+    }
+    let history_start_message_id = MessageId::from(raw.history_start_message_id);
     let mode = mode_from_db_str(&id_text, &raw.mode)?;
     let status = record_status_from_db_str(&id_text, &raw.status)?;
     let outcome = raw
@@ -857,6 +878,8 @@ fn decode_subagent(raw: RawSubagent) -> Result<SubagentRecord> {
         id,
         parent_session_id: raw.parent_session_id.clone(),
         child_session_id: raw.child_session_id,
+        continuation_of,
+        history_start_message_id,
         ordinal,
         occurrence: ToolCallOccurrence {
             parent_session_id: raw.parent_session_id,
@@ -1180,19 +1203,146 @@ async fn register_subagent_in_transaction(
         });
     };
 
-    let identity_exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM subagents WHERE id = ?) OR
-                EXISTS(SELECT 1 FROM sessions WHERE session_id = ?)",
-    )
-    .bind(registration.id.as_str())
-    .bind(&registration.child_session_id)
-    .fetch_one(&mut *connection)
-    .await?;
-    if identity_exists {
+    let id_exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM subagents WHERE id = ?)")
+        .bind(registration.id.as_str())
+        .fetch_one(&mut *connection)
+        .await?;
+    if id_exists {
         return Err(HistoryError::SubagentIdentityConflict {
             subagent_id: registration.id.as_str().to_string(),
         });
     }
+
+    let (continuation_of, history_start_message_id) = match &registration.continuation_of {
+        None => {
+            let session_exists: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sessions WHERE session_id = ?)")
+                    .bind(&registration.child_session_id)
+                    .fetch_one(&mut *connection)
+                    .await?;
+            if session_exists {
+                return Err(HistoryError::SubagentIdentityConflict {
+                    subagent_id: registration.id.as_str().to_string(),
+                });
+            }
+            let high_water: i64 = sqlx::query_scalar(
+                "SELECT COALESCE(MAX(id), 0) FROM messages WHERE session_id = ?",
+            )
+            .bind(&registration.child_session_id)
+            .fetch_one(&mut *connection)
+            .await?;
+            (None, high_water)
+        }
+        Some(source_id) => {
+            let source: Option<(String, String, String)> = sqlx::query_as(
+                "SELECT child_session_id, status, agent FROM subagents
+                  WHERE id = ? AND parent_session_id = ?",
+            )
+            .bind(source_id.as_str())
+            .bind(&occurrence.parent_session_id)
+            .fetch_optional(&mut *connection)
+            .await?;
+            let Some((source_session, source_status, source_agent)) = source else {
+                return Err(HistoryError::SubagentContinuationUnavailable {
+                    subagent_id: source_id.as_str().to_string(),
+                });
+            };
+            if source_session != registration.child_session_id || source_agent != registration.agent
+            {
+                return Err(HistoryError::SubagentContinuationUnavailable {
+                    subagent_id: source_id.as_str().to_string(),
+                });
+            }
+            if !matches!(
+                source_status.as_str(),
+                "completed" | "cancelled" | "killed" | "failed" | "budget_exhausted"
+            ) {
+                return Err(HistoryError::SubagentContinuationNotFinished {
+                    subagent_id: source_id.as_str().to_string(),
+                });
+            }
+
+            let session_owner: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+                "SELECT parent_session_id, subagent_id FROM sessions WHERE session_id = ?",
+            )
+            .bind(&registration.child_session_id)
+            .fetch_optional(&mut *connection)
+            .await?;
+            let Some((Some(parent_session_id), Some(session_subagent_id))) = session_owner else {
+                return Err(HistoryError::SubagentContinuationUnavailable {
+                    subagent_id: source_id.as_str().to_string(),
+                });
+            };
+            if parent_session_id != occurrence.parent_session_id {
+                return Err(HistoryError::SubagentContinuationUnavailable {
+                    subagent_id: source_id.as_str().to_string(),
+                });
+            }
+            let session_owner_exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM subagents
+                 WHERE id = ? AND parent_session_id = ? AND child_session_id = ?)",
+            )
+            .bind(&session_subagent_id)
+            .bind(&occurrence.parent_session_id)
+            .bind(&registration.child_session_id)
+            .fetch_one(&mut *connection)
+            .await?;
+            if !session_owner_exists {
+                return Err(HistoryError::SubagentContinuationUnavailable {
+                    subagent_id: source_id.as_str().to_string(),
+                });
+            }
+
+            let active_run: Option<(String,)> = sqlx::query_as(
+                "SELECT id FROM subagents WHERE child_session_id = ?
+                   AND status IN ('running', 'cancelling', 'finalization_failed')
+                  ORDER BY ordinal DESC LIMIT 1",
+            )
+            .bind(&registration.child_session_id)
+            .fetch_optional(&mut *connection)
+            .await?;
+            if let Some((subagent_id,)) = active_run {
+                return Err(HistoryError::SubagentContinuationInProgress { subagent_id });
+            }
+
+            let head: Option<(String, String, String)> = sqlx::query_as(
+                "SELECT id, status, agent FROM subagents
+                  WHERE child_session_id = ? AND parent_session_id = ?
+                  ORDER BY ordinal DESC LIMIT 1",
+            )
+            .bind(&registration.child_session_id)
+            .bind(&occurrence.parent_session_id)
+            .fetch_optional(&mut *connection)
+            .await?;
+            let Some((head_id, head_status, head_agent)) = head else {
+                return Err(HistoryError::SubagentContinuationUnavailable {
+                    subagent_id: source_id.as_str().to_string(),
+                });
+            };
+            if !matches!(
+                head_status.as_str(),
+                "completed" | "cancelled" | "killed" | "failed" | "budget_exhausted"
+            ) {
+                return Err(HistoryError::SubagentContinuationNotFinished {
+                    subagent_id: head_id,
+                });
+            }
+            if head_agent != registration.agent {
+                return Err(HistoryError::SubagentContinuationUnavailable {
+                    subagent_id: source_id.as_str().to_string(),
+                });
+            }
+            let head_id = SubagentId::try_from(head_id)
+                .map_err(|_| invalid_subagent(source_id.as_str(), "thread head id is invalid"))?;
+            let high_water: i64 = sqlx::query_scalar(
+                "SELECT COALESCE(MAX(id), 0) FROM messages WHERE session_id = ?",
+            )
+            .bind(&registration.child_session_id)
+            .fetch_one(&mut *connection)
+            .await?;
+            (Some(head_id), high_water)
+        }
+    };
 
     let next_ordinal: i64 = sqlx::query_scalar(
         "SELECT COALESCE(MAX(ordinal), 0) + 1 FROM subagents WHERE parent_session_id = ?",
@@ -1216,24 +1366,26 @@ async fn register_subagent_in_transaction(
         }
     };
 
-    sqlx::query(
-        "INSERT INTO sessions (session_id, workspace, parent_session_id, subagent_id)
-         VALUES (?, ?, ?, ?)",
-    )
-    .bind(&registration.child_session_id)
-    .bind(parent_workspace)
-    .bind(&occurrence.parent_session_id)
-    .bind(registration.id.as_str())
-    .execute(&mut *connection)
-    .await
-    .map_err(|error| match &error {
-        sqlx::Error::Database(database) if database.is_unique_violation() => {
-            HistoryError::SubagentIdentityConflict {
-                subagent_id: registration.id.as_str().to_string(),
+    if registration.continuation_of.is_none() {
+        sqlx::query(
+            "INSERT INTO sessions (session_id, workspace, parent_session_id, subagent_id)
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(&registration.child_session_id)
+        .bind(parent_workspace)
+        .bind(&occurrence.parent_session_id)
+        .bind(registration.id.as_str())
+        .execute(&mut *connection)
+        .await
+        .map_err(|error| match &error {
+            sqlx::Error::Database(database) if database.is_unique_violation() => {
+                HistoryError::SubagentIdentityConflict {
+                    subagent_id: registration.id.as_str().to_string(),
+                }
             }
-        }
-        _ => HistoryError::Database(error),
-    })?;
+            _ => HistoryError::Database(error),
+        })?;
+    }
 
     #[cfg(test)]
     if let Some(pause) = registration_pause {
@@ -1253,14 +1405,17 @@ async fn register_subagent_in_transaction(
 
     sqlx::query(
         "INSERT INTO subagents (
-             id, parent_session_id, child_session_id, ordinal, issuing_message_id,
+             id, parent_session_id, child_session_id, continuation_of_id,
+             history_start_message_id, ordinal, issuing_message_id,
              delegate_call_id, operation_id, runtime_key, agent, model, mode, prompt, title,
              status, started_at, notice_id
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?)",
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?)",
     )
     .bind(registration.id.as_str())
     .bind(&occurrence.parent_session_id)
     .bind(&registration.child_session_id)
+    .bind(continuation_of.as_ref().map(SubagentId::as_str))
+    .bind(history_start_message_id)
     .bind(i64::from(ordinal))
     .bind(occurrence.issuing_message_id.as_i64())
     .bind(occurrence.call_id.as_str())
@@ -2791,6 +2946,7 @@ mod tests {
             SubagentRegistration {
                 id,
                 child_session_id: child_session_id.to_string(),
+                continuation_of: None,
                 occurrence: ToolCallOccurrence {
                     parent_session_id: ROOT.to_string(),
                     issuing_message_id: message_id,
@@ -4156,7 +4312,7 @@ mod tests {
                 .fetch_all(&store.pool)
                 .await
                 .unwrap();
-        assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
 
         let messages_table: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'messages'",
@@ -4172,7 +4328,7 @@ mod tests {
             .fetch_one(&store.pool)
             .await
             .unwrap();
-        assert_eq!(applied_count, 8);
+        assert_eq!(applied_count as usize, versions.len());
     }
 
     #[tokio::test]
@@ -4346,6 +4502,7 @@ mod tests {
             .register_subagent(SubagentRegistration {
                 id: subagent_id.clone(),
                 child_session_id: "timestamp-child".to_string(),
+                continuation_of: None,
                 occurrence: ToolCallOccurrence {
                     parent_session_id: "s".to_string(),
                     issuing_message_id,
@@ -4581,7 +4738,7 @@ mod tests {
                 .fetch_all(&store.pool)
                 .await
                 .unwrap();
-        assert_eq!(upgraded.len(), 8);
+        assert_eq!(upgraded.len(), 9);
         assert_eq!(&upgraded[..6], shipped_checksums.as_slice());
 
         let record = store
@@ -4590,6 +4747,8 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(record.id, legacy_id);
+        assert_eq!(record.continuation_of, None);
+        assert_eq!(record.history_start_message_id, MessageId::from(0));
         assert_eq!(
             record.notice,
             crate::store::NoticeState::Pending {
@@ -4705,7 +4864,7 @@ mod tests {
                 .fetch_all(&store.pool)
                 .await
                 .unwrap();
-        assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
 
         let compacted = store.load_compacted("master-v3").await.unwrap();
         let checkpoint = compacted.checkpoint.as_ref().unwrap();

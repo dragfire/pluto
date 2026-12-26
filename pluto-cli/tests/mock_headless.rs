@@ -99,7 +99,7 @@ fn several_tool_calls_in_one_turn_all_execute() {
 /// their durable session/model scope. The child answer is selected by its
 /// prompt because parent and child requests share this provider endpoint.
 #[test]
-fn awaited_subagent_events_are_scoped_in_the_v5_log() {
+fn spawned_subagent_events_are_scoped_in_the_v5_log() {
     let mock = MockLlm::serving_in_order(&[
         Turn::text("I will ask the build agent.").calling(
             "delegate",
@@ -107,7 +107,6 @@ fn awaited_subagent_events_are_scoped_in_the_v5_log() {
             json!({
                 "agent": "build",
                 "prompt": "Inspect note.md and return a concise summary.",
-                "mode": "await",
                 "title": "Inspect note"
             }),
         ),
@@ -118,6 +117,11 @@ fn awaited_subagent_events_are_scoped_in_the_v5_log() {
             "## Summary\nRead note.md; it contains hello from the workspace.\n\n## Verification\n- read_file(note.md): succeeded and returned the note contents.\n\n## Unresolved\nNone",
         )
         .when_user_contains_once("Inspect note.md"),
+        Turn::text("I will collect the finished report.").calling(
+            "subagent_result",
+            "result-call",
+            json!({"mode": "all", "timeout_secs": 30}),
+        ),
         Turn::text("The build agent found that the note says hello."),
     ]);
     let run = Headless::new(&mock)
@@ -161,7 +165,7 @@ fn awaited_subagent_events_are_scoped_in_the_v5_log() {
     assert_eq!(spawned["session_id"], spawned["child_session_id"]);
     assert_eq!(spawned["parent_session_id"], root_session);
     assert_eq!(spawned["parent_call_id"], "delegate-call");
-    assert_eq!(spawned["mode"], "await");
+    assert_eq!(spawned["mode"], "spawn");
 
     let requests = mock.conversation_requests();
     let root_prompt = requests
@@ -247,26 +251,23 @@ fn awaited_subagent_events_are_scoped_in_the_v5_log() {
         "terminal"
     );
 
-    let delegated = run
-        .tool_result("delegate")
-        .unwrap_or_else(|| panic!("root did not receive the child report:\n{}", run.summary()));
-    assert_eq!(delegated.status, "ok", "{}", run.summary());
-    let delegated: serde_json::Value =
-        serde_json::from_str(delegated.output).expect("delegate result is JSON");
-    assert_eq!(delegated["id"], child_id);
-    assert_eq!(delegated["outcome"]["status"], "completed");
-    assert!(
-        delegated["outcome"]["summary"]
-            .as_str()
-            .is_some_and(|summary| {
-                summary.contains("Read note.md; it contains hello from the workspace.")
-            })
-    );
+    let collected = run
+        .tool_result("subagent_result")
+        .unwrap_or_else(|| panic!("root did not collect the child report:\n{}", run.summary()));
+    assert_eq!(collected.status, "ok", "{}", run.summary());
+    let collected: serde_json::Value =
+        serde_json::from_str(collected.output).expect("subagent_result JSON");
+    assert_eq!(collected["finished"][0][0], child_id);
+    let delegated = &collected["finished"][0][1];
+    assert_eq!(delegated["status"], "completed");
+    assert!(delegated["summary"].as_str().is_some_and(|summary| {
+        summary.contains("Read note.md; it contains hello from the workspace.")
+    }));
     assert_eq!(
-        delegated["outcome"]["verification"][0],
+        delegated["verification"][0],
         "read_file(note.md): succeeded and returned the note contents."
     );
-    assert_eq!(delegated["outcome"]["unresolved"][0], "None");
+    assert_eq!(delegated["unresolved"][0], "None");
 
     let parent_session_id = run.session_id().expect("root session id").to_owned();
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -281,15 +282,85 @@ fn awaited_subagent_events_are_scoped_in_the_v5_log() {
         .expect("read durable child record")
         .expect("child record exists");
     let stored_outcome = stored.outcome.expect("completed report was persisted");
-    assert_eq!(stored_outcome["summary"], delegated["outcome"]["summary"]);
+    assert_eq!(stored_outcome["summary"], delegated["summary"]);
+    assert_eq!(stored_outcome["verification"], delegated["verification"]);
+    assert_eq!(stored_outcome["unresolved"], delegated["unresolved"]);
+}
+
+#[test]
+fn model_continues_a_child_conversation_and_collects_each_run_separately() {
+    let mock = MockLlm::serving_in_order(&[
+        Turn::text("").calling(
+            "delegate",
+            "initial-child",
+            json!({"agent": "build", "prompt": "Check the parser invariant"}),
+        ),
+        Turn::text("").calling_raw(
+            "subagent_result",
+            "initial-report",
+            r#"{"mode":"all","ids":["{{subagent_id:initial-child}}"]}"#,
+        ),
+        Turn::text("").calling_raw(
+            "delegate",
+            "continued-child",
+            r#"{"continue_from":"{{subagent_id:initial-child}}","prompt":"Check parser empty input"}"#,
+        ),
+        Turn::text("").calling_raw(
+            "subagent_result",
+            "continued-report",
+            r#"{"mode":"all","ids":["{{subagent_id:continued-child}}"]}"#,
+        ),
+        Turn::text("Both reports were collected."),
+        Turn::text("INITIAL-PARSER-REPORT").when_user_contains_once("Check the parser invariant"),
+        Turn::text("CONTINUED-PARSER-REPORT").when_user_contains_once("Check parser empty input"),
+    ]);
+    let run = Headless::new(&mock).run("Review the parser and follow up in the same conversation");
     assert_eq!(
-        stored_outcome["verification"],
-        delegated["outcome"]["verification"]
+        run.terminal_status(),
+        Some("completed"),
+        "{}",
+        run.summary()
     );
-    assert_eq!(
-        stored_outcome["unresolved"],
-        delegated["outcome"]["unresolved"]
-    );
+
+    let spawned = |call_id: &str| {
+        run.events
+            .iter()
+            .find(|event| event["kind"] == "subagent_spawned" && event["parent_call_id"] == call_id)
+            .unwrap_or_else(|| panic!("missing child run for {call_id}:\n{}", run.summary()))
+    };
+    let initial = spawned("initial-child");
+    let continued = spawned("continued-child");
+    assert_eq!(initial["child_session_id"], continued["child_session_id"]);
+    assert_ne!(initial["subagent_id"], continued["subagent_id"]);
+    for (call_id, child, summary) in [
+        ("initial-report", initial, "INITIAL-PARSER-REPORT"),
+        ("continued-report", continued, "CONTINUED-PARSER-REPORT"),
+    ] {
+        let event = run
+            .events
+            .iter()
+            .find(|event| {
+                event["kind"] == "tool_result" && event["id"] == call_id && event["status"] == "ok"
+            })
+            .unwrap_or_else(|| panic!("missing successful {call_id}:\n{}", run.summary()));
+        let report: serde_json::Value = serde_json::from_str(
+            event["output"]
+                .as_str()
+                .expect("tool result output is a string"),
+        )
+        .expect("collection output is JSON");
+        assert_eq!(report["finished"][0][0], child["subagent_id"]);
+        assert_eq!(report["finished"][0][1]["summary"], summary);
+    }
+    assert!(mock.conversation_requests().iter().any(|request| {
+        request_mentions_user(request, "Check parser empty input")
+            && request_mentions_user(request, "Check the parser invariant")
+            && request["messages"].as_array().is_some_and(|messages| {
+                messages.iter().any(|message| {
+                    message["role"] == "assistant" && message["content"] == "INITIAL-PARSER-REPORT"
+                })
+            })
+    }));
 }
 
 #[test]
@@ -305,10 +376,15 @@ fn unstructured_child_report_stays_bounded_without_invented_verification() {
             json!({
                 "agent": "build",
                 "prompt": "Inspect readme.md and return a report.",
-                "mode": "await"
+                "mode": "spawn"
             }),
         ),
         Turn::text(child_report).when_user_contains_once("Inspect readme.md"),
+        Turn::text("I will collect the finished report.").calling(
+            "subagent_result",
+            "result-unstructured",
+            json!({"mode": "all", "timeout_secs": 30}),
+        ),
         Turn::text("The child returned partial notes without verification claims."),
     ]);
     let run = Headless::new(&mock)
@@ -322,11 +398,12 @@ fn unstructured_child_report_stays_bounded_without_invented_verification() {
         run.summary()
     );
     let result = run
-        .tool_result("delegate")
-        .unwrap_or_else(|| panic!("root did not receive the child outcome:\n{}", run.summary()));
+        .tool_result("subagent_result")
+        .unwrap_or_else(|| panic!("root did not collect the child outcome:\n{}", run.summary()));
     assert_eq!(result.status, "ok", "{}", run.summary());
-    let result: serde_json::Value = serde_json::from_str(result.output).expect("delegate JSON");
-    let outcome = &result["outcome"];
+    let result: serde_json::Value =
+        serde_json::from_str(result.output).expect("subagent_result JSON");
+    let outcome = &result["finished"][0][1];
     assert_eq!(outcome["status"], "completed");
     assert_eq!(outcome["truncation"]["summary"], true);
     assert!(
@@ -482,9 +559,14 @@ fn filtered_child_cannot_delegate_and_root_continues_after_child_failure() {
             json!({
                 "agent": "build",
                 "prompt": "Attempt nested delegation",
-                "mode": "await",
+                "mode": "spawn",
                 "title": "Depth-one child"
             }),
+        ),
+        Turn::text("I will collect the child failure.").calling(
+            "subagent_result",
+            "result-child-failure",
+            json!({"mode": "all", "timeout_secs": 30}),
         ),
         Turn::text("The child failed, and the root can continue."),
         Turn::text("Trying an unsupported nested delegation.")
@@ -494,7 +576,7 @@ fn filtered_child_cannot_delegate_and_root_continues_after_child_failure() {
                 json!({
                     "agent": "build",
                     "prompt": "This must not run",
-                    "mode": "await"
+                    "mode": "spawn"
                 }),
             )
             .when_user_contains_once("Attempt nested delegation"),
@@ -566,13 +648,13 @@ fn filtered_child_cannot_delegate_and_root_continues_after_child_failure() {
     );
 
     let delegated = run
-        .tool_result("delegate")
-        .unwrap_or_else(|| panic!("root did not collect the awaited child:\n{}", run.summary()));
+        .tool_result("subagent_result")
+        .unwrap_or_else(|| panic!("root did not collect the child failure:\n{}", run.summary()));
     assert_eq!(delegated.status, "ok", "{}", run.summary());
     let outcome: serde_json::Value =
-        serde_json::from_str(delegated.output).expect("awaited outcome is JSON");
-    assert_eq!(outcome["id"], child_id);
-    assert_eq!(outcome["outcome"]["status"], "failed", "{outcome}");
+        serde_json::from_str(delegated.output).expect("subagent_result JSON");
+    assert_eq!(outcome["finished"][0][0], child_id);
+    assert_eq!(outcome["finished"][0][1]["status"], "failed", "{outcome}");
 
     let child_requests: Vec<_> = mock
         .conversation_requests()
@@ -655,7 +737,7 @@ fn result_ready_any_timeout_and_cancel_preserve_mixed_ids() {
             .calling_raw(
                 "subagent_result",
                 "ready-mixed",
-                r#"{"ids":["{{unknown_subagent_id}}",{{last_subagent_ids}}],"mode":"ready"}"#,
+                r#"{"ids":["{{unknown_subagent_id}}","{{subagent_id:spawn-quick}}","{{subagent_id:spawn-held-two}}","{{subagent_id:spawn-held-three}}"],"mode":"ready"}"#,
             ),
         Turn::text("Waiting for any worker to finish.").calling_raw(
             "subagent_result",
@@ -752,6 +834,13 @@ fn result_ready_any_timeout_and_cancel_preserve_mixed_ids() {
         .filter(|result| result.name == "subagent_result")
         .collect();
     assert_eq!(result_tools.len(), 4, "{}", run.summary());
+    assert_eq!(
+        result_tools[0].status,
+        "ok",
+        "{}\n{}",
+        run.summary(),
+        mock.server_log()
+    );
     let ready: serde_json::Value =
         serde_json::from_str(result_tools[0].output).expect("ready result is JSON");
     let failures = ready["failed"].as_array().expect("failed results");
@@ -1097,8 +1186,8 @@ fn forgotten_spawn_is_awaited_and_its_notice_delivered_before_root_completion() 
     );
 }
 
-/// Headless advertises only operation-scoped modes and rejects a detached mode
-/// even when a model ignores the schema and sends it anyway.
+/// Headless omits the legacy mode field and rejects detached calls from an old
+/// or misbehaving model before registering a child.
 #[test]
 fn headless_advertises_and_rejects_detached_delegation() {
     let mock = MockLlm::serving(&[
@@ -1123,11 +1212,9 @@ fn headless_advertises_and_rejects_detached_delegation() {
         .find(|tool| tool["function"]["name"] == "delegate")
         .expect("delegate schema");
     assert!(
-        !delegate_schema["function"]["parameters"]["properties"]["mode"]["enum"]
-            .as_array()
-            .expect("mode enum")
-            .iter()
-            .any(|mode| mode == "detached")
+        delegate_schema["function"]["parameters"]["properties"]
+            .get("mode")
+            .is_none()
     );
     let rejected = run
         .tool_result("delegate")
@@ -2522,7 +2609,8 @@ fn unusable_summary_responses_never_become_checkpoints() {
             .compaction_mode("summarize")
             .with_file(
                 "f0.txt",
-                &format!("BIG-TRIGGER-SENTINEL\n{}", "x\n".repeat(80_000)),
+                // The oldest complete tool group must fit the summary input after its output reserve.
+                &format!("BIG-TRIGGER-SENTINEL\n{}", "x\n".repeat(15_000)),
             );
         if let Some(timeout_secs) = silence_timeout_secs {
             headless = headless.max_model_silence_secs(timeout_secs);

@@ -320,21 +320,10 @@ impl Screen {
     }
 
     pub fn on_prompt_turn_cancelled(&mut self) {
-        let detached_running = self.live_detached_subagent_count();
         self.context.finish_compaction();
         self.end_turn();
         self.transcript
             .cement(LiveContent::Notice("Interrupted by user".to_string()));
-        if detached_running > 0 {
-            self.transcript.cement(LiveContent::Notice(format!(
-                "{detached_running} detached {} still running",
-                if detached_running == 1 {
-                    "subagent is"
-                } else {
-                    "subagents are"
-                }
-            )));
-        }
         self.turn.finish_turn();
         self.settle_approval_after_root_turn();
     }
@@ -363,6 +352,9 @@ impl Screen {
     /// that is still running, so clearing the live region here would report the
     /// turn as over and hand the composer back mid-stream.
     pub fn on_progress(&mut self, message: String) {
+        let Some(message) = visible_progress_message(&message) else {
+            return;
+        };
         let waiting_for_children = matches!(self.transcript.live(), LiveContent::WaitingChildren);
         self.settle_live_region();
         if waiting_for_children && self.turn.is_busy() && !self.turn.is_cancelling() {
@@ -393,4 +385,31 @@ impl Screen {
         }
         self.promote_child_approval();
     }
+}
+
+fn visible_progress_message(message: &str) -> Option<String> {
+    let clauses = message
+        .split(". ")
+        .filter(|clause| !is_successful_completion_notice(clause))
+        .collect::<Vec<_>>();
+    let visible = clauses.join(". ");
+    (!visible.trim().is_empty()).then_some(visible)
+}
+
+fn is_successful_completion_notice(clause: &str) -> bool {
+    let clause = clause.strip_suffix('.').unwrap_or(clause);
+    let Some(remainder) = clause.strip_prefix("Added ") else {
+        return false;
+    };
+    let Some((count, detail)) = remainder.split_once(' ') else {
+        return false;
+    };
+    if count.is_empty() || !count.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    matches!(
+        detail,
+        "spawned completion notice(s) to conversation history"
+            | "detached completion notice(s) to conversation history"
+    )
 }

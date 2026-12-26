@@ -11,9 +11,11 @@ use crate::agent::{AgentInput, AgentState, LlmPhase};
 pub fn transition(state: AgentState, input: &AgentInput) -> AgentState {
     match state {
         AgentState::Idle => match input {
-            AgentInput::Prompt(_) => AgentState::AwaitingLlm {
-                phase: LlmPhase::Connecting,
-            },
+            AgentInput::Prompt(_) | AgentInput::ContinueSubagent { .. } => {
+                AgentState::AwaitingLlm {
+                    phase: LlmPhase::Connecting,
+                }
+            }
             AgentInput::CancelRequested
             | AgentInput::ShutdownRequested
             | AgentInput::ApprovalResolved { .. }
@@ -55,6 +57,7 @@ pub fn transition(state: AgentState, input: &AgentInput) -> AgentState {
             // the wait for this turn's model request, so the phase the UI shows
             // must not move. They carry budget accounting, not control flow.
             AgentInput::Prompt(_)
+            | AgentInput::ContinueSubagent { .. }
             | AgentInput::CancelRequested
             | AgentInput::ShutdownRequested
             | AgentInput::ApprovalResolved { .. }
@@ -80,6 +83,7 @@ pub fn transition(state: AgentState, input: &AgentInput) -> AgentState {
             AgentInput::CompleteAfterChildren { .. } => AgentState::Idle,
             AgentInput::CancelRequested => AgentState::Idle,
             AgentInput::Prompt(_)
+            | AgentInput::ContinueSubagent { .. }
             | AgentInput::ShutdownRequested
             | AgentInput::ApprovalResolved { .. }
             | AgentInput::ApprovalCallResolved { .. }
@@ -117,6 +121,7 @@ pub fn transition(state: AgentState, input: &AgentInput) -> AgentState {
             AgentInput::ApprovalResolved { .. }
             | AgentInput::ApprovalCallResolved { .. }
             | AgentInput::Prompt(_)
+            | AgentInput::ContinueSubagent { .. }
             | AgentInput::ShutdownRequested
             | AgentInput::AgentSwitchRequested { .. }
             | AgentInput::Steer(_)
@@ -170,6 +175,7 @@ pub fn transition(state: AgentState, input: &AgentInput) -> AgentState {
             | AgentInput::CompactionStarted { .. }
             | AgentInput::CompactionFinished { .. }
             | AgentInput::Prompt(_)
+            | AgentInput::ContinueSubagent { .. }
             | AgentInput::ShutdownRequested
             | AgentInput::ApprovalResolved { .. }
             | AgentInput::ApprovalCallResolved { .. }
@@ -188,7 +194,7 @@ pub fn transition(state: AgentState, input: &AgentInput) -> AgentState {
             | AgentInput::LlmCancelled => AgentState::ExecutingTools { pending },
         },
         AgentState::Faulted(message) => match input {
-            AgentInput::Prompt(_) => AgentState::AwaitingLlm {
+            AgentInput::Prompt(_) | AgentInput::ContinueSubagent { .. } => AgentState::AwaitingLlm {
                 phase: LlmPhase::Connecting,
             },
             AgentInput::CancelRequested

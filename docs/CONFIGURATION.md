@@ -260,11 +260,11 @@ configurable.
 | `context_limit` | tokens; overrides the model context window for request sizing | catalog metadata |
 | `experiments` | opt-in experiment labels | `[]`; unknown labels warn and are ignored |
 
-The `subagents` indicator shows occupied admission slots against the engine's
-capacity, with separate owned and detached counts and the `Alt+j` selection key.
-It remains visible while slots are occupied, including in Zen and when omitted
-from `statusline`. It disappears at zero. `statusline_order` still controls its
-position.
+The `subagents` indicator shows the `Alt+a` list shortcut alongside the
+occupied child count. While slots are occupied, the indicator stays visible in
+Zen and when omitted from `statusline`. When idle, a visible indicator shows
+the conversation count, including finished children. `statusline_order`
+controls the indicator's position.
 
 ## `[tools]`
 

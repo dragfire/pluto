@@ -6,6 +6,7 @@
 //! then executes the `UiEffect`s the reducer returns. The UI model never names
 //! a terminal or engine type directly.
 
+use std::fmt;
 use std::time::Duration;
 
 use pluto_engine::agent::AgentEvent;
@@ -83,6 +84,62 @@ impl TranscriptRequestId {
     }
 }
 
+/// Identifies one action submitted from the subagent list. Monotonic across
+/// overlay openings so a delayed result cannot update a newer request.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SubagentActionRequestId(u64);
+
+impl SubagentActionRequestId {
+    pub(crate) fn next(self) -> Self {
+        Self(self.0.wrapping_add(1))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_raw(value: u64) -> Self {
+        Self(value)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubagentActionKind {
+    Message,
+    Cancel,
+    FollowUp,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum SubagentAction {
+    Message(String),
+    Cancel,
+    FollowUp(String),
+}
+
+impl fmt::Debug for SubagentAction {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Message(text) => formatter
+                .debug_tuple("Message")
+                .field(&format_args!("{} chars", text.chars().count()))
+                .finish(),
+            Self::Cancel => formatter.write_str("Cancel"),
+            Self::FollowUp(text) => formatter
+                .debug_tuple("FollowUp")
+                .field(&format_args!("{} chars", text.chars().count()))
+                .finish(),
+        }
+    }
+}
+
+impl SubagentAction {
+    pub(crate) fn kind(&self) -> SubagentActionKind {
+        match self {
+            Self::Message(_) => SubagentActionKind::Message,
+            Self::Cancel => SubagentActionKind::Cancel,
+            Self::FollowUp(_) => SubagentActionKind::FollowUp,
+        }
+    }
+}
+
 /// A UI-directed command from the bridge (the driver / mock engine).
 #[derive(Debug, Clone, PartialEq)]
 pub enum UiCommand {
@@ -121,6 +178,15 @@ pub enum UiCommand {
         id: pluto_engine::identity::SubagentId,
         request: TranscriptRequestId,
         entries: Result<Vec<pluto_engine::history::IdentifiedHistoryEntry>, String>,
+    },
+    /// Result of a direct action from the subagent list. The request id lets a
+    /// still-open picker reject a result from an older action.
+    SubagentActionFinished {
+        id: pluto_engine::identity::SubagentId,
+        ordinal: u16,
+        request: SubagentActionRequestId,
+        kind: SubagentActionKind,
+        result: Result<(), String>,
     },
     /// A background model refresh completed. The event loop validates and
     /// publishes the resulting catalog at its safe turn boundary.
@@ -186,6 +252,14 @@ pub enum UiEffect {
     LoadSubagentTranscript {
         id: pluto_engine::identity::SubagentId,
         request: TranscriptRequestId,
+    },
+    /// Execute a message, interrupt, or idle follow-up selected from the
+    /// subagent list. The runtime returns the outcome as a command.
+    ExecuteSubagentAction {
+        id: pluto_engine::identity::SubagentId,
+        ordinal: u16,
+        request: SubagentActionRequestId,
+        action: SubagentAction,
     },
     /// Apply a bundled theme slug; the application layer resolves it.
     SetTheme {

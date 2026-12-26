@@ -112,12 +112,12 @@ impl Fixture {
 
     /// Starts a child through the supervisor, retrying while retired children
     /// still hold a live slot.
-    async fn spawn(&mut self, mode: DelegateMode) -> SubagentId {
+    async fn spawn(&mut self) -> SubagentId {
         let occurrence = self.delegate_occurrence().await;
         for _ in 0..500 {
             match self
                 .host()
-                .spawn(spawn_request(occurrence.clone(), self.operation(), mode))
+                .spawn(spawn_request(occurrence.clone(), self.operation()))
                 .await
             {
                 Ok(accepted) => return accepted.id,
@@ -131,8 +131,8 @@ impl Fixture {
     }
 
     /// Spawns a child and waits until its terminal row is durable.
-    async fn spawn_finished(&mut self, mode: DelegateMode) -> SubagentId {
-        let id = self.spawn(mode).await;
+    async fn spawn_finished(&mut self) -> SubagentId {
+        let id = self.spawn().await;
         let set = self
             .host()
             .collect(ResultRequest {
@@ -165,6 +165,7 @@ impl Fixture {
             .register_subagent(SubagentRegistration {
                 id: id.clone(),
                 child_session_id: format!("subagent-{id}"),
+                continuation_of: None,
                 occurrence,
                 operation_id: operation,
                 runtime_key,
@@ -339,13 +340,8 @@ async fn snapshot(controls: &SqlitePool) -> Vec<RowSnapshot> {
 async fn more_than_one_page_of_children_is_collected_exactly_once_per_traversal() {
     let mut fixture = Fixture::new("collect-many-root", ProviderMode::Complete).await;
     let mut expected = Vec::new();
-    for index in 0..(MAX_RESULT_IDS + 4) {
-        let mode = if index < 6 {
-            DelegateMode::Await
-        } else {
-            DelegateMode::Spawn
-        };
-        expected.push(fixture.spawn_finished(mode).await);
+    for _ in 0..(MAX_RESULT_IDS + 4) {
+        expected.push(fixture.spawn_finished().await);
     }
     let controls = fixture.controls().await;
     for (index, id) in expected.iter().enumerate() {
@@ -412,8 +408,8 @@ async fn ready_never_waits_and_all_waits_only_for_its_selected_page() {
             "first",
         )
         .await;
-    let pending_a = fixture.spawn(DelegateMode::Spawn).await;
-    let pending_b = fixture.spawn(DelegateMode::Spawn).await;
+    let pending_a = fixture.spawn().await;
+    let pending_b = fixture.spawn().await;
     let fourth = fixture
         .finished_row(Some(operation), key, SubagentMode::Spawn, "fourth")
         .await;
@@ -444,7 +440,7 @@ async fn ready_never_waits_and_all_waits_only_for_its_selected_page() {
         "all must wait while its selected child is pending"
     );
 
-    let later = fixture.spawn(DelegateMode::Spawn).await;
+    let later = fixture.spawn().await;
     fixture
         .host()
         .cancel(std::slice::from_ref(&pending_a))
@@ -488,8 +484,8 @@ async fn ready_never_waits_and_all_waits_only_for_its_selected_page() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn any_returns_once_one_selected_outcome_exists_and_forwards_zero_timeouts() {
     let mut fixture = Fixture::new("page-any-root", ProviderMode::Wait).await;
-    let pending_a = fixture.spawn(DelegateMode::Spawn).await;
-    let pending_b = fixture.spawn(DelegateMode::Spawn).await;
+    let pending_a = fixture.spawn().await;
+    let pending_b = fixture.spawn().await;
 
     for mode in ["any", "all"] {
         let timed_out = fixture
@@ -567,7 +563,7 @@ async fn pages_exclude_other_scopes_while_explicit_ids_still_reach_every_valid_r
         .execute(&fixture.controls().await)
         .await
         .expect("legacy row loses its key");
-    let live = fixture.spawn(DelegateMode::Spawn).await;
+    let live = fixture.spawn().await;
     let current = fixture
         .finished_row(Some(operation), key, SubagentMode::Spawn, "current")
         .await;
@@ -676,7 +672,7 @@ async fn replaying_a_cursor_or_an_explicit_id_changes_no_durable_row() {
     let key = fixture.runtime_key();
     let mut ids = Vec::new();
     for _ in 0..3 {
-        ids.push(fixture.spawn_finished(DelegateMode::Spawn).await);
+        ids.push(fixture.spawn_finished().await);
     }
     let detached = fixture
         .finished_row(None, key, SubagentMode::Detached, "detached")

@@ -1137,7 +1137,7 @@ fn palette_state_is_registry_backed() {
     let registry = test_registry();
     let mut screen = Screen::new();
     screen.push_char_with_registry('/', &registry);
-    assert_eq!(screen.palette_candidates_with_registry(&registry).len(), 16);
+    assert_eq!(screen.palette_candidates_with_registry(&registry).len(), 17);
     // Drill in by name: the grouped root selects the first *available*
     // row, which is not the group this test is about.
     for character in "provider".chars() {

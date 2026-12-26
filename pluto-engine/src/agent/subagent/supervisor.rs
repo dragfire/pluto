@@ -32,8 +32,8 @@ use crate::{
         },
     },
     history::{
-        History, HistoryEntry, IdentifiedHistoryEntry, InterruptionCause, Role,
-        SubagentFinalizationCheckpoint, SubagentOperationScope, SubagentRecord,
+        History, HistoryEntry, IdentifiedHistoryEntry, InterruptionCause, MessageId, Role,
+        SubagentFinalizationCheckpoint, SubagentMode, SubagentOperationScope, SubagentRecord,
         SubagentRecordStatus, SubagentRegistration, SubagentTerminalUpdate, SubagentTerminalWrite,
         ToolCallOccurrence,
     },
@@ -41,13 +41,13 @@ use crate::{
     providers::{ToolCall, ToolCallId},
     tools::subagent::{
         ApprovalRouteOutcome, CancelOutcome, ChangedFiles, ChildCleanup, ChildCleanupOutcome,
-        CleanupEvent, CleanupIncompleteReason, CleanupReport, DelegateMode, MAX_CANCEL_IDS,
+        CleanupEvent, CleanupIncompleteReason, CleanupReport, MAX_CANCEL_IDS,
         MAX_RESULT_CURSOR_BYTES, MAX_RESULT_IDS, MAX_STATUS_CURSOR_BYTES, MAX_STATUS_PAGE_SIZE,
         MessageRejectionReason, MessageRoute, ResultMode, ResultPage, ResultRequest, ResultScope,
-        ResultSet, SpawnAccepted, SpawnRequest, StatusScope, StatusSet, SubagentChoice,
-        SubagentCleanup, SubagentCompletion, SubagentCompletionMetrics, SubagentError,
-        SubagentEvent, SubagentHost, SubagentOutcome, SubagentSnapshot, SubagentStatus,
-        TerminalStatus, changed_files_for_writer,
+        ResultSet, SpawnAccepted, SpawnRequest, SpawnTarget, StatusScope, StatusSet,
+        SubagentChoice, SubagentCleanup, SubagentCompletion, SubagentCompletionMetrics,
+        SubagentError, SubagentEvent, SubagentHost, SubagentOutcome, SubagentSnapshot,
+        SubagentStatus, TerminalStatus, changed_files_for_writer,
     },
     tools::{
         MutationDrain, MutationSupervisor, WriteCapability, session_changes::ChangeLedgerHandle,
@@ -90,7 +90,6 @@ impl fmt::Debug for SubagentSupervisor {
 struct SupervisorInner {
     history: Arc<History>,
     factory: Arc<dyn ChildRunnerFactory>,
-    capability: crate::tools::subagent::DelegationCapability,
     activity: ActivityAuthority,
     /// Distinguishes this runtime's persisted rows from a prior runtime's rows
     /// that reuse the same process-local operation ids.
@@ -142,9 +141,9 @@ struct ChildCell {
     id: SubagentId,
     occurrence: ToolCallOccurrence,
     child_session_id: String,
+    continuation_of: Option<SubagentId>,
     owner_operation: Option<OperationId>,
     actor_operation: OperationId,
-    mode: DelegateMode,
     title: String,
     view_tx: watch::Sender<ChildView>,
     commands: mpsc::Sender<ChildCommand>,
@@ -179,7 +178,6 @@ impl fmt::Debug for ChildCell {
             .field("id", &self.id)
             .field("owner_operation", &self.owner_operation)
             .field("actor_operation", &self.actor_operation)
-            .field("mode", &self.mode)
             .field("title_bytes", &self.title.len())
             .finish_non_exhaustive()
     }
@@ -831,13 +829,12 @@ impl fmt::Debug for SubagentRuntimeHandle {
 pub struct SubagentOccupancySnapshot {
     pub capacity: usize,
     pub operation_owned: usize,
-    pub detached: usize,
 }
 
 impl SubagentOccupancySnapshot {
     /// Returns the total number of occupied admission slots represented here.
     pub const fn total(&self) -> usize {
-        self.operation_owned.saturating_add(self.detached)
+        self.operation_owned
     }
 }
 
@@ -846,7 +843,6 @@ impl Default for SubagentOccupancySnapshot {
         Self {
             capacity: MAX_CONCURRENT_CHILDREN,
             operation_owned: 0,
-            detached: 0,
         }
     }
 }
@@ -873,6 +869,15 @@ impl SubagentRuntimeHandle {
         ids: &[SubagentId],
     ) -> Vec<(SubagentId, Result<CancelOutcome, SubagentError>)> {
         self.supervisor.cancel_ids(ids).await
+    }
+
+    /// Route a steering message to one live child selected by the user.
+    pub async fn send_to_child(
+        &self,
+        id: &SubagentId,
+        text: String,
+    ) -> Result<MessageRoute, SubagentError> {
+        self.supervisor.send_message(id, text).await
     }
 
     pub async fn resolve_child_approval(
@@ -922,7 +927,6 @@ impl SubagentSupervisor {
     pub(crate) fn new(
         history: Arc<History>,
         factory: Arc<dyn ChildRunnerFactory>,
-        capability: crate::tools::subagent::DelegationCapability,
     ) -> Result<Self, RuntimeKeyGenerationError> {
         let runtime_key = RuntimeKey::generate()?;
         let (changed_tx, _) = watch::channel(0);
@@ -930,7 +934,6 @@ impl SubagentSupervisor {
             inner: Arc::new(SupervisorInner {
                 history,
                 factory,
-                capability,
                 activity: ActivityAuthority::default(),
                 runtime_key,
                 state: Mutex::new(SupervisorState {
@@ -974,15 +977,10 @@ impl SubagentSupervisor {
     }
 
     fn occupancy_snapshot(&self) -> SubagentOccupancySnapshot {
-        let state = self.lock();
-        let mut snapshot = SubagentOccupancySnapshot::default();
-        for cell in state.children.values() {
-            match cell.owner_operation {
-                Some(_) => snapshot.operation_owned += 1,
-                None => snapshot.detached += 1,
-            }
+        SubagentOccupancySnapshot {
+            operation_owned: self.live_child_count(),
+            ..SubagentOccupancySnapshot::default()
         }
-        snapshot
     }
 
     fn operation_children_snapshot_locked(
@@ -1004,9 +1002,11 @@ impl SubagentSupervisor {
             waiting: Vec::new(),
             persistence_failures: Vec::new(),
         };
-        for cell in state.children.values().filter(|cell| {
-            cell.owner_operation == Some(operation) && cell.mode == DelegateMode::Spawn
-        }) {
+        for cell in state
+            .children
+            .values()
+            .filter(|cell| cell.owner_operation == Some(operation))
+        {
             match cell.view_tx.borrow().cleanup.as_ref() {
                 Some(ChildCleanupOutcome::FinalizationFailed(error)) => snapshot
                     .persistence_failures
@@ -1084,12 +1084,13 @@ async fn run_registration_owner(
     let registration = SubagentRegistration {
         id: cell.id.clone(),
         child_session_id: cell.child_session_id.clone(),
+        continuation_of: cell.continuation_of.clone(),
         occurrence: cell.occurrence.clone(),
         operation_id: cell.owner_operation.map(|operation| operation.to_string()),
         runtime_key,
         agent: resolved.spec().name().to_string(),
         model: resolved.selection().model.clone(),
-        mode: request.mode,
+        mode: SubagentMode::Spawn,
         prompt: request.prompt.clone(),
         title: cell.title.clone(),
         started_at: SystemTime::now(),
@@ -1279,7 +1280,6 @@ async fn run_registration_owner(
             owner_operation: cell.owner_operation,
             actor_operation,
             prompt: request.prompt,
-            mode: request.mode,
             agent: resolved.clone(),
             token_ceiling,
         };
@@ -2585,7 +2585,22 @@ async fn finalize_record(
     }
     let partial_text = match proposal {
         Some(proposal) => proposal.assistant_text.clone(),
-        None => partial_assistant_text(history, &cell.child_session_id).await?,
+        None => {
+            let record = history
+                .get_subagent(&cell.occurrence.parent_session_id, &cell.id)
+                .await?
+                .ok_or_else(|| crate::history::HistoryError::InvalidSubagentRecord {
+                    subagent_id: cell.id.as_str().to_string(),
+                    detail: "cannot recover the history boundary of an unregistered run"
+                        .to_string(),
+                })?;
+            partial_assistant_text(
+                history,
+                &cell.child_session_id,
+                record.history_start_message_id,
+            )
+            .await?
+        }
     };
     let writer = WriterId::Subagent(cell.id.clone());
     let changed_files = ledger
@@ -2718,11 +2733,13 @@ fn terminal_disposition(
 async fn partial_assistant_text(
     history: &History,
     session_id: &str,
+    history_start_message_id: MessageId,
 ) -> Result<String, crate::history::HistoryError> {
-    let entries = history.load_entries(session_id).await?;
+    let entries = history.load_identified_entries(session_id).await?;
     let mut text = String::new();
-    for entry in entries {
-        if let HistoryEntry::Message(message) = entry
+    for identified in entries {
+        if identified.id.as_i64() > history_start_message_id.as_i64()
+            && let HistoryEntry::Message(message) = identified.entry
             && message.role == Role::Assistant
             && !message.content.is_empty()
         {
@@ -3179,12 +3196,6 @@ impl SubagentCleanup for SubagentSupervisor {
 
 impl SubagentSupervisor {
     async fn spawn_child(&self, request: SpawnRequest) -> Result<SpawnAccepted, SubagentError> {
-        if request.mode == DelegateMode::Detached
-            && self.inner.capability.detached
-                == crate::tools::subagent::DetachedSupport::Unsupported
-        {
-            return Err(SubagentError::DetachedUnavailable);
-        }
         let operation = request
             .operation_id
             .ok_or(SubagentError::MissingOperation)?;
@@ -3215,11 +3226,7 @@ impl SubagentSupervisor {
             }
         };
         if let Some(cell) = live {
-            let accepted = await_registration(&cell).await?;
-            if cell.mode == DelegateMode::Await {
-                return self.await_child(&cell, operation, accepted).await;
-            }
-            return Ok(accepted);
+            return await_registration(&cell).await;
         }
         if let Some(id) = persisted {
             let record = self
@@ -3229,11 +3236,7 @@ impl SubagentSupervisor {
                 .await
                 .map_err(persistence_error)?
                 .ok_or(SubagentError::InvalidHostResponse)?;
-            let accepted = accepted_from_record(&record)?;
-            if record.mode == DelegateMode::Await && accepted.completion.is_none() {
-                return Err(SubagentError::SubagentInProgress(record.id));
-            }
-            return Ok(accepted);
+            return accepted_from_record(&record);
         }
 
         if let Some(record) = self
@@ -3245,6 +3248,29 @@ impl SubagentSupervisor {
         {
             return accepted_from_record(&record);
         }
+
+        let (agent_name, child_session_id, continuation_of, inherited_title) = match &request.target
+        {
+            SpawnTarget::Agent(agent) => (agent.clone(), None, None, None),
+            SpawnTarget::Continue(source_id) => {
+                let source = self
+                    .inner
+                    .history
+                    .get_subagent(&session, source_id)
+                    .await
+                    .map_err(persistence_error)?
+                    .ok_or_else(|| SubagentError::ContinuationUnavailable(source_id.clone()))?;
+                if !matches!(source.status, SubagentRecordStatus::Terminal(_)) {
+                    return Err(SubagentError::ContinuationNotFinished(source_id.clone()));
+                }
+                (
+                    source.agent.clone(),
+                    Some(source.child_session_id.clone()),
+                    Some(source.id.clone()),
+                    Some(source.title.clone()),
+                )
+            }
+        };
 
         let cell = {
             let mut state = self.lock();
@@ -3276,37 +3302,32 @@ impl SubagentSupervisor {
                 })?;
                 let actor_operation = OperationId::generate()
                     .map_err(|error| spawn_error(ChildRunnerError::OperationId(error)))?;
-                let owner_operation = (request.mode != DelegateMode::Detached).then_some(operation);
+                let owner_operation = Some(operation);
                 let resolved = self
                     .inner
                     .factory
-                    .resolve(&request.agent)
+                    .resolve(&agent_name)
                     .map_err(spawn_error)?;
                 let title = request
                     .title
                     .clone()
                     .filter(|title| !title.trim().is_empty())
-                    .unwrap_or_else(|| request.agent.clone());
+                    .or(inherited_title)
+                    .filter(|title| !title.trim().is_empty())
+                    .unwrap_or_else(|| agent_name.clone());
                 let (event_tx, operation_ceiling) = {
                     let op = state
                         .operations
                         .get(&operation)
                         .ok_or(SubagentError::OperationClosed { operation })?;
-                    (
-                        op.events.clone(),
-                        if request.mode == DelegateMode::Detached {
-                            None
-                        } else {
-                            op.ceiling.clone()
-                        },
-                    )
+                    (op.events.clone(), op.ceiling.clone())
                 };
                 let initial = SubagentSnapshot {
                     id: id.clone(),
                     ordinal: 0,
                     agent: resolved.spec().name().to_string(),
                     title: title.clone(),
-                    mode: request.mode,
+                    mode: SubagentMode::Spawn,
                     status: SubagentStatus::Working,
                 };
                 let (view_tx, _) = watch::channel(ChildView {
@@ -3323,10 +3344,10 @@ impl SubagentSupervisor {
                 let cell = Arc::new(ChildCell {
                     id: id.clone(),
                     occurrence: request.occurrence.clone(),
-                    child_session_id: format!("subagent-{id}"),
+                    child_session_id: child_session_id.unwrap_or_else(|| format!("subagent-{id}")),
+                    continuation_of,
                     owner_operation,
                     actor_operation,
-                    mode: request.mode,
                     title,
                     view_tx,
                     commands,
@@ -3364,52 +3385,7 @@ impl SubagentSupervisor {
                 cell
             }
         };
-        let accepted = await_registration(&cell).await?;
-        if cell.mode == DelegateMode::Await {
-            self.await_child(&cell, operation, accepted).await
-        } else {
-            Ok(accepted)
-        }
-    }
-
-    async fn await_child(
-        &self,
-        cell: &Arc<ChildCell>,
-        operation: OperationId,
-        accepted: SpawnAccepted,
-    ) -> Result<SpawnAccepted, SubagentError> {
-        let activity = self.operation(operation).map(|entry| entry.activity);
-        let mut waiter = activity
-            .as_ref()
-            .map(|activity| {
-                activity.subscribe_waiter(&cell.occurrence, std::slice::from_ref(&cell.id))
-            })
-            .transpose()
-            .map_err(|_| SubagentError::MissingOccurrence)?;
-        let mut view = cell.view_tx.subscribe();
-        loop {
-            let current = view.borrow().clone();
-            if current.completion.is_some() {
-                return Ok(SpawnAccepted {
-                    id: accepted.id,
-                    ordinal: accepted.ordinal,
-                    completion: current.completion,
-                });
-            }
-            if let Some(ChildCleanupOutcome::FinalizationFailed(error)) = current.cleanup {
-                return Err(SubagentError::Persistence(error));
-            }
-            if let Some(waiter) = waiter.as_mut() {
-                waiter.set_waiting(true);
-            }
-            let changed = view.changed().await;
-            if let Some(waiter) = waiter.as_mut() {
-                waiter.set_waiting(false);
-            }
-            if changed.is_err() {
-                return Err(SubagentError::HostGone);
-            }
-        }
+        await_registration(&cell).await
     }
 
     async fn status(&self, scope: StatusScope) -> Result<StatusSet, SubagentError> {
@@ -4480,7 +4456,27 @@ async fn observe_child_until(cell: &ChildCell, deadline: Instant) -> ChildCleanu
 }
 
 fn persistence_error(error: crate::history::HistoryError) -> SubagentError {
-    SubagentError::Persistence(Arc::new(error))
+    match error {
+        crate::history::HistoryError::SubagentContinuationUnavailable { subagent_id } => {
+            match SubagentId::try_from(subagent_id) {
+                Ok(id) => SubagentError::ContinuationUnavailable(id),
+                Err(_) => SubagentError::InvalidHostResponse,
+            }
+        }
+        crate::history::HistoryError::SubagentContinuationNotFinished { subagent_id } => {
+            match SubagentId::try_from(subagent_id) {
+                Ok(id) => SubagentError::ContinuationNotFinished(id),
+                Err(_) => SubagentError::InvalidHostResponse,
+            }
+        }
+        crate::history::HistoryError::SubagentContinuationInProgress { subagent_id } => {
+            match SubagentId::try_from(subagent_id) {
+                Ok(id) => SubagentError::ContinuationInProgress(id),
+                Err(_) => SubagentError::InvalidHostResponse,
+            }
+        }
+        error => SubagentError::Persistence(Arc::new(error)),
+    }
 }
 
 fn unconfirmed_finalization_error(id: &SubagentId) -> SubagentError {
@@ -4729,7 +4725,7 @@ mod event_relay_tests {
     use super::*;
     use crate::{
         agent::{ToolBatchCall, ToolStatus},
-        history::MessageId,
+        history::{MessageId, SubagentMode},
     };
 
     fn relay_state() -> EventRelayState {
@@ -4847,7 +4843,7 @@ mod event_relay_tests {
             ordinal: 1,
             agent: "reviewer".to_string(),
             title: "review".to_string(),
-            mode: DelegateMode::Spawn,
+            mode: SubagentMode::Spawn,
             status: SubagentStatus::Finished(TerminalStatus::Completed),
         };
         relay.publish(wrap_event(
@@ -5097,6 +5093,52 @@ mod occurrence_replay_tests {
 
     const ROOT: &str = "replay-root";
 
+    #[tokio::test]
+    async fn partial_report_fallback_only_reads_messages_after_the_run_boundary() {
+        let history = History::in_memory().await.unwrap();
+        let boundary = history
+            .append_message_identified(
+                "child-session",
+                Message {
+                    role: Role::Assistant,
+                    content: "previous run report".to_string(),
+                    tool_call_id: None,
+                    tool_calls: Vec::new(),
+                    reasoning: None,
+                    tool_status: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            partial_assistant_text(&history, "child-session", boundary)
+                .await
+                .unwrap(),
+            ""
+        );
+
+        history
+            .append_message_identified(
+                "child-session",
+                Message {
+                    role: Role::Assistant,
+                    content: "current partial report".to_string(),
+                    tool_call_id: None,
+                    tool_calls: Vec::new(),
+                    reasoning: None,
+                    tool_status: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            partial_assistant_text(&history, "child-session", boundary)
+                .await
+                .unwrap(),
+            "current partial report"
+        );
+    }
+
     #[derive(Debug, Default)]
     struct CountingFactory {
         resolutions: AtomicUsize,
@@ -5144,7 +5186,7 @@ mod occurrence_replay_tests {
             ordinal: accepted.ordinal,
             agent: "worker".to_string(),
             title: "worker".to_string(),
-            mode: DelegateMode::Spawn,
+            mode: SubagentMode::Spawn,
             status: SubagentStatus::Working,
         };
         let (view_tx, _) = watch::channel(ChildView {
@@ -5165,9 +5207,9 @@ mod occurrence_replay_tests {
                 call_id: ToolCallId::from("unrelated-call"),
             },
             child_session_id: "busy-child".to_string(),
+            continuation_of: None,
             owner_operation: Some(operation),
             actor_operation: operation,
-            mode: DelegateMode::Spawn,
             title: "worker".to_string(),
             view_tx,
             commands,
@@ -5190,12 +5232,8 @@ mod occurrence_replay_tests {
         mpsc::Receiver<AgentEvent>,
     ) {
         let history = Arc::new(History::in_memory().await.expect("history opens"));
-        let supervisor = SubagentSupervisor::new(
-            history,
-            Arc::new(CountingFactory::default()),
-            crate::tools::subagent::DelegationCapability::full(),
-        )
-        .expect("runtime key generates");
+        let supervisor = SubagentSupervisor::new(history, Arc::new(CountingFactory::default()))
+            .expect("runtime key generates");
         let operation = OperationId::generate().expect("operation id generates");
         let (fast_events, _fast_rx) = mpsc::channel(8);
         let slow_owner_id = SubagentId::generate().expect("slow owner id generates");
@@ -5360,7 +5398,6 @@ mod occurrence_replay_tests {
         let supervisor = SubagentSupervisor::new(
             Arc::new(History::in_memory().await.expect("history opens")),
             Arc::new(CountingFactory::default()),
-            crate::tools::subagent::DelegationCapability::full(),
         )
         .expect("runtime key generates");
         for status in [
@@ -5503,6 +5540,7 @@ mod occurrence_replay_tests {
             .register_subagent(SubagentRegistration {
                 id: id.clone(),
                 child_session_id: format!("subagent-{id}"),
+                continuation_of: None,
                 occurrence: occurrence.clone(),
                 operation_id: Some("op-prior".to_string()),
                 runtime_key: RuntimeKey::generate().expect("runtime key generates"),
@@ -5541,12 +5579,8 @@ mod occurrence_replay_tests {
             .expect("historical occurrence becomes terminal");
 
         let factory = Arc::new(CountingFactory::default());
-        let supervisor = SubagentSupervisor::new(
-            Arc::clone(&history),
-            factory.clone(),
-            crate::tools::subagent::DelegationCapability::full(),
-        )
-        .expect("runtime key generates");
+        let supervisor = SubagentSupervisor::new(Arc::clone(&history), factory.clone())
+            .expect("runtime key generates");
         supervisor
             .bind_root_session(ROOT)
             .expect("root scope binds once");
@@ -5577,9 +5611,8 @@ mod occurrence_replay_tests {
             .spawn_child(SpawnRequest {
                 occurrence: occurrence.clone(),
                 operation_id: Some(operation),
-                agent: "worker".to_string(),
+                target: SpawnTarget::Agent("worker".to_string()),
                 prompt: "a replay must not replace the original prompt".to_string(),
-                mode: DelegateMode::Spawn,
                 title: Some("changed title".to_string()),
             })
             .await
@@ -5688,12 +5721,13 @@ mod occurrence_replay_tests {
             .register_subagent(SubagentRegistration {
                 id: id.clone(),
                 child_session_id: "busy-child".to_string(),
+                continuation_of: None,
                 occurrence,
                 operation_id: Some(operation.to_string()),
                 runtime_key: RuntimeKey::generate().expect("runtime key generates"),
                 agent: "worker".to_string(),
                 model: "model".to_string(),
-                mode: DelegateMode::Await,
+                mode: SubagentMode::Await,
                 prompt: "retry safely".to_string(),
                 title: "worker".to_string(),
                 started_at,
@@ -5779,12 +5813,8 @@ mod occurrence_replay_tests {
     #[tokio::test]
     async fn selected_cancellation_claims_intent_while_the_child_relay_is_full() {
         let history = Arc::new(History::in_memory().await.expect("history opens"));
-        let supervisor = SubagentSupervisor::new(
-            history,
-            Arc::new(CountingFactory::default()),
-            crate::tools::subagent::DelegationCapability::full(),
-        )
-        .expect("runtime key generates");
+        let supervisor = SubagentSupervisor::new(history, Arc::new(CountingFactory::default()))
+            .expect("runtime key generates");
         let id = SubagentId::generate().expect("subagent id available");
         let operation = OperationId::generate().expect("operation id available");
         let (root_tx, mut root_rx) = mpsc::channel(1);
@@ -5941,12 +5971,9 @@ mod occurrence_replay_tests {
             )
             .await
             .expect("issued tool call persists");
-        let supervisor = SubagentSupervisor::new(
-            Arc::clone(&history),
-            Arc::new(CountingFactory::default()),
-            crate::tools::subagent::DelegationCapability::full(),
-        )
-        .expect("runtime key generates");
+        let supervisor =
+            SubagentSupervisor::new(Arc::clone(&history), Arc::new(CountingFactory::default()))
+                .expect("runtime key generates");
         let id = SubagentId::generate().expect("subagent id available");
         let operation = OperationId::generate().expect("operation id available");
         let (event_tx, _event_rx) = mpsc::channel(1);
@@ -5955,6 +5982,7 @@ mod occurrence_replay_tests {
             .register_subagent(SubagentRegistration {
                 id: cell.id.clone(),
                 child_session_id: cell.child_session_id.clone(),
+                continuation_of: None,
                 occurrence: cell.occurrence.clone(),
                 operation_id: Some(operation.to_string()),
                 runtime_key: RuntimeKey::generate().expect("runtime key generates"),
@@ -6071,6 +6099,7 @@ mod retained_lifecycle_tests {
         mode: ProviderMode,
         calls: AtomicUsize,
         started: Arc<Notify>,
+        request_histories: std::sync::Mutex<Vec<Vec<Message>>>,
     }
 
     impl LifecycleProvider {
@@ -6079,6 +6108,7 @@ mod retained_lifecycle_tests {
                 mode,
                 calls: AtomicUsize::new(0),
                 started: Arc::new(Notify::new()),
+                request_histories: std::sync::Mutex::new(Vec::new()),
             }
         }
     }
@@ -6093,10 +6123,14 @@ mod retained_lifecycle_tests {
     impl LlmProvider for LifecycleProvider {
         async fn stream(
             &self,
-            _history: &[Message],
+            history: &[Message],
             _tools: &[serde_json::Value],
             _options: crate::providers::LlmRequestOptions,
         ) -> Result<TokenStream, ProviderError> {
+            self.request_histories
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(history.to_vec());
             let call = self.calls.fetch_add(1, Ordering::Relaxed);
             let started = Arc::clone(&self.started);
             match self.mode {
@@ -6410,23 +6444,6 @@ mod retained_lifecycle_tests {
         tools: ToolRegistry,
         start_gate: Option<Arc<StartGate>>,
     ) -> Harness {
-        harness_with_capability(
-            root_session,
-            mode,
-            tools,
-            start_gate,
-            crate::tools::subagent::DelegationCapability::full(),
-        )
-        .await
-    }
-
-    async fn harness_with_capability(
-        root_session: &str,
-        mode: ProviderMode,
-        tools: ToolRegistry,
-        start_gate: Option<Arc<StartGate>>,
-        capability: crate::tools::subagent::DelegationCapability,
-    ) -> Harness {
         let workspace = tempfile::tempdir().expect("test workspace creates");
         let db = workspace.path().join("history.sqlite");
         let history = Arc::new(History::connect(&db).await.expect("file history opens"));
@@ -6468,7 +6485,7 @@ mod retained_lifecycle_tests {
             tools,
             start_gate,
         );
-        let supervisor = SubagentSupervisor::new(Arc::clone(&history), factory.clone(), capability)
+        let supervisor = SubagentSupervisor::new(Arc::clone(&history), factory.clone())
             .expect("runtime key generates");
         supervisor
             .bind_root_session(root_session)
@@ -6490,17 +6507,12 @@ mod retained_lifecycle_tests {
         }
     }
 
-    fn spawn_request(
-        occurrence: ToolCallOccurrence,
-        operation: OperationId,
-        mode: DelegateMode,
-    ) -> SpawnRequest {
+    fn spawn_request(occurrence: ToolCallOccurrence, operation: OperationId) -> SpawnRequest {
         SpawnRequest {
             occurrence,
             operation_id: Some(operation),
-            agent: "worker".to_string(),
+            target: SpawnTarget::Agent("worker".to_string()),
             prompt: "complete the test task".to_string(),
-            mode,
             title: Some("worker".to_string()),
         }
     }
@@ -6572,7 +6584,7 @@ mod retained_lifecycle_tests {
                 ordinal: accepted.ordinal,
                 agent: "worker".to_string(),
                 title: "worker".to_string(),
-                mode: DelegateMode::Spawn,
+                mode: SubagentMode::Spawn,
                 status: SubagentStatus::Working,
             },
             completion: None,
@@ -6588,9 +6600,9 @@ mod retained_lifecycle_tests {
                 id: id.clone(),
                 occurrence,
                 child_session_id: format!("subagent-{id}"),
+                continuation_of: None,
                 owner_operation: Some(operation),
                 actor_operation: operation,
-                mode: DelegateMode::Spawn,
                 title: "worker".to_string(),
                 view_tx,
                 commands,
@@ -6661,8 +6673,100 @@ mod retained_lifecycle_tests {
 
     mod result_collection;
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn finished_child_follow_up_starts_a_new_run_on_the_same_session() {
+        let mut harness = harness(
+            "child-follow-up-root",
+            ProviderMode::Complete,
+            ToolRegistry::new(),
+            None,
+        )
+        .await;
+        let first = harness
+            .supervisor
+            .spawn_child(spawn_request(harness.occurrence.clone(), harness.operation))
+            .await
+            .expect("first child registers");
+        wait_for_factory_starts(&harness.factory, 1).await;
+        wait_for_terminal(&mut harness.events, &first.id).await;
+        let first_record = harness
+            .history
+            .get_subagent("child-follow-up-root", &first.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let prior_history = harness
+            .history
+            .load_identified_entries(&first_record.child_session_id)
+            .await
+            .unwrap();
+        let prior_high_water = prior_history
+            .last()
+            .expect("first run wrote child history")
+            .id;
+
+        let occurrence = append_delegate_occurrences(&harness.history, "child-follow-up-root", 1)
+            .await
+            .remove(0);
+        let second = harness
+            .supervisor
+            .spawn_child(SpawnRequest {
+                occurrence,
+                operation_id: Some(harness.operation),
+                target: SpawnTarget::Continue(first.id.clone()),
+                prompt: "verify the first answer".to_string(),
+                title: None,
+            })
+            .await
+            .expect("finished child conversation continues");
+        wait_for_factory_starts(&harness.factory, 2).await;
+        wait_for_terminal(&mut harness.events, &second.id).await;
+
+        let second_record = harness
+            .history
+            .get_subagent("child-follow-up-root", &second.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(second_record.id, first_record.id);
+        assert_eq!(
+            second_record.child_session_id,
+            first_record.child_session_id
+        );
+        assert_eq!(second_record.continuation_of, Some(first_record.id));
+        assert_eq!(second_record.history_start_message_id, prior_high_water);
+        let child_history = harness
+            .history
+            .load_entries(&second_record.child_session_id)
+            .await
+            .unwrap();
+        assert!(
+            child_history
+                .iter()
+                .any(|entry| { entry.clone().into_message().content == "child finished" })
+        );
+        assert!(
+            child_history
+                .iter()
+                .any(|entry| { entry.clone().into_message().content == "verify the first answer" })
+        );
+        let requests = harness
+            .factory
+            .provider
+            .request_histories
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].iter().any(|message| {
+            message.role == Role::Assistant && message.content == "child finished"
+        }));
+        assert!(requests[1].iter().any(|message| {
+            message.role == Role::User && message.content == "verify the first answer"
+        }));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn awaited_delegate_returns_durable_metrics_while_root_event_relay_is_full() {
+    async fn spawn_and_result_collect_durable_completion_while_root_event_relay_is_full() {
         let harness = harness(
             "await-metrics-root",
             ProviderMode::CompleteWithUsage,
@@ -6697,7 +6801,7 @@ mod retained_lifecycle_tests {
         let tool_workspace = tempfile::tempdir().expect("tool workspace creates");
         let context = ExecutionContext::with_test_policy(tool_workspace.path().to_path_buf());
         let call = ToolCall {
-            id: ToolCallId::from("await-metrics-call"),
+            id: ToolCallId::from("spawn-metrics-call"),
             name: "delegate".to_string(),
             args: serde_json::json!({"agent":"worker","prompt":"report final usage"})
                 .to_string()
@@ -6714,13 +6818,14 @@ mod retained_lifecycle_tests {
             ),
         )
         .await
-        .expect("awaited result does not wait for the blocked event relay")
-        .expect("registered delegate tool returns the child result");
+        .expect("spawn does not wait for the blocked event relay")
+        .expect("registered delegate tool returns the child identity");
         let output: serde_json::Value =
             serde_json::from_str(&output.content).expect("delegate output remains JSON");
-        assert_eq!(output["outcome"]["summary"], "child finished");
-        assert_eq!(output["reported_input_tokens"], 37);
-        assert_eq!(output["reported_output_tokens"], 11);
+        assert!(output["outcome"].is_null());
+        assert!(output.get("reported_input_tokens").is_none());
+        assert!(output.get("reported_output_tokens").is_none());
+        assert!(output.get("elapsed_ms").is_none());
         assert_eq!(harness.events.len(), queued);
 
         let id = SubagentId::try_from(
@@ -6730,6 +6835,35 @@ mod retained_lifecycle_tests {
                 .to_string(),
         )
         .expect("delegate output id is canonical");
+        let result_call = ToolCall {
+            id: ToolCallId::from("result-metrics-call"),
+            name: crate::tools::subagent::SUBAGENT_RESULT.to_string(),
+            args: serde_json::json!({
+                "ids": [id.as_str()],
+                "mode": "all",
+                "timeout_secs": 30
+            })
+            .to_string()
+            .into(),
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            registry.execute_call_at(
+                &result_call,
+                harness.occurrence.clone(),
+                Some(harness.operation),
+                &context,
+                ExecutionGrant::sandboxed(),
+            ),
+        )
+        .await
+        .expect("subagent_result waits for durable child completion")
+        .expect("registered result tool returns the child report");
+        let result: serde_json::Value =
+            serde_json::from_str(&result.content).expect("result output remains JSON");
+        assert_eq!(result["finished"][0][1]["summary"], "child finished");
+        assert_eq!(harness.events.len(), queued);
+
         let record = harness
             .history
             .get_subagent("await-metrics-root", &id)
@@ -6738,18 +6872,21 @@ mod retained_lifecycle_tests {
             .expect("durable child record exists");
         assert_eq!(record.input_tokens, Some(37));
         assert_eq!(record.output_tokens, Some(11));
-        let started_ms = record
-            .started_at
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("registration time follows the epoch")
-            .as_millis();
-        let ended_ms = record
-            .ended_at
-            .expect("terminal record has an end time")
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("end time follows the epoch")
-            .as_millis();
-        assert_eq!(output["elapsed_ms"], (ended_ms - started_ms) as u64);
+        let completed =
+            completion_from_record(&record).expect("stored completion remains readable");
+        assert_eq!(
+            completed.metrics,
+            Some(SubagentCompletionMetrics {
+                reported_input_tokens: 37,
+                reported_output_tokens: 11,
+                elapsed_ms: record
+                    .ended_at
+                    .expect("terminal record has an end time")
+                    .duration_since(record.started_at)
+                    .expect("end time follows start time")
+                    .as_millis() as u64,
+            })
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -6808,7 +6945,7 @@ mod retained_lifecycle_tests {
                 let operation = harness.operation;
                 tokio::spawn(async move {
                     supervisor
-                        .spawn_child(spawn_request(occurrence, operation, DelegateMode::Spawn))
+                        .spawn_child(spawn_request(occurrence, operation))
                         .await
                 })
             })
@@ -6829,7 +6966,6 @@ mod retained_lifecycle_tests {
             SubagentOccupancySnapshot {
                 capacity,
                 operation_owned: capacity,
-                detached: 0,
             }
         );
         tokio::time::timeout(Duration::from_secs(3), lifecycle.changed.changed())
@@ -6847,7 +6983,6 @@ mod retained_lifecycle_tests {
             .spawn_child(spawn_request(
                 occurrences[capacity].clone(),
                 harness.operation,
-                DelegateMode::Spawn,
             ))
             .await
             .expect_err("an extra registration exceeds the same capacity");
@@ -6883,7 +7018,7 @@ mod retained_lifecycle_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn occupancy_classifies_detached_children_and_tracks_retirement() {
+    async fn operation_owned_occupancy_tracks_retirement() {
         let harness = harness(
             "occupancy-classification-root",
             ProviderMode::Wait,
@@ -6897,11 +7032,7 @@ mod retained_lifecycle_tests {
 
         let owned = harness
             .supervisor
-            .spawn_child(spawn_request(
-                occurrences[0].clone(),
-                harness.operation,
-                DelegateMode::Spawn,
-            ))
+            .spawn_child(spawn_request(occurrences[0].clone(), harness.operation))
             .await
             .expect("operation-owned child registers");
         wait_for_factory_starts(&harness.factory, 1).await;
@@ -6910,26 +7041,20 @@ mod retained_lifecycle_tests {
             SubagentOccupancySnapshot {
                 capacity: MAX_CONCURRENT_CHILDREN,
                 operation_owned: 1,
-                detached: 0,
             }
         );
 
-        let detached = harness
+        let second_owned = harness
             .supervisor
-            .spawn_child(spawn_request(
-                occurrences[1].clone(),
-                harness.operation,
-                DelegateMode::Detached,
-            ))
+            .spawn_child(spawn_request(occurrences[1].clone(), harness.operation))
             .await
-            .expect("detached child registers");
+            .expect("second operation-owned child registers");
         wait_for_factory_starts(&harness.factory, 2).await;
         assert_eq!(
             runtime.occupancy(),
             SubagentOccupancySnapshot {
                 capacity: MAX_CONCURRENT_CHILDREN,
-                operation_owned: 1,
-                detached: 1,
+                operation_owned: 2,
             }
         );
 
@@ -6947,8 +7072,7 @@ mod retained_lifecycle_tests {
             runtime.occupancy(),
             SubagentOccupancySnapshot {
                 capacity: MAX_CONCURRENT_CHILDREN,
-                operation_owned: 0,
-                detached: 1,
+                operation_owned: 1,
             }
         );
 
@@ -6957,13 +7081,13 @@ mod retained_lifecycle_tests {
             harness.supervisor.shutdown_all(Duration::from_secs(5)),
         )
         .await
-        .expect("detached child retires during runtime shutdown");
+        .expect("remaining operation-owned child retires during runtime shutdown");
         assert_eq!(runtime.occupancy(), SubagentOccupancySnapshot::default());
-        assert_ne!(detached.id, owned.id);
+        assert_ne!(second_owned.id, owned.id);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn operation_child_snapshots_filter_modes_and_wake_on_retirement() {
+    async fn operation_child_snapshots_filter_scope_and_wake_on_retirement() {
         let harness = harness(
             "operation-children-scope-root",
             ProviderMode::Wait,
@@ -6983,57 +7107,25 @@ mod retained_lifecycle_tests {
         )
         .expect("prior operation opens in the same runtime");
         let occurrences =
-            append_delegate_occurrences(&harness.history, "operation-children-scope-root", 4).await;
+            append_delegate_occurrences(&harness.history, "operation-children-scope-root", 3).await;
 
         let owned = harness
             .supervisor
-            .spawn_child(spawn_request(
-                occurrences[0].clone(),
-                harness.operation,
-                DelegateMode::Spawn,
-            ))
+            .spawn_child(spawn_request(occurrences[0].clone(), harness.operation))
             .await
             .expect("current operation spawn child registers");
         let prior = harness
             .supervisor
-            .spawn_child(spawn_request(
-                occurrences[1].clone(),
-                prior_operation,
-                DelegateMode::Spawn,
-            ))
+            .spawn_child(spawn_request(occurrences[1].clone(), prior_operation))
             .await
             .expect("prior operation spawn child registers");
-        let detached = harness
+        let second_owned = harness
             .supervisor
-            .spawn_child(spawn_request(
-                occurrences[2].clone(),
-                harness.operation,
-                DelegateMode::Detached,
-            ))
+            .spawn_child(spawn_request(occurrences[2].clone(), harness.operation))
             .await
-            .expect("detached child registers");
-        let await_supervisor = harness.supervisor.clone();
-        let await_operation = harness.operation;
-        let await_occurrence = occurrences[3].clone();
-        let await_task = tokio::spawn(async move {
-            await_supervisor
-                .spawn_child(spawn_request(
-                    await_occurrence,
-                    await_operation,
-                    DelegateMode::Await,
-                ))
-                .await
-        });
-        wait_for_factory_starts(&harness.factory, 4).await;
-        assert_eq!(harness.supervisor.live_child_count(), 4);
-        let await_id = {
-            let state = harness.supervisor.lock();
-            state
-                .occurrences
-                .get(&OccurrenceKey::from(&occurrences[3]))
-                .cloned()
-                .expect("await child remains registered while its call waits")
-        };
+            .expect("second current operation spawn child registers");
+        wait_for_factory_starts(&harness.factory, 3).await;
+        assert_eq!(harness.supervisor.live_child_count(), 3);
 
         let current_snapshot =
             SubagentRuntimeBridge::operation_children(&harness.supervisor, harness.operation)
@@ -7042,11 +7134,11 @@ mod retained_lifecycle_tests {
             current_snapshot.runtime_key,
             harness.supervisor.inner.runtime_key
         );
-        assert_eq!(current_snapshot.waiting, vec![owned.id.clone()]);
+        assert_eq!(current_snapshot.waiting.len(), 2);
+        assert!(current_snapshot.waiting.contains(&owned.id));
+        assert!(current_snapshot.waiting.contains(&second_owned.id));
         assert!(current_snapshot.persistence_failures.is_empty());
         assert!(!current_snapshot.waiting.contains(&prior.id));
-        assert!(!current_snapshot.waiting.contains(&detached.id));
-        assert!(!current_snapshot.waiting.contains(&await_id));
 
         let prior_snapshot =
             SubagentRuntimeBridge::operation_children(&harness.supervisor, prior_operation)
@@ -7077,7 +7169,7 @@ mod retained_lifecycle_tests {
         let after_retirement =
             SubagentRuntimeBridge::operation_children(&harness.supervisor, harness.operation)
                 .expect("current operation remains open after child retirement");
-        assert!(after_retirement.waiting.is_empty());
+        assert_eq!(after_retirement.waiting, vec![second_owned.id.clone()]);
         assert!(after_retirement.persistence_failures.is_empty());
 
         tokio::time::timeout(
@@ -7091,103 +7183,6 @@ mod retained_lifecycle_tests {
             Err(ChildRunnerError::OperationFinished { operation })
                 if operation == harness.operation
         ));
-        drop(
-            tokio::time::timeout(Duration::from_secs(3), await_task)
-                .await
-                .expect("inline await returns after shutdown finalizes its child")
-                .expect("inline await task joins"),
-        );
-        assert_ne!(detached.id, prior.id);
-    }
-
-    #[tokio::test]
-    async fn supervisor_host_rejects_detached_when_capability_disallows_it() {
-        let harness = harness_with_capability(
-            "unsupported-detached-root",
-            ProviderMode::Wait,
-            ToolRegistry::new(),
-            None,
-            crate::tools::subagent::DelegationCapability::operation_only(),
-        )
-        .await;
-        let host = harness.supervisor.host();
-
-        let error = host
-            .spawn(spawn_request(
-                harness.occurrence.clone(),
-                harness.operation,
-                DelegateMode::Detached,
-            ))
-            .await
-            .expect_err("supervisor rejects detached work without its host capability");
-
-        assert!(matches!(error, SubagentError::DetachedUnavailable));
-        assert_eq!(harness.factory.starts.load(Ordering::Relaxed), 0);
-        assert!(
-            harness
-                .history
-                .get_subagent_by_occurrence(&harness.occurrence)
-                .await
-                .expect("occurrence lookup succeeds")
-                .is_none()
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn detached_child_survives_root_operation_close_and_global_shutdown_owns_it() {
-        let mut harness = harness(
-            "detached-lifecycle-root",
-            ProviderMode::Wait,
-            ToolRegistry::new(),
-            None,
-        )
-        .await;
-        let started = harness.factory.provider.started.notified();
-        let accepted = harness
-            .supervisor
-            .spawn_child(spawn_request(
-                harness.occurrence.clone(),
-                harness.operation,
-                DelegateMode::Detached,
-            ))
-            .await
-            .expect("detached child starts under a capable host");
-        tokio::time::timeout(Duration::from_secs(3), started)
-            .await
-            .expect("detached provider request begins");
-        let cell = harness
-            .supervisor
-            .child(&accepted.id)
-            .expect("detached child remains registered");
-
-        let root_cleanup = harness.supervisor.close_operation(harness.operation).await;
-        SubagentRuntimeBridge::finish_operation(&harness.supervisor, harness.operation);
-        assert!(root_cleanup.children.is_empty());
-        assert!(harness.supervisor.child(&accepted.id).is_some());
-        assert!(cell.intent_tx.borrow().is_none());
-        assert!(cell.view_tx.borrow().completion.is_none());
-        assert_eq!(harness.factory.provider.calls.load(Ordering::Relaxed), 1);
-
-        let shutdown = harness
-            .supervisor
-            .shutdown_all(Duration::from_secs(5))
-            .await;
-        assert!(
-            shutdown
-                .children
-                .iter()
-                .any(|child| child.id == accepted.id)
-        );
-        assert!(harness.supervisor.child(&accepted.id).is_none());
-        let row = harness
-            .history
-            .get_subagent("detached-lifecycle-root", &accepted.id)
-            .await
-            .expect("terminal record reads")
-            .expect("detached record remains durable");
-        assert!(matches!(row.status, SubagentRecordStatus::Terminal(_)));
-        let terminal = wait_for_terminal(&mut harness.events, &accepted.id).await;
-        assert!(matches!(terminal.as_ref(), SubagentEvent::Terminal { .. }));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7202,11 +7197,7 @@ mod retained_lifecycle_tests {
         let runtime = harness.supervisor.runtime_handle();
         let accepted = harness
             .supervisor
-            .spawn_child(spawn_request(
-                harness.occurrence.clone(),
-                harness.operation,
-                DelegateMode::Spawn,
-            ))
+            .spawn_child(spawn_request(harness.occurrence.clone(), harness.operation))
             .await
             .expect("child registers");
         tokio::time::timeout(
@@ -7291,7 +7282,6 @@ mod retained_lifecycle_tests {
             SubagentOccupancySnapshot {
                 capacity: MAX_CONCURRENT_CHILDREN,
                 operation_owned: 1,
-                detached: 0,
             }
         );
         assert!(!cancel.is_finished());
@@ -7381,7 +7371,6 @@ mod retained_lifecycle_tests {
                     call_id: next_call_id,
                 },
                 harness.operation,
-                DelegateMode::Spawn,
             ))
             .await
             .expect("confirmed retirement releases capacity for new work");
@@ -7476,11 +7465,7 @@ mod retained_lifecycle_tests {
 
         let accepted = harness
             .supervisor
-            .spawn_child(spawn_request(
-                harness.occurrence.clone(),
-                harness.operation,
-                DelegateMode::Spawn,
-            ))
+            .spawn_child(spawn_request(harness.occurrence.clone(), harness.operation))
             .await
             .expect("child registers");
         tokio::time::timeout(
@@ -7575,11 +7560,7 @@ mod retained_lifecycle_tests {
         .await;
         let accepted = harness
             .supervisor
-            .spawn_child(spawn_request(
-                harness.occurrence.clone(),
-                harness.operation,
-                DelegateMode::Spawn,
-            ))
+            .spawn_child(spawn_request(harness.occurrence.clone(), harness.operation))
             .await
             .expect("child registers");
         tokio::time::timeout(
@@ -7746,7 +7727,6 @@ mod retained_lifecycle_tests {
                     call_id: next_call_id,
                 },
                 harness.operation,
-                DelegateMode::Spawn,
             ))
             .await
             .expect("recovered capacity admits another child");
@@ -7779,6 +7759,7 @@ mod retained_lifecycle_tests {
             .register_subagent(SubagentRegistration {
                 id: first_id.clone(),
                 child_session_id: format!("subagent-{first_id}"),
+                continuation_of: None,
                 occurrence: harness.occurrence.clone(),
                 operation_id: Some(harness.operation.to_string()),
                 runtime_key: RuntimeKey::generate().expect("runtime key generates"),
@@ -7817,6 +7798,7 @@ mod retained_lifecycle_tests {
             .register_subagent(SubagentRegistration {
                 id: second_id.clone(),
                 child_session_id: format!("subagent-{second_id}"),
+                continuation_of: None,
                 occurrence: ToolCallOccurrence {
                     parent_session_id: "raw-status-page-root".to_string(),
                     issuing_message_id: second_message_id,
@@ -7904,6 +7886,7 @@ mod retained_lifecycle_tests {
             .register_subagent(SubagentRegistration {
                 id: first_id.clone(),
                 child_session_id: format!("subagent-{first_id}"),
+                continuation_of: None,
                 occurrence: harness.occurrence.clone(),
                 operation_id: Some(harness.operation.to_string()),
                 runtime_key: RuntimeKey::generate().expect("runtime key generates"),
@@ -7942,6 +7925,7 @@ mod retained_lifecycle_tests {
             .register_subagent(SubagentRegistration {
                 id: second_id.clone(),
                 child_session_id: format!("subagent-{second_id}"),
+                continuation_of: None,
                 occurrence: ToolCallOccurrence {
                     parent_session_id: "status-cursor-seam-root".to_string(),
                     issuing_message_id: second_message_id,
@@ -8021,7 +8005,7 @@ mod retained_lifecycle_tests {
         let operation = harness.operation;
         let spawn = tokio::spawn(async move {
             spawn_supervisor
-                .spawn_child(spawn_request(occurrence, operation, DelegateMode::Spawn))
+                .spawn_child(spawn_request(occurrence, operation))
                 .await
         });
         tokio::time::timeout(Duration::from_secs(3), gate.entered.notified())
@@ -8110,11 +8094,7 @@ mod retained_lifecycle_tests {
         .await;
         let accepted = harness
             .supervisor
-            .spawn_child(spawn_request(
-                harness.occurrence.clone(),
-                harness.operation,
-                DelegateMode::Spawn,
-            ))
+            .spawn_child(spawn_request(harness.occurrence.clone(), harness.operation))
             .await
             .expect("tracked child starts");
         tokio::time::timeout(Duration::from_secs(3), mutation_started.notified())
@@ -8232,6 +8212,7 @@ mod retained_lifecycle_tests {
             .register_subagent(SubagentRegistration {
                 id: cell.id.clone(),
                 child_session_id: cell.child_session_id.clone(),
+                continuation_of: None,
                 occurrence: cell.occurrence.clone(),
                 operation_id: Some(harness.operation.to_string()),
                 runtime_key: RuntimeKey::generate().expect("runtime key generates"),
@@ -8357,11 +8338,7 @@ mod retained_lifecycle_tests {
         .await;
         let accepted = harness
             .supervisor
-            .spawn_child(spawn_request(
-                harness.occurrence.clone(),
-                harness.operation,
-                DelegateMode::Spawn,
-            ))
+            .spawn_child(spawn_request(harness.occurrence.clone(), harness.operation))
             .await
             .expect("child registers");
         tokio::time::timeout(

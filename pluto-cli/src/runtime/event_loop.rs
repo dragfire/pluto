@@ -1297,6 +1297,7 @@ pub(crate) fn reduce_ui_message(
                 | UiCommand::GrantRevoked(_)
                 | UiCommand::DiffScanned(_)
                 | UiCommand::SubagentTranscriptLoaded { .. }
+                | UiCommand::SubagentActionFinished { .. }
                 | UiCommand::ModelCatalogRefreshed(_) => PromptDispatch::SubmitToRunner,
             };
             (
@@ -1576,7 +1577,6 @@ mod tests {
         assert!(state.update_subagent_occupancy(SubagentOccupancySnapshot {
             capacity,
             operation_owned: usize::from(capacity > 0),
-            detached: 0,
         }));
 
         let (draw, outcome) = handle_ui_message(UiMessage::Tick, &mut state, &deps, &mut host)

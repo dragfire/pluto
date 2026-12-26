@@ -130,13 +130,19 @@ The root agent gets five delegation tools when its runtime supports them:
 budget, tool filter, and transcript, but it does not receive these five tools
 and cannot delegate again.
 
-`delegate` accepts `mode = "await"` by default, or `"spawn"` / `"detached"`:
+`delegate` takes an agent, a prompt, and an optional title. It returns the
+child ID so the root can keep working. Before the turn finishes, Pluto waits
+for outstanding children and delivers notices that identify their stored
+reports. Use `subagent_result` to read those reports. Cancelling the turn
+cancels its children.
 
-| Mode | When the root tool returns | Ownership |
-|---|---|---|
-| `await` | after the child finishes and returns its bounded outcome | owned by the current prompt operation |
-| `spawn` | immediately with the stable child id | owned by the current prompt operation; its result can be collected while the root continues |
-| `detached` | immediately with the stable child id | survives the current prompt operation and remains available to later turns |
+Older callers can still pass `mode = "spawn"`. Calls requesting `await` or
+`detached` return a tool error. Existing sessions can still display reports
+from both former modes.
+
+Pass the terminal child ID as `continue_from` to continue its conversation
+with a new prompt. The continuation runs under the current parent turn and
+returns a new run ID for report collection. The previous run keeps its report.
 
 The child runtime appends reporting instructions to the child's system prompt;
 it does not change the root prompt or add a catalog setting. A child report uses
@@ -147,29 +153,31 @@ the last section), lists checks it actually ran and their outcomes, says
 unstructured reports retain the bounded fallback and do not acquire fabricated
 verification claims.
 
-When a detached child finishes, Pluto leaves a bounded completion notice
-pending for the root. At the next accepted model-request boundary, Pluto
-atomically inserts the notice into root history and marks it delivered. The
-root sees the child id, title, terminal status, and an instruction to call
-`subagent_result`. The bounded report stays in the durable child result and is
-returned on request; resuming the root does not restart the child.
+For existing detached children, Pluto can still deliver pending completion
+notices at the next accepted model request. Each notice points to a stored
+report. Resuming the root leaves the report available without restarting
+child work.
 
-The TUI supports all three modes and exposes the selected live child as a visible
-cancellation target: `Alt+j` / `Alt+k` selects root or child work, `Esc` cancels
-that selected child, and `Ctrl+o` opens its transcript. With no selected child,
+Open the TUI's subagent list with `Alt+a` or `/subagents` from the command
+palette. Use the task titles to find a conversation and press Enter to open
+its transcript. Press `Esc` to return to the list. Press `m` to message or
+`c` to cancel a running child. When the parent is idle, press `f` on a finished
+child to continue its conversation in a new turn.
+
+The TUI also exposes the selected live child as a visible cancellation target.
+`Alt+j` / `Alt+k` selects root or child work, `Esc` cancels
+that selected child, and `Ctrl+o` opens its transcript. A transcript opened
+from the child band closes to the parent with `Esc`. With no selected child,
 `Esc` keeps its normal root-cancellation behavior. Child output and token use
 stay scoped to the child view; they do not replace the root response or root
 context meter.
-Host-bound child tool calls enter the same approval modal, routed to the exact
-child id and request id. Root approvals have priority; queued child approvals
-remain available after the root prompt ends.
+Host-bound child tool calls enter the same approval modal. Pluto routes each
+decision by child ID and request ID. Root approvals have priority.
 
-Headless `pluto run` supports only operation-owned `await` and `spawn` and
-denies host-bound approvals because it has no trusted human channel. ACP v1 has
-no nested-agent record, so its adapter uses ordinary tool-call updates with
-parent scope and the exact issuing occurrence in `_meta`; child runs and their
-messages retain a scoped id and title. ACP supports operation-owned delegation
-and host approvals, while `detached` remains unavailable.
+Headless `pluto run` denies host-bound approvals because it has no trusted
+human channel. ACP v1 uses ordinary tool-call updates for child activity. The
+updates identify the parent scope and exact issuing occurrence in `_meta`.
+ACP supports host approvals.
 
 The runtime allows at most four live children. Status pages, `subagent_result`
 id lists and pages, and `subagent_cancel` id lists are each capped at 32; a status page is

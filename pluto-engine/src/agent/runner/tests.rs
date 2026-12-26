@@ -1992,6 +1992,22 @@ struct NeverRespondProvider {
     calls: std::sync::atomic::AtomicUsize,
 }
 
+#[derive(Debug)]
+struct ContinuationProviderProbe {
+    calls: std::sync::atomic::AtomicUsize,
+    tool_finished: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[derive(Debug)]
+struct ContinuationToolProbe {
+    observed: mpsc::UnboundedSender<(
+        String,
+        Option<OperationId>,
+        Option<crate::history::ToolCallOccurrence>,
+    )>,
+    tool_finished: Arc<std::sync::atomic::AtomicBool>,
+}
+
 async fn create_pending_detached_children(
     history: &crate::history::History,
     root: &str,
@@ -2044,6 +2060,7 @@ async fn create_pending_detached_children(
                 prompt: "inspect the fixture".to_string(),
                 title: format!("safe title {number}"),
                 started_at,
+                continuation_of: None,
             })
             .await
             .unwrap();
@@ -4342,4 +4359,331 @@ impl crate::providers::LlmProvider for NeverRespondProvider {
             }
         }))
     }
+}
+
+impl crate::registry::Named for ContinuationProviderProbe {
+    fn name(&self) -> &'static str {
+        "continuation-probe"
+    }
+}
+
+#[async_trait]
+impl crate::providers::LlmProvider for ContinuationProviderProbe {
+    async fn stream(
+        &self,
+        _history: &[crate::history::Message],
+        _tools: &[serde_json::Value],
+        _options: crate::providers::LlmRequestOptions,
+    ) -> std::result::Result<crate::providers::TokenStream, crate::providers::ProviderError> {
+        if !self
+            .tool_finished
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(crate::providers::ProviderError::Protocol {
+                provider: "continuation-probe".to_string(),
+                message: "delegate continuation must execute before the provider request"
+                    .to_string(),
+            });
+        }
+        self.calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(Box::pin(stream! {
+            yield Ok(crate::providers::StreamEvent::TextChunk(
+                "continued child answer".to_string(),
+            ));
+            yield Ok(crate::providers::StreamEvent::Done {
+                stop_reason: crate::providers::StopReason::EndTurn,
+                usage: None,
+            });
+        }))
+    }
+}
+
+impl crate::registry::Named for ContinuationToolProbe {
+    fn name(&self) -> &'static str {
+        "delegate"
+    }
+}
+
+#[async_trait]
+impl crate::tools::Tool for ContinuationToolProbe {
+    fn description(&self) -> &'static str {
+        "Test-only delegate continuation probe."
+    }
+
+    fn schema(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "continue_from": { "type": "string" },
+                "prompt": { "type": "string" }
+            },
+            "required": ["continue_from", "prompt"],
+            "additionalProperties": false
+        })
+    }
+
+    async fn execute(
+        &self,
+        _raw_args: &str,
+        _ctx: &crate::tools::ExecutionContext,
+        _grant: crate::tools::ExecutionGrant,
+    ) -> crate::tools::Result<crate::tools::ToolOutput> {
+        Ok("continued child".to_string().into())
+    }
+
+    async fn execute_invocation(
+        &self,
+        raw_args: &str,
+        _ctx: &crate::tools::ExecutionContext,
+        _grant: crate::tools::ExecutionGrant,
+        invocation: &crate::tools::ToolInvocation,
+    ) -> crate::tools::Result<crate::tools::ToolOutput> {
+        self.observed
+            .send((
+                raw_args.to_string(),
+                invocation.operation_id,
+                invocation.occurrence.clone(),
+            ))
+            .map_err(|_| crate::tools::ToolError::Execution {
+                message: "continuation observer ended".to_string(),
+            })?;
+        self.tool_finished
+            .store(true, std::sync::atomic::Ordering::Release);
+        Ok("continued child".to_string().into())
+    }
+}
+
+#[tokio::test]
+async fn direct_subagent_continuation_persists_and_dispatches_delegate_before_model() {
+    use crate::history::{HistoryEntry, Role};
+
+    let store = Arc::new(crate::history::History::in_memory().await.unwrap());
+    let tool_finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let provider = Arc::new(ContinuationProviderProbe {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        tool_finished: Arc::clone(&tool_finished),
+    });
+    let mut providers: crate::providers::LlmProviderRegistry = crate::registry::Registry::new();
+    providers.add(provider.clone());
+    let (observed_tx, mut observed_rx) = mpsc::unbounded_channel();
+    let mut tools: crate::tools::ToolRegistry = crate::registry::Registry::new();
+    tools.add(Arc::new(ContinuationToolProbe {
+        observed: observed_tx,
+        tool_finished,
+    }));
+    let (event_tx, mut event_rx) = mpsc::channel(64);
+    let (input_tx, input_rx) = mpsc::channel(1);
+    let runner = Arc::new(AgentRunner::new(
+        Arc::clone(&store),
+        providers,
+        tools,
+        crate::tools::ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
+        event_tx,
+        input_tx,
+        Arc::new(crate::agent::AgentSpec {
+            name: "test".to_string(),
+            provider: "continuation-probe".to_string(),
+            system_prompt: "test".to_string(),
+            tools: crate::agent::ToolFilter::All,
+            budget: crate::agent::PromptTurnBudget::default(),
+            max_history_bytes: None,
+        }),
+    ));
+    let running = Arc::clone(&runner);
+    let loop_task =
+        tokio::spawn(async move { running.run_loop("continuation-root", input_rx).await });
+    let id = crate::identity::SubagentId::try_from("sa_00000000000000000000000000000041")
+        .expect("fixture child id is canonical");
+    let prompt = "inspect the previous patch";
+    runner
+        .continue_subagent(id.clone(), prompt.to_string())
+        .await
+        .unwrap();
+
+    let (raw_args, operation, occurrence) =
+        tokio::time::timeout(Duration::from_secs(5), observed_rx.recv())
+            .await
+            .expect("delegate continuation should execute")
+            .expect("delegate observer should remain open");
+    let operation = operation.expect("accepted continuation owns a prompt operation");
+    let occurrence = occurrence.expect("delegate call has a durable occurrence");
+    assert_eq!(occurrence.parent_session_id, "continuation-root");
+    assert!(operation.get() > 0);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&raw_args).unwrap(),
+        serde_json::json!({ "continue_from": id.as_str(), "prompt": prompt })
+    );
+
+    let mut saw_tool_batch = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(event) = event_rx.recv().await {
+            match event {
+                AgentEvent::ToolBatch { calls, .. } => {
+                    saw_tool_batch = calls.iter().any(|call| call.name == "delegate");
+                }
+                AgentEvent::PromptTurnComplete { response } => {
+                    assert_eq!(response, "continued child answer");
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("continued prompt turn should complete");
+    assert!(saw_tool_batch);
+    assert_eq!(
+        provider.calls.load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "the provider runs after the direct delegate action returns"
+    );
+
+    let entries = store
+        .load_identified_entries("continuation-root")
+        .await
+        .unwrap();
+    let messages: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            HistoryEntry::Message(message) => Some((entry.id, message)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(messages[0].1.role, Role::User);
+    assert_eq!(messages[0].1.content, prompt);
+    let assistant_call = messages
+        .iter()
+        .find(|(message_id, message)| {
+            *message_id == occurrence.issuing_message_id
+                && message.role == Role::Assistant
+                && message.tool_calls.len() == 1
+        })
+        .expect("continuation is represented by one assistant tool occurrence");
+    assert_eq!(assistant_call.1.tool_calls[0].name, "delegate");
+    assert_eq!(assistant_call.1.tool_calls[0].id, occurrence.call_id);
+    assert!(messages.iter().any(|(_, message)| {
+        message.role == Role::Tool
+            && message.tool_call_id.as_deref() == Some(occurrence.call_id.as_str())
+    }));
+
+    runner.shutdown().await.unwrap();
+    loop_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn direct_subagent_continuation_returns_busy_error_while_parent_is_active() {
+    let store = Arc::new(crate::history::History::in_memory().await.unwrap());
+    let provider = Arc::new(NeverRespondProvider::default());
+    let mut providers: crate::providers::LlmProviderRegistry = crate::registry::Registry::new();
+    providers.add(provider.clone());
+    let tool_finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (observed_tx, _observed_rx) = mpsc::unbounded_channel();
+    let mut tools: crate::tools::ToolRegistry = crate::registry::Registry::new();
+    tools.add(Arc::new(ContinuationToolProbe {
+        observed: observed_tx,
+        tool_finished,
+    }));
+    let (event_tx, mut event_rx) = mpsc::channel(32);
+    let (input_tx, input_rx) = mpsc::channel(1);
+    let runner = Arc::new(AgentRunner::new(
+        store,
+        providers,
+        tools,
+        crate::tools::ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
+        event_tx,
+        input_tx,
+        Arc::new(crate::agent::AgentSpec {
+            name: "test".to_string(),
+            provider: "never-respond-probe".to_string(),
+            system_prompt: "test".to_string(),
+            tools: crate::agent::ToolFilter::All,
+            budget: crate::agent::PromptTurnBudget::default(),
+            max_history_bytes: None,
+        }),
+    ));
+    let running = Arc::clone(&runner);
+    let loop_task =
+        tokio::spawn(async move { running.run_loop("busy-continuation-root", input_rx).await });
+    runner.prompt("hold this turn".to_string()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), provider.started.notified())
+        .await
+        .expect("the parent model request should be active");
+
+    let id = crate::identity::SubagentId::try_from("sa_00000000000000000000000000000042")
+        .expect("fixture child id is canonical");
+    let error = runner
+        .continue_subagent(id, "continue it".to_string())
+        .await
+        .expect_err("a busy parent must reject direct continuation");
+    assert!(error.to_string().contains("parent turn is active"));
+
+    runner.cancel().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(event) = event_rx.recv().await {
+            if matches!(event, AgentEvent::PromptTurnCancelled) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the active prompt turn should be cancellable");
+    runner.shutdown().await.unwrap();
+    loop_task.await.unwrap().unwrap();
+}
+
+#[test]
+fn subagent_continuation_debug_omits_prompt_text() {
+    let request = crate::agent::SubagentContinuationRequest::new(
+        crate::identity::SubagentId::try_from("sa_00000000000000000000000000000043")
+            .expect("fixture child id is canonical"),
+        "sensitive continuation prompt",
+    );
+    let debug = format!("{request:?}");
+    assert!(debug.contains("prompt_bytes"));
+    assert!(!debug.contains("sensitive continuation prompt"));
+}
+
+#[tokio::test]
+async fn owner_protocol_precedes_queued_cancel_even_at_active_time_deadline() {
+    let (input_tx, mut input_rx) = mpsc::channel(1);
+    input_tx
+        .send(AgentInput::CancelRequested)
+        .await
+        .expect("bounded input channel has room for the cancel");
+    let operation = OperationId::generate().expect("operation identity is available");
+    let mut turn = super::TurnState::new(AgentState::AwaitingLlm {
+        phase: LlmPhase::Connecting,
+    });
+    turn.operation_id = Some(operation);
+    let mut budget = super::PromptTurnBudgetTracker::new(crate::agent::PromptTurnBudget {
+        max_active_secs: std::num::NonZeroU64::new(1).expect("one is nonzero"),
+        ..crate::agent::PromptTurnBudget::default()
+    });
+    budget.set_active(true, tokio::time::Instant::now() - Duration::from_secs(2));
+    turn.tracker = Some(budget);
+    turn.owner_protocol = Some(AgentInput::LlmCompleted {
+        calls: vec![crate::providers::ToolCall {
+            id: ToolCallId::from("direct-continuation-call"),
+            name: "delegate".to_string(),
+            args: "{\"continue_from\":\"sa_00000000000000000000000000000043\",\"prompt\":\"continue\"}"
+                .into(),
+        }],
+        issuing_message_id: Some(crate::history::MessageId::from(9)),
+        response: String::new(),
+        stop_reason: Some(crate::providers::StopReason::ToolCalls),
+        produced_text: false,
+        usage: None,
+    });
+
+    let first = turn.next_wake(&mut input_rx).await;
+    assert!(matches!(
+        first,
+        super::Wake::Input(input) if matches!(*input, AgentInput::LlmCompleted { .. })
+    ));
+    let second = turn.next_wake(&mut input_rx).await;
+    assert!(matches!(
+        second,
+        super::Wake::Input(input) if matches!(*input, AgentInput::CancelRequested)
+    ));
 }

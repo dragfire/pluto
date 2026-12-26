@@ -4,7 +4,7 @@ use crate::ui::components::transcript::{
     LiveRenderLiveness, render_cemented_block, render_child_live_item,
 };
 use crate::ui::components::{RegionView, ViewContext};
-use crate::ui::screen::subagents::{mode_label, status_label};
+use crate::ui::screen::subagents::status_label;
 use pluto_tui::render::Region;
 use pluto_tui::text::{styled, truncate_plain, wrap_styled};
 
@@ -43,12 +43,11 @@ impl SubagentInspectionView {
             ctx,
             start,
             &format!(
-                "↳ Child #{} {} [{}] · {} · {} · {} · {} tokens · {}",
+                "↳ Child #{} {} [{}] · {} · {} · {} tokens · {}",
                 child.snapshot.ordinal,
                 safe_text(&child.snapshot.agent, 48),
                 child.snapshot.id,
                 safe_text(&child.snapshot.title, 72),
-                mode_label(child.snapshot.mode),
                 child.tool_count_label(),
                 child.token_spend().total(),
                 status_label(&child.snapshot.status),
@@ -228,6 +227,8 @@ mod tests {
             id: id.clone(),
             parent_session_id: "root".to_string(),
             child_session_id: "child".to_string(),
+            continuation_of: None,
+            history_start_message_id: 0.into(),
             ordinal: 1,
             occurrence: ToolCallOccurrence {
                 parent_session_id: "root".to_string(),

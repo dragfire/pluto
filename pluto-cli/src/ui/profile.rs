@@ -8,15 +8,17 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use pluto_engine::agent::{
-    AgentEvent, ApprovalCall, SubagentOccupancySnapshot, ToolBatchCall, ToolStatus,
+    AgentEvent, ApprovalCall, BudgetUsage, SubagentOccupancySnapshot, ToolBatchCall, ToolStatus,
 };
-use pluto_engine::history::SubagentMode;
 use pluto_engine::history::ToolCallOccurrence;
 use pluto_engine::history::{HistoryEntry, Message, Role};
+use pluto_engine::history::{SubagentMode, SubagentTerminalStatus};
 use pluto_engine::identity::SubagentId;
 use pluto_engine::providers::ToolCallId;
 use pluto_engine::tools::ApprovalReason;
-use pluto_engine::tools::subagent::{SubagentEvent, SubagentSnapshot, SubagentStatus};
+use pluto_engine::tools::subagent::{
+    OutcomeTruncation, SubagentEvent, SubagentOutcome, SubagentSnapshot, SubagentStatus,
+};
 
 use crate::runtime::event_loop::{UiMessage, reduce_ui_message};
 use crate::runtime::renderer::{ActiveRenderer, FrameRequest};
@@ -585,10 +587,12 @@ pub struct StateBandWorkloadMetrics {
     pub max_frame_rows: usize,
     pub payload_bytes: usize,
     pub line_breaks: usize,
+    pub child_outcome_frames: usize,
 }
 
+const SUBAGENT_PROFILE_SESSION: &str = "profile-state-band-root";
+
 fn seed_subagent_profile_workload(screen: &mut Screen) -> Result<()> {
-    const ROOT: &str = "profile-state-band-root";
     let calls = (1..=3)
         .map(|ordinal| ToolBatchCall {
             id: format!("profile-delegate-{ordinal}"),
@@ -615,7 +619,7 @@ fn seed_subagent_profile_workload(screen: &mut Screen) -> Result<()> {
                     status: SubagentStatus::Working,
                 },
                 occurrence: ToolCallOccurrence {
-                    parent_session_id: ROOT.to_string(),
+                    parent_session_id: SUBAGENT_PROFILE_SESSION.to_string(),
                     issuing_message_id: 90.into(),
                     call_id: ToolCallId::from(format!("profile-delegate-{ordinal}")),
                 },
@@ -624,10 +628,8 @@ fn seed_subagent_profile_workload(screen: &mut Screen) -> Result<()> {
             },
         );
     }
-    // Settle the delegate calls too, so the profile covers the cemented
-    // subagent row and not only the child views. That row parses both of its
-    // payloads and builds its whole view for the truncation predicate, per row
-    // per frame — a cost no other tool's row pays.
+    // Settle the delegate calls too, so the profile covers receipt suppression
+    // alongside child lifecycle rows and child views.
     for ordinal in 1..=3u16 {
         screen.on_event(AgentEvent::ToolStarted {
             id: format!("profile-delegate-{ordinal}"),
@@ -694,18 +696,48 @@ fn seed_subagent_profile_workload(screen: &mut Screen) -> Result<()> {
     Ok(())
 }
 
+fn finish_profile_child(screen: &mut Screen, ordinal: u16) -> Result<()> {
+    let id = SubagentId::try_from(format!("sa_{ordinal:032x}"))
+        .with_context(|| format!("invalid profile child id for ordinal {ordinal}"))?;
+    screen.on_subagent_event(
+        id.clone(),
+        ordinal,
+        SubagentEvent::Terminal {
+            snapshot: SubagentSnapshot {
+                id,
+                ordinal,
+                agent: "reviewer".into(),
+                title: format!("Review module {ordinal}"),
+                mode: SubagentMode::Spawn,
+                status: SubagentStatus::Finished(SubagentTerminalStatus::Completed),
+            },
+            outcome: SubagentOutcome {
+                status: SubagentTerminalStatus::Completed,
+                summary: "Profiled child completed its review.".into(),
+                changed_files: Default::default(),
+                verification: Vec::new(),
+                unresolved: Vec::new(),
+                truncation: OutcomeTruncation::default(),
+            },
+            usage: BudgetUsage::default(),
+        },
+    );
+    Ok(())
+}
+
 /// Profile the persistent state band's recurring repaint path. The scripted
 /// events cover its owned surfaces in the same production frame pipeline: a
 /// connecting request, fresh reasoning, a quiet model wait, an owned-child wait
-/// and resumed request, an executing compact activity rail, a dedicated
-/// approval surface, and the terminal fault block.
+/// and resumed request, pending and settled report collection, an executing
+/// compact activity rail, a dedicated approval surface, and the terminal fault
+/// block.
 pub fn profile_state_band_workload(registry: &CommandRegistry) -> Result<StateBandWorkloadMetrics> {
     let size = Size::new(100, 30);
     let content_width =
         inline_content_width(size.width).context("state-band profile width is too narrow")?;
     let compiler = FrameCompiler::new(Theme::dark());
     let mut screen = Screen::new();
-    screen.start_session("profile-state-band-root");
+    screen.start_session(SUBAGENT_PROFILE_SESSION);
     screen.set_activity_detail(ActivityDetail::Compact);
     screen.set_model("anthropic/claude-opus-5".into());
     set_input_with_registry(&mut screen, "profile state-band rendering", registry);
@@ -731,6 +763,12 @@ pub fn profile_state_band_workload(registry: &CommandRegistry) -> Result<StateBa
             size,
         );
         metrics.max_frame_rows = metrics.max_frame_rows.max(frame.lines.len());
+        metrics.child_outcome_frames += usize::from(
+            frame
+                .lines
+                .iter()
+                .any(|line| line.plain_text().contains("#3 Review module 3 · completed")),
+        );
         driver
             .render(&frame, previous)
             .context("production state-band render failed")?
@@ -762,6 +800,21 @@ pub fn profile_state_band_workload(registry: &CommandRegistry) -> Result<StateBa
     screen.on_event(AgentEvent::TextChunk(
         "The model resumes after its owned children finish.".into(),
     ));
+    render(&screen, &mut previous, &mut metrics)?;
+
+    screen.on_event(AgentEvent::ToolStarted {
+        id: "state-band-profile-report".into(),
+        name: "subagent_result".into(),
+        args: r#"{"mode":"all"}"#.into(),
+    });
+    render(&screen, &mut previous, &mut metrics)?;
+    screen.on_event(AgentEvent::ToolResult {
+        id: "state-band-profile-report".into(),
+        name: "subagent_result".into(),
+        output: r#"{"finished":[],"pending":[],"failed":[],"failed_rows":[],"timed_out":false}"#
+            .into(),
+        status: ToolStatus::Ok,
+    });
     render(&screen, &mut previous, &mut metrics)?;
 
     screen.on_event(AgentEvent::ToolStarted {
@@ -816,6 +869,9 @@ pub fn profile_state_band_workload(registry: &CommandRegistry) -> Result<StateBa
             reason: ApprovalReason::ExplicitHostRequest,
         }],
     });
+    render(&screen, &mut previous, &mut metrics)?;
+
+    finish_profile_child(&mut screen, 3)?;
     render(&screen, &mut previous, &mut metrics)?;
 
     screen.on_event(AgentEvent::Error(
@@ -1599,8 +1655,13 @@ pub fn profile_child_session_view_workload(
         .len()
         .saturating_sub(scrollback_before_idle);
 
+    finish_profile_child(&mut screen, ordinal)?;
     screen.handle_overlay_key(Key::Esc);
-    let closed = compile(&mut screen);
+    let closed_view = frame_of(&mut screen);
+    if !shows(&closed_view, "#1 Review module 1 · completed") {
+        anyhow::bail!("child session profile did not render its parent outcome row");
+    }
+    let closed = compiler.compile_layout(closed_view, size);
     driver
         .render(&closed, &previous)
         .context("child view close failed")?
@@ -1610,6 +1671,138 @@ pub fn profile_child_session_view_workload(
     metrics.payload_bytes += close.payload_bytes;
     metrics.close_line_breaks = close.line_breaks;
     metrics.close_purge_count = close.purge_count;
+    Ok(metrics)
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SubagentPickerMetrics {
+    pub frames: usize,
+    pub payload_bytes: usize,
+    pub list_payload_bytes: usize,
+    pub child_session_payload_bytes: usize,
+    pub return_payload_bytes: usize,
+    pub editor_payload_bytes: usize,
+}
+
+/// Profile the list, child transcript round trip, message editor, and pending
+/// action. Keystrokes go through the same overlay handler as terminal input.
+pub fn profile_subagent_picker_workload(
+    registry: &CommandRegistry,
+) -> Result<SubagentPickerMetrics> {
+    let size = Size::new(100, 30);
+    let content_width =
+        inline_content_width(size.width).context("subagent picker profile width is too narrow")?;
+    let mut screen = Screen::new();
+    screen.start_session(SUBAGENT_PROFILE_SESSION);
+    seed_subagent_profile_workload(&mut screen)?;
+    set_input_with_registry(&mut screen, "/subagents", registry);
+    let effects = crate::ui::command::dispatch::submit(&mut screen, registry);
+    if !effects.is_empty()
+        || screen
+            .modals()
+            .overlay()
+            .is_none_or(|overlay| overlay.subagent_picker_ref().is_none())
+    {
+        anyhow::bail!("/subagents did not open the picker locally");
+    }
+
+    let compiler = FrameCompiler::new(Theme::dark());
+    let mut driver = FrameDriver::new(CountingBackend::new(size.width, size.height));
+    let compile = |screen: &mut Screen| {
+        compiler.compile_layout(
+            view::layout_with_registry(
+                screen,
+                content_width,
+                size.height,
+                compiler.theme(),
+                registry,
+            ),
+            size,
+        )
+    };
+    let mut metrics = SubagentPickerMetrics::default();
+    let mut previous = compile(&mut screen);
+    driver
+        .render(&previous, &RenderFrame::default())
+        .context("subagent picker initial render failed")?
+        .expect_drawn();
+    metrics.frames += 1;
+    let initial = driver.backend_mut().take_work();
+    metrics.payload_bytes += initial.payload_bytes;
+    metrics.list_payload_bytes += initial.payload_bytes;
+
+    let open = screen.handle_overlay_key(Key::Enter);
+    let [crate::ui::contract::UiEffect::LoadSubagentTranscript { id, request }] = open.as_slice()
+    else {
+        anyhow::bail!("subagent picker did not request the selected transcript");
+    };
+    screen.install_subagent_transcript(id, *request, Ok(Vec::new()));
+    if screen
+        .modals()
+        .overlay()
+        .is_none_or(|overlay| overlay.child_session_ref().is_none())
+    {
+        anyhow::bail!("subagent picker did not open the child transcript");
+    }
+    let child_view = compile(&mut screen);
+    driver
+        .render(&child_view, &previous)
+        .context("subagent child transcript render failed")?
+        .expect_drawn();
+    previous = child_view;
+    metrics.frames += 1;
+    let child_work = driver.backend_mut().take_work();
+    metrics.payload_bytes += child_work.payload_bytes;
+    metrics.child_session_payload_bytes += child_work.payload_bytes;
+
+    if !screen.handle_overlay_key(Key::Esc).is_empty()
+        || screen
+            .modals()
+            .overlay()
+            .is_none_or(|overlay| overlay.subagent_picker_ref().is_none())
+    {
+        anyhow::bail!("Escape did not return to the subagent picker");
+    }
+    let returned = compile(&mut screen);
+    driver
+        .render(&returned, &previous)
+        .context("subagent picker return render failed")?
+        .expect_drawn();
+    previous = returned;
+    metrics.frames += 1;
+    let return_work = driver.backend_mut().take_work();
+    metrics.payload_bytes += return_work.payload_bytes;
+    metrics.return_payload_bytes += return_work.payload_bytes;
+
+    let mut render_after_key = |screen: &mut Screen, message: &'static str| -> Result<()> {
+        let next = compile(screen);
+        driver
+            .render(&next, &previous)
+            .context(message)?
+            .expect_drawn();
+        previous = next;
+        metrics.frames += 1;
+        let work = driver.backend_mut().take_work();
+        metrics.payload_bytes += work.payload_bytes;
+        metrics.editor_payload_bytes += work.payload_bytes;
+        Ok(())
+    };
+    screen.handle_overlay_key(Key::Char('m'));
+    render_after_key(&mut screen, "subagent message editor render failed")?;
+    for character in "Please inspect the updated parsing path and its error cases.".chars() {
+        screen.handle_overlay_key(Key::Char(character));
+    }
+    render_after_key(&mut screen, "subagent message typing render failed")?;
+    let action = screen.handle_overlay_key(Key::Enter);
+    if !action.iter().any(|effect| {
+        matches!(
+            effect,
+            crate::ui::contract::UiEffect::ExecuteSubagentAction { .. }
+        )
+    }) {
+        anyhow::bail!("subagent picker did not emit its message action");
+    }
+    render_after_key(&mut screen, "subagent pending action render failed")?;
     Ok(metrics)
 }
 
@@ -1697,7 +1890,6 @@ pub fn profile_subagent_occupancy_workload(
     screen.update_subagent_occupancy(SubagentOccupancySnapshot {
         capacity,
         operation_owned: usize::from(capacity > 0),
-        detached: 0,
     });
 
     let compiler = FrameCompiler::new(Theme::dark());
@@ -1719,11 +1911,9 @@ pub fn profile_subagent_occupancy_workload(
 
     for step in 0..frames {
         let total = step % capacity.saturating_add(1);
-        let operation_owned = total / 2;
         screen.update_subagent_occupancy(SubagentOccupancySnapshot {
             capacity,
-            operation_owned,
-            detached: total - operation_owned,
+            operation_owned: total,
         });
         let next = compiler.compile_layout(
             view::layout_with_registry(
@@ -2217,16 +2407,28 @@ pub fn run_resize_profiler() -> Result<()> {
     );
     let state_band = profile_state_band_workload(&registry)?;
     println!(
-        "source-backed state band: frames={} max-rows={} bytes={} line-breaks={}",
+        "source-backed state band: frames={} max-rows={} bytes={} line-breaks={} child-outcome-frames={}",
         state_band.frames,
         state_band.max_frame_rows,
         state_band.payload_bytes,
         state_band.line_breaks,
+        state_band.child_outcome_frames,
     );
     let occupancy = profile_subagent_occupancy_workload(&registry, 12)?;
     println!(
         "source-backed subagent occupancy: frames={} bytes={} line-breaks={}",
         occupancy.frames, occupancy.payload_bytes, occupancy.line_breaks,
+    );
+    let subagent_picker = profile_subagent_picker_workload(&registry)?;
+    println!(
+        "source-backed subagent picker: frames={} bytes={} list-bytes={} child-view-bytes={} \
+         return-bytes={} editor-bytes={}",
+        subagent_picker.frames,
+        subagent_picker.payload_bytes,
+        subagent_picker.list_payload_bytes,
+        subagent_picker.child_session_payload_bytes,
+        subagent_picker.return_payload_bytes,
+        subagent_picker.editor_payload_bytes,
     );
     let palette = profile_palette_reflow_workload(&registry)?;
     println!(
@@ -2306,7 +2508,7 @@ mod tests {
         profile_palette_reflow_workload, profile_production_resize_workload,
         profile_reasoning_fold_workload, profile_startup_floor_append_workload,
         profile_state_band_workload, profile_subagent_occupancy_workload,
-        profile_theme_switch_workload,
+        profile_subagent_picker_workload, profile_theme_switch_workload,
     };
     use crate::ui::command::test_registry;
 
@@ -2394,10 +2596,19 @@ mod tests {
     #[test]
     fn state_band_profile_covers_its_owned_state_transitions() {
         let metrics = profile_state_band_workload(&test_registry()).unwrap();
-        assert_eq!(metrics.frames, 11);
+        assert_eq!(metrics.frames, 14);
         assert!(metrics.max_frame_rows > 0);
         assert!(metrics.payload_bytes > 0);
         assert!(metrics.line_breaks > 0);
+        assert!(metrics.child_outcome_frames > 0);
+    }
+
+    #[test]
+    fn subagent_picker_profile_covers_child_view_return_navigation() {
+        let metrics = profile_subagent_picker_workload(&test_registry()).unwrap();
+        assert_eq!(metrics.frames, 6);
+        assert!(metrics.child_session_payload_bytes > 0);
+        assert!(metrics.return_payload_bytes > 0);
     }
 
     #[test]
