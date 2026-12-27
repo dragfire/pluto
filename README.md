@@ -6,6 +6,11 @@
 
 A coding agent for your terminal, built in Rust.
 
+**Pluto doesn’t bundle a model.** Use an OpenRouter or OpenCode API key to
+access hosted models, including open-weight models. For local inference, any
+server that supports OpenAI-compatible Chat Completions with streaming and tool
+calling should work.
+
 ![Pluto's terminal interface coordinating subagents to build a tic-tac-toe game](docs/assets/pluto-tic-tac-toe.gif)
 
 > **Pre-1.0:** Configuration, session data, and Rust APIs may change without
@@ -34,23 +39,24 @@ cargo install --locked --git https://github.com/dragfire/pluto --bin pluto pluto
 
 ## Quick start
 
-Try the interface without credentials or network access:
+Try the scripted UI demo without credentials or network access:
 
 ```bash
 pluto --mock
 ```
 
-To connect a hosted model, add a provider and start Pluto:
+Choose one provider:
 
-```bash
-pluto providers add openrouter
-pluto
-```
+| Provider | What you need | Setup |
+|---|---|---|
+| OpenRouter | API key | `pluto providers add openrouter` |
+| OpenCode | API key | `pluto providers add opencode` |
+| LM Studio (built-in) | Local server with a tool-capable model; no API key | `pluto providers add lmstudio` |
+| Custom local server (e.g. an Unsloth model served by `llama.cpp`) | Server base URL. Setup prompts for an API key | [Configuration guide](docs/CONFIGURATION.md#providers-and-models) |
 
-Pluto prompts for the API key without echoing it, checks it before storing, and
-keeps it in `~/.pluto/credentials.toml`, separate from configuration. On first
-launch, choose a model in the picker. `/model` opens it again. LM Studio is also
-supported for local models without a key.
+Then run `pluto` and choose a model. Provider keys are checked before
+Pluto stores them in `~/.pluto/credentials.toml`, separate from configuration.
+`/model` opens the picker again.
 
 In the composer, `Up` and `Down` recall submitted prompts; moving past the newest
 prompt restores your draft. With the `/` command menu open, those keys move the
