@@ -7,6 +7,7 @@ mod cache;
 mod lmstudio;
 mod metadata;
 mod opencode;
+mod opencode_go;
 mod openrouter;
 mod refresh;
 
@@ -17,6 +18,7 @@ pub use cache::{
 pub use lmstudio::LmStudioSource;
 pub use metadata::{MetadataAdapter, MetadataError, MetadataProvider, MetadataResult};
 pub use opencode::OpenCodeSource;
+pub use opencode_go::OpenCodeGoSource;
 pub use openrouter::OpenRouterSource;
 pub use refresh::{
     AUTOMATIC_RETRY_COOLDOWN, CacheWriteStatus, HOSTED_STALE_AFTER, LM_STUDIO_STALE_AFTER,
@@ -206,6 +208,9 @@ fn source_for_classified(
         }
         EndpointKind::BuiltIn(ProviderKind::Opencode) => {
             Box::new(OpenCodeSource::new(client, provider, base_url, api_key))
+        }
+        EndpointKind::BuiltIn(ProviderKind::OpencodeGo) => {
+            Box::new(OpenCodeGoSource::new(client, provider, base_url, api_key))
         }
         EndpointKind::BuiltIn(ProviderKind::Lmstudio) => {
             Box::new(LmStudioSource::new(client, provider, base_url, api_key))

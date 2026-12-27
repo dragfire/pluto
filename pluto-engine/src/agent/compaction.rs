@@ -98,6 +98,8 @@ not offer to continue.";
 /// One conversation span handed to a compactor.
 #[derive(Debug, Clone)]
 pub struct CompactionRequest {
+    /// Stable identity shared with regular model requests from this session.
+    pub session_id: String,
     /// The messages being summarized, oldest first.
     pub covered: Vec<Message>,
 }
@@ -178,7 +180,7 @@ impl CompactionOutcome {
 #[derive(Debug)]
 pub struct ModelCompactor {
     provider: Arc<dyn LlmProvider>,
-    options: LlmRequestOptions,
+    reasoning_effort: Option<crate::config::ReasoningEffort>,
     model_silence_timeout: Duration,
 }
 
@@ -189,10 +191,7 @@ impl ModelCompactor {
         let reasoning_effort = provider.summary_reasoning_effort();
         Self {
             provider,
-            options: LlmRequestOptions {
-                reasoning_effort,
-                max_output_tokens: Some(SUMMARY_MAX_OUTPUT_TOKENS),
-            },
+            reasoning_effort,
             model_silence_timeout,
         }
     }
@@ -218,7 +217,15 @@ impl ModelCompactor {
         // tools invites a tool call this code path has nowhere to dispatch.
         let mut stream = tokio::time::timeout(
             self.model_silence_timeout,
-            self.provider.stream(&messages, &[], self.options),
+            self.provider.stream(
+                &messages,
+                &[],
+                LlmRequestOptions {
+                    reasoning_effort: self.reasoning_effort,
+                    max_output_tokens: Some(SUMMARY_MAX_OUTPUT_TOKENS),
+                    conversation_id: Some(request.session_id.clone()),
+                },
+            ),
         )
         .await
         .map_err(|_| ProviderError::TimedOut {

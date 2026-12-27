@@ -250,7 +250,7 @@ impl AgentRunner {
         self.execution_context.policy().set_approval(policy);
     }
 
-    pub(super) fn request_options(&self) -> LlmRequestOptions {
+    pub(super) fn request_options(&self, conversation_id: &str) -> LlmRequestOptions {
         LlmRequestOptions {
             reasoning_effort: *self
                 .reasoning_effort
@@ -259,6 +259,7 @@ impl AgentRunner {
             // A turn's completion is deliberately unbounded; see
             // `LlmRequestOptions::max_output_tokens`.
             max_output_tokens: None,
+            conversation_id: Some(conversation_id.to_string()),
         }
     }
 

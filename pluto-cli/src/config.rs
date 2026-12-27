@@ -65,7 +65,7 @@ active_provider = ""
 
 # Model endpoints. Prefer `/provider add` (or `pluto providers add`) over
 # hand-editing — it validates the credential and writes this section for you.
-# Built-in provider names: "openrouter", "opencode", "lmstudio".
+# Built-in provider names: "openrouter", "opencode", "opencode-go", "lmstudio".
 # Any other name is a custom OpenAI-compatible endpoint and needs base_url.
 #
 # [providers.openrouter]               # example

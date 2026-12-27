@@ -42,9 +42,11 @@ model = "local-small"
 max_context_size = 123456
 ```
 
-Three providers are built in and know their own base URL and credential
-variable: `openrouter` and `opencode` (both need a key and expose model
-catalogs), and `lmstudio` (a local server, no key). LM Studio discovery uses
+Four providers are built in and know their own base URL and credential
+variable: `openrouter`, `opencode` (OpenCode Zen), and `opencode-go` (OpenCode
+Go; all need a key and expose model catalogs), and `lmstudio` (a local server,
+no key). OpenCode Go uses its own subscription endpoint and `OPENCODE_GO_API_KEY`;
+OpenCode Zen continues to use `OPENCODE_API_KEY`. LM Studio discovery uses
 its compatible `/v1/models` endpoint and optionally enriches exact entries
 from `/api/v1/models`; an unavailable native endpoint does not remove valid
 compatible results. Any other name is a custom OpenAI-compatible endpoint and

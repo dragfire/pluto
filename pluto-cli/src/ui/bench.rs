@@ -333,7 +333,7 @@ pub enum Workload {
 fn bench_model_catalog(generation: usize) -> BTreeMap<String, ModelDescriptor> {
     const MODELS: usize = 342;
     const VENDORS: usize = 12;
-    let providers = ["openrouter", "opencode", "lmstudio"];
+    let providers = ["openrouter", "opencode", "opencode-go", "lmstudio"];
     let retained = if generation == 0 { MODELS } else { MODELS - 1 };
     let mut models = (0..retained)
         .map(|index| {
@@ -380,7 +380,7 @@ fn bench_model_catalog(generation: usize) -> BTreeMap<String, ModelDescriptor> {
 /// stopped covering what a post-refresh frame actually does: a delta lookup per
 /// visible row, and the tab-row freshness measured against the clock.
 fn bench_refresh_report(catalog: &BTreeMap<String, ModelDescriptor>) -> RefreshReport {
-    let providers = ["openrouter", "opencode", "lmstudio"];
+    let providers = ["openrouter", "opencode", "opencode-go", "lmstudio"];
     let checked_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_secs())
@@ -998,6 +998,7 @@ impl RenderCase {
                 screen.selection_mut().set_provider_catalog(vec![
                     ProviderOption::new("openrouter", "OpenRouter models", true, false),
                     ProviderOption::new("opencode", "OpenCode Zen models", true, false),
+                    ProviderOption::new("opencode-go", "OpenCode Go models", true, false),
                 ]);
                 screen.open_provider_setup();
             }

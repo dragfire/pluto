@@ -66,7 +66,7 @@ labeled explicitly as such — nothing here is aspirational unless marked.
                                 │ HTTPS (reqwest)
 ┌──────────────────────────────▼──────────────────────────────────────────┐
 │ External LLM endpoints: OpenRouter, Google Gemini, LM Studio (local),  │
-│ OpenCode Zen — all speak either an OpenAI-compatible chat/completions  │
+│ OpenCode Zen, OpenCode Go — all speak either an OpenAI-compatible chat/completions  │
 │ SSE format or Gemini's own generateContent SSE format                 │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
@@ -446,7 +446,7 @@ On boot, persisted `AwaitingLlm`, `AwaitingApproval`, or `ExecutingTools` state 
 
 ## Providers
 
-`pluto-engine/src/providers/mod.rs` defines `LlmProvider` (`stream(history, tools, options) -> TokenStream`) and `build_registry()`, which builds one provider instance per configured endpoint and per merged catalog entry. Implementations: `openai::OpenAiCompatibleProvider` (used for OpenRouter, OpenCode, LM Studio, and any OpenAI-compatible endpoint), and `openrouter` (a thin constructor over it). There is no working Google provider; `[providers.google]` parses only so it can be rejected at the point of use. All speak SSE and parse into the shared `StreamEvent` enum (`TextChunk`, `ReasoningChunk`, `ToolCalls`, `Done{stop_reason, usage}`, `Error`). Credential env vars are read once at registry construction (`OPENROUTER_API_KEY`, `DUMMY_KEY` for LM Studio, `OPENCODE_API_KEY`) and the same variable names are what `credential_environment()` feeds to `ExecutionPolicy::excluded_environment` for `bash` to strip.
+`pluto-engine/src/providers/mod.rs` defines `LlmProvider` (`stream(history, tools, options) -> TokenStream`) and `build_registry()`, which builds one provider instance per configured endpoint and per merged catalog entry. Implementations: `openai::OpenAiCompatibleProvider` (used for OpenRouter, OpenCode Zen, OpenCode Go, LM Studio, and any OpenAI-compatible endpoint), and `openrouter` (a thin constructor over it). There is no working Google provider; `[providers.google]` parses only so it can be rejected at the point of use. All speak SSE and parse into the shared `StreamEvent` enum (`TextChunk`, `ReasoningChunk`, `ToolCalls`, `Done{stop_reason, usage}`, `Error`). Credential env vars are read once at registry construction (`OPENROUTER_API_KEY`, `DUMMY_KEY` for LM Studio, `OPENCODE_API_KEY` for OpenCode Zen, `OPENCODE_GO_API_KEY` for OpenCode Go) and the same variable names are what `credential_environment()` feeds to `ExecutionPolicy::excluded_environment` for `bash` to strip.
 
 A provider instance is bound to one model and carries that model's capabilities — its `ReasoningStyle` and whether it accepts tools. Request construction reads them rather than branching on the provider's name, because the reasoning wire shape is a property of the model, not the endpoint: one endpoint serves models wanting `reasoning: {effort}`, models wanting `reasoning_effort`, and models that reject both.
 

@@ -283,7 +283,10 @@ impl AgentRunner {
         let reserved_tokens = u64::try_from(summary_request_bytes.div_ceil(BYTES_PER_TOKEN))
             .unwrap_or(u64::MAX)
             .saturating_add(u64::from(SUMMARY_MAX_OUTPUT_TOKENS));
-        let input = CompactionRequest { covered };
+        let input = CompactionRequest {
+            session_id: session_id.to_string(),
+            covered,
+        };
 
         let (decision_tx, decision_rx) = tokio::sync::oneshot::channel();
         self.input_tx

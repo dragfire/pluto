@@ -287,6 +287,7 @@ pub fn provider_mapping(provider: &str, explicit: Option<&str>) -> Option<Metada
         .or_else(|| match provider {
             "openrouter" => MetadataProvider::new("openrouter"),
             "opencode" => MetadataProvider::new("opencode"),
+            "opencode-go" => MetadataProvider::new("opencode-go"),
             "lmstudio" => MetadataProvider::new("lmstudio"),
             _ => None,
         })
@@ -382,6 +383,22 @@ mod tests {
                 .expect("mapping")
                 .as_str(),
             "openai"
+        );
+    }
+
+    #[test]
+    fn opencode_go_uses_its_own_metadata_mapping() {
+        assert_eq!(
+            provider_mapping("opencode-go", None)
+                .expect("Go mapping")
+                .as_str(),
+            "opencode-go"
+        );
+        assert_eq!(
+            provider_mapping("opencode", None)
+                .expect("Zen mapping")
+                .as_str(),
+            "opencode"
         );
     }
 }

@@ -43,7 +43,7 @@ pub struct ProviderChoice {
     pub syncable: bool,
 }
 
-pub const BUILT_IN_PROVIDERS: [ProviderChoice; 3] = [
+pub const BUILT_IN_PROVIDERS: [ProviderChoice; 4] = [
     ProviderChoice {
         name: "openrouter",
         description: "Hundreds of models behind one key",
@@ -55,6 +55,13 @@ pub const BUILT_IN_PROVIDERS: [ProviderChoice; 3] = [
         name: "opencode",
         description: "OpenCode Zen",
         base_url: "https://opencode.ai/zen/v1",
+        needs_key: true,
+        syncable: true,
+    },
+    ProviderChoice {
+        name: "opencode-go",
+        description: "OpenCode Go subscription",
+        base_url: "https://opencode.ai/inference/go/v1",
         needs_key: true,
         syncable: true,
     },
@@ -625,6 +632,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn adding_opencode_go_persists_its_separate_key_and_catalog() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let paths = ProviderPaths {
+            config: home.path().join("config.toml"),
+            credentials: home.path().join("credentials.toml"),
+            models: home.path().join("models.toml"),
+        };
+        std::fs::write(
+            &paths.config,
+            "[model_catalog]\nmetadata_enrichment = false\n",
+        )
+        .expect("write config with metadata enrichment disabled");
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                include_str!("../../../pluto-engine/tests/fixtures/opencode_go_models.json"),
+                "application/json",
+            ))
+            .mount(&server)
+            .await;
+
+        let outcome = add_at(
+            ProviderSetup {
+                name: "opencode-go".into(),
+                base_url: format!("{}/v1", server.uri()),
+                api_key: Some(SecretString::from("go-subscription-key")),
+                api_key_env: None,
+            },
+            paths.clone(),
+        )
+        .await
+        .expect("Go provider setup");
+
+        assert_eq!(outcome.synced_models, Some(34));
+        let config = EngineConfig::load(&paths.config).expect("config reload");
+        assert!(config.providers.has_endpoint("opencode-go"));
+        assert!(!config.model_catalog.metadata_enrichment);
+        assert_eq!(
+            credentials::load(&paths.credentials).get("opencode-go"),
+            Some("go-subscription-key")
+        );
+        let cache = pluto_engine::models::load(&paths.models);
+        let model = &cache.providers["opencode-go"]["deepseek-v4.1-flash"];
+        assert_eq!(
+            model.display_name.as_deref(),
+            Some("DeepSeek V4.1 Flash 1214")
+        );
+        assert_eq!(model.max_context_size, Some(1_000_000));
+        assert_eq!(model.max_output_size, Some(384_000));
+        assert_eq!(
+            model.tool_support,
+            pluto_engine::config::CapabilityEvidence::Supported
+        );
+        assert_eq!(
+            model.reasoning_style,
+            pluto_engine::config::ReasoningStyle::Flat
+        );
+        assert_eq!(
+            model.support_efforts,
+            vec![
+                pluto_engine::config::ReasoningEffort::Low,
+                pluto_engine::config::ReasoningEffort::High,
+                pluto_engine::config::ReasoningEffort::Max,
+            ]
+        );
+        assert!(
+            model
+                .capabilities
+                .contains(&pluto_engine::config::ModelCapability::ImageIn)
+        );
+        assert!(!cache.providers.contains_key("opencode"));
+
+        let descriptors = config.model_descriptors_with(&cache);
+        let model_id = "opencode-go/deepseek-v4.1-flash";
+        assert!(descriptors[model_id].is_agent_eligible());
+        let registry = pluto_engine::providers::build_registry(
+            &config.providers,
+            &descriptors,
+            &credentials::load(&paths.credentials),
+        )
+        .await;
+        assert!(registry.registry.get(model_id).is_some());
+    }
+
+    #[tokio::test]
     async fn an_opencode_catalog_failure_does_not_store_provider_state() {
         let home = tempfile::tempdir().expect("tempdir");
         let paths = ProviderPaths {
@@ -671,7 +764,7 @@ mod tests {
             .map(|choice| choice.name)
             .collect::<Vec<_>>();
 
-        assert_eq!(asking, vec!["openrouter", "opencode"]);
+        assert_eq!(asking, vec!["openrouter", "opencode", "opencode-go"]);
     }
 
     mod key_entry {

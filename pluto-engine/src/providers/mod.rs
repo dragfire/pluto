@@ -410,9 +410,12 @@ pub struct TokenUsage {
 /// Per-request controls that are intentionally separate from a provider's
 /// identity. A model picker may change reasoning effort without rebuilding the
 /// endpoint or losing the active conversation.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LlmRequestOptions {
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// Stable identity for the conversation issuing this request, when the
+    /// runner can provide one.
+    pub conversation_id: Option<String>,
     /// Hard ceiling on the completion, in tokens, or `None` to leave it to the
     /// provider.
     ///
@@ -635,14 +638,17 @@ pub type LlmProviderRegistry = Registry<dyn LlmProvider>;
 pub enum ProviderKind {
     Openrouter,
     Opencode,
+    #[serde(rename = "opencode-go")]
+    OpencodeGo,
     Lmstudio,
 }
 
 /// Every constructible built-in provider, in the order the unknown-provider
 /// error lists them.
-const PROVIDER_KINDS: [ProviderKind; 3] = [
+const PROVIDER_KINDS: [ProviderKind; 4] = [
     ProviderKind::Openrouter,
     ProviderKind::Opencode,
+    ProviderKind::OpencodeGo,
     ProviderKind::Lmstudio,
 ];
 
@@ -673,6 +679,7 @@ impl ProviderKind {
         match self {
             ProviderKind::Openrouter => "openrouter",
             ProviderKind::Opencode => "opencode",
+            ProviderKind::OpencodeGo => "opencode-go",
             ProviderKind::Lmstudio => "lmstudio",
         }
     }
@@ -695,6 +702,7 @@ impl ProviderKind {
         match self {
             ProviderKind::Openrouter => "OPENROUTER_API_KEY",
             ProviderKind::Opencode => "OPENCODE_API_KEY",
+            ProviderKind::OpencodeGo => "OPENCODE_GO_API_KEY",
             ProviderKind::Lmstudio => "DUMMY_KEY",
         }
     }
@@ -706,6 +714,7 @@ impl ProviderKind {
         match self {
             ProviderKind::Openrouter => "https://openrouter.ai/api/v1",
             ProviderKind::Opencode => "https://opencode.ai/zen/v1",
+            ProviderKind::OpencodeGo => "https://opencode.ai/inference/go/v1",
             ProviderKind::Lmstudio => "http://localhost:1234/v1",
         }
     }
@@ -718,7 +727,7 @@ impl ProviderKind {
     fn anonymous_fallback(self) -> Option<&'static str> {
         match self {
             ProviderKind::Lmstudio => Some("lm-studio"),
-            ProviderKind::Openrouter | ProviderKind::Opencode => None,
+            ProviderKind::Openrouter | ProviderKind::Opencode | ProviderKind::OpencodeGo => None,
         }
     }
 
@@ -774,6 +783,10 @@ impl ProviderKind {
             .unwrap_or_else(|| self.default_base_url());
         let provider =
             openai_compatible_for_model(client.clone(), base_url, key, self.as_str(), descriptor);
+        let provider = match self {
+            ProviderKind::OpencodeGo => provider.with_opencode_session_header(),
+            ProviderKind::Openrouter | ProviderKind::Opencode | ProviderKind::Lmstudio => provider,
+        };
         Ok(Arc::new(with_extra_body(
             provider,
             validated_extra_body(self.as_str(), endpoint)?.as_ref(),
@@ -1621,6 +1634,33 @@ mod catalog_tests {
         assert!(registry.get("local/small").is_some());
         assert!(registry.get("local/large").is_some());
         assert_eq!(registry.values().count(), 2);
+    }
+
+    #[test]
+    fn opencode_go_catalog_entry_uses_its_subscription_credential_and_route() {
+        let models = catalog(&[("opencode-go/gpt-5.6-luna", "opencode-go", "gpt-5.6-luna")]);
+        let mut credentials = Credentials::default();
+        credentials.set("opencode-go", "go-key");
+        let mut registry: LlmProviderRegistry = Registry::new();
+        let mut failures = Vec::new();
+
+        register_catalog(
+            &mut registry,
+            &reqwest::Client::new(),
+            &ProvidersConfig::default(),
+            &models,
+            &credentials,
+            &mut failures,
+        );
+
+        assert!(failures.is_empty(), "{failures:?}");
+        assert!(registry.get("opencode-go/gpt-5.6-luna").is_some());
+        assert_eq!(
+            ProviderKind::try_from("opencode-go")
+                .expect("OpenCode Go is a built-in")
+                .default_base_url(),
+            "https://opencode.ai/inference/go/v1"
+        );
     }
 
     /// An endpoint with no anonymous fallback is reported with the name of the

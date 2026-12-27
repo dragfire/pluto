@@ -6,8 +6,8 @@
 
 A coding agent for your terminal, built in Rust.
 
-**Pluto doesn’t bundle a model.** Use an OpenRouter or OpenCode API key to
-access hosted models, including open-weight models. For local inference, any
+**Pluto doesn’t bundle a model.** Use an OpenRouter, OpenCode Zen, or OpenCode
+Go API key to access hosted models, including open-weight models. For local inference, any
 server that supports OpenAI-compatible Chat Completions with streaming and tool
 calling should work.
 
@@ -26,7 +26,7 @@ calling should work.
 - Switches models with `/model`, agents with `/agent`, and themes with `/theme`.
   In the model picker, `Enter` saves a default and `Alt+S` switches for this
   session only.
-- Supports OpenRouter, OpenCode, local LM Studio, and custom OpenAI-compatible
+- Supports OpenRouter, OpenCode Zen, OpenCode Go, local LM Studio, and custom OpenAI-compatible
   endpoints.
 
 ## Install
@@ -50,7 +50,8 @@ Choose one provider:
 | Provider | What you need | Setup |
 |---|---|---|
 | OpenRouter | API key | `pluto providers add openrouter` |
-| OpenCode | API key | `pluto providers add opencode` |
+| OpenCode Zen | API key | `pluto providers add opencode` |
+| OpenCode Go | Go API key | `pluto providers add opencode-go` |
 | LM Studio (built-in) | Local server with a tool-capable model; no API key | `pluto providers add lmstudio` |
 | Custom local server (e.g. an Unsloth model served by `llama.cpp`) | Server base URL. Setup prompts for an API key | [Configuration guide](docs/CONFIGURATION.md#providers-and-models) |
 

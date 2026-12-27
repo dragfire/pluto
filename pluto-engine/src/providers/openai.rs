@@ -116,6 +116,7 @@ pub struct OpenAiCompatibleProvider {
     summary_effort_levels: Option<Vec<ReasoningEffort>>,
     summary_reasoning_effort: Option<ReasoningEffort>,
     supports_tools: bool,
+    opencode_session_header: bool,
     extra_body: Option<ExtraBody>,
 }
 
@@ -138,6 +139,7 @@ impl OpenAiCompatibleProvider {
             summary_effort_levels: None,
             summary_reasoning_effort: None,
             supports_tools: true,
+            opencode_session_header: false,
             extra_body: None,
         }
     }
@@ -198,6 +200,11 @@ impl OpenAiCompatibleProvider {
         self
     }
 
+    pub(crate) fn with_opencode_session_header(mut self) -> Self {
+        self.opencode_session_header = true;
+        self
+    }
+
     /// The chat-completions URL this provider posts to.
     pub fn endpoint(&self) -> &str {
         &self.endpoint
@@ -222,7 +229,7 @@ impl OpenAiCompatibleProvider {
             }
         });
 
-        apply_reasoning_options(&mut payload, self.reasoning_style, options);
+        apply_reasoning_options(&mut payload, self.reasoning_style, &options);
 
         if let Some(limit) = options.max_output_tokens {
             payload["max_tokens"] = serde_json::json!(limit);
@@ -596,6 +603,17 @@ impl LlmProvider for OpenAiCompatibleProvider {
         tools: &[serde_json::Value],
         options: LlmRequestOptions,
     ) -> Result<TokenStream> {
+        let conversation_id = options
+            .conversation_id
+            .as_deref()
+            .filter(|conversation_id| !conversation_id.is_empty())
+            .map(str::to_string);
+        if self.opencode_session_header && conversation_id.is_none() {
+            return Err(ProviderError::Configuration {
+                provider: self.name.to_string(),
+                message: "OpenCode Go requests need a conversation id".to_string(),
+            });
+        }
         let payload = self.request_payload(history, tools, options);
 
         tracing::debug!(
@@ -605,11 +623,22 @@ impl LlmProvider for OpenAiCompatibleProvider {
             "Sending stream request"
         );
 
-        let response = self
+        let mut request = self
             .client
             .post(&self.endpoint)
             .bearer_auth(self.api_key.expose())
-            .json(&payload)
+            .json(&payload);
+        if self.opencode_session_header
+            && let Some(conversation_id) = conversation_id.as_deref()
+        {
+            request = request
+                .header(
+                    reqwest::header::USER_AGENT,
+                    concat!("pluto/", env!("CARGO_PKG_VERSION")),
+                )
+                .header("x-opencode-session", conversation_id);
+        }
+        let response = request
             .send()
             .await
             .map_err(|source| ProviderError::Transport {
@@ -827,7 +856,7 @@ fn hint_for(status: u16, message: &str) -> Option<&'static str> {
 fn apply_reasoning_options(
     payload: &mut serde_json::Value,
     style: ReasoningStyle,
-    options: LlmRequestOptions,
+    options: &LlmRequestOptions,
 ) {
     let Some(effort) = options.reasoning_effort.map(ReasoningEffort::as_str) else {
         return;
@@ -987,6 +1016,7 @@ mod tests {
         );
         let outcome = compactor
             .compact(crate::agent::CompactionRequest {
+                session_id: "session-summary".to_string(),
                 covered: vec![message(Role::User, "Continue the task", None)],
             })
             .await
@@ -1016,6 +1046,7 @@ mod tests {
                 Duration::from_secs(1),
             )
             .compact(crate::agent::CompactionRequest {
+                session_id: "session-reasoning".to_string(),
                 covered: vec![message(Role::User, "Continue the task", None)],
             })
             .await
@@ -1043,6 +1074,95 @@ mod tests {
             requests[3].body_json().expect("summary request is JSON");
         assert_eq!(fallback_payload["reasoning_effort"], "low");
     }
+
+    #[tokio::test]
+    async fn opencode_go_sends_each_conversation_id_and_rejects_missing_identity() {
+        use futures::StreamExt;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let summary =
+            "## Context\nThe session summary preserves the current task and next steps. ".repeat(5);
+        let response = format!(
+            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            serde_json::json!({"choices": [{"index": 0, "delta": {"content": summary}, "finish_reason": null}]}),
+            serde_json::json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
+        );
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(response, "text/event-stream"))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let endpoint = crate::config::EndpointConfig {
+            model: String::new(),
+            base_url: Some(format!("{}/v1", server.uri())),
+            ..crate::config::EndpointConfig::default()
+        };
+        let descriptor = ModelDescriptor {
+            id: "opencode-go/model".to_string(),
+            provider: "opencode-go".to_string(),
+            wire_model: "model".to_string(),
+            tool_support: crate::config::CapabilityEvidence::Supported,
+            ..ModelDescriptor::default()
+        };
+        let mut credentials = crate::credentials::Credentials::default();
+        credentials.set("opencode-go", "key");
+        let provider = crate::providers::ProviderKind::OpencodeGo
+            .build_for_model(
+                &reqwest::Client::new(),
+                Some(&endpoint),
+                &descriptor,
+                &credentials,
+            )
+            .expect("production Go factory builds provider");
+
+        let missing = provider
+            .stream(&[], &[], LlmRequestOptions::default())
+            .await;
+        assert!(matches!(
+            missing,
+            Err(crate::providers::ProviderError::Configuration { .. })
+        ));
+
+        let mut stream = provider
+            .stream(
+                &[],
+                &[],
+                LlmRequestOptions {
+                    conversation_id: Some("session-alpha".to_string()),
+                    ..LlmRequestOptions::default()
+                },
+            )
+            .await
+            .expect("Go request starts with its conversation identity");
+        while let Some(event) = stream.next().await {
+            event.expect("Go stream remains valid");
+        }
+
+        crate::agent::ModelCompactor::new(
+            std::sync::Arc::clone(&provider) as std::sync::Arc<dyn LlmProvider>,
+            std::time::Duration::from_secs(1),
+        )
+        .compact(crate::agent::CompactionRequest {
+            session_id: "session-beta".to_string(),
+            covered: vec![message(Role::User, "Summarize this session", None)],
+        })
+        .await
+        .expect("Go compaction request starts with the same session identity");
+
+        let requests = server.received_requests().await.expect("requests recorded");
+        assert_eq!(requests.len(), 2);
+        for (request, expected) in requests.iter().zip(["session-alpha", "session-beta"]) {
+            assert_eq!(request.headers["x-opencode-session"], expected);
+            assert_eq!(
+                request.headers["user-agent"],
+                concat!("pluto/", env!("CARGO_PKG_VERSION"))
+            );
+        }
+    }
+
     fn provider() -> OpenAiCompatibleProvider {
         OpenAiCompatibleProvider::new(
             reqwest::Client::new(),
@@ -1155,6 +1275,7 @@ mod tests {
                     LlmRequestOptions {
                         reasoning_effort: Some(ReasoningEffort::High),
                         max_output_tokens,
+                        ..LlmRequestOptions::default()
                     },
                 );
                 for key in payload_keys(&payload) {
@@ -1619,7 +1740,7 @@ mod tests {
         apply_reasoning_options(
             &mut payload,
             style,
-            LlmRequestOptions {
+            &LlmRequestOptions {
                 reasoning_effort: effort,
                 ..LlmRequestOptions::default()
             },

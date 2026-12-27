@@ -332,7 +332,7 @@ impl AgentRunner {
                                             ModelRequestStart::Started(provider.stream(
                                                 &history,
                                                 &schemas,
-                                                this.request_options(),
+                                                this.request_options(&session_id),
                                             ))
                                         }
                                     })
@@ -345,7 +345,7 @@ impl AgentRunner {
                                         ModelRequestStart::Started(provider.stream(
                                             &history,
                                             &schemas,
-                                            this.request_options(),
+                                            this.request_options(&session_id),
                                         ))
                                     }
                                 };

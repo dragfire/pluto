@@ -224,6 +224,7 @@ mod tests {
         vec![
             ProviderOption::new("openrouter", "Hundreds of models", true, false),
             ProviderOption::new("opencode", "OpenCode Zen", true, true),
+            ProviderOption::new("opencode-go", "OpenCode Go", true, true),
             ProviderOption::new("lmstudio", "A local server", false, false),
         ]
     }
@@ -254,7 +255,7 @@ mod tests {
     #[test]
     fn a_provider_needing_no_key_submits_immediately() {
         let mut state = ProviderSetupState::new(options());
-        state.move_selection(2);
+        state.move_selection(3);
 
         let submission = state.advance().expect("submits without a key step");
 
