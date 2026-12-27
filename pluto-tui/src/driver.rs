@@ -6,8 +6,8 @@
 
 use crate::backend::{Backend, ClearMode, TerminalCommand};
 use crate::frame::{
-    EmissionState, PartialHistory, complete_emission_state, partial_prefix_matches_watermark,
-    plan_scrollback_with_partial,
+    EmissionState, PartialHistory, complete_emission_state, partial_prefix_matches_first_cement,
+    partial_prefix_matches_watermark, plan_scrollback_with_partial,
 };
 use crate::geometry::{InlineViewport, Position, Rect, Size};
 use crate::geometry::{capped_u16, live_top};
@@ -440,13 +440,10 @@ impl<B: Backend> FrameDriver<B> {
             // `canonical_rows` becomes `Coverage::cement_rows`, which a restore
             // compares against the canonical transcript it is putting back. A
             // total below the rows in this frame describes no transcript at all.
-            debug_assert!(
-                partial.canonical_rows >= cement_rows(frame),
-                "partial canonical_rows {} is below the {} cement rows this frame carries",
-                partial.canonical_rows,
-                cement_rows(frame)
-            );
-            if !partial_prefix_matches_watermark(self.emission, partial) {
+            if partial.canonical_rows < cement_rows(frame)
+                || !partial_prefix_matches_first_cement(frame, partial)
+                || !partial_prefix_matches_watermark(self.emission, partial)
+            {
                 return Ok(FrameOutcome::ReconstructionRequired(
                     ReconstructionReason::PartialHistoryMismatch,
                 ));
@@ -2573,6 +2570,111 @@ mod tests {
                 emitted_rows: 2,
             }
         );
+    }
+
+    #[test]
+    fn partial_history_rejects_future_or_misidentified_continuation_prefixes() {
+        let size = Size::new(40, 8);
+        let base = transcript_frame(size, 7, &["composer"], false);
+        let mut driver = FrameDriver::with_viewport(
+            VirtualTerminal::new(size.width, size.height),
+            size,
+            Position::new(0, 0),
+        );
+        driver
+            .render(&base, &RenderFrame::default())
+            .unwrap()
+            .expect_drawn();
+        let terminal_before = terminal_state(&driver);
+        let emission_before = driver.emission;
+        for (id, prefix, should_refuse) in [
+            (8, CementPrefix { id: 8, rows: 2 }, true),
+            (8, CementPrefix { id: 7, rows: 1 }, true),
+            (6, CementPrefix { id: 6, rows: 1 }, false),
+        ] {
+            let appended = RenderFrame {
+                lines: vec![
+                    RenderLine {
+                        cement_id: Some(id),
+                        ..RenderLine::new(Region::Cement, "new row")
+                    },
+                    RenderLine::new(Region::InputChrome, "composer"),
+                ],
+                cursor: None,
+                viewport: size,
+            };
+            assert_eq!(
+                driver
+                    .render_with_intent_and_prefix(
+                        &appended,
+                        &base,
+                        RenderIntent::Update,
+                        Some(PartialHistory {
+                            canonical_rows: 8,
+                            first_id_prefix: Some(prefix),
+                        }),
+                    )
+                    .unwrap(),
+                if should_refuse {
+                    FrameOutcome::ReconstructionRequired(
+                        ReconstructionReason::PartialHistoryMismatch,
+                    )
+                } else {
+                    FrameOutcome::Drawn
+                },
+                "prefix {prefix:?} against first id {id}"
+            );
+            if should_refuse {
+                assert_eq!(terminal_state(&driver), terminal_before);
+                assert_eq!(driver.emission, emission_before);
+            }
+        }
+        assert_eq!(driver.emission, emission_before);
+    }
+
+    #[test]
+    fn partial_history_rejects_a_canonical_row_count_smaller_than_the_frame() {
+        let size = Size::new(40, 8);
+        let base = transcript_frame(size, 7, &["composer"], false);
+        let mut driver = FrameDriver::with_viewport(
+            VirtualTerminal::new(size.width, size.height),
+            size,
+            Position::new(0, 0),
+        );
+        driver
+            .render(&base, &RenderFrame::default())
+            .unwrap()
+            .expect_drawn();
+        let terminal_before = terminal_state(&driver);
+        let emission_before = driver.emission;
+        let appended = RenderFrame {
+            lines: vec![7, 8]
+                .into_iter()
+                .map(|id| RenderLine {
+                    cement_id: Some(id),
+                    ..RenderLine::new(Region::Cement, "carried")
+                })
+                .chain([RenderLine::new(Region::InputChrome, "composer")])
+                .collect(),
+            cursor: None,
+            viewport: size,
+        };
+        assert_eq!(
+            driver
+                .render_with_intent_and_prefix(
+                    &appended,
+                    &base,
+                    RenderIntent::Update,
+                    Some(PartialHistory {
+                        canonical_rows: 1,
+                        first_id_prefix: Some(CementPrefix { id: 7, rows: 1 }),
+                    }),
+                )
+                .unwrap(),
+            FrameOutcome::ReconstructionRequired(ReconstructionReason::PartialHistoryMismatch)
+        );
+        assert_eq!(terminal_state(&driver), terminal_before);
+        assert_eq!(driver.emission, emission_before);
     }
 
     #[test]

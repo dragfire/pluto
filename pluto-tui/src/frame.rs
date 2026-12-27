@@ -98,20 +98,38 @@ pub fn plan_scrollback(frame: &RenderFrame, state: EmissionState) -> ScrollbackP
     plan_scrollback_with_partial(frame, state, None)
 }
 
-/// Whether `partial` describes `state` exactly.
+/// Whether the prefix in `partial` is compatible with `state`.
 ///
 /// The planner honours a continuation prefix only when its row count equals the
 /// emitted watermark. Numbering the continuing rows from any other offset
 /// either re-emits rows scrollback already holds or drops the rows this frame
 /// is the only chance to write — and neither is recoverable, because
-/// scrollback is append-only. A caller that gets `false` must render a
-/// canonical frame rather than append from this metadata; that is what
-/// `FrameDriver::render_with_intent_and_prefix` refuses on.
+/// scrollback is append-only. A prefix for an older id is already covered by
+/// the later watermark. The frame driver separately verifies that a supplied
+/// prefix names the first cement row in the frame. A caller that gets `false`
+/// must render a canonical frame rather than append from this metadata; that is
+/// what `FrameDriver::render_with_intent_and_prefix` refuses on.
 #[must_use]
 pub fn partial_prefix_matches_watermark(state: EmissionState, partial: PartialHistory) -> bool {
-    partial
-        .first_id_prefix
-        .is_none_or(|prefix| prefix.id != state.emitted_cement || prefix.rows == state.emitted_rows)
+    partial.first_id_prefix.is_none_or(|prefix| {
+        prefix.id < state.emitted_cement
+            || (prefix.id == state.emitted_cement && prefix.rows == state.emitted_rows)
+    })
+}
+
+/// Whether a supplied prefix describes the first cement id carried by a frame.
+pub(crate) fn partial_prefix_matches_first_cement(
+    frame: &RenderFrame,
+    partial: PartialHistory,
+) -> bool {
+    let Some(prefix) = partial.first_id_prefix else {
+        return true;
+    };
+    frame
+        .lines
+        .iter()
+        .find(|line| line.region == Region::Cement)
+        .is_some_and(|line| line.cement_id.unwrap_or_default() == prefix.id)
 }
 
 /// Plan a partial cement frame whose first id may continue rows already
