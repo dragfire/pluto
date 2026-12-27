@@ -19,6 +19,9 @@ jobs:
         with:
           toolchain: stable
           targets: x86_64-unknown-linux-musl
+      - name: Read and validate release version
+        id: version
+        run: bash scripts/release-version.sh
       - name: Install static toolchain
         run: sudo apt-get update && sudo apt-get install -y musl-tools tmux
       - name: Test
@@ -39,26 +42,42 @@ jobs:
         run: cargo build --locked --release --target x86_64-unknown-linux-musl -p pluto-cli --bin pluto
       - name: Package
         shell: bash
+        env:
+          PLUTO_VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
           install -Dm0555 target/x86_64-unknown-linux-musl/release/pluto package/pluto
           mkdir -p dist
-          (cd package && sha256sum pluto) > dist/pluto-linux-x86_64.sha256
+          (cd package && sha256sum pluto) > package/pluto-linux-x86_64.sha256
+          cp package/pluto dist/pluto-linux-x86_64
+          (cd dist && sha256sum pluto-linux-x86_64) > dist/pluto-linux-x86_64.sha256
           {
-            printf 'pluto_version=%s\n' "${GITHUB_REF_NAME#v}"
+            printf 'pluto_version=%s\n' "$PLUTO_VERSION"
             printf 'source_commit=%s\n' "$GITHUB_SHA"
             printf 'target=x86_64-unknown-linux-musl\n'
             rustc --version
             cargo --version
           } > dist/pluto-linux-x86_64-build-metadata.txt
-          cp dist/pluto-linux-x86_64.sha256 \
-            dist/pluto-linux-x86_64-build-metadata.txt package/
+          cp dist/pluto-linux-x86_64-build-metadata.txt package/
           tar --sort=name --mtime='UTC 1970-01-01' \
             --owner=0 --group=0 --numeric-owner \
             -C package -czf dist/pluto-linux-x86_64.tar.gz \
             pluto pluto-linux-x86_64.sha256 pluto-linux-x86_64-build-metadata.txt
-          sha256sum dist/pluto-linux-x86_64.tar.gz \
-            > dist/pluto-linux-x86_64.tar.gz.sha256
+          (cd dist && sha256sum pluto-linux-x86_64.tar.gz \
+            > pluto-linux-x86_64.tar.gz.sha256)
+          cmp package/pluto dist/pluto-linux-x86_64
+          (cd dist && sha256sum -c pluto-linux-x86_64.sha256)
+          (cd dist && sha256sum -c pluto-linux-x86_64.tar.gz.sha256)
+          mkdir -p verify
+          tar -xzf dist/pluto-linux-x86_64.tar.gz -C verify
+          cmp verify/pluto dist/pluto-linux-x86_64
+          (
+            cd verify
+            sha256sum -c pluto-linux-x86_64.sha256
+            test "$(./pluto --version)" = "pluto $PLUTO_VERSION"
+            grep -Fx "pluto_version=$PLUTO_VERSION" pluto-linux-x86_64-build-metadata.txt
+          )
+          test "$(dist/pluto-linux-x86_64 --version)" = "pluto $PLUTO_VERSION"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: pluto-linux-x86_64
@@ -66,7 +85,7 @@ jobs:
           if-no-files-found: error
 
   macos-arm64:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -75,6 +94,9 @@ jobs:
         with:
           toolchain: stable
           targets: aarch64-apple-darwin
+      - name: Read and validate release version
+        id: version
+        run: bash scripts/release-version.sh
       - name: Build release
         env:
           SOURCE_DATE_EPOCH: "0"
@@ -82,24 +104,35 @@ jobs:
         run: cargo build --locked --release --target aarch64-apple-darwin -p pluto-cli --bin pluto
       - name: Package
         shell: bash
+        env:
+          PLUTO_VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
           install -d package dist
           install -m 0555 target/aarch64-apple-darwin/release/pluto package/pluto
-          (cd package && shasum -a 256 pluto) > dist/pluto-macos-arm64.sha256
+          (cd package && shasum -a 256 pluto) > package/pluto-macos-arm64.sha256
+          cp package/pluto-macos-arm64.sha256 dist/
           {
-            printf 'pluto_version=%s\n' "${GITHUB_REF_NAME#v}"
+            printf 'pluto_version=%s\n' "$PLUTO_VERSION"
             printf 'source_commit=%s\n' "$GITHUB_SHA"
             printf 'target=aarch64-apple-darwin\n'
             rustc --version
             cargo --version
           } > dist/pluto-macos-arm64-build-metadata.txt
-          cp dist/pluto-macos-arm64.sha256 \
-            dist/pluto-macos-arm64-build-metadata.txt package/
+          cp dist/pluto-macos-arm64-build-metadata.txt package/
           COPYFILE_DISABLE=1 tar -C package -czf dist/pluto-macos-arm64.tar.gz \
             pluto pluto-macos-arm64.sha256 pluto-macos-arm64-build-metadata.txt
-          shasum -a 256 dist/pluto-macos-arm64.tar.gz \
-            > dist/pluto-macos-arm64.tar.gz.sha256
+          (cd dist && shasum -a 256 pluto-macos-arm64.tar.gz \
+            > pluto-macos-arm64.tar.gz.sha256)
+          (cd dist && shasum -a 256 -c pluto-macos-arm64.tar.gz.sha256)
+          mkdir -p verify
+          tar -xzf dist/pluto-macos-arm64.tar.gz -C verify
+          (
+            cd verify
+            shasum -a 256 -c pluto-macos-arm64.sha256
+            test "$(./pluto --version)" = "pluto $PLUTO_VERSION"
+            grep -Fx "pluto_version=$PLUTO_VERSION" pluto-macos-arm64-build-metadata.txt
+          )
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: pluto-macos-arm64
@@ -107,7 +140,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: startsWith(github.ref, 'refs/tags/')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     needs: [linux-x86_64, macos-arm64]
     runs-on: ubuntu-24.04
     permissions:
