@@ -4690,15 +4690,61 @@ fn assert_ordered_text_markers(text: &str, markers: &[String], context: &str) {
 }
 
 fn contains_busy_status(text: &str) -> bool {
-    [
-        "◇ writing",
-        "◇ Working",
-        "◇ Still working",
-        "◇ Thinking",
-        "Cancelling",
-    ]
-    .iter()
-    .any(|status| text.contains(status))
+    const ACTIVITY_MARKERS: [&str; 3] = ["◇", "◈", "◆"];
+    const ROOT_BUSY_PREFIXES: [&str; 8] = [
+        " writing",
+        " Working",
+        " Still working",
+        " Thinking",
+        " cancelling",
+        " stopping",
+        " stop",
+        " Waiting",
+    ];
+
+    text.lines().any(|line| {
+        let line = line.trim_start();
+        line.starts_with("Cancelling")
+            || ACTIVITY_MARKERS.iter().any(|marker| {
+                line.strip_prefix(marker).is_some_and(|status| {
+                    ROOT_BUSY_PREFIXES
+                        .iter()
+                        .any(|prefix| status.starts_with(prefix))
+                })
+            })
+    })
+}
+
+#[test]
+fn busy_status_tracks_animated_root_markers_without_matching_child_rows() {
+    for marker in ["◇", "◈", "◆"] {
+        for status in [
+            "writing · 1s",
+            "Working · 1s",
+            "Still working · 1s",
+            "Thinking · 1s",
+            "cancelling",
+            "stopping",
+            "Waiting for subagents",
+        ] {
+            assert!(
+                contains_busy_status(&format!("{marker} {status}")),
+                "root status {marker} {status:?} was not recognized"
+            );
+        }
+    }
+
+    assert!(contains_busy_status("Cancelling"));
+    for child_row in [
+        "◇ #1 build · Working · First worker",
+        "◈ #2 build · Cancelling · Second worker",
+        "◆ #1 · Thinking · Child details",
+    ] {
+        assert!(
+            !contains_busy_status(child_row),
+            "child status was mistaken for root activity: {child_row}"
+        );
+    }
 }
 
 fn assert_idle_root_composer(state: &TmuxAppState, context: &str) {
