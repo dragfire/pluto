@@ -1,9 +1,11 @@
 //! Provider-neutral identities shared by agent runtime and execution tools.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::num::NonZeroU64;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use rand::TryRng;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -141,6 +143,46 @@ impl RuntimeKey {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+fn live_runtimes() -> &'static Mutex<HashSet<String>> {
+    static LIVE: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    LIVE.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Keeps a runtime key registered as live in this process until dropped.
+#[derive(Debug)]
+pub(crate) struct LiveRuntimeGuard {
+    key: String,
+}
+
+impl Drop for LiveRuntimeGuard {
+    fn drop(&mut self) {
+        live_runtimes()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.key);
+    }
+}
+
+pub(crate) fn register_live_runtime(key: &RuntimeKey) -> LiveRuntimeGuard {
+    live_runtimes()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(key.as_str().to_owned());
+    LiveRuntimeGuard {
+        key: key.as_str().to_owned(),
+    }
+}
+
+pub(crate) fn is_other_live_runtime(key: &str, requester: &RuntimeKey) -> bool {
+    if key == requester.as_str() {
+        return false;
+    }
+    live_runtimes()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(key)
 }
 
 /// A failure to generate a runtime key.

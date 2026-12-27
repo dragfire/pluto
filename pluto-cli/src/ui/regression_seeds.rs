@@ -3358,6 +3358,90 @@ fn follow_up_finishing_before_its_ack_does_not_leave_a_started_notice() {
 }
 
 #[test]
+fn picker_follow_up_reaches_recovery_action_for_stale_finalization_failed_row() {
+    use pluto_engine::history::{NoticeState, SubagentRecord, SubagentRecordStatus};
+    use pluto_engine::providers::ToolCall;
+
+    let id = SubagentId::try_from(format!("sa_{:032x}", 108)).unwrap();
+    let issuing_message_id = MessageId::from(1080);
+    let mut state = UiState::new(test_registry());
+    state.start_session("root");
+    state.restore_identified_transcript(
+        &[IdentifiedHistoryEntry {
+            id: issuing_message_id,
+            entry: HistoryEntry::Message(Message {
+                role: Role::Assistant,
+                content: String::new(),
+                tool_call_id: None,
+                tool_calls: vec![ToolCall {
+                    id: ToolCallId::from("delegate-stale-recovery"),
+                    name: "delegate".to_string(),
+                    args: "{}".to_string().into(),
+                }],
+                reasoning: None,
+                tool_status: None,
+            }),
+        }],
+        20,
+    );
+    state.restore_subagents([SubagentRecord {
+        id: id.clone(),
+        parent_session_id: "root".to_string(),
+        child_session_id: "stale-recovery-child".to_string(),
+        continuation_of: None,
+        history_start_message_id: 0.into(),
+        ordinal: 1,
+        occurrence: ToolCallOccurrence {
+            parent_session_id: "root".to_string(),
+            issuing_message_id,
+            call_id: ToolCallId::from("delegate-stale-recovery"),
+        },
+        operation_id: None,
+        agent: "reviewer".to_string(),
+        model: "test/model".to_string(),
+        mode: SubagentMode::Spawn,
+        notice: NoticeState::Ineligible,
+        prompt: "review the patch".to_string(),
+        title: "Review".to_string(),
+        status: SubagentRecordStatus::FinalizationFailed,
+        outcome: None,
+        input_tokens: None,
+        output_tokens: None,
+        started_at: std::time::SystemTime::UNIX_EPOCH,
+        ended_at: None,
+        retired_at: None,
+    }]);
+
+    state.reduce(UiEvent::Key(Key::Alt('a')));
+    let opened = ui_state_frame(&state, 100, 24);
+    assert!(opened.contains("Needs recovery"), "{opened}");
+    assert!(!opened.contains("Cancelling"), "{opened}");
+    assert!(opened.contains("f follow up"), "{opened}");
+
+    assert!(state.reduce(UiEvent::Key(Key::Char('f'))).is_empty());
+    let editing = ui_state_frame(&state, 100, 24);
+    assert!(editing.contains("Follow up #1"), "{editing}");
+    assert!(
+        !editing.contains("Follow-up is available after the child finishes."),
+        "{editing}"
+    );
+
+    state.reduce(UiEvent::Paste("Recover this child.".to_string()));
+    let effects = state.reduce(UiEvent::Key(Key::Enter));
+    assert!(
+        matches!(
+            effects.as_slice(),
+            [UiEffect::ExecuteSubagentAction {
+                id: action_id,
+                action: SubagentAction::FollowUp(text),
+                ..
+            }] if action_id == &id && text == "Recover this child."
+        ),
+        "expected follow-up effect reaching engine recovery check, got {effects:?}"
+    );
+}
+
+#[test]
 fn terminal_child_state_invalidates_an_older_session_view_snapshot() {
     let id = SubagentId::try_from(format!("sa_{:032x}", 90)).unwrap();
     let mut state = UiState::new(test_registry());

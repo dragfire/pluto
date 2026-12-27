@@ -11,8 +11,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::{
     agent::{AgentCapabilitySnapshot, AgentState, AgentTransition},
-    history::ToolCallOccurrence,
-    identity::{NoticeId, SubagentId},
+    history::{ToolCallOccurrence, unresolved_calls},
+    identity::{NoticeId, RuntimeKey, SubagentId},
     providers::{ToolCall, ToolCallId},
     store::{
         Checkpoint, CompactedHistory, CompletionNoticeKind, CompletionNoticePage,
@@ -1482,6 +1482,204 @@ impl SqliteStore {
             .map(|raw| decode_entry(session_id, raw))
             .collect()
     }
+
+    /// Atomically reconciles one `finalization_failed` row with its child
+    /// interruption. Rows owned by another live runtime in this process are
+    /// left untouched so their owner can finish its own terminal write.
+    pub(crate) async fn reconcile_finalization_failed_subagent(
+        &self,
+        parent_session_id: &str,
+        id: &SubagentId,
+        requesting_runtime: &RuntimeKey,
+        outcome: &Value,
+    ) -> Result<Option<SubagentRecord>> {
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let Some(current) = fetch_subagent_by_id(&mut transaction, parent_session_id, id).await?
+        else {
+            transaction.rollback().await?;
+            return Ok(None);
+        };
+        if current.status != SubagentRecordStatus::FinalizationFailed {
+            transaction.rollback().await?;
+            return Ok(Some(current));
+        }
+        let owner_key: Option<String> = sqlx::query_scalar(
+            "SELECT runtime_key FROM subagents WHERE parent_session_id = ? AND id = ?",
+        )
+        .bind(parent_session_id)
+        .bind(id.as_str())
+        .fetch_one(&mut *transaction)
+        .await?;
+        if let Some(owner_key) = owner_key.as_deref()
+            && crate::identity::is_other_live_runtime(owner_key, requesting_runtime)
+        {
+            transaction.rollback().await?;
+            return Ok(Some(current));
+        }
+
+        let state_json: Option<String> =
+            sqlx::query_scalar("SELECT state_json FROM agent_states WHERE session_id = ?")
+                .bind(&current.child_session_id)
+                .fetch_optional(&mut *transaction)
+                .await?;
+        let state = match state_json {
+            Some(json) => {
+                serde_json::from_str(&json).map_err(|source| HistoryError::InvalidState {
+                    session_id: current.child_session_id.clone(),
+                    source,
+                })?
+            }
+            None => AgentState::Idle,
+        };
+        let unresolved = unresolved_calls(&state);
+        finalize_interruption_in_transaction(
+            &mut transaction,
+            &current.child_session_id,
+            &unresolved,
+            InterruptionCause::AgentFault,
+        )
+        .await?;
+
+        let outcome_json = encode_subagent_outcome(id, SubagentTerminalStatus::Failed, outcome)?;
+        let now = SystemTime::now();
+        let ended_millis = unix_millis(now, id.as_str(), "ended_at")?;
+        let retired_millis = unix_millis(now, id.as_str(), "retired_at")?;
+        sqlx::query(
+            "UPDATE subagents
+                SET status = ?, outcome = ?, input_tokens = NULL, output_tokens = NULL,
+                    ended_at = ?, retired_at = ?
+              WHERE parent_session_id = ? AND id = ? AND status = 'finalization_failed'",
+        )
+        .bind(terminal_status_as_db_str(SubagentTerminalStatus::Failed))
+        .bind(&outcome_json)
+        .bind(ended_millis)
+        .bind(retired_millis)
+        .bind(parent_session_id)
+        .bind(id.as_str())
+        .execute(&mut *transaction)
+        .await?;
+        let reconciled = fetch_subagent_by_id(&mut transaction, parent_session_id, id)
+            .await?
+            .ok_or_else(|| {
+                invalid_subagent(id.as_str(), "reconciled subagent row could not be read")
+            })?;
+        transaction.commit().await?;
+        Ok(Some(reconciled))
+    }
+}
+
+async fn finalize_interruption_in_transaction(
+    connection: &mut sqlx::SqliteConnection,
+    session_id: &str,
+    unresolved: &[ToolCallId],
+    cause: InterruptionCause,
+) -> Result<Vec<ToolCallId>> {
+    let already_interrupted: bool = sqlx::query_scalar(
+        "SELECT COALESCE((SELECT entry_kind = 'turn_interrupted'
+            FROM messages WHERE session_id = ? ORDER BY id DESC LIMIT 1), 0)",
+    )
+    .bind(session_id)
+    .fetch_one(&mut *connection)
+    .await?;
+    if already_interrupted {
+        return Ok(Vec::new());
+    }
+
+    // Provider call ids are request-local in practice. A model may reuse
+    // `call_1` on a later request, so a session-wide existence check would
+    // mistake the earlier result for the current occurrence and leave the
+    // later assistant tool call without a reply. Locate the newest
+    // assistant message that issued the unresolved calls and only inspect
+    // results written after that row.
+    let issuing_assistant_id = if unresolved.is_empty() {
+        0
+    } else {
+        let assistant_rows: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT id, tool_calls_json
+               FROM messages
+              WHERE session_id = ? AND role = 'assistant' AND entry_kind = 'message'
+                AND tool_calls_json IS NOT NULL
+              ORDER BY id DESC",
+        )
+        .bind(session_id)
+        .fetch_all(&mut *connection)
+        .await?;
+        assistant_rows
+            .into_iter()
+            .find_map(|(id, tool_calls_json)| {
+                let calls = serde_json::from_str::<Vec<ToolCall>>(&tool_calls_json).ok()?;
+                calls
+                    .iter()
+                    .any(|call| unresolved.contains(&call.id))
+                    .then_some(id)
+            })
+            .unwrap_or_else(|| {
+                // Zero admits every row, so the search stays session-wide.
+                // That is the safe direction of the two: a stale match only
+                // suppresses a cancellation record, where too narrow a
+                // window writes a second reply for a call that already has
+                // one.
+                tracing::warn!(
+                    session_id,
+                    unresolved = unresolved.len(),
+                    "no assistant message issues the unresolved tool calls; \
+                     falling back to a session-wide result search"
+                );
+                0
+            })
+    };
+
+    let cause_text = cause.as_db_str();
+    // One reading for the whole interruption, so a fault's cancelled tool
+    // rows and its closing marker carry the same time.
+    let interrupted_at_ms = now_unix_millis();
+    let mut cancelled = Vec::new();
+    for id in unresolved {
+        let has_result: bool = sqlx::query_scalar(
+            "SELECT COUNT(*) > 0 FROM messages
+             WHERE session_id = ? AND id > ? AND tool_call_id = ?
+               AND (role = 'tool' OR entry_kind = 'tool_cancelled')",
+        )
+        .bind(session_id)
+        .bind(issuing_assistant_id)
+        .bind(id.as_str())
+        .fetch_one(&mut *connection)
+        .await?;
+        if !has_result {
+            sqlx::query(
+                "INSERT INTO messages
+                 (session_id, role, content, tool_call_id, entry_kind, interruption_cause,
+                  created_at_ms)
+                 VALUES (?, 'tool', '', ?, 'tool_cancelled', ?, ?)",
+            )
+            .bind(session_id)
+            .bind(id.as_str())
+            .bind(cause_text)
+            .bind(interrupted_at_ms)
+            .execute(&mut *connection)
+            .await?;
+            cancelled.push(id.clone());
+        }
+    }
+    sqlx::query(
+        "INSERT INTO messages
+         (session_id, role, content, entry_kind, interruption_cause, created_at_ms)
+         VALUES (?, 'system', '', 'turn_interrupted', ?, ?)",
+    )
+    .bind(session_id)
+    .bind(cause_text)
+    .bind(interrupted_at_ms)
+    .execute(&mut *connection)
+    .await?;
+    sqlx::query(
+        "INSERT INTO agent_states (session_id, state_json) VALUES (?, ?)
+         ON CONFLICT(session_id) DO UPDATE SET state_json = excluded.state_json",
+    )
+    .bind(session_id)
+    .bind(Json(AgentState::Idle))
+    .execute(&mut *connection)
+    .await?;
+    Ok(cancelled)
 }
 
 #[async_trait]
@@ -1815,112 +2013,8 @@ impl HistoryStore for SqliteStore {
         cause: InterruptionCause,
     ) -> Result<Vec<ToolCallId>> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let already_interrupted: bool = sqlx::query_scalar(
-            "SELECT COALESCE((SELECT entry_kind = 'turn_interrupted'
-                FROM messages WHERE session_id = ? ORDER BY id DESC LIMIT 1), 0)",
-        )
-        .bind(session_id)
-        .fetch_one(&mut *tx)
-        .await?;
-        if already_interrupted {
-            tx.rollback().await?;
-            return Ok(Vec::new());
-        }
-
-        // Provider call ids are request-local in practice. A model may reuse
-        // `call_1` on a later request, so a session-wide existence check would
-        // mistake the earlier result for the current occurrence and leave the
-        // later assistant tool call without a reply. Locate the newest
-        // assistant message that issued the unresolved calls and only inspect
-        // results written after that row.
-        let issuing_assistant_id = if unresolved.is_empty() {
-            0
-        } else {
-            let assistant_rows: Vec<(i64, String)> = sqlx::query_as(
-                "SELECT id, tool_calls_json
-                   FROM messages
-                  WHERE session_id = ? AND role = 'assistant' AND entry_kind = 'message'
-                    AND tool_calls_json IS NOT NULL
-                  ORDER BY id DESC",
-            )
-            .bind(session_id)
-            .fetch_all(&mut *tx)
-            .await?;
-            assistant_rows
-                .into_iter()
-                .find_map(|(id, tool_calls_json)| {
-                    let calls = serde_json::from_str::<Vec<ToolCall>>(&tool_calls_json).ok()?;
-                    calls
-                        .iter()
-                        .any(|call| unresolved.contains(&call.id))
-                        .then_some(id)
-                })
-                .unwrap_or_else(|| {
-                    // Zero admits every row, so the search stays session-wide.
-                    // That is the safe direction of the two: a stale match only
-                    // suppresses a cancellation record, where too narrow a
-                    // window writes a second reply for a call that already has
-                    // one.
-                    tracing::warn!(
-                        session_id,
-                        unresolved = unresolved.len(),
-                        "no assistant message issues the unresolved tool calls; \
-                         falling back to a session-wide result search"
-                    );
-                    0
-                })
-        };
-
-        let cause_text = cause.as_db_str();
-        // One reading for the whole interruption, so a fault's cancelled tool
-        // rows and its closing marker carry the same time.
-        let interrupted_at_ms = now_unix_millis();
-        let mut cancelled = Vec::new();
-        for id in unresolved {
-            let has_result: bool = sqlx::query_scalar(
-                "SELECT COUNT(*) > 0 FROM messages
-                 WHERE session_id = ? AND id > ? AND tool_call_id = ?
-                   AND (role = 'tool' OR entry_kind = 'tool_cancelled')",
-            )
-            .bind(session_id)
-            .bind(issuing_assistant_id)
-            .bind(id.as_str())
-            .fetch_one(&mut *tx)
-            .await?;
-            if !has_result {
-                sqlx::query(
-                    "INSERT INTO messages
-                     (session_id, role, content, tool_call_id, entry_kind, interruption_cause,
-                      created_at_ms)
-                     VALUES (?, 'tool', '', ?, 'tool_cancelled', ?, ?)",
-                )
-                .bind(session_id)
-                .bind(id.as_str())
-                .bind(cause_text)
-                .bind(interrupted_at_ms)
-                .execute(&mut *tx)
-                .await?;
-                cancelled.push(id.clone());
-            }
-        }
-        sqlx::query(
-            "INSERT INTO messages
-             (session_id, role, content, entry_kind, interruption_cause, created_at_ms)
-             VALUES (?, 'system', '', 'turn_interrupted', ?, ?)",
-        )
-        .bind(session_id)
-        .bind(cause_text)
-        .bind(interrupted_at_ms)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "INSERT INTO agent_states (session_id, state_json) VALUES (?, ?)
-             ON CONFLICT(session_id) DO UPDATE SET state_json = excluded.state_json",
-        )
-        .bind(session_id)
-        .bind(Json(AgentState::Idle))
-        .execute(&mut *tx)
-        .await?;
+        let cancelled =
+            finalize_interruption_in_transaction(&mut tx, session_id, unresolved, cause).await?;
         tx.commit().await?;
         Ok(cancelled)
     }

@@ -1256,6 +1256,7 @@ fn child_status(
         SubagentStatus::WaitingApproval => ("waiting_approval", None),
         SubagentStatus::WaitingWriter { .. } => ("waiting_writer", None),
         SubagentStatus::Cancelling => ("cancelling", None),
+        SubagentStatus::RecoveryPending => ("recovery_pending", None),
         SubagentStatus::Finished(status) => ("finished", Some(*status)),
     }
 }

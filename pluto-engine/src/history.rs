@@ -358,6 +358,24 @@ impl History {
         })
     }
 
+    /// Reconciles one `finalization_failed` row with its interruption atomically.
+    /// Rows owned by another live runtime in this process are left untouched.
+    pub(crate) async fn reconcile_unowned_subagent(
+        &self,
+        parent_session_id: &str,
+        id: &SubagentId,
+        requesting_runtime: &crate::identity::RuntimeKey,
+    ) -> Result<Option<SubagentRecord>> {
+        self.store
+            .reconcile_finalization_failed_subagent(
+                parent_session_id,
+                id,
+                requesting_runtime,
+                &reconciliation_failure_outcome(),
+            )
+            .await
+    }
+
     async fn reconcile_subagents(&self, parent_session_id: &str) -> Result<()> {
         let entries = self
             .store
@@ -418,23 +436,7 @@ impl History {
             return Err(error);
         }
 
-        let outcome = serde_json::json!({
-            "status": "failed",
-            "summary": "The child process ended before a durable result was recorded.",
-            "changed_files": {
-                "tracked": [],
-                "shared": [],
-                "untracked_writes_possible": true,
-                "truncated": true
-            },
-            "verification": [],
-            "unresolved": ["The child process ended before its changes and verification could be recorded; inspect the workspace before relying on the result."],
-            "truncation": {
-                "summary": false,
-                "verification": false,
-                "unresolved": false
-            }
-        });
+        let outcome = reconciliation_failure_outcome();
         let now = SystemTime::now();
         let terminal_write = match self
             .store
@@ -523,7 +525,27 @@ fn latest_in<'a>(
         })
 }
 
-fn unresolved_calls(state: &AgentState) -> Vec<ToolCallId> {
+fn reconciliation_failure_outcome() -> serde_json::Value {
+    serde_json::json!({
+        "status": "failed",
+        "summary": "The child process ended before a durable result was recorded.",
+        "changed_files": {
+            "tracked": [],
+            "shared": [],
+            "untracked_writes_possible": true,
+            "truncated": true
+        },
+        "verification": [],
+        "unresolved": ["The child process ended before its changes and verification could be recorded; inspect the workspace before relying on the result."],
+        "truncation": {
+            "summary": false,
+            "verification": false,
+            "unresolved": false
+        }
+    })
+}
+
+pub(crate) fn unresolved_calls(state: &AgentState) -> Vec<ToolCallId> {
     match state {
         AgentState::AwaitingApproval { calls, .. } => {
             calls.iter().map(|call| call.id.clone()).collect()
@@ -1863,6 +1885,193 @@ mod completion_notice_tests {
             child_history
                 .iter()
                 .any(|entry| { entry.clone().into_message().content == "follow-up answer" })
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_restart_reconciliation_recovers_via_row_reconciliation_once_store_returns() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("history.db");
+        let database_path = database.to_str().unwrap();
+        let history = History::connect(database_path).await.unwrap();
+        history
+            .register_session(
+                ROOT,
+                &WorkspaceKey::new(Path::new("/tmp/failed-reconciliation")),
+            )
+            .await
+            .unwrap();
+        let source_id = subagent_id(40);
+        let source_registration = SubagentRegistration {
+            id: source_id.clone(),
+            child_session_id: "failed-reconciliation-child".to_string(),
+            continuation_of: None,
+            occurrence: append_delegate_occurrence(&history, ROOT, "reconcile-source").await,
+            operation_id: Some("op-1".to_string()),
+            runtime_key: crate::identity::RuntimeKey::generate().unwrap(),
+            agent: "build".to_string(),
+            model: "test-model".to_string(),
+            mode: SubagentMode::Spawn,
+            prompt: "initial task".to_string(),
+            title: "worker".to_string(),
+            started_at: SystemTime::now(),
+        };
+        let source = history
+            .register_subagent(source_registration)
+            .await
+            .unwrap()
+            .record;
+        history
+            .append_message_identified(
+                &source.child_session_id,
+                message(Role::User, "initial task", Vec::new()),
+            )
+            .await
+            .unwrap();
+        let source = finish_completed_child(&history, &source).await;
+        let interrupted = history
+            .register_subagent(SubagentRegistration {
+                id: subagent_id(41),
+                child_session_id: source.child_session_id.clone(),
+                continuation_of: Some(source_id.clone()),
+                occurrence: append_delegate_occurrence(
+                    &history,
+                    ROOT,
+                    "reconcile-interrupted-follow-up",
+                )
+                .await,
+                operation_id: Some("op-2".to_string()),
+                runtime_key: crate::identity::RuntimeKey::generate().unwrap(),
+                agent: source.agent.clone(),
+                model: source.model.clone(),
+                mode: SubagentMode::Spawn,
+                prompt: "interrupted follow-up".to_string(),
+                title: source.title.clone(),
+                started_at: SystemTime::now(),
+            })
+            .await
+            .unwrap()
+            .record;
+        drop(history);
+
+        let controls = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(database_path)
+                    .create_if_missing(false),
+            )
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER block_reconciliation_terminal
+             BEFORE UPDATE OF status ON subagents
+             WHEN NEW.status IN ('completed', 'cancelled', 'killed', 'failed', 'budget_exhausted')
+             BEGIN
+                 SELECT RAISE(ABORT, 'test reconciliation terminal persistence unavailable');
+             END",
+        )
+        .execute(&controls)
+        .await
+        .unwrap();
+
+        let history = History::connect(database_path).await.unwrap();
+        let resumed = history
+            .resume(super::SessionSelector::Id(ROOT.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(resumed.id, ROOT);
+        assert_eq!(
+            history
+                .get_subagent(ROOT, &interrupted.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            SubagentRecordStatus::FinalizationFailed
+        );
+
+        let continuation = SubagentRegistration {
+            id: subagent_id(42),
+            child_session_id: source.child_session_id.clone(),
+            continuation_of: Some(source_id.clone()),
+            occurrence: append_delegate_occurrence(&history, ROOT, "reconcile-follow-up").await,
+            operation_id: Some("op-3".to_string()),
+            runtime_key: crate::identity::RuntimeKey::generate().unwrap(),
+            agent: source.agent.clone(),
+            model: source.model.clone(),
+            mode: SubagentMode::Spawn,
+            prompt: "follow up".to_string(),
+            title: source.title.clone(),
+            started_at: SystemTime::now(),
+        };
+        assert!(matches!(
+            history.register_subagent(continuation.clone()).await,
+            Err(HistoryError::SubagentContinuationInProgress { subagent_id })
+                if subagent_id == interrupted.id.as_str()
+        ));
+        let requester = crate::identity::RuntimeKey::generate().unwrap();
+        assert!(
+            history
+                .reconcile_unowned_subagent(ROOT, &interrupted.id, &requester)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            history
+                .get_subagent(ROOT, &interrupted.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            SubagentRecordStatus::FinalizationFailed
+        );
+
+        sqlx::query("DROP TRIGGER block_reconciliation_terminal")
+            .execute(&controls)
+            .await
+            .unwrap();
+        assert!(matches!(
+            history.register_subagent(continuation.clone()).await,
+            Err(HistoryError::SubagentContinuationInProgress { subagent_id })
+                if subagent_id == interrupted.id.as_str()
+        ));
+        let reconciled = history
+            .reconcile_unowned_subagent(ROOT, &interrupted.id, &requester)
+            .await
+            .unwrap()
+            .expect("retained row still exists");
+        assert_eq!(
+            reconciled.status,
+            SubagentRecordStatus::Terminal(SubagentTerminalStatus::Failed)
+        );
+        let followed_up = history.register_subagent(continuation).await.unwrap();
+        assert!(followed_up.created);
+        assert_eq!(followed_up.record.child_session_id, source.child_session_id);
+        assert_eq!(
+            followed_up.record.continuation_of,
+            Some(interrupted.id.clone())
+        );
+
+        let repeated = history
+            .reconcile_unowned_subagent(ROOT, &interrupted.id, &requester)
+            .await
+            .unwrap()
+            .expect("terminal row still exists");
+        assert_eq!(repeated.id, interrupted.id);
+        assert_eq!(
+            repeated.status,
+            SubagentRecordStatus::Terminal(SubagentTerminalStatus::Failed)
+        );
+        assert_eq!(
+            history
+                .load_entries(&source.child_session_id)
+                .await
+                .unwrap()
+                .iter()
+                .filter(|entry| { matches!(entry, super::HistoryEntry::TurnInterrupted { .. }) })
+                .count(),
+            1
         );
     }
 

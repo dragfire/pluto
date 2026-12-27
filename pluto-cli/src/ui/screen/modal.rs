@@ -117,12 +117,17 @@ impl Screen {
         };
         match kind {
             SubagentActionKind::Message if !target.is_live() => {
+                let notice = if target.is_recovery_pending() {
+                    "This child needs recovery and is not running. Press f to follow up."
+                } else {
+                    "This child has finished. Press f to follow up."
+                };
                 if let Some(picker) = self
                     .modals
                     .overlay_mut()
                     .and_then(OverlayState::subagent_picker_mut)
                 {
-                    picker.fail_cancel("This child has finished. Press f to follow up.");
+                    picker.fail_cancel(notice);
                 }
                 None
             }
@@ -163,12 +168,17 @@ impl Screen {
                 None
             }
             SubagentActionKind::Cancel if !target.is_live() => {
+                let notice = if target.is_recovery_pending() {
+                    "No live child is running for this row. Press f to follow up."
+                } else {
+                    "This child has already finished."
+                };
                 if let Some(picker) = self
                     .modals
                     .overlay_mut()
                     .and_then(OverlayState::subagent_picker_mut)
                 {
-                    picker.fail_cancel("This child has already finished.");
+                    picker.fail_cancel(notice);
                 }
                 None
             }

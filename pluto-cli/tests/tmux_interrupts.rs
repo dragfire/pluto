@@ -5291,6 +5291,235 @@ fn process_is_absent(pid: i32) -> bool {
         .is_ok_and(|output| output.status.success())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_finalization_failed_row_recovers_from_picker_after_store_returns() {
+    if !require_tmux("tmux subagent stale recovery") {
+        return;
+    }
+
+    use pluto_engine::history::{
+        Message, Role, SubagentMode, SubagentRegistration, SubagentTerminalStatus,
+        SubagentTerminalUpdate, SubagentTerminalWrite, ToolCallOccurrence, WorkspaceKey,
+    };
+    use pluto_engine::identity::{RuntimeKey, SubagentId};
+    use pluto_engine::providers::{ToolCall, ToolCallId};
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+    let mock_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(text_reply_sse("follow-up recovery answer")),
+        )
+        .mount(&mock_server)
+        .await;
+
+    let workspace_dir = tempfile::tempdir().expect("workspace dir");
+    let workspace = workspace_dir.path();
+    let home = IsolatedHome::openai(&format!("{}/v1", mock_server.uri()));
+    let db_path = home.path().join(".pluto/pluto.db");
+    let root_session = "root-stale-recovery";
+    let child_session_id = "child-stale-recovery";
+    let source_id = SubagentId::try_from("sa_000000000000000000000000000000c1").unwrap();
+    let stale_id = SubagentId::try_from("sa_000000000000000000000000000000c2").unwrap();
+
+    let history = pluto_engine::history::History::connect(&db_path)
+        .await
+        .expect("seed history opens");
+    history
+        .register_session(root_session, &WorkspaceKey::new(workspace))
+        .await
+        .expect("root session registers");
+    let mut occurrences = Vec::new();
+    for call in ["delegate-stale-seed", "delegate-stale-follow-up"] {
+        let call_id = ToolCallId::from(call);
+        let issuing_message_id = history
+            .append_message_identified(
+                root_session,
+                Message {
+                    role: Role::Assistant,
+                    content: String::new(),
+                    tool_call_id: None,
+                    tool_calls: vec![ToolCall {
+                        id: call_id.clone(),
+                        name: "delegate".to_string(),
+                        args: serde_json::json!({"agent": "build", "prompt": "task"})
+                            .to_string()
+                            .into(),
+                    }],
+                    reasoning: None,
+                    tool_status: None,
+                },
+            )
+            .await
+            .expect("delegate call persists");
+        occurrences.push(ToolCallOccurrence {
+            parent_session_id: root_session.to_string(),
+            issuing_message_id,
+            call_id,
+        });
+    }
+    let source = history
+        .register_subagent(SubagentRegistration {
+            id: source_id.clone(),
+            child_session_id: child_session_id.to_string(),
+            continuation_of: None,
+            occurrence: occurrences[0].clone(),
+            operation_id: Some("seed-op-1".to_string()),
+            runtime_key: RuntimeKey::generate().unwrap(),
+            agent: "build".to_string(),
+            model: "mock/mock".to_string(),
+            mode: SubagentMode::Spawn,
+            prompt: "initial task".to_string(),
+            title: "Recover worker".to_string(),
+            started_at: std::time::SystemTime::now(),
+        })
+        .await
+        .expect("source registers")
+        .record;
+    let ended_at = source.started_at + Duration::from_secs(1);
+    assert_eq!(
+        history
+            .finish_subagent(
+                root_session,
+                &source.id,
+                SubagentTerminalUpdate {
+                    status: SubagentTerminalStatus::Completed,
+                    outcome: serde_json::json!({
+                        "status": "completed",
+                        "summary": "initial work done",
+                        "changed_files": { "tracked": [], "shared": [] }
+                    }),
+                    input_tokens: Some(5),
+                    output_tokens: Some(3),
+                    ended_at,
+                    retired_at: ended_at,
+                },
+            )
+            .await
+            .expect("source finishes"),
+        SubagentTerminalWrite::Applied
+    );
+    history
+        .register_subagent(SubagentRegistration {
+            id: stale_id.clone(),
+            child_session_id: child_session_id.to_string(),
+            continuation_of: Some(source.id.clone()),
+            occurrence: occurrences[1].clone(),
+            operation_id: Some("seed-op-2".to_string()),
+            runtime_key: RuntimeKey::generate().unwrap(),
+            agent: "build".to_string(),
+            model: "mock/mock".to_string(),
+            mode: SubagentMode::Spawn,
+            prompt: "interrupted follow-up".to_string(),
+            title: "Recover worker".to_string(),
+            started_at: std::time::SystemTime::now(),
+        })
+        .await
+        .expect("follow-up registers");
+    drop(history);
+
+    let controls = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(&db_path)
+                .create_if_missing(false),
+        )
+        .await
+        .expect("control pool opens");
+    sqlx::query(
+        "CREATE TRIGGER block_recovery_terminal
+         BEFORE UPDATE OF status ON subagents
+         WHEN NEW.status IN ('completed', 'cancelled', 'killed', 'failed', 'budget_exhausted')
+         BEGIN
+             SELECT RAISE(ABORT, 'test store unavailable during restart');
+         END",
+    )
+    .execute(&controls)
+    .await
+    .expect("terminal trigger created");
+
+    let session = launch_openai(home.clone(), workspace, vec!["--resume".into()]);
+    wait_for_initial_composer(&session);
+
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, status FROM subagents WHERE child_session_id = ? ORDER BY ordinal",
+    )
+    .bind(child_session_id)
+    .fetch_all(&controls)
+    .await
+    .expect("subagent rows read");
+    assert!(
+        rows.iter()
+            .any(|(id, status)| id == stale_id.as_str() && status == "finalization_failed"),
+        "failed restart reconciliation must leave a durable finalization_failed row: {rows:?}"
+    );
+
+    session.send_text("/subagents").unwrap();
+    session.send_enter().unwrap();
+    let picker = session.capture_until(TIMEOUT, |pane| pane.contains("Subagents · 1"));
+    assert!(picker.contains("Needs recovery"), "{picker}");
+    assert!(!picker.contains("Cancelling"), "{picker}");
+    assert!(
+        mock_server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .is_empty(),
+        "resume of a stale finalization_failed row must not replay provider work"
+    );
+
+    sqlx::query("DROP TRIGGER block_recovery_terminal")
+        .execute(&controls)
+        .await
+        .expect("terminal trigger dropped");
+
+    session.send_text("f").unwrap();
+    let editing = session.capture_until(TIMEOUT, |pane| pane.contains("Follow up #1"));
+    assert!(editing.contains("Follow up #1"), "{editing}");
+    session.send_text("continue after recovery").unwrap();
+    session.send_enter().unwrap();
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+                "SELECT status, continuation_of_id FROM subagents WHERE child_session_id = ? ORDER BY ordinal",
+            )
+            .bind(child_session_id)
+            .fetch_all(&controls)
+            .await
+            .expect("follow-up rows read");
+            if rows.len() == 3
+                && rows[1].0 == "failed"
+                && rows[2].1.as_deref() == Some(stale_id.as_str())
+                && rows[2].0 == "completed"
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("stale row reconciles to failed and successor follow-up completes");
+
+    assert!(
+        !mock_server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .is_empty(),
+        "follow-up must execute real child model work"
+    );
+    session.send_escape().unwrap();
+    session.capture_until(TIMEOUT, |pane| {
+        pane.contains("│ ❯") && !pane.contains("Subagents · 1")
+    });
+    exit_cleanly(&session);
+}
+
 fn launch_openai(home: IsolatedHome, workspace: &Path, args: Vec<String>) -> TmuxSession {
     TmuxSession::start(
         home,

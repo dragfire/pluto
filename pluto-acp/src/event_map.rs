@@ -1138,6 +1138,7 @@ fn acp_status(status: &SubagentStatus) -> ToolCallStatus {
         | SubagentStatus::WaitingApproval
         | SubagentStatus::WaitingWriter { .. }
         | SubagentStatus::Cancelling => ToolCallStatus::InProgress,
+        SubagentStatus::RecoveryPending => ToolCallStatus::Failed,
         SubagentStatus::Finished(status) => terminal_tool_status(*status),
     }
 }

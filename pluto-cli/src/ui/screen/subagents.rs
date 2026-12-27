@@ -101,7 +101,14 @@ pub(crate) struct SubagentConversation {
 
 impl SubagentConversation {
     pub(crate) fn is_live(&self) -> bool {
-        !matches!(&self.status, SubagentStatus::Finished(_))
+        !matches!(
+            &self.status,
+            SubagentStatus::Finished(_) | SubagentStatus::RecoveryPending
+        )
+    }
+
+    pub(crate) fn is_recovery_pending(&self) -> bool {
+        matches!(&self.status, SubagentStatus::RecoveryPending)
     }
 }
 
@@ -165,7 +172,7 @@ impl ChildView {
         let status = match record.status {
             SubagentRecordStatus::Running => SubagentStatus::Working,
             SubagentRecordStatus::Cancelling => SubagentStatus::Cancelling,
-            SubagentRecordStatus::FinalizationFailed => SubagentStatus::Cancelling,
+            SubagentRecordStatus::FinalizationFailed => SubagentStatus::RecoveryPending,
             SubagentRecordStatus::Terminal(status) => SubagentStatus::Finished(status),
         };
         let snapshot = SubagentSnapshot {
@@ -234,7 +241,10 @@ impl ChildView {
     }
 
     pub(crate) fn live(&self) -> bool {
-        !matches!(self.snapshot.status, SubagentStatus::Finished(_))
+        !matches!(
+            self.snapshot.status,
+            SubagentStatus::Finished(_) | SubagentStatus::RecoveryPending
+        )
     }
 
     pub(crate) fn elapsed(&self) -> Duration {
@@ -280,7 +290,9 @@ impl ChildView {
     /// Lifecycle facts to show beside the transcript, oldest first.
     pub(crate) fn lifecycle_notices(&self) -> impl Iterator<Item = &str> {
         self.recovery_pending
-            .then_some("Child result saving failed; this result is still pending recovery")
+            .then_some(
+                "Result saving failed; still pending recovery with no live child. Press f to follow up and recover",
+            )
             .into_iter()
             .chain(self.lifecycle_notices.iter().map(String::as_str))
     }
@@ -792,7 +804,8 @@ impl SubagentUiState {
                     let text = match event.outcome {
                         CleanupEventOutcome::Finalized => "Child cleanup finished".to_string(),
                         CleanupEventOutcome::FinalizationFailed => {
-                            "Child result could not be saved".to_string()
+                            "Child result could not be saved; retrying and holding admission until storage confirms recovery"
+                                .to_string()
                         }
                         CleanupEventOutcome::Aborted => "Child task was aborted".to_string(),
                         CleanupEventOutcome::Panicked { .. } => {
@@ -1583,6 +1596,7 @@ pub(crate) fn status_label(status: &SubagentStatus) -> &'static str {
         SubagentStatus::WaitingApproval => "Waiting for approval",
         SubagentStatus::WaitingWriter { .. } => "Waiting to write",
         SubagentStatus::Cancelling => "Cancelling",
+        SubagentStatus::RecoveryPending => "Needs recovery",
         SubagentStatus::Finished(status) => match status {
             SubagentTerminalStatus::Completed => "Finished",
             SubagentTerminalStatus::Cancelled => "Cancelled",

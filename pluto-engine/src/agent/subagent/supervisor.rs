@@ -94,6 +94,7 @@ struct SupervisorInner {
     /// Distinguishes this runtime's persisted rows from a prior runtime's rows
     /// that reuse the same process-local operation ids.
     runtime_key: RuntimeKey,
+    _live_runtime: crate::identity::LiveRuntimeGuard,
     state: Mutex<SupervisorState>,
     changed_tx: watch::Sender<u64>,
 }
@@ -929,6 +930,7 @@ impl SubagentSupervisor {
         factory: Arc<dyn ChildRunnerFactory>,
     ) -> Result<Self, RuntimeKeyGenerationError> {
         let runtime_key = RuntimeKey::generate()?;
+        let live_runtime = crate::identity::register_live_runtime(&runtime_key);
         let (changed_tx, _) = watch::channel(0);
         Ok(Self {
             inner: Arc::new(SupervisorInner {
@@ -936,6 +938,7 @@ impl SubagentSupervisor {
                 factory,
                 activity: ActivityAuthority::default(),
                 runtime_key,
+                _live_runtime: live_runtime,
                 state: Mutex::new(SupervisorState {
                     root_session_id: None,
                     globally_closed: false,
@@ -1087,7 +1090,7 @@ async fn run_registration_owner(
         continuation_of: cell.continuation_of.clone(),
         occurrence: cell.occurrence.clone(),
         operation_id: cell.owner_operation.map(|operation| operation.to_string()),
-        runtime_key,
+        runtime_key: runtime_key.clone(),
         agent: resolved.spec().name().to_string(),
         model: resolved.selection().model.clone(),
         mode: SubagentMode::Spawn,
@@ -1095,7 +1098,14 @@ async fn run_registration_owner(
         title: cell.title.clone(),
         started_at: SystemTime::now(),
     };
-    let registration_result = match history.register_subagent(registration).await {
+    let registration_result = match register_subagent_with_reconciliation(
+        &weak_supervisor,
+        &history,
+        registration,
+        &runtime_key,
+    )
+    .await
+    {
         Ok(result) => Ok(result),
         Err(original) => match history.get_subagent_by_occurrence(&cell.occurrence).await {
             Ok(Some(record)) => {
@@ -1381,6 +1391,74 @@ async fn run_registration_owner(
         command_rx,
     )
     .await;
+}
+
+fn has_live_child_owner(weak_supervisor: &Weak<SupervisorInner>, id: &SubagentId) -> bool {
+    let Some(inner) = weak_supervisor.upgrade() else {
+        return true;
+    };
+    inner
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| {
+            tracing::error!("subagent lifecycle lock poisoned; recovering its contents");
+            poisoned.into_inner()
+        })
+        .children
+        .contains_key(id)
+}
+
+async fn register_subagent_with_reconciliation(
+    weak_supervisor: &Weak<SupervisorInner>,
+    history: &History,
+    registration: SubagentRegistration,
+    requesting_runtime: &RuntimeKey,
+) -> Result<crate::history::SubagentRegistrationResult, crate::history::HistoryError> {
+    let mut reconciled = HashSet::new();
+    loop {
+        let error = match history.register_subagent(registration.clone()).await {
+            Ok(result) => return Ok(result),
+            Err(error) => error,
+        };
+        let blocker_id = match &error {
+            crate::history::HistoryError::SubagentContinuationInProgress { subagent_id }
+            | crate::history::HistoryError::SubagentContinuationNotFinished { subagent_id } => {
+                SubagentId::try_from(subagent_id.clone()).ok()
+            }
+            _ => None,
+        };
+        let Some(blocker_id) = blocker_id else {
+            return Err(error);
+        };
+        if reconciled.contains(&blocker_id) || has_live_child_owner(weak_supervisor, &blocker_id) {
+            return Err(error);
+        }
+        let stale = history
+            .get_subagent(&registration.occurrence.parent_session_id, &blocker_id)
+            .await?;
+        if !matches!(
+            &stale,
+            Some(record)
+                if record.status == SubagentRecordStatus::FinalizationFailed
+                    && record.child_session_id == registration.child_session_id
+        ) {
+            return Err(error);
+        }
+        reconciled.insert(blocker_id.clone());
+        let reconciled_row = history
+            .reconcile_unowned_subagent(
+                &registration.occurrence.parent_session_id,
+                &blocker_id,
+                requesting_runtime,
+            )
+            .await?;
+        if let Some(record) = reconciled_row
+            && record.status != SubagentRecordStatus::FinalizationFailed
+        {
+            continue;
+        }
+        return Err(error);
+    }
 }
 
 async fn await_registration(cell: &ChildCell) -> Result<SpawnAccepted, SubagentError> {
@@ -3253,13 +3331,27 @@ impl SubagentSupervisor {
         {
             SpawnTarget::Agent(agent) => (agent.clone(), None, None, None),
             SpawnTarget::Continue(source_id) => {
-                let source = self
+                let mut source = self
                     .inner
                     .history
                     .get_subagent(&session, source_id)
                     .await
                     .map_err(persistence_error)?
                     .ok_or_else(|| SubagentError::ContinuationUnavailable(source_id.clone()))?;
+                if source.status == SubagentRecordStatus::FinalizationFailed
+                    && self.child(&source.id).is_none()
+                {
+                    source = self
+                        .inner
+                        .history
+                        .reconcile_unowned_subagent(&session, source_id, &self.inner.runtime_key)
+                        .await
+                        .map_err(persistence_error)?
+                        .ok_or_else(|| SubagentError::ContinuationUnavailable(source_id.clone()))?;
+                    if source.status == SubagentRecordStatus::FinalizationFailed {
+                        return Err(SubagentError::ContinuationInProgress(source.id.clone()));
+                    }
+                }
                 if !matches!(source.status, SubagentRecordStatus::Terminal(_)) {
                     return Err(SubagentError::ContinuationNotFinished(source_id.clone()));
                 }
@@ -4394,9 +4486,8 @@ impl SubagentSupervisor {
         }
         let status = match record.status {
             SubagentRecordStatus::Running => SubagentStatus::Working,
-            SubagentRecordStatus::Cancelling | SubagentRecordStatus::FinalizationFailed => {
-                SubagentStatus::Cancelling
-            }
+            SubagentRecordStatus::Cancelling => SubagentStatus::Cancelling,
+            SubagentRecordStatus::FinalizationFailed => SubagentStatus::RecoveryPending,
             SubagentRecordStatus::Terminal(status) => SubagentStatus::Finished(status),
         };
         Ok(SubagentSnapshot {
@@ -6507,6 +6598,16 @@ mod retained_lifecycle_tests {
         }
     }
 
+    async fn wait_for_live_child_count(supervisor: &SubagentSupervisor, expected: usize) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while supervisor.live_child_count() != expected {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("supervisor child count settles at expected value");
+    }
+
     fn spawn_request(occurrence: ToolCallOccurrence, operation: OperationId) -> SpawnRequest {
         SpawnRequest {
             occurrence,
@@ -7430,6 +7531,736 @@ mod retained_lifecycle_tests {
                 .count(),
             1
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn persistent_checkpoint_failure_pins_all_runtime_admission_slots() {
+        let harness = harness(
+            "persistent-checkpoint-capacity-root",
+            ProviderMode::Wait,
+            ToolRegistry::new(),
+            None,
+        )
+        .await;
+        let runtime = harness.supervisor.runtime_handle();
+        let capacity = runtime.occupancy().capacity;
+        assert_eq!(capacity, 4);
+        let occurrences = append_delegate_occurrences(
+            &harness.history,
+            "persistent-checkpoint-capacity-root",
+            capacity + 1,
+        )
+        .await;
+        let mut accepted = Vec::with_capacity(capacity);
+        for occurrence in occurrences.iter().take(capacity) {
+            accepted.push(
+                harness
+                    .supervisor
+                    .spawn_child(spawn_request(occurrence.clone(), harness.operation))
+                    .await
+                    .expect("child registers while capacity is available"),
+            );
+        }
+        wait_for_factory_starts(&harness.factory, capacity).await;
+
+        let db_path = harness._workspace.path().join("history.sqlite");
+        let controls = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(db_path)
+                    .create_if_missing(false),
+            )
+            .await
+            .expect("SQLite control connection opens");
+        sqlx::query(
+            "CREATE TRIGGER block_subagent_terminal
+             BEFORE UPDATE OF status ON subagents
+             WHEN NEW.status IN ('completed', 'cancelled', 'killed', 'failed', 'budget_exhausted')
+             BEGIN
+                 SELECT RAISE(ABORT, 'test terminal persistence unavailable');
+             END",
+        )
+        .execute(&controls)
+        .await
+        .expect("terminal writes become unavailable");
+        sqlx::query(
+            "CREATE TRIGGER block_subagent_finalization_marker
+             BEFORE UPDATE OF status ON subagents
+             WHEN NEW.status = 'finalization_failed'
+             BEGIN
+                 SELECT RAISE(ABORT, 'test recovery marker unavailable');
+             END",
+        )
+        .execute(&controls)
+        .await
+        .expect("recovery marker becomes unavailable");
+
+        let cancellations = accepted
+            .iter()
+            .map(|child| {
+                let supervisor = harness.supervisor.clone();
+                let id = child.id.clone();
+                tokio::spawn(async move { supervisor.cancel_one(&id).await })
+            })
+            .collect::<Vec<_>>();
+        let failure_waiters = accepted
+            .iter()
+            .map(|child| {
+                let cell = harness
+                    .supervisor
+                    .child(&child.id)
+                    .expect("retained child stays registered");
+                tokio::spawn(async move {
+                    wait_for_finalization_failures(&cell, MAX_FINALIZATION_ATTEMPTS).await;
+                })
+            })
+            .collect::<Vec<_>>();
+        for waiter in failure_waiters {
+            tokio::time::timeout(Duration::from_secs(6), waiter)
+                .await
+                .expect("all terminal attempts fail before checkpoint retry")
+                .expect("finalization failure observer joins");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        assert_eq!(
+            runtime.occupancy(),
+            SubagentOccupancySnapshot {
+                capacity,
+                operation_owned: capacity,
+            }
+        );
+        for cancellation in &cancellations {
+            assert!(!cancellation.is_finished());
+        }
+        assert!(matches!(
+            harness
+                .supervisor
+                .spawn_child(spawn_request(
+                    occurrences[capacity].clone(),
+                    harness.operation,
+                ))
+                .await,
+            Err(SubagentError::ConcurrencyLimit { live, max })
+                if live == capacity && max == capacity
+        ));
+
+        sqlx::query("DROP TRIGGER block_subagent_finalization_marker")
+            .execute(&controls)
+            .await
+            .expect("recovery marker becomes writable");
+        for cancellation in cancellations {
+            assert!(matches!(
+                tokio::time::timeout(Duration::from_secs(3), cancellation)
+                    .await
+                    .expect("checkpoint retry retires retained child")
+                    .expect("cancellation observer task joins"),
+                Err(SubagentError::Persistence(_))
+            ));
+        }
+        assert_eq!(runtime.occupancy(), SubagentOccupancySnapshot::default());
+        assert_eq!(harness.supervisor.live_child_count(), 0);
+        sqlx::query("DROP TRIGGER block_subagent_terminal")
+            .execute(&controls)
+            .await
+            .expect("terminal writes become available");
+        let admitted = harness
+            .supervisor
+            .spawn_child(spawn_request(
+                occurrences[capacity].clone(),
+                harness.operation,
+            ))
+            .await
+            .expect("a new child registers after checkpoint recovery releases capacity");
+        wait_for_factory_starts(&harness.factory, capacity + 1).await;
+        assert_eq!(runtime.occupancy().operation_owned, 1);
+        assert_eq!(
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                harness.supervisor.cancel_one(&admitted.id),
+            )
+            .await
+            .expect("post-recovery child cancellation completes")
+            .expect("post-recovery child cancellation persists"),
+            CancelOutcome::Cancelled
+        );
+        assert_eq!(runtime.occupancy(), SubagentOccupancySnapshot::default());
+
+        let retired_id = accepted[0].id.clone();
+        let retired_before = harness
+            .history
+            .get_subagent("persistent-checkpoint-capacity-root", &retired_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            retired_before.status,
+            SubagentRecordStatus::FinalizationFailed
+        );
+        let continuation_occurrence =
+            append_delegate_occurrences(&harness.history, "persistent-checkpoint-capacity-root", 1)
+                .await
+                .remove(0);
+        let continued = harness
+            .supervisor
+            .spawn_child(SpawnRequest {
+                occurrence: continuation_occurrence,
+                operation_id: Some(harness.operation),
+                target: SpawnTarget::Continue(retired_id.clone()),
+                prompt: "continue after checkpoint retirement".to_string(),
+                title: None,
+            })
+            .await
+            .expect("checkpoint-retired child can be continued after recovery");
+        let continued_record = harness
+            .history
+            .get_subagent("persistent-checkpoint-capacity-root", &continued.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            continued_record.child_session_id,
+            retired_before.child_session_id
+        );
+        assert_eq!(continued_record.continuation_of, Some(retired_id));
+        assert_eq!(runtime.occupancy().operation_owned, 1);
+        assert_eq!(
+            harness
+                .supervisor
+                .cancel_one(&continued.id)
+                .await
+                .expect("continued child cancellation persists"),
+            CancelOutcome::Cancelled
+        );
+        assert_eq!(runtime.occupancy(), SubagentOccupancySnapshot::default());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn continue_from_reconciles_stale_finalization_failed_row_after_store_recovery() {
+        let harness = harness(
+            "stale-continuation-root",
+            ProviderMode::Wait,
+            ToolRegistry::new(),
+            None,
+        )
+        .await;
+        let root = "stale-continuation-root";
+        let occurrences = append_delegate_occurrences(&harness.history, root, 8).await;
+        let source = harness
+            .history
+            .register_subagent(SubagentRegistration {
+                id: SubagentId::generate().unwrap(),
+                child_session_id: "stale-continuation-child".to_string(),
+                continuation_of: None,
+                occurrence: occurrences[0].clone(),
+                operation_id: Some(harness.operation.to_string()),
+                runtime_key: RuntimeKey::generate().unwrap(),
+                agent: "worker".to_string(),
+                model: "test-model".to_string(),
+                mode: SubagentMode::Spawn,
+                prompt: "initial task".to_string(),
+                title: "worker".to_string(),
+                started_at: SystemTime::now(),
+            })
+            .await
+            .expect("source run registers")
+            .record;
+        harness
+            .history
+            .append_message_identified(
+                &source.child_session_id,
+                Message {
+                    role: Role::User,
+                    content: "initial task".to_string(),
+                    tool_call_id: None,
+                    tool_calls: Vec::new(),
+                    reasoning: None,
+                    tool_status: None,
+                },
+            )
+            .await
+            .expect("source prompt persists");
+        let ended_at = source.started_at + Duration::from_secs(1);
+        assert_eq!(
+            harness
+                .history
+                .finish_subagent(
+                    root,
+                    &source.id,
+                    SubagentTerminalUpdate {
+                        status: crate::history::SubagentTerminalStatus::Completed,
+                        outcome: serde_json::json!({
+                            "status": "completed",
+                            "summary": "initial work done",
+                            "changed_files": { "tracked": [], "shared": [] }
+                        }),
+                        input_tokens: None,
+                        output_tokens: None,
+                        ended_at,
+                        retired_at: ended_at,
+                    },
+                )
+                .await
+                .expect("source terminal write succeeds"),
+            SubagentTerminalWrite::Applied
+        );
+        let interrupted = harness
+            .history
+            .register_subagent(SubagentRegistration {
+                id: SubagentId::generate().unwrap(),
+                child_session_id: source.child_session_id.clone(),
+                continuation_of: Some(source.id.clone()),
+                occurrence: occurrences[1].clone(),
+                operation_id: Some(harness.operation.to_string()),
+                runtime_key: RuntimeKey::generate().unwrap(),
+                agent: "worker".to_string(),
+                model: "test-model".to_string(),
+                mode: SubagentMode::Spawn,
+                prompt: "interrupted follow-up".to_string(),
+                title: "worker".to_string(),
+                started_at: SystemTime::now(),
+            })
+            .await
+            .expect("interrupted follow-up registers")
+            .record;
+
+        let db_path = harness._workspace.path().join("history.sqlite");
+        let controls = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(db_path)
+                    .create_if_missing(false),
+            )
+            .await
+            .expect("SQLite control connection opens");
+        sqlx::query(
+            "CREATE TRIGGER block_reconciliation_terminal
+             BEFORE UPDATE OF status ON subagents
+             WHEN NEW.status IN ('completed', 'cancelled', 'killed', 'failed', 'budget_exhausted')
+             BEGIN
+                 SELECT RAISE(ABORT, 'test reconciliation terminal persistence unavailable');
+             END",
+        )
+        .execute(&controls)
+        .await
+        .expect("reconciliation terminal writes become unavailable");
+
+        harness
+            .history
+            .resume(SessionSelector::Id(root.to_string()))
+            .await
+            .expect("restart resume logs and retains unreconciled row");
+        assert_eq!(
+            harness
+                .history
+                .get_subagent(root, &interrupted.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            SubagentRecordStatus::FinalizationFailed
+        );
+
+        let restarted =
+            SubagentSupervisor::new(Arc::clone(&harness.history), harness.factory.clone())
+                .expect("restarted supervisor builds");
+        restarted
+            .bind_root_session(root)
+            .expect("restarted root session binds");
+        let restarted_operation = OperationId::generate().unwrap();
+        let (wake_tx, _wake_rx) = mpsc::channel(32);
+        let (event_tx, _events) = mpsc::channel(256);
+        restarted
+            .open_operation(restarted_operation, None, wake_tx, event_tx)
+            .expect("restarted operation opens");
+        let continue_request = |occurrence: ToolCallOccurrence| SpawnRequest {
+            occurrence,
+            operation_id: Some(restarted_operation),
+            target: SpawnTarget::Continue(source.id.clone()),
+            prompt: "follow up after restart".to_string(),
+            title: None,
+        };
+
+        assert!(matches!(
+            restarted
+                .spawn_child(continue_request(occurrences[2].clone()))
+                .await,
+            Err(SubagentError::Persistence(_))
+        ));
+        wait_for_live_child_count(&restarted, 0).await;
+        assert_eq!(restarted.runtime_handle().occupancy().total(), 0);
+        assert_eq!(
+            harness
+                .history
+                .get_subagent(root, &interrupted.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            SubagentRecordStatus::FinalizationFailed
+        );
+
+        sqlx::query("DROP TRIGGER block_reconciliation_terminal")
+            .execute(&controls)
+            .await
+            .expect("store terminal writes recover");
+        let accepted = restarted
+            .spawn_child(continue_request(occurrences[3].clone()))
+            .await
+            .expect("continue_from reconciles stale row once store recovers");
+        assert_eq!(
+            harness
+                .history
+                .get_subagent(root, &interrupted.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            SubagentRecordStatus::Terminal(TerminalStatus::Failed)
+        );
+        let active_record = harness
+            .history
+            .get_subagent(root, &accepted.id)
+            .await
+            .unwrap()
+            .expect("continued row persists");
+        assert_eq!(active_record.child_session_id, source.child_session_id);
+        assert_eq!(active_record.continuation_of, Some(interrupted.id.clone()));
+        assert_eq!(
+            harness
+                .history
+                .load_entries(&source.child_session_id)
+                .await
+                .expect("continued child history loads")
+                .iter()
+                .filter(|entry| matches!(entry, HistoryEntry::TurnInterrupted { .. }))
+                .count(),
+            1
+        );
+
+        assert!(matches!(
+            restarted
+                .spawn_child(continue_request(occurrences[4].clone()))
+                .await,
+            Err(SubagentError::ContinuationInProgress(id)) if id == accepted.id
+        ));
+        wait_for_live_child_count(&restarted, 1).await;
+        assert_eq!(restarted.runtime_handle().occupancy().total(), 1);
+        assert_eq!(
+            restarted
+                .cancel_one(&accepted.id)
+                .await
+                .expect("continued child cancellation persists"),
+            CancelOutcome::Cancelled
+        );
+        assert_eq!(restarted.runtime_handle().occupancy().total(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn continue_from_does_not_reconcile_a_live_finalization_failed_owner() {
+        let harness = harness(
+            "live-finalizing-owner-root",
+            ProviderMode::Wait,
+            ToolRegistry::new(),
+            None,
+        )
+        .await;
+        let root = "live-finalizing-owner-root";
+        let source = harness
+            .history
+            .register_subagent(SubagentRegistration {
+                id: SubagentId::generate().unwrap(),
+                child_session_id: "live-finalizing-child".to_string(),
+                continuation_of: None,
+                occurrence: append_delegate_occurrences(&harness.history, root, 1)
+                    .await
+                    .remove(0),
+                operation_id: Some(harness.operation.to_string()),
+                runtime_key: RuntimeKey::generate().unwrap(),
+                agent: "worker".to_string(),
+                model: "test-model".to_string(),
+                mode: SubagentMode::Spawn,
+                prompt: "initial task".to_string(),
+                title: "worker".to_string(),
+                started_at: SystemTime::now(),
+            })
+            .await
+            .expect("source run registers")
+            .record;
+        let ended_at = source.started_at + Duration::from_secs(1);
+        harness
+            .history
+            .finish_subagent(
+                root,
+                &source.id,
+                SubagentTerminalUpdate {
+                    status: crate::history::SubagentTerminalStatus::Completed,
+                    outcome: serde_json::json!({
+                        "status": "completed",
+                        "summary": "initial work done",
+                        "changed_files": { "tracked": [], "shared": [] }
+                    }),
+                    input_tokens: None,
+                    output_tokens: None,
+                    ended_at,
+                    retired_at: ended_at,
+                },
+            )
+            .await
+            .expect("source terminal write succeeds");
+
+        let mut request = spawn_request(harness.occurrence.clone(), harness.operation);
+        request.target = SpawnTarget::Continue(source.id.clone());
+        let follow_up = harness
+            .supervisor
+            .spawn_child(request)
+            .await
+            .expect("follow-up run registers");
+        wait_for_factory_starts(&harness.factory, 1).await;
+        let cell = harness.supervisor.child(&follow_up.id).unwrap();
+
+        let db_path = harness._workspace.path().join("history.sqlite");
+        let controls = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(db_path)
+                    .create_if_missing(false),
+            )
+            .await
+            .expect("SQLite control connection opens");
+        sqlx::query(
+            "CREATE TRIGGER block_live_owner_terminal
+             BEFORE UPDATE OF status ON subagents
+             WHEN NEW.status IN ('completed', 'cancelled', 'killed', 'failed', 'budget_exhausted')
+             BEGIN
+                 SELECT RAISE(ABORT, 'test live owner terminal unavailable');
+             END",
+        )
+        .execute(&controls)
+        .await
+        .expect("terminal writes become unavailable");
+
+        let cancel_supervisor = harness.supervisor.clone();
+        let cancel_id = follow_up.id.clone();
+        let cancellation =
+            tokio::spawn(async move { cancel_supervisor.cancel_one(&cancel_id).await });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let status = harness
+                    .history
+                    .get_subagent(root, &follow_up.id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status;
+                if status == SubagentRecordStatus::FinalizationFailed {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("live follow-up enters finalization_failed retry state");
+        assert!(!cell.view_tx.borrow().owner_retired);
+
+        let mut concurrent = spawn_request(
+            append_delegate_occurrences(&harness.history, root, 1)
+                .await
+                .remove(0),
+            harness.operation,
+        );
+        concurrent.target = SpawnTarget::Continue(source.id.clone());
+        assert!(matches!(
+            harness.supervisor.spawn_child(concurrent).await,
+            Err(SubagentError::ContinuationInProgress(id)) if id == follow_up.id
+        ));
+        assert_eq!(
+            harness
+                .history
+                .get_subagent(root, &follow_up.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            SubagentRecordStatus::FinalizationFailed
+        );
+        assert!(!cell.view_tx.borrow().owner_retired);
+
+        sqlx::query("DROP TRIGGER block_live_owner_terminal")
+            .execute(&controls)
+            .await
+            .expect("terminal writes recover");
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(3), cancellation)
+                .await
+                .expect("live owner finishes on its own retry")
+                .expect("cancellation observer task joins"),
+            Ok(CancelOutcome::Cancelled)
+        ));
+        assert_eq!(harness.supervisor.live_child_count(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn continue_from_does_not_reconcile_another_live_supervisors_finalizing_owner() {
+        let harness = harness(
+            "cross-supervisor-root",
+            ProviderMode::Wait,
+            ToolRegistry::new(),
+            None,
+        )
+        .await;
+        let root = "cross-supervisor-root";
+        let occurrences = append_delegate_occurrences(&harness.history, root, 6).await;
+        let source = harness
+            .history
+            .register_subagent(SubagentRegistration {
+                id: SubagentId::generate().unwrap(),
+                child_session_id: "cross-supervisor-child".to_string(),
+                continuation_of: None,
+                occurrence: occurrences[0].clone(),
+                operation_id: Some(harness.operation.to_string()),
+                runtime_key: RuntimeKey::generate().unwrap(),
+                agent: "worker".to_string(),
+                model: "test-model".to_string(),
+                mode: SubagentMode::Spawn,
+                prompt: "initial task".to_string(),
+                title: "worker".to_string(),
+                started_at: SystemTime::now(),
+            })
+            .await
+            .expect("source run registers")
+            .record;
+        let ended_at = source.started_at + Duration::from_secs(1);
+        harness
+            .history
+            .finish_subagent(
+                root,
+                &source.id,
+                SubagentTerminalUpdate {
+                    status: crate::history::SubagentTerminalStatus::Completed,
+                    outcome: serde_json::json!({
+                        "status": "completed",
+                        "summary": "initial work done",
+                        "changed_files": { "tracked": [], "shared": [] }
+                    }),
+                    input_tokens: None,
+                    output_tokens: None,
+                    ended_at,
+                    retired_at: ended_at,
+                },
+            )
+            .await
+            .expect("source terminal write succeeds");
+
+        let mut request = spawn_request(occurrences[1].clone(), harness.operation);
+        request.target = SpawnTarget::Continue(source.id.clone());
+        let follow_up = harness
+            .supervisor
+            .spawn_child(request)
+            .await
+            .expect("follow-up registers on first supervisor");
+        wait_for_factory_starts(&harness.factory, 1).await;
+        let cell = harness.supervisor.child(&follow_up.id).unwrap();
+
+        let other = SubagentSupervisor::new(Arc::clone(&harness.history), harness.factory.clone())
+            .expect("second live supervisor builds");
+        other
+            .bind_root_session(root)
+            .expect("second supervisor binds root");
+        let other_operation = OperationId::generate().unwrap();
+        let (wake_tx, _wake_rx) = mpsc::channel(32);
+        let (event_tx, _events) = mpsc::channel(256);
+        other
+            .open_operation(other_operation, None, wake_tx, event_tx)
+            .expect("second supervisor operation opens");
+
+        let db_path = harness._workspace.path().join("history.sqlite");
+        let controls = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(db_path)
+                    .create_if_missing(false),
+            )
+            .await
+            .expect("SQLite control connection opens");
+        sqlx::query(
+            "CREATE TRIGGER block_cross_supervisor_terminal
+             BEFORE UPDATE OF status ON subagents
+             WHEN NEW.status IN ('completed', 'cancelled', 'killed', 'failed', 'budget_exhausted')
+             BEGIN
+                 SELECT RAISE(ABORT, 'test cross supervisor terminal unavailable');
+             END",
+        )
+        .execute(&controls)
+        .await
+        .expect("terminal writes become unavailable");
+
+        let cancel_supervisor = harness.supervisor.clone();
+        let cancel_id = follow_up.id.clone();
+        let cancellation =
+            tokio::spawn(async move { cancel_supervisor.cancel_one(&cancel_id).await });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let status = harness
+                    .history
+                    .get_subagent(root, &follow_up.id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status;
+                if status == SubagentRecordStatus::FinalizationFailed {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("first supervisor owner enters finalization retry");
+
+        let mut from_ancestor = spawn_request(occurrences[2].clone(), other_operation);
+        from_ancestor.target = SpawnTarget::Continue(source.id.clone());
+        assert!(matches!(
+            other.spawn_child(from_ancestor).await,
+            Err(SubagentError::ContinuationInProgress(id)) if id == follow_up.id
+        ));
+
+        let mut from_failed_row = spawn_request(occurrences[3].clone(), other_operation);
+        from_failed_row.target = SpawnTarget::Continue(follow_up.id.clone());
+        assert!(matches!(
+            other.spawn_child(from_failed_row).await,
+            Err(SubagentError::ContinuationInProgress(id)) if id == follow_up.id
+        ));
+
+        wait_for_live_child_count(&other, 0).await;
+        assert_eq!(other.live_child_count(), 0);
+        assert_eq!(
+            harness
+                .history
+                .get_subagent(root, &follow_up.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            SubagentRecordStatus::FinalizationFailed
+        );
+        assert!(!cell.view_tx.borrow().owner_retired);
+
+        sqlx::query("DROP TRIGGER block_cross_supervisor_terminal")
+            .execute(&controls)
+            .await
+            .expect("terminal writes recover");
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(3), cancellation)
+                .await
+                .expect("first supervisor owner finishes on its own retry")
+                .expect("cancellation observer task joins"),
+            Ok(CancelOutcome::Cancelled)
+        ));
+        assert_eq!(harness.supervisor.live_child_count(), 0);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

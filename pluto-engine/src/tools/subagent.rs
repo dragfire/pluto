@@ -117,8 +117,12 @@ impl fmt::Debug for SubagentChoice {
 pub enum SubagentStatus {
     Working,
     WaitingApproval,
-    WaitingWriter { holder: WriterId },
+    WaitingWriter {
+        holder: WriterId,
+    },
     Cancelling,
+    /// `finalization_failed` row with no live owner in the reporting supervisor.
+    RecoveryPending,
     Finished(TerminalStatus),
 }
 
@@ -1778,6 +1782,7 @@ fn status_value(status: &SubagentStatus) -> serde_json::Value {
             "detail": {"holder": holder.to_string()}
         }),
         SubagentStatus::Cancelling => serde_json::json!({"state": "cancelling"}),
+        SubagentStatus::RecoveryPending => serde_json::json!({"state": "recovery_pending"}),
         SubagentStatus::Finished(status) => serde_json::json!({
             "state": "finished",
             "detail": terminal_status_name(status)
