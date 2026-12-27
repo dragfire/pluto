@@ -553,10 +553,16 @@ async fn an_unusable_startup_theme_warns_and_leaves_the_session_usable() {
         )
         .unwrap_or_else(|error| panic!("launch Pluto with an unusable theme ({label}): {error}"));
 
-        let pane = session.capture_until(TIMEOUT, |pane| pane.contains("using ember-dark"));
-        assert!(pane.contains('⚠'), "{label}: no warning marker:\n{pane}");
+        let pane = session.capture_until(TIMEOUT, |pane| {
+            normalize_terminal_whitespace(pane).contains("using ember-dark")
+        });
+        let normalized_pane = normalize_terminal_whitespace(&pane);
         assert!(
-            pane.contains("using ember-dark"),
+            normalized_pane.contains('⚠'),
+            "{label}: no warning marker:\n{pane}"
+        );
+        assert!(
+            normalized_pane.contains("using ember-dark"),
             "{label}: the substituted theme is not named:\n{pane}"
         );
 
@@ -578,6 +584,10 @@ async fn an_unusable_startup_theme_warns_and_leaves_the_session_usable() {
             "{label}: did not exit cleanly"
         );
     }
+}
+
+fn normalize_terminal_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn mock_request_outline(requests: &[serde_json::Value]) -> String {
