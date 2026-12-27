@@ -1,0 +1,13 @@
+---
+source: pluto-cli/src/ui/view/tests.rs
+expression: joined
+---
+❯ summarize
+
+bold and code table
+
+∴ reasoning text
+
+✓ Cancelled  #2 reviewer, #3 tester — 1 of 2 failed
+  #2 reviewer already finished
+  #3 tester CleanupIncomplete: still running

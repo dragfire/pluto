@@ -105,6 +105,7 @@ impl Screen {
 }
 
 use pluto_engine::history::HistoryEntry;
+use pluto_engine::history::IdentifiedHistoryEntry;
 
 impl Screen {
     pub fn restore_entries(&mut self, entries: &[HistoryEntry], limit: usize) {
@@ -117,6 +118,19 @@ impl Screen {
         for block in blocks {
             self.transcript.cement(block);
         }
+    }
+
+    pub(crate) fn restore_identified_entries(
+        &mut self,
+        entries: &[IdentifiedHistoryEntry],
+        limit: usize,
+    ) {
+        self.subagents.note_identified_entries(entries);
+        let entries = entries
+            .iter()
+            .map(|identified| identified.entry.clone())
+            .collect::<Vec<_>>();
+        self.restore_entries(&entries, limit);
     }
 
     /// Bootstrap the header after preferences are applied and before restored

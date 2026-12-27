@@ -29,6 +29,8 @@ fn main() {
             "compact-activity-quiet-model",
         ),
         (Workload::ToolOutput, "tool"),
+        (Workload::SubagentReport, "subagent-report"),
+        (Workload::SubagentOccupancy, "subagent-occupancy"),
         (Workload::LargeToolCancellation, "large-tool-cancellation"),
         (Workload::BudgetExhausted, "budget-exhausted"),
         (Workload::Overflow, "overflow"),

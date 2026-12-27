@@ -1,0 +1,15 @@
+---
+source: pluto-cli/src/ui/view/tests.rs
+expression: joined
+---
+❯ summarize
+
+bold and code table
+
+∴ reasoning text
+
+✓ Collected  1 of 3 outcomes — 1 pending, 1 failed
+  #2 reviewer completed · 1 file — retry cap is correct; two tests do not 
+  restore state
+  #3 tester pending
+  sa_0a0a0a0a… HostGone: supervisor shut down

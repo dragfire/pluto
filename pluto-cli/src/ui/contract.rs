@@ -6,6 +6,7 @@
 //! then executes the `UiEffect`s the reducer returns. The UI model never names
 //! a terminal or engine type directly.
 
+use std::fmt;
 use std::time::Duration;
 
 use pluto_engine::agent::AgentEvent;
@@ -71,8 +72,76 @@ impl SessionLaunch {
     }
 }
 
+/// Names the current child transcript generation. A newer load request or
+/// reduced child presentation event advances it, so stale completions are
+/// discarded rather than installed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TranscriptRequestId(u64);
+
+impl TranscriptRequestId {
+    pub(crate) fn next(self) -> Self {
+        Self(self.0.wrapping_add(1))
+    }
+}
+
+/// Identifies one action submitted from the subagent list. Monotonic across
+/// overlay openings so a delayed result cannot update a newer request.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SubagentActionRequestId(u64);
+
+impl SubagentActionRequestId {
+    pub(crate) fn next(self) -> Self {
+        Self(self.0.wrapping_add(1))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_raw(value: u64) -> Self {
+        Self(value)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubagentActionKind {
+    Message,
+    Cancel,
+    FollowUp,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum SubagentAction {
+    Message(String),
+    Cancel,
+    FollowUp(String),
+}
+
+impl fmt::Debug for SubagentAction {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Message(text) => formatter
+                .debug_tuple("Message")
+                .field(&format_args!("{} chars", text.chars().count()))
+                .finish(),
+            Self::Cancel => formatter.write_str("Cancel"),
+            Self::FollowUp(text) => formatter
+                .debug_tuple("FollowUp")
+                .field(&format_args!("{} chars", text.chars().count()))
+                .finish(),
+        }
+    }
+}
+
+impl SubagentAction {
+    pub(crate) fn kind(&self) -> SubagentActionKind {
+        match self {
+            Self::Message(_) => SubagentActionKind::Message,
+            Self::Cancel => SubagentActionKind::Cancel,
+            Self::FollowUp(_) => SubagentActionKind::FollowUp,
+        }
+    }
+}
+
 /// A UI-directed command from the bridge (the driver / mock engine).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum UiCommand {
     /// Submit a prompt. `dispatch` records whether the driver already sent the
     /// prompt to the agent runner (mock engines pre-submit, then forward the
@@ -103,6 +172,22 @@ pub enum UiCommand {
     /// mutation blocks per changed path, or a muted notice when there is
     /// nothing to show.
     DiffScanned(Vec<pluto_engine::tools::DiffOutcome>),
+    /// The exact child transcript requested by Ctrl+o. Loaded through the
+    /// opaque runtime handle rather than through a UI-owned history store.
+    SubagentTranscriptLoaded {
+        id: pluto_engine::identity::SubagentId,
+        request: TranscriptRequestId,
+        entries: Result<Vec<pluto_engine::history::IdentifiedHistoryEntry>, String>,
+    },
+    /// Result of a direct action from the subagent list. The request id lets a
+    /// still-open picker reject a result from an older action.
+    SubagentActionFinished {
+        id: pluto_engine::identity::SubagentId,
+        ordinal: u16,
+        request: SubagentActionRequestId,
+        kind: SubagentActionKind,
+        result: Result<(), String>,
+    },
     /// A background model refresh completed. The event loop validates and
     /// publishes the resulting catalog at its safe turn boundary.
     ModelCatalogRefreshed(pluto_engine::models::RefreshReport),
@@ -148,6 +233,33 @@ pub enum UiEffect {
     ResolveApproval {
         request_id: String,
         decision: pluto_engine::agent::ApprovalDecision,
+    },
+    /// Resolve the exact displayed tool calls for one child approval request.
+    ResolveSubagentApproval {
+        id: pluto_engine::identity::SubagentId,
+        request_id: pluto_engine::providers::ToolCallId,
+        decisions: Vec<(
+            pluto_engine::providers::ToolCallId,
+            pluto_engine::agent::ApprovalDecision,
+        )>,
+    },
+    /// Cancel only the visibly selected child or children. The engine keeps
+    /// ownership of their actors and terminal persistence.
+    CancelSubagents {
+        ids: Vec<pluto_engine::identity::SubagentId>,
+    },
+    /// Load the exact child transcript for the selected attachment row.
+    LoadSubagentTranscript {
+        id: pluto_engine::identity::SubagentId,
+        request: TranscriptRequestId,
+    },
+    /// Execute a message, interrupt, or idle follow-up selected from the
+    /// subagent list. The runtime returns the outcome as a command.
+    ExecuteSubagentAction {
+        id: pluto_engine::identity::SubagentId,
+        ordinal: u16,
+        request: SubagentActionRequestId,
+        action: SubagentAction,
     },
     /// Apply a bundled theme slug; the application layer resolves it.
     SetTheme {

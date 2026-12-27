@@ -217,6 +217,78 @@ When `LlmCompleted` carries a non-empty `calls` list, dispatch emits one `AgentE
 
 Each `spawn_tool_task` emits `ToolStarted`, calls `ToolRegistry::execute_call` with an unforgeable-in-downstream-crates `ExecutionGrant`, persists the result as a `Role::Tool` message, emits `ToolResult`, and reports `ToolCompleted`/`ToolFailed` back on the input channel. Persistence precedes the result event so cancellation cannot misclassify a completed call. `run_loop` first applies the static `ToolFilter`, then asks each tool for its execution requirement. A batch containing host-bound calls is retained in `AwaitingApproval`; the TUI can resolve it with `ApprovalResolved`, while ACP uses `ApprovalCallResolved` so each exact retained call gets its own grant.
 
+## Delegated child agents
+
+The root agent's `AgentCatalog` is the only selection registry for delegation:
+`build` and `plan`, `[[agents]]` entries, sorted `~/.pluto/agents/*.md`
+definitions, and the optional command-line `--agent-file`. `delegate.agent`
+uses that catalog to build its closed model-facing enum; an unknown name is a
+typed tool failure. The root receives five provider-neutral tools:
+`delegate`, `subagent_status`, `subagent_send`, `subagent_result`, and
+`subagent_cancel`. The child receives its own session, model, budget, and
+transcript, but none of those five tools, so delegation has depth one.
+
+`delegate` returns the stable child ID and lets the root continue. The
+current prompt operation owns the child and waits for it before completing
+normally. Cancelling the operation cancels its children. A result timeout
+stops the waiter while the child keeps running. History retains `await` and
+`detached` for existing child records and receipts.
+
+Continuing a finished child starts a new operation-owned run in the same
+child session. The child reads the existing conversation. Each run has
+its own ID, parent occurrence, outcome, and completion notice. The store
+admits one active run per child session.
+
+History stores bounded completion notices for spawned children and retains
+pending notices from older detached children. Before an accepted model
+request, the runner atomically inserts up to 32 pending notices as system
+messages and marks each delivered. Each notice contains the child ID,
+bounded title, terminal status, and `subagent_result` retrieval instruction.
+Overflow and unusable rows remain pending and are reported as progress.
+
+The TUI keeps each child's text, reasoning, tool rows, plan, usage, approval,
+status, and restored transcript in a separate bounded view. `Alt+a` opens a
+list of child conversations and targets the selected conversation's latest
+run for live messaging or cancellation. `Alt+j`/`Alt+k`
+select root or child work; `Esc` cancels the selected live child only when its
+row is visible, while `Esc` with no child selected keeps its normal root-turn
+meaning. `Ctrl+o` inspects the selected child transcript. A child approval is
+queued by child id and request id, with root approval taking priority; the
+decision is routed to that exact child request. Child output does not replace
+the root response or root context occupancy.
+
+The supervisor admits at most four live children. Status pages hold at most 32
+rows and 40 KiB, result/cancel requests accept at most 32 ids, and each durable
+outcome is capped at 16 KiB. Child event forwarding reserves at most 64
+critical events and keeps an 8 KiB volatile text ring. The shared change ledger
+tracks at most 1,024 paths written through `write_file` and `edit_file`; repeated
+edits collapse to one path entry, and `bash` writes are not observed.
+`changed_files` therefore reports tracked paths and shared writers with
+truncation and untracked-write flags rather than claiming to be a complete
+workspace diff.
+
+The default child factory appends a reporting contract to child system prompts:
+`Summary`, `Verification`, and `Unresolved` (or `Remaining work`) sections,
+actual check results or `Not run` with a reason, and explicit remaining work.
+The root prompt is unchanged. The supervisor extracts the sections the child
+provided and keeps its bounded fallback for partial or unstructured output; it
+does not invent verification results.
+
+Headless emits events v5. Child records share the root recorder's monotonic
+sequence, use the child's session/model in the common envelope, and pair
+`subagent_id` with `parent_session_id`. `subagent_spawned` carries the exact
+issuing message/call occurrence; `subagent_terminal` carries status, bounded
+counts, cumulative token/budget usage, and not the report body. Child tool,
+usage, approval, status, message, and cleanup events keep the same child scope.
+The headless shutdown drains scoped relay events before writing the root
+`terminal`; an inner child completion or notice never ends the root operation.
+
+ACP v1 has no native nested-agent record. Its adapter represents the parent
+delegate occurrence and each child run with ordinary tool-call updates, using
+`_meta` for the issuing message, parent scope, and stable child id; child
+messages, tools, approvals, and notices keep that child scope. ACP enables
+operation-owned delegation and host approvals.
+
 ## Security posture — read this before assuming isolation
 
 There is no broad `SecurityManager`, permission-profile hierarchy, or workspace-trust mode. The actual gates are:
@@ -227,6 +299,23 @@ There is no broad `SecurityManager`, permission-profile hierarchy, or workspace-
 4. **One-call host approval** — `execution = "host"` enters `AwaitingApproval`. The TUI shows the exact arguments and accepts allow-once or deny; ACP presents one exact-call permission request and also supports an explicitly session-scoped grant. Denial becomes a tool error so the model can recover, and sibling calls continue. Headless mode has no trusted human channel and always denies. Host execution still strips provider credentials and enforces timeout/output limits, but otherwise has the user's OS authority.
 
 Net posture: filesystem tools are confined to the workspace; ordinary shell calls cross an externally configured isolation boundary; host shell authority is possible only after an interactive, request-scoped approval. The external runner remains responsible for the strength of its own isolation and cleanup of descendants.
+
+Existing-file writes have an additional revision gate: `write_file` requires
+matching `read_file` revision evidence from the current root or child session,
+or an explicit matching `expected_sha256`. A child's read ledger is fresh, so
+the parent's read does not authorize its overwrite. `write_file` and
+`edit_file` serialize with cooperating filesystem-tool writers through the
+process-wide path lock. `bash`, editors, and other processes are outside that
+lock and are not attributed; an external revision still visible at a digest
+check is rejected when it differs from the caller's read or expected revision.
+Changes racing after the final stage check and before rename are not guaranteed
+to be detected. Existing-file replacements therefore require either a prior
+read or a current explicit digest. The rule also covers root writes, because an
+ungated parent could erase a child's completed change. Unless the agent already
+has that digest, this adds a read request and context for workflows that
+previously overwrote without reading. See [the
+`edit_file` small-model friction notes](plans/done/EDIT_TOOL_SMALL_MODEL_FRICTION.md)
+for related refusal and recovery tradeoffs.
 
 ## Data flow: interactive turn (pluto-cli TUI)
 
@@ -274,7 +363,7 @@ Verified against `pluto-cli/src/runtime/event_loop.rs`, `pluto-cli/src/runtime/e
 
 ## Data flow: headless (`pluto run`)
 
-`pluto-cli/src/runtime/headless.rs` obtains the same engine runtime through `runtime::build_headless` but replaces the terminal frontend with a JSONL event sink and reads the prompt from a file. Provider, tool, execution-policy, and runner construction remain inside `pluto-engine`. Because headless mode has no authenticated human interaction channel, it records and denies `ApprovalRequested` rather than silently authorizing host execution.
+`pluto-cli/src/runtime/headless.rs` obtains the engine runtime through `runtime::build_headless`, uses a JSONL event sink, and reads the prompt from a file. Provider, tool, execution-policy, and runner construction remain inside `pluto-engine`. Because headless mode has no authenticated human interaction channel, it records and denies root and child `ApprovalRequested` events. Event records use `pluto.events/v5`, whose child events retain the shared root sequence while carrying their own session/model and parent scope.
 
 ## Request sizing, summarization, and trimming
 

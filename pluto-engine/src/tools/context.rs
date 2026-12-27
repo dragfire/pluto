@@ -4,11 +4,15 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Duration;
 
+use crate::identity::{SubagentId, WriterId};
+
 use super::plan::{PlanLedger, PlanLedgerHandle};
 use super::sandbox::{ExternalRunnerConfig, SandboxBackend};
 use super::session_changes::{ChangeLedger, ChangeLedgerHandle};
 
 const DEFAULT_MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum time a tracked filesystem mutation waits for a path lock by default.
+pub const DEFAULT_MUTATION_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The static policy for calls that require host execution.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -24,6 +28,7 @@ pub enum ApprovalPolicy {
 #[derive(Debug, Clone)]
 pub struct ExecutionPolicy {
     command_timeout: Duration,
+    mutation_lock_timeout: Duration,
     max_output_bytes: usize,
     max_file_bytes: usize,
     /// Shared with every clone, like `approval`, because a provider added
@@ -50,6 +55,7 @@ impl ExecutionPolicy {
         );
         Ok(Self {
             command_timeout,
+            mutation_lock_timeout: DEFAULT_MUTATION_LOCK_TIMEOUT,
             max_output_bytes,
             max_file_bytes: DEFAULT_MAX_FILE_BYTES,
             excluded_environment: Arc::new(RwLock::new(excluded_environment.into_iter().collect())),
@@ -64,8 +70,19 @@ impl ExecutionPolicy {
         Ok(self)
     }
 
+    /// Set the maximum time spent acquiring the filesystem mutation locks.
+    pub fn with_mutation_lock_timeout(mut self, timeout: Duration) -> Result<Self> {
+        anyhow::ensure!(!timeout.is_zero(), "mutation lock timeout must be positive");
+        self.mutation_lock_timeout = timeout;
+        Ok(self)
+    }
+
     pub fn command_timeout(&self) -> Duration {
         self.command_timeout
+    }
+
+    pub fn mutation_lock_timeout(&self) -> Duration {
+        self.mutation_lock_timeout
     }
 
     pub fn max_output_bytes(&self) -> usize {
@@ -159,6 +176,7 @@ impl Default for ExecutionPolicy {
     fn default() -> Self {
         Self {
             command_timeout: Duration::from_secs(15),
+            mutation_lock_timeout: DEFAULT_MUTATION_LOCK_TIMEOUT,
             max_output_bytes: 4_096,
             max_file_bytes: DEFAULT_MAX_FILE_BYTES,
             excluded_environment: Arc::new(RwLock::new(BTreeSet::new())),
@@ -314,6 +332,44 @@ pub struct ExecutionContext {
     changes: ChangeLedger,
     plan: PlanLedger,
     mutations: MutationSupervisor,
+    writer_id: WriterId,
+    mutation_progress: Option<MutationProgressObserver>,
+}
+
+/// Provider-neutral information about one writer waiting on a tracked path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MutationLockContention {
+    pub(crate) path: String,
+    pub(crate) waiter: WriterId,
+    pub(crate) holder: WriterId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MutationLockUpdate {
+    Waiting(MutationLockContention),
+    WaitingEnded { path: String, waiter: WriterId },
+    Released { path: String, writer: WriterId },
+}
+
+#[derive(Clone)]
+pub(crate) struct MutationProgressObserver(Arc<dyn Fn(MutationLockUpdate) + Send + Sync + 'static>);
+
+impl MutationProgressObserver {
+    pub(crate) fn new(observer: impl Fn(MutationLockUpdate) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(observer))
+    }
+
+    pub(crate) fn notify(&self, update: MutationLockUpdate) {
+        (self.0)(update);
+    }
+}
+
+impl std::fmt::Debug for MutationProgressObserver {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("MutationProgressObserver")
+            .finish_non_exhaustive()
+    }
 }
 
 /// Ownership of the blocking workers that change files.
@@ -325,38 +381,120 @@ pub struct ExecutionContext {
 /// at and a place to be waited on.
 #[derive(Debug, Clone)]
 pub struct MutationSupervisor {
+    state: Arc<Mutex<MutationSupervisorState>>,
+    drain_serial: Arc<tokio::sync::Mutex<()>>,
+}
+
+#[derive(Debug)]
+struct MutationSupervisorState {
     tracker: tokio_util::task::TaskTracker,
     /// Replaced rather than reset on settle: a `CancellationToken` cannot be
     /// un-cancelled, and the next prompt turn must not be born cancelled.
-    cancel: Arc<Mutex<tokio_util::sync::CancellationToken>>,
+    cancel: tokio_util::sync::CancellationToken,
+    admission_closed: bool,
+    draining: bool,
 }
 
 impl Default for MutationSupervisor {
     fn default() -> Self {
         Self {
-            tracker: tokio_util::task::TaskTracker::new(),
-            cancel: Arc::new(Mutex::new(tokio_util::sync::CancellationToken::new())),
+            state: Arc::new(Mutex::new(MutationSupervisorState {
+                tracker: tokio_util::task::TaskTracker::new(),
+                cancel: tokio_util::sync::CancellationToken::new(),
+                admission_closed: false,
+                draining: false,
+            })),
+            drain_serial: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 }
 
 impl MutationSupervisor {
-    /// The token a worker checks before an irreversible step.
-    pub fn token(&self) -> tokio_util::sync::CancellationToken {
-        self.cancel
+    /// Whether every mutation worker currently registered with this supervisor
+    /// has completed. This is an observation only; it does not close admission
+    /// or wait for the worker set to drain.
+    pub fn is_settled(&self) -> bool {
+        self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .tracker
+            .is_empty()
+    }
+
+    /// The token a worker checks before an irreversible step.
+    pub fn token(&self) -> tokio_util::sync::CancellationToken {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .cancel
             .clone()
     }
 
     /// Run a file mutation on the blocking pool, tracked so [`Self::settle`]
     /// can wait for it.
-    pub fn spawn<F, T>(&self, work: F) -> tokio::task::JoinHandle<T>
+    pub fn spawn<F, T>(&self, work: F) -> Result<tokio::task::JoinHandle<T>, MutationAdmissionError>
     where
         F: FnOnce() -> T + Send + 'static,
         T: Send + 'static,
     {
-        self.tracker.spawn_blocking(work)
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.admission_closed {
+            return Err(MutationAdmissionError::Closed);
+        }
+        if state.draining {
+            return Err(MutationAdmissionError::Draining);
+        }
+        Ok(state.tracker.spawn_blocking(work))
+    }
+
+    /// Register a mutation worker and give it the cancellation token from the
+    /// same admission critical section. A concurrent drain cannot close the
+    /// tracker between admission and registration, and a permanent close
+    /// cannot be undone by a later per-turn drain.
+    pub(crate) fn spawn_with_token<F, T>(
+        &self,
+        work: F,
+    ) -> Result<tokio::task::JoinHandle<T>, MutationAdmissionError>
+    where
+        F: FnOnce(tokio_util::sync::CancellationToken) -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.admission_closed {
+            return Err(MutationAdmissionError::Closed);
+        }
+        if state.draining {
+            return Err(MutationAdmissionError::Draining);
+        }
+        let cancel = state.cancel.clone();
+        Ok(state.tracker.spawn_blocking(move || work(cancel)))
+    }
+
+    /// Permanently reject new mutation workers and cancel those already
+    /// registered. This one-way latch is independent of the tracker's
+    /// per-turn close/reopen cycle.
+    pub fn close_admission(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.admission_closed = true;
+        state.draining = true;
+        state.cancel.cancel();
+        state.tracker.close();
+    }
+
+    /// Permanently close mutation admission, then wait for workers within a
+    /// bound. `StillRunning` means a blocking commit may still touch files.
+    pub async fn close_admission_and_settle_within(&self, deadline: Duration) -> MutationDrain {
+        self.close_admission();
+        self.wait_closed_within(deadline).await
     }
 
     /// Ask every in-flight mutation to stop and wait until none is left.
@@ -381,30 +519,91 @@ impl MutationSupervisor {
     }
 
     async fn drain(&self, deadline: Option<Duration>) -> MutationDrain {
-        self.token().cancel();
-        self.tracker.close();
-        let outcome = match deadline {
-            Some(deadline) => match tokio::time::timeout(deadline, self.tracker.wait()).await {
-                Ok(()) => MutationDrain::Settled,
-                Err(_elapsed) => MutationDrain::StillRunning,
-            },
+        let started = tokio::time::Instant::now();
+        let _drain = match deadline {
+            Some(deadline) => {
+                match tokio::time::timeout(deadline, self.drain_serial.lock()).await {
+                    Ok(guard) => guard,
+                    Err(_elapsed) => return MutationDrain::StillRunning,
+                }
+            }
+            None => self.drain_serial.lock().await,
+        };
+        let tracker = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.cancel.cancel();
+            state.draining = true;
+            state.tracker.close();
+            state.tracker.clone()
+        };
+        let _reset = MutationDrainReset {
+            state: Arc::clone(&self.state),
+        };
+        match deadline {
+            Some(deadline) => {
+                let remaining = deadline.saturating_sub(started.elapsed());
+                match tokio::time::timeout(remaining, tracker.wait()).await {
+                    Ok(()) => MutationDrain::Settled,
+                    Err(_elapsed) => MutationDrain::StillRunning,
+                }
+            }
             None => {
-                self.tracker.wait().await;
+                tracker.wait().await;
                 MutationDrain::Settled
             }
-        };
-        // Reopened even when the drain timed out: the straggler holds the token
-        // this cancelled, so the fresh one below cannot un-cancel it, and
-        // leaving the tracker closed would silently drop any later mutation
-        // instead of tracking it.
-        self.tracker.reopen();
-        *self
-            .cancel
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            tokio_util::sync::CancellationToken::new();
-        outcome
+        }
     }
+
+    async fn wait_closed_within(&self, deadline: Duration) -> MutationDrain {
+        let started = tokio::time::Instant::now();
+        let _drain = match tokio::time::timeout(deadline, self.drain_serial.lock()).await {
+            Ok(guard) => guard,
+            Err(_elapsed) => return MutationDrain::StillRunning,
+        };
+        let tracker = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .tracker
+            .clone();
+        let remaining = deadline.saturating_sub(started.elapsed());
+        match tokio::time::timeout(remaining, tracker.wait()).await {
+            Ok(()) => MutationDrain::Settled,
+            Err(_elapsed) => MutationDrain::StillRunning,
+        }
+    }
+}
+
+struct MutationDrainReset {
+    state: Arc<Mutex<MutationSupervisorState>>,
+}
+
+impl Drop for MutationDrainReset {
+    fn drop(&mut self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !state.admission_closed {
+            // Reopen even when a blocking worker outlives the wait. That worker
+            // retains the cancelled generation's token; the new generation
+            // tracks later mutations without reviving the old one.
+            state.tracker.reopen();
+            state.cancel = tokio_util::sync::CancellationToken::new();
+            state.draining = false;
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error, Clone, Copy, PartialEq, Eq)]
+pub enum MutationAdmissionError {
+    #[error("filesystem mutation admission is closed")]
+    Closed,
+    #[error("filesystem mutations are draining")]
+    Draining,
 }
 
 /// Whether a bounded [`MutationSupervisor::settle_within`] observed every
@@ -519,7 +718,39 @@ impl ExecutionContext {
             changes: ChangeLedger::default(),
             plan: PlanLedger::default(),
             mutations: MutationSupervisor::default(),
+            writer_id: WriterId::Root,
+            mutation_progress: None,
         }
+    }
+
+    /// Build an isolated child context for one subagent.
+    ///
+    /// A child shares the workspace policy and session change ledger, while
+    /// read visibility, artifacts, plan state, and mutation admission remain
+    /// local to its execution.
+    pub fn child(&self, id: SubagentId) -> Self {
+        Self {
+            workspace_root: self.workspace_root.clone(),
+            policy: self.policy.clone(),
+            read_ledger: ReadLedger::default(),
+            artifact_ledger: ArtifactLedger::default(),
+            changes: Arc::clone(&self.changes),
+            plan: PlanLedger::default(),
+            mutations: MutationSupervisor::default(),
+            writer_id: WriterId::Subagent(id),
+            mutation_progress: None,
+        }
+    }
+
+    /// Mark this context as running on behalf of `writer`.
+    pub fn with_writer_id(mut self, writer: WriterId) -> Self {
+        self.set_writer_id(writer);
+        self
+    }
+
+    pub(crate) fn set_writer_id(&mut self, writer: WriterId) {
+        self.writer_id = writer;
+        self.mutation_progress = None;
     }
 
     /// The canonical workspace root every path check compares against.
@@ -530,6 +761,23 @@ impl ExecutionContext {
     /// The supervisor owning this context's file-mutation workers.
     pub fn mutations(&self) -> &MutationSupervisor {
         &self.mutations
+    }
+
+    /// The writer represented by this execution context.
+    pub fn writer_id(&self) -> &WriterId {
+        &self.writer_id
+    }
+
+    /// Install the runtime's observer for tracked write contention.
+    pub(crate) fn set_mutation_progress_observer(
+        &mut self,
+        observer: impl Fn(MutationLockUpdate) + Send + Sync + 'static,
+    ) {
+        self.mutation_progress = Some(MutationProgressObserver::new(observer));
+    }
+
+    pub(crate) fn mutation_progress_observer(&self) -> Option<MutationProgressObserver> {
+        self.mutation_progress.clone()
     }
 
     pub fn policy(&self) -> &ExecutionPolicy {
@@ -787,6 +1035,92 @@ mod tests {
         assert_eq!(policy.approval(), ApprovalPolicy::AutoApprove);
     }
 
+    #[test]
+    fn mutation_lock_timeout_defaults_positive_and_rejects_zero() {
+        assert_eq!(
+            ExecutionPolicy::default().mutation_lock_timeout(),
+            Duration::from_secs(5)
+        );
+        let error = ExecutionPolicy::new(Duration::from_secs(1), 4096, Vec::new())
+            .unwrap()
+            .with_mutation_lock_timeout(Duration::ZERO)
+            .unwrap_err();
+        assert!(error.to_string().contains("must be positive"));
+    }
+
+    #[tokio::test]
+    async fn child_context_shares_policy_and_changes_but_isolates_ledgers_and_mutations() {
+        let (dir, root) = setup_sandbox();
+        let file = dir.path().join("tracked.txt");
+        fs::write(&file, "session floor\n").unwrap();
+        let path = root.resolve_existing("tracked.txt").unwrap();
+        let child_id = SubagentId::try_from("sa_0123456789abcdef0123456789abcdef").unwrap();
+        let child = root.child(child_id);
+
+        root.note_read(
+            path.as_path(),
+            "root revision".to_string(),
+            1,
+            ReadEvidence::Whole,
+        );
+        root.record_artifact("root-call", path.as_path().to_string_lossy().as_ref());
+        root.plan_handle().replace(vec![crate::tools::PlanItem {
+            content: "root plan".to_string(),
+            status: crate::tools::PlanStatus::InProgress,
+        }]);
+
+        assert!(child.previous_read(path.as_path()).is_none());
+        assert!(child.plan_handle().snapshot().is_empty());
+        child.forget_call("root-call");
+        assert!(root.previous_read(path.as_path()).is_some());
+
+        root.policy().set_approval(ApprovalPolicy::AutoApprove);
+        assert_eq!(child.policy().approval(), ApprovalPolicy::AutoApprove);
+
+        crate::tools::session_changes::record_change(
+            root.change_handle(),
+            root.writer_id(),
+            &path,
+            "session floor\n",
+            crate::tools::ChangeKind::Modified,
+            "root change\n",
+        );
+        fs::write(&file, "root change\n").unwrap();
+        let child_path = child.resolve_existing("tracked.txt").unwrap();
+        crate::tools::session_changes::record_change(
+            child.change_handle(),
+            child.writer_id(),
+            &child_path,
+            "root change\n",
+            crate::tools::ChangeKind::Modified,
+            "child change\n",
+        );
+        fs::write(&file, "child change\n").unwrap();
+
+        let root_changes = root.change_handle().snapshot_for_writer(root.writer_id());
+        let child_changes = root.change_handle().snapshot_for_writer(child.writer_id());
+        assert_eq!(root_changes.tracked, ["tracked.txt"]);
+        assert_eq!(root_changes.shared, ["tracked.txt"]);
+        assert_eq!(child_changes.tracked, ["tracked.txt"]);
+        assert_eq!(child_changes.shared, ["tracked.txt"]);
+        let rendered = crate::tools::session_changes::render_change(
+            child.change_handle(),
+            "tracked.txt",
+            Some(child_path),
+        );
+        let crate::tools::DiffOutcome::Rendered { diff, .. } = rendered else {
+            panic!("shared change ledger did not render the session floor")
+        };
+        assert!(diff.text.contains("-session floor"));
+        assert!(diff.text.contains("+child change"));
+        assert!(!diff.text.contains("-root change"));
+
+        let root_token = root.mutations().token();
+        root.mutations().settle().await;
+        assert!(root_token.is_cancelled());
+        assert!(!child.mutations().token().is_cancelled());
+    }
+
     /// The deadlock guard, exercised end to end through the structured path: a
     /// tool records an artifact for its call id, the runner's forget acts only
     /// on the id, and the ledger ends up forgotten without anyone re-parsing
@@ -991,21 +1325,28 @@ mod tests {
         let committed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let worker_committed = Arc::clone(&committed);
 
-        let handle = supervisor.spawn(move || {
-            started_tx.send(()).expect("report start");
-            release_rx.recv().expect("barrier");
-            // Stands for the rename: what must not happen after the caller
-            // has been told the turn is over.
-            worker_committed.store(true, std::sync::atomic::Ordering::SeqCst);
-            token.is_cancelled()
-        });
+        let handle = supervisor
+            .spawn(move || {
+                started_tx.send(()).expect("report start");
+                release_rx.recv().expect("barrier");
+                // Stands for the rename: what must not happen after the caller
+                // has been told the turn is over.
+                worker_committed.store(true, std::sync::atomic::Ordering::SeqCst);
+                token.is_cancelled()
+            })
+            .expect("worker admission");
         started_rx.recv().expect("the worker started");
 
         let observer = supervisor.token();
-        let mut settling = tokio::spawn(async move { supervisor.settle().await });
+        let drain_supervisor = supervisor.clone();
+        let mut settling = tokio::spawn(async move { drain_supervisor.settle().await });
         // Deterministic start: `settle` cancels before it waits, so this
         // resolves exactly once it has begun and not before.
         observer.cancelled().await;
+        assert!(matches!(
+            supervisor.spawn(|| ()),
+            Err(MutationAdmissionError::Draining)
+        ));
         // The worker is parked on the barrier and cannot finish, so a `settle`
         // that waits cannot return here. One that does not wait returns
         // immediately — the window is a formality, not a stabilization sleep.
@@ -1029,6 +1370,52 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelling_a_regular_drain_reopens_admission_without_reviving_old_work() {
+        let context = ExecutionContext::with_test_policy(std::env::temp_dir());
+        let supervisor = context.mutations().clone();
+        let old_token = supervisor.token();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let old_worker = supervisor
+            .spawn_with_token(move |token| {
+                started_tx.send(()).expect("report start");
+                release_rx.recv().expect("worker-release barrier");
+                token.is_cancelled()
+            })
+            .expect("first worker admission");
+        started_rx.recv().expect("the worker started");
+
+        let drain_supervisor = supervisor.clone();
+        let draining = tokio::spawn(async move { drain_supervisor.settle().await });
+        old_token.cancelled().await;
+        draining.abort();
+        assert!(
+            draining
+                .await
+                .expect_err("drain task was cancelled")
+                .is_cancelled()
+        );
+
+        let fresh_token = supervisor.token();
+        assert!(!fresh_token.is_cancelled());
+        assert!(
+            !supervisor.is_settled(),
+            "cancelling the wait must not claim the blocking worker finished"
+        );
+        let new_worker_token = fresh_token.clone();
+        let new_worker = supervisor
+            .spawn(move || new_worker_token.is_cancelled())
+            .expect("cancelled regular drain restores admission");
+        assert!(!new_worker.await.expect("new worker join"));
+
+        release_tx.send(()).expect("release old worker");
+        assert!(old_worker.await.expect("old worker join"));
+        supervisor.settle().await;
+        assert!(supervisor.is_settled());
+        assert!(!supervisor.token().is_cancelled());
+    }
+
     /// A settled supervisor is reusable: the next prompt turn must not be born
     /// cancelled.
     #[tokio::test]
@@ -1038,7 +1425,12 @@ mod tests {
         context.mutations().settle().await;
 
         assert!(!context.mutations().token().is_cancelled());
-        let ran = context.mutations().spawn(|| 7).await.expect("worker");
+        let ran = context
+            .mutations()
+            .spawn(|| 7)
+            .expect("worker admission")
+            .await
+            .expect("worker join");
         assert_eq!(ran, 7);
     }
 }

@@ -54,8 +54,13 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
+use std::sync::Condvar;
+use std::time::{Duration, Instant};
 use tempfile::NamedTempFile;
+use thiserror::Error;
+use tokio_util::sync::CancellationToken;
 
+use crate::identity::WriterId;
 use crate::tools::diff;
 
 /// The JSON result shared by `write_file` and `edit_file`: what changed, where,
@@ -98,21 +103,32 @@ fn mutation_report(
 /// `cancel` was the argument that pushed the parameter lists past readable.
 pub(crate) struct MutationEnv {
     pub(crate) limit: usize,
+    pub(crate) lock_timeout: Duration,
     pub(crate) ledger: crate::tools::context::ReadLedgerHandle,
     pub(crate) changes: crate::tools::session_changes::ChangeLedgerHandle,
     /// Cancelled when the prompt turn is halted; checked immediately before
     /// the irreversible step. See `MutationSupervisor`.
     pub(crate) cancel: tokio_util::sync::CancellationToken,
+    pub(crate) writer: WriterId,
+    pub(crate) progress: Option<crate::tools::context::MutationProgressObserver>,
 }
 
 impl MutationEnv {
     pub(crate) fn from_context(ctx: &crate::tools::ExecutionContext) -> Self {
         Self {
             limit: ctx.policy().max_file_bytes(),
+            lock_timeout: ctx.policy().mutation_lock_timeout(),
             ledger: ctx.read_ledger_handle(),
             changes: ctx.change_handle(),
-            cancel: ctx.mutations().token(),
+            cancel: tokio_util::sync::CancellationToken::new(),
+            writer: ctx.writer_id().clone(),
+            progress: ctx.mutation_progress_observer(),
         }
+    }
+
+    pub(crate) fn with_cancel_token(mut self, cancel: tokio_util::sync::CancellationToken) -> Self {
+        self.cancel = cancel;
+        self
     }
 }
 
@@ -381,6 +397,35 @@ fn check_expected_digest_preflight(
     );
 }
 
+/// Authorize an overwrite of existing bytes against the current pre-image.
+///
+/// A caller-supplied digest can authorize an unread file. Without one, only
+/// matching session revision evidence is sufficient; a missing or stale
+/// record must not turn a serialized write into a silent lost update.
+fn check_overwrite_revision(
+    path: &Path,
+    expected: Option<&str>,
+    known: Option<&str>,
+    actual: &str,
+) -> Result<()> {
+    if expected.is_some() {
+        return check_expected_digest_preflight(path, expected, known);
+    }
+    match known {
+        Some(known) if known.eq_ignore_ascii_case(actual) => Ok(()),
+        Some(known) => anyhow::bail!(
+            "SHA-256 conflict on {}: this session recorded {known}, but the file is now {actual}. \
+             Re-read the file before overwriting it.",
+            path.display()
+        ),
+        None => anyhow::bail!(
+            "write_file overwrite refused for existing file {}: this session has no revision \
+             evidence. Read the file or pass expected_sha256 before overwriting it.",
+            path.display()
+        ),
+    }
+}
+
 fn sha256_file(path: &Path) -> Result<String> {
     let mut reader = BufReader::new(File::open(path)?);
     let mut hasher = Sha256::new();
@@ -418,8 +463,210 @@ fn read_within_limit(path: &Path, limit: usize) -> Result<Vec<u8>> {
 }
 
 /// The exclusion one in-place file mutation holds against another on the same
-/// path. Handed out by [`MutationLocks::acquire`] and locked by the caller.
-type MutationMutex = Arc<Mutex<()>>;
+/// path. The holder is stored separately from the critical-section work so
+/// waiters can report it without holding the state mutex during file I/O.
+#[derive(Debug, Default)]
+struct MutationLock {
+    holder: Mutex<Option<WriterId>>,
+    available: Condvar,
+}
+
+#[derive(Debug, Clone, Default)]
+struct MutationMutex(Arc<MutationLock>);
+
+impl MutationMutex {
+    fn acquire(
+        &self,
+        writer: &WriterId,
+        started_at: Instant,
+        timeout: Duration,
+        cancel: &CancellationToken,
+        progress: Option<&crate::tools::context::MutationProgressObserver>,
+        relative_path: &str,
+    ) -> std::result::Result<MutationGuard, MutationLockError> {
+        let path_text = relative_path.to_string();
+        let mut holder = self
+            .0
+            .holder
+            .lock()
+            .map_err(|_| MutationLockError::Poisoned {
+                path: path_text.clone(),
+            })?;
+        let mut announced_holder: Option<WriterId> = None;
+        let mut contention = progress.map(|progress| MutationWaitProgress {
+            progress: progress.clone(),
+            path: path_text.clone(),
+            waiter: writer.clone(),
+            active: false,
+        });
+        loop {
+            match holder.as_ref() {
+                None => {
+                    if cancel.is_cancelled() {
+                        drop(holder);
+                        end_mutation_wait(&mut contention);
+                        return Err(MutationLockError::CancelledBeforeAcquire { path: path_text });
+                    }
+                    if timeout.saturating_sub(started_at.elapsed()).is_zero() {
+                        drop(holder);
+                        end_mutation_wait(&mut contention);
+                        return Err(MutationLockError::DeadlineElapsed { path: path_text });
+                    }
+                    *holder = Some(writer.clone());
+                    drop(holder);
+                    end_mutation_wait(&mut contention);
+                    return Ok(MutationGuard {
+                        lock: Arc::clone(&self.0),
+                        writer: writer.clone(),
+                        path: path_text.clone(),
+                        progress: progress.cloned(),
+                    });
+                }
+                Some(current) => {
+                    let current = current.clone();
+                    if announced_holder.as_ref() != Some(&current) {
+                        announced_holder = Some(current.clone());
+                        if let Some(wait_progress) = contention.as_mut() {
+                            let update = crate::tools::context::MutationLockContention {
+                                path: path_text.clone(),
+                                waiter: writer.clone(),
+                                holder: current.clone(),
+                            };
+                            drop(holder);
+                            wait_progress.update(update);
+                            holder = match self.0.holder.lock() {
+                                Ok(holder) => holder,
+                                Err(poisoned) => {
+                                    drop(poisoned.into_inner());
+                                    end_mutation_wait(&mut contention);
+                                    return Err(MutationLockError::Poisoned { path: path_text });
+                                }
+                            };
+                            continue;
+                        }
+                    }
+                    if cancel.is_cancelled() {
+                        drop(holder);
+                        end_mutation_wait(&mut contention);
+                        return Err(MutationLockError::Cancelled {
+                            path: path_text,
+                            holder: current,
+                        });
+                    }
+                    let remaining = timeout.saturating_sub(started_at.elapsed());
+                    if remaining.is_zero() {
+                        drop(holder);
+                        end_mutation_wait(&mut contention);
+                        return Err(MutationLockError::TimedOut {
+                            path: path_text,
+                            holder: current,
+                        });
+                    }
+                    let poll = remaining.min(LOCK_CANCEL_POLL_INTERVAL);
+                    holder = match self.0.available.wait_timeout(holder, poll) {
+                        Ok((holder, _)) => holder,
+                        Err(_poisoned) => {
+                            tracing::error!(path = %path_text, "mutation lock state was poisoned while waiting");
+                            let (holder, _) = _poisoned.into_inner();
+                            drop(holder);
+                            end_mutation_wait(&mut contention);
+                            return Err(MutationLockError::Poisoned { path: path_text });
+                        }
+                    };
+                }
+            }
+        }
+    }
+}
+
+struct MutationWaitProgress {
+    progress: crate::tools::context::MutationProgressObserver,
+    path: String,
+    waiter: WriterId,
+    active: bool,
+}
+
+impl MutationWaitProgress {
+    fn update(&mut self, contention: crate::tools::context::MutationLockContention) {
+        self.active = true;
+        self.progress
+            .notify(crate::tools::context::MutationLockUpdate::Waiting(
+                contention,
+            ));
+    }
+
+    fn finish(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        self.progress
+            .notify(crate::tools::context::MutationLockUpdate::WaitingEnded {
+                path: self.path.clone(),
+                waiter: self.waiter.clone(),
+            });
+    }
+}
+
+fn end_mutation_wait(wait: &mut Option<MutationWaitProgress>) {
+    if let Some(wait) = wait.as_mut() {
+        wait.finish();
+    }
+}
+
+const LOCK_CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+#[derive(Debug)]
+struct MutationGuard {
+    lock: Arc<MutationLock>,
+    writer: WriterId,
+    path: String,
+    progress: Option<crate::tools::context::MutationProgressObserver>,
+}
+
+impl Drop for MutationGuard {
+    fn drop(&mut self) {
+        match self.lock.holder.lock() {
+            Ok(mut holder) => {
+                if holder.as_ref() == Some(&self.writer) {
+                    *holder = None;
+                } else {
+                    tracing::error!(
+                        holder = ?holder,
+                        owner = %self.writer,
+                        "mutation lock holder changed before its guard was dropped"
+                    );
+                    *holder = None;
+                }
+            }
+            Err(poisoned) => {
+                tracing::error!("mutation lock state was poisoned while releasing its guard");
+                *poisoned.into_inner() = None;
+            }
+        }
+        if let Some(progress) = &self.progress {
+            progress.notify(crate::tools::context::MutationLockUpdate::Released {
+                path: self.path.clone(),
+                writer: self.writer.clone(),
+            });
+        }
+        self.lock.available.notify_all();
+    }
+}
+
+#[derive(Debug, Error)]
+enum MutationLockError {
+    #[error("timed out waiting to mutate {path}; the path is held by {holder}")]
+    TimedOut { path: String, holder: WriterId },
+    #[error("mutation lock acquisition deadline expired before {path} was acquired")]
+    DeadlineElapsed { path: String },
+    #[error("cancelled while waiting to mutate {path}; current holder is {holder}")]
+    Cancelled { path: String, holder: WriterId },
+    #[error("cancelled before acquiring mutation lock for {path}")]
+    CancelledBeforeAcquire { path: String },
+    #[error("mutation lock for {path} was poisoned")]
+    Poisoned { path: String },
+}
 
 /// Per-path mutual exclusion for in-place file mutation, so two concurrent
 /// `write_file`/`edit_file` calls cannot interleave a read-modify-write.
@@ -454,8 +701,8 @@ impl MutationLocks {
         // entry for every path ever mutated for the life of the process.
         // O(n) per acquisition, where n is bounded by the mutations in flight
         // plus those since the last sweep — a handful.
-        locks.retain(|_, lock| Arc::strong_count(lock) > 1);
-        Arc::clone(locks.entry(path.to_path_buf()).or_default())
+        locks.retain(|_, lock| Arc::strong_count(&lock.0) > 1);
+        MutationMutex(Arc::clone(&locks.entry(path.to_path_buf()).or_default().0))
     }
 
     /// How many paths currently hold a lock. Test observability for the
@@ -488,13 +735,138 @@ pub(crate) mod tests {
     use std::time::Duration;
     use tempfile::TempDir;
 
+    static MUTATION_TEST_CHECKPOINTS: OnceLock<
+        Mutex<HashMap<PathBuf, Arc<MutationTestCheckpointHook>>>,
+    > = OnceLock::new();
+
+    struct MutationTestCheckpointHook {
+        entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl MutationTestCheckpointHook {
+        fn block(&self) -> Result<()> {
+            if let Some(entered) = self
+                .entered
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                entered
+                    .send(())
+                    .map_err(|error| anyhow::anyhow!("test checkpoint receiver closed: {error}"))?;
+            }
+            self.release
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .recv()
+                .map_err(|error| {
+                    anyhow::anyhow!("test checkpoint release channel closed: {error}")
+                })?;
+            Ok(())
+        }
+    }
+
+    pub(crate) struct MutationTestCheckpoint {
+        path: PathBuf,
+        entered: std::sync::mpsc::Receiver<()>,
+        release: Option<std::sync::mpsc::Sender<()>>,
+        hook: Arc<MutationTestCheckpointHook>,
+    }
+
+    impl MutationTestCheckpoint {
+        pub(crate) fn install(path: &Path) -> Self {
+            let path = fs::canonicalize(path).expect("test checkpoint target must exist");
+            let (entered_tx, entered) = std::sync::mpsc::channel();
+            let (release, release_rx) = std::sync::mpsc::channel();
+            let hook = Arc::new(MutationTestCheckpointHook {
+                entered: Mutex::new(Some(entered_tx)),
+                release: Mutex::new(release_rx),
+            });
+            let checkpoints = MUTATION_TEST_CHECKPOINTS.get_or_init(Default::default);
+            let previous = checkpoints
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(path.clone(), Arc::clone(&hook));
+            assert!(
+                previous.is_none(),
+                "a checkpoint is already installed for this path"
+            );
+            Self {
+                path,
+                entered,
+                release: Some(release),
+                hook,
+            }
+        }
+
+        pub(crate) fn wait_until_entered(&self) {
+            self.entered
+                .recv_timeout(Duration::from_secs(2))
+                .expect("the mutation worker should reach the checkpoint");
+        }
+
+        pub(crate) fn release(&mut self) {
+            if let Some(release) = self.release.take() {
+                release
+                    .send(())
+                    .expect("the mutation worker should wait for checkpoint release");
+            }
+        }
+    }
+
+    impl Drop for MutationTestCheckpoint {
+        fn drop(&mut self) {
+            if let Some(release) = self.release.take()
+                && let Err(error) = release.send(())
+            {
+                tracing::debug!(%error, "mutation test checkpoint was already released");
+            }
+            if let Some(checkpoints) = MUTATION_TEST_CHECKPOINTS.get() {
+                let mut checkpoints = checkpoints
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if checkpoints
+                    .get(&self.path)
+                    .is_some_and(|current| Arc::ptr_eq(current, &self.hook))
+                {
+                    checkpoints.remove(&self.path);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn mutation_test_checkpoint(path: &Path) -> Result<()> {
+        let hook = MUTATION_TEST_CHECKPOINTS.get().and_then(|checkpoints| {
+            checkpoints
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(path)
+                .cloned()
+        });
+        if let Some(hook) = hook {
+            hook.block()?;
+        }
+        Ok(())
+    }
+
     /// Shared by every tool's test module: a workspace plus a policy whose
     /// output and file limits are set per test.
     pub(crate) fn context(output: usize, file: usize) -> (TempDir, ExecutionContext) {
+        context_with_lock_timeout(output, file, Duration::from_secs(5))
+    }
+
+    pub(crate) fn context_with_lock_timeout(
+        output: usize,
+        file: usize,
+        lock_timeout: Duration,
+    ) -> (TempDir, ExecutionContext) {
         let root = TempDir::new().unwrap();
         let policy = ExecutionPolicy::new(Duration::from_secs(1), output, Vec::new())
             .unwrap()
             .with_max_file_bytes(file)
+            .unwrap()
+            .with_mutation_lock_timeout(lock_timeout)
             .unwrap();
         let ctx = ExecutionContext::with_policy(root.path().to_path_buf(), policy);
         (root, ctx)
@@ -580,6 +952,55 @@ pub(crate) mod tests {
         .unwrap();
     }
 
+    fn acquire_for_test(lock: &MutationMutex, writer: &WriterId) -> MutationGuard {
+        lock.acquire(
+            writer,
+            Instant::now(),
+            Duration::from_secs(1),
+            &CancellationToken::new(),
+            None,
+            "test-path",
+        )
+        .unwrap()
+    }
+
+    fn mutation_lock_for_test(path: &Path) -> MutationMutex {
+        mutation_lock(&fs::canonicalize(path).expect("test lock target must exist"))
+    }
+
+    pub(crate) fn fs_tool_registry() -> crate::tools::ToolRegistry {
+        let mut registry = crate::tools::ToolRegistry::new();
+        registry.add(Arc::new(ReadFileTool));
+        registry.add(Arc::new(WriteFileTool));
+        registry.add(Arc::new(edit::EditFileTool));
+        registry
+    }
+
+    pub(crate) async fn execute_registered(
+        registry: &crate::tools::ToolRegistry,
+        name: &str,
+        args: serde_json::Value,
+        ctx: &ExecutionContext,
+    ) -> crate::tools::Result<String> {
+        registry
+            .execute_call(
+                &crate::providers::ToolCall {
+                    id: crate::providers::ToolCallId::from("test-call"),
+                    name: name.to_string(),
+                    args: args.to_string().into(),
+                },
+                ctx,
+                crate::tools::ExecutionGrant::sandboxed(),
+            )
+            .await
+            .map(|output| output.content)
+    }
+
+    fn test_subagent_id() -> crate::identity::SubagentId {
+        crate::identity::SubagentId::try_from("sa_0123456789abcdef0123456789abcdef")
+            .expect("test id is canonical")
+    }
+
     /// The leak the sweep exists to stop: as first written, every path ever
     /// mutated retained an entry for the life of the process. An entry no
     /// caller holds is swept, so mutating many paths in sequence costs one
@@ -590,7 +1011,7 @@ pub(crate) mod tests {
 
         for index in 0..64 {
             let lock = locks.acquire(Path::new(&format!("/tmp/file-{index}")));
-            let _guard = lock.lock().unwrap();
+            let _guard = acquire_for_test(&lock, &WriterId::Root);
         }
 
         assert_eq!(locks.len(), 1, "only the last acquisition should remain");
@@ -604,13 +1025,625 @@ pub(crate) mod tests {
     fn a_held_mutation_lock_survives_another_acquisition() {
         let locks = MutationLocks::default();
         let held = locks.acquire(Path::new("/tmp/held"));
-        let _guard = held.lock().unwrap();
+        let _guard = acquire_for_test(&held, &WriterId::Root);
 
         let other = locks.acquire(Path::new("/tmp/other"));
 
         assert_eq!(locks.len(), 2);
-        assert!(Arc::ptr_eq(&held, &locks.acquire(Path::new("/tmp/held"))));
-        assert!(!Arc::ptr_eq(&held, &other));
+        assert!(Arc::ptr_eq(
+            &held.0,
+            &locks.acquire(Path::new("/tmp/held")).0
+        ));
+        assert!(!Arc::ptr_eq(&held.0, &other.0));
+    }
+
+    #[test]
+    fn a_free_path_is_not_acquired_after_the_batch_deadline() {
+        let first = MutationMutex::default();
+        let second = MutationMutex::default();
+        let writer = WriterId::Root;
+        let cancel = CancellationToken::new();
+        let started_at = Instant::now();
+        let _first_guard = first
+            .acquire(
+                &writer,
+                started_at,
+                Duration::from_millis(20),
+                &cancel,
+                None,
+                "first",
+            )
+            .unwrap();
+        let expired_start = started_at
+            .checked_sub(Duration::from_millis(21))
+            .expect("the monotonic clock has sufficient history");
+
+        let error = second
+            .acquire(
+                &writer,
+                expired_start,
+                Duration::from_millis(20),
+                &cancel,
+                None,
+                "second",
+            )
+            .unwrap_err();
+
+        assert!(matches!(
+            error,
+            MutationLockError::DeadlineElapsed { path } if path == "second"
+        ));
+    }
+
+    #[tokio::test]
+    async fn write_and_edit_lock_timeouts_report_the_holder() {
+        let (root, ctx) = context_with_lock_timeout(4096, 4096, Duration::from_millis(40));
+        let write_path = root.path().join("write.txt");
+        let edit_path = root.path().join("edit.txt");
+        fs::write(&write_path, "original").unwrap();
+        fs::write(&edit_path, "alpha beta").unwrap();
+        read_whole(&ctx, &edit_path).await;
+        let holder = WriterId::Subagent(test_subagent_id());
+        let write_lock = mutation_lock_for_test(&write_path);
+        let edit_lock = mutation_lock_for_test(&edit_path);
+        let write_guard = acquire_for_test(&write_lock, &holder);
+        let registry = fs_tool_registry();
+        let write_error = execute_registered(
+            &registry,
+            "write_file",
+            serde_json::json!({
+                "absolute_path": write_path,
+                "content": "replacement",
+                "expected_sha256": sha256_bytes(b"original")
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        drop(write_guard);
+        assert!(
+            write_error.contains("timed out waiting to mutate"),
+            "{write_error}"
+        );
+        assert!(
+            write_error.contains(holder.to_string().as_str()),
+            "{write_error}"
+        );
+        assert_eq!(fs::read_to_string(&write_path).unwrap(), "original");
+
+        let edit_guard = acquire_for_test(&edit_lock, &holder);
+        let edit_error = execute_registered(
+            &registry,
+            "edit_file",
+            serde_json::json!({
+                "absolute_path": edit_path,
+                "edits": [{"old_text": "alpha", "new_text": "ALPHA"}]
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        drop(edit_guard);
+        assert!(
+            edit_error.contains("timed out waiting to mutate"),
+            "{edit_error}"
+        );
+        assert!(
+            edit_error.contains(holder.to_string().as_str()),
+            "{edit_error}"
+        );
+        assert_eq!(fs::read_to_string(&edit_path).unwrap(), "alpha beta");
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_waiter_stops_it_before_any_write() {
+        let (root, mut ctx) = context_with_lock_timeout(4096, 4096, Duration::from_secs(5));
+        let path = root.path().join("blocked.txt");
+        fs::write(&path, "original").unwrap();
+        let (progress_tx, mut progress_rx) = tokio::sync::mpsc::channel(1);
+        ctx.set_mutation_progress_observer(move |update| {
+            if let crate::tools::context::MutationLockUpdate::Waiting(contention) = update {
+                assert!(progress_tx.try_send(contention).is_ok());
+            }
+        });
+        let lock = mutation_lock_for_test(&path);
+        let held = acquire_for_test(&lock, &WriterId::Subagent(test_subagent_id()));
+        let ctx = Arc::new(ctx);
+        let registry = fs_tool_registry();
+        let call_registry = registry.clone();
+        let call_context = Arc::clone(&ctx);
+        let call = crate::providers::ToolCall {
+            id: "blocked-write".into(),
+            name: "write_file".to_string(),
+            args: serde_json::json!({
+                "absolute_path": path,
+                "content": "replacement",
+                "expected_sha256": sha256_bytes(b"original")
+            })
+            .to_string()
+            .into(),
+        };
+        let call_task = tokio::spawn(async move {
+            call_registry
+                .execute_call(
+                    &call,
+                    &call_context,
+                    crate::tools::ExecutionGrant::sandboxed(),
+                )
+                .await
+        });
+        let contention = tokio::time::timeout(Duration::from_secs(1), progress_rx.recv())
+            .await
+            .expect("the waiter should report contention")
+            .expect("the observer remains connected");
+        assert_eq!(contention.path, "blocked.txt");
+
+        ctx.mutations().token().cancel();
+        let error = tokio::time::timeout(Duration::from_millis(200), call_task)
+            .await
+            .expect("cancellation should stop lock waiting promptly")
+            .unwrap()
+            .unwrap_err()
+            .to_string();
+        drop(held);
+
+        assert!(error.contains("cancelled while waiting"), "{error}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "original");
+    }
+
+    #[tokio::test]
+    async fn waiting_on_one_path_does_not_block_a_different_path() {
+        let (root, ctx) = context_with_lock_timeout(4096, 4096, Duration::from_millis(40));
+        let held_path = root.path().join("held.txt");
+        let free_path = root.path().join("free.txt");
+        fs::write(&held_path, "held").unwrap();
+        let lock = mutation_lock_for_test(&held_path);
+        let held = acquire_for_test(&lock, &WriterId::Subagent(test_subagent_id()));
+
+        execute_registered(
+            &fs_tool_registry(),
+            "write_file",
+            serde_json::json!({"absolute_path": free_path, "content": "free"}),
+            &ctx,
+        )
+        .await
+        .expect("a different path has an independent lock");
+
+        drop(held);
+        assert_eq!(fs::read_to_string(free_path).unwrap(), "free");
+    }
+
+    #[tokio::test]
+    async fn permanently_closed_mutation_admission_rejects_the_filesystem_tool() {
+        let (root, ctx) = context_with_lock_timeout(4096, 4096, Duration::from_secs(1));
+        let path = root.path().join("closed.txt");
+        let edit_path = root.path().join("closed-edit.txt");
+        fs::write(&edit_path, "before").unwrap();
+        let mutations = ctx.mutations().clone();
+        mutations.close_admission();
+
+        let error = execute_registered(
+            &fs_tool_registry(),
+            "write_file",
+            serde_json::json!({"absolute_path": path, "content": "must not land"}),
+            &ctx,
+        )
+        .await
+        .expect_err("closed admission must fail before the worker is registered")
+        .to_string();
+        assert!(
+            error.contains("filesystem mutation admission is closed"),
+            "{error}"
+        );
+        assert!(!root.path().join("closed.txt").exists());
+
+        let edit_error = execute_registered(
+            &fs_tool_registry(),
+            "edit_file",
+            serde_json::json!({
+                "absolute_path": edit_path,
+                "edits": [{"old_text": "before", "new_text": "after"}]
+            }),
+            &ctx,
+        )
+        .await
+        .expect_err("edit admission must fail before the worker is registered")
+        .to_string();
+        assert!(
+            edit_error.contains("filesystem mutation admission is closed"),
+            "{edit_error}"
+        );
+        assert_eq!(fs::read_to_string(&edit_path).unwrap(), "before");
+
+        mutations.settle().await;
+        assert!(mutations.spawn(|| ()).is_err());
+    }
+
+    #[tokio::test]
+    async fn agent_runner_runtime_context_emits_progress_with_the_holder() {
+        let (root, ctx) = context_with_lock_timeout(4096, 4096, Duration::from_millis(40));
+        let path = root.path().join("runtime.txt");
+        fs::write(&path, "original").unwrap();
+        let registry = fs_tool_registry();
+        execute_registered(
+            &registry,
+            "read_file",
+            serde_json::json!({"absolute_path": path, "force": true}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(8);
+        let (input_tx, _input_rx) = tokio::sync::mpsc::channel(1);
+        let runner = crate::agent::AgentRunner::new(
+            Arc::new(crate::history::History::in_memory().await.unwrap()),
+            crate::providers::LlmProviderRegistry::new(),
+            registry.clone(),
+            ctx,
+            event_tx,
+            input_tx,
+            Arc::new(crate::agent::AgentSpec {
+                name: "test".to_string(),
+                provider: "unused".to_string(),
+                system_prompt: "test".to_string(),
+                tools: crate::agent::ToolFilter::All,
+                budget: crate::agent::PromptTurnBudget::default(),
+                max_history_bytes: None,
+            }),
+        );
+        let holder = WriterId::Subagent(test_subagent_id());
+        let lock = mutation_lock_for_test(&path);
+        let held = acquire_for_test(&lock, &holder);
+
+        let error = execute_registered(
+            &registry,
+            "write_file",
+            serde_json::json!({
+                "absolute_path": path,
+                "content": "replacement",
+                "expected_sha256": sha256_bytes(b"original")
+            }),
+            runner.execution_context(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        let event = event_rx
+            .recv()
+            .await
+            .expect("the runner progress sink emits contention");
+        drop(held);
+
+        assert!(error.contains(&holder.to_string()), "{error}");
+        match event {
+            crate::agent::AgentEvent::Progress(detail) => {
+                assert!(detail.contains(&holder.to_string()), "{detail}");
+                assert!(detail.contains("runtime.txt"), "{detail}");
+            }
+            other => panic!("expected mutation progress, received {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_full_runtime_event_channel_does_not_extend_lock_wait() {
+        let (root, ctx) = context_with_lock_timeout(4096, 4096, Duration::from_millis(40));
+        let path = root.path().join("full-channel.txt");
+        fs::write(&path, "original").unwrap();
+        let registry = fs_tool_registry();
+        execute_registered(
+            &registry,
+            "read_file",
+            serde_json::json!({"absolute_path": path, "force": true}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(1);
+        event_tx
+            .send(crate::agent::AgentEvent::Notice(
+                "already queued".to_string(),
+            ))
+            .await
+            .unwrap();
+        let (input_tx, _input_rx) = tokio::sync::mpsc::channel(1);
+        let runner = crate::agent::AgentRunner::new(
+            Arc::new(crate::history::History::in_memory().await.unwrap()),
+            crate::providers::LlmProviderRegistry::new(),
+            registry.clone(),
+            ctx,
+            event_tx,
+            input_tx,
+            Arc::new(crate::agent::AgentSpec {
+                name: "test".to_string(),
+                provider: "unused".to_string(),
+                system_prompt: "test".to_string(),
+                tools: crate::agent::ToolFilter::All,
+                budget: crate::agent::PromptTurnBudget::default(),
+                max_history_bytes: None,
+            }),
+        );
+        let lock = mutation_lock_for_test(&path);
+        let held = acquire_for_test(&lock, &WriterId::Subagent(test_subagent_id()));
+
+        let error = tokio::time::timeout(
+            Duration::from_millis(250),
+            execute_registered(
+                &registry,
+                "write_file",
+                serde_json::json!({
+                    "absolute_path": path,
+                    "content": "replacement",
+                    "expected_sha256": sha256_bytes(b"original")
+                }),
+                runner.execution_context(),
+            ),
+        )
+        .await
+        .expect("full channel backpressure must not block mutation acquisition")
+        .unwrap_err()
+        .to_string();
+        let queued = event_rx.recv().await.unwrap();
+        drop(held);
+
+        assert!(error.contains("timed out waiting to mutate"), "{error}");
+        assert!(matches!(queued, crate::agent::AgentEvent::Notice(_)));
+        assert_eq!(fs::read_to_string(path).unwrap(), "original");
+    }
+
+    #[tokio::test]
+    async fn multi_file_edit_locks_sorted_paths_and_reports_its_blocked_path() {
+        let (root, mut ctx) = context_with_lock_timeout(4096, 4096, Duration::from_secs(2));
+        let first = root.path().join("a.txt");
+        let second = root.path().join("z.txt");
+        fs::write(&first, "alpha").unwrap();
+        fs::write(&second, "alpha").unwrap();
+        read_whole(&ctx, &first).await;
+        read_whole(&ctx, &second).await;
+        let (progress_tx, mut progress_rx) = tokio::sync::mpsc::channel(2);
+        ctx.set_mutation_progress_observer(move |update| {
+            if let crate::tools::context::MutationLockUpdate::Waiting(contention) = update {
+                assert!(progress_tx.try_send(contention).is_ok());
+            }
+        });
+        let second_lock = mutation_lock_for_test(&second);
+        let held = acquire_for_test(&second_lock, &WriterId::Subagent(test_subagent_id()));
+        let ctx = Arc::new(ctx);
+        let registry = fs_tool_registry();
+        let call_registry = registry.clone();
+        let call_context = Arc::clone(&ctx);
+        let call = crate::providers::ToolCall {
+            id: "multi-edit".into(),
+            name: "edit_file".to_string(),
+            args: serde_json::json!({
+                "files": [
+                    {"absolute_path": second, "edits": [{"old_text": "alpha", "new_text": "ALPHA"}]},
+                    {"absolute_path": first, "edits": [{"old_text": "alpha", "new_text": "ALPHA"}]}
+                ]
+            })
+            .to_string()
+            .into(),
+        };
+        let call_task = tokio::spawn(async move {
+            call_registry
+                .execute_call(
+                    &call,
+                    &call_context,
+                    crate::tools::ExecutionGrant::sandboxed(),
+                )
+                .await
+        });
+        let contention = tokio::time::timeout(Duration::from_secs(1), progress_rx.recv())
+            .await
+            .expect("the batch should wait on its second sorted path")
+            .expect("the observer remains connected");
+        assert_eq!(contention.path, "z.txt");
+
+        let earlier_lock = mutation_lock_for_test(&first);
+        let order_error = earlier_lock
+            .acquire(
+                &WriterId::Subagent(test_subagent_id()),
+                Instant::now(),
+                Duration::from_millis(40),
+                &CancellationToken::new(),
+                None,
+                "a.txt",
+            )
+            .unwrap_err();
+        assert!(matches!(
+            order_error,
+            MutationLockError::TimedOut {
+                holder: WriterId::Root,
+                ..
+            }
+        ));
+        drop(held);
+        call_task
+            .await
+            .unwrap()
+            .expect("the batch proceeds once its last path is released");
+        assert_eq!(fs::read_to_string(first).unwrap(), "ALPHA");
+        assert_eq!(fs::read_to_string(second).unwrap(), "ALPHA");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn multi_file_edit_uses_one_deadline_for_the_whole_batch() {
+        let timeout = Duration::from_secs(4);
+        let (root, mut ctx) = context_with_lock_timeout(4096, 4096, timeout);
+        let first = root.path().join("a.txt");
+        let second = root.path().join("z.txt");
+        fs::write(&first, "alpha").unwrap();
+        fs::write(&second, "alpha").unwrap();
+        read_whole(&ctx, &first).await;
+        read_whole(&ctx, &second).await;
+        let (progress_tx, mut progress_rx) = tokio::sync::mpsc::channel(2);
+        ctx.set_mutation_progress_observer(move |update| {
+            if let crate::tools::context::MutationLockUpdate::Waiting(contention) = update {
+                assert!(progress_tx.try_send(contention).is_ok());
+            }
+        });
+        let first_lock = mutation_lock_for_test(&first);
+        let second_lock = mutation_lock_for_test(&second);
+        let first_guard = acquire_for_test(&first_lock, &WriterId::Subagent(test_subagent_id()));
+        let second_holder = WriterId::Subagent(
+            crate::identity::SubagentId::try_from("sa_abcdef0123456789abcdef0123456789").unwrap(),
+        );
+        let second_guard = acquire_for_test(&second_lock, &second_holder);
+        let registry = fs_tool_registry();
+        let call_registry = registry.clone();
+        let call_context = Arc::new(ctx);
+        let task_context = Arc::clone(&call_context);
+        let call = crate::providers::ToolCall {
+            id: "multi-edit-deadline".into(),
+            name: "edit_file".to_string(),
+            args: serde_json::json!({
+                "files": [
+                    {"absolute_path": second, "edits": [{"old_text": "alpha", "new_text": "ALPHA"}]},
+                    {"absolute_path": first, "edits": [{"old_text": "alpha", "new_text": "ALPHA"}]}
+                ]
+            })
+            .to_string()
+            .into(),
+        };
+        let task = tokio::spawn(async move {
+            call_registry
+                .execute_call(
+                    &call,
+                    &task_context,
+                    crate::tools::ExecutionGrant::sandboxed(),
+                )
+                .await
+        });
+
+        let first_contention = tokio::time::timeout(Duration::from_secs(1), progress_rx.recv())
+            .await
+            .expect("the batch should wait for its first sorted path")
+            .expect("the observer remains connected");
+        assert_eq!(first_contention.path, "a.txt");
+        tokio::time::sleep(Duration::from_millis(2_100)).await;
+        drop(first_guard);
+
+        let second_contention = tokio::time::timeout(Duration::from_secs(1), progress_rx.recv())
+            .await
+            .expect("the batch should proceed to its second sorted path")
+            .expect("the observer remains connected");
+        assert_eq!(second_contention.path, "z.txt");
+        tokio::time::sleep(Duration::from_millis(2_400)).await;
+        drop(second_guard);
+
+        let error = task.await.unwrap().unwrap_err().to_string();
+        assert!(error.contains("timed out waiting to mutate"), "{error}");
+        assert!(error.contains(&second_holder.to_string()), "{error}");
+        assert_eq!(fs::read_to_string(first).unwrap(), "alpha");
+        assert_eq!(fs::read_to_string(second).unwrap(), "alpha");
+    }
+
+    #[tokio::test]
+    async fn aborted_async_wrapper_does_not_release_a_blocking_mutation_guard() {
+        let lock = mutation_lock(Path::new("/tmp/aborted-wrapper-guard"));
+        let worker_lock = lock.clone();
+        let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let supervisor = crate::tools::MutationSupervisor::default();
+        let worker = supervisor
+            .spawn(move || {
+                let _guard = worker_lock
+                    .acquire(
+                        &WriterId::Root,
+                        Instant::now(),
+                        Duration::from_secs(1),
+                        &CancellationToken::new(),
+                        None,
+                        "aborted-wrapper-guard",
+                    )
+                    .unwrap();
+                acquired_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            })
+            .expect("mutation admission is open in this fixture");
+        let wrapper = tokio::spawn(worker);
+        tokio::task::spawn_blocking(move || acquired_rx.recv_timeout(Duration::from_secs(1)))
+            .await
+            .unwrap()
+            .expect("the blocking worker acquired its guard");
+        wrapper.abort();
+        assert!(wrapper.await.unwrap_err().is_cancelled());
+
+        let error = lock
+            .acquire(
+                &WriterId::Subagent(test_subagent_id()),
+                Instant::now(),
+                Duration::from_millis(30),
+                &CancellationToken::new(),
+                None,
+                "aborted-wrapper-guard",
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            MutationLockError::TimedOut {
+                holder: WriterId::Root,
+                ..
+            }
+        ));
+        release_tx.send(()).unwrap();
+        supervisor.settle().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn aborting_an_actual_write_call_keeps_the_worker_guard_until_commit() {
+        let (root, ctx) = context_with_lock_timeout(4096, 4096, Duration::from_millis(120));
+        let path = root.path().join("aborted-tool-call.txt");
+        fs::write(&path, "original").unwrap();
+        let mut checkpoint = MutationTestCheckpoint::install(&path);
+        let registry = fs_tool_registry();
+        let call_context = Arc::new(ctx);
+        let task_context = Arc::clone(&call_context);
+        let call_registry = registry.clone();
+        let task_path = path.clone();
+        let task = tokio::spawn(async move {
+            execute_registered(
+                &call_registry,
+                "write_file",
+                serde_json::json!({
+                    "absolute_path": task_path,
+                    "content": "replacement",
+                    "expected_sha256": sha256_bytes(b"original")
+                }),
+                &task_context,
+            )
+            .await
+        });
+
+        checkpoint.wait_until_entered();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+
+        let error = tokio::time::timeout(
+            Duration::from_secs(1),
+            execute_registered(
+                &registry,
+                "write_file",
+                serde_json::json!({
+                    "absolute_path": path,
+                    "content": "second writer",
+                    "expected_sha256": sha256_bytes(b"original")
+                }),
+                &call_context,
+            ),
+        )
+        .await
+        .expect("the real lock waiter must finish within the configured timeout")
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("timed out waiting to mutate"), "{error}");
+        assert!(error.contains("root agent"), "{error}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "original");
+
+        checkpoint.release();
+        call_context.mutations().settle().await;
+        assert_eq!(fs::read_to_string(path).unwrap(), "replacement");
     }
 
     /// The property the per-path lock exists for, and the one thing the lock's

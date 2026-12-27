@@ -310,6 +310,7 @@ mod transition_idle {
             AgentInput::LlmCompleted {
                 usage: None,
                 calls: vec![],
+                issuing_message_id: None,
                 stop_reason: Some(pluto_engine::providers::StopReason::EndTurn),
                 produced_text: false,
                 response: String::new(),
@@ -381,6 +382,7 @@ mod transition_awaiting_llm {
             &AgentInput::LlmCompleted {
                 usage: None,
                 calls: vec![],
+                issuing_message_id: None,
                 stop_reason: Some(pluto_engine::providers::StopReason::EndTurn),
                 produced_text: false,
                 response: String::new(),
@@ -401,6 +403,7 @@ mod transition_awaiting_llm {
             &AgentInput::LlmCompleted {
                 usage: None,
                 calls,
+                issuing_message_id: None,
                 stop_reason: Some(pluto_engine::providers::StopReason::ToolCalls),
                 produced_text: true,
                 response: String::new(),
@@ -641,6 +644,7 @@ mod transition_executing_tools {
             AgentInput::LlmCompleted {
                 usage: None,
                 calls: vec![],
+                issuing_message_id: None,
                 stop_reason: Some(pluto_engine::providers::StopReason::EndTurn),
                 produced_text: false,
                 response: String::new(),
@@ -694,6 +698,7 @@ mod transition_faulted {
             AgentInput::LlmCompleted {
                 usage: None,
                 calls: vec![],
+                issuing_message_id: None,
                 stop_reason: Some(pluto_engine::providers::StopReason::EndTurn),
                 produced_text: false,
                 response: String::new(),
@@ -715,6 +720,56 @@ mod transition_faulted {
             let next = transition(state.clone(), &input);
             assert_eq!(next, state, "Faulted should be unchanged for {input:?}");
         }
+    }
+}
+
+mod transition_awaiting_children {
+    use super::*;
+    use pluto_engine::identity::OperationId;
+
+    #[test]
+    fn continuation_starts_a_fresh_model_phase() {
+        let operation = OperationId::allocate_for_tests().unwrap();
+        assert_eq!(
+            transition(
+                AgentState::AwaitingChildren,
+                &AgentInput::ContinueAfterChildren { operation }
+            ),
+            AgentState::AwaitingLlm {
+                phase: LlmPhase::Connecting
+            }
+        );
+    }
+
+    #[test]
+    fn cached_answer_completion_returns_to_idle() {
+        let operation = OperationId::allocate_for_tests().unwrap();
+        assert_eq!(
+            transition(
+                AgentState::AwaitingChildren,
+                &AgentInput::CompleteAfterChildren { operation }
+            ),
+            AgentState::Idle
+        );
+    }
+
+    #[test]
+    fn child_activity_keeps_the_wait_open() {
+        let operation = OperationId::allocate_for_tests().unwrap();
+        assert_eq!(
+            transition(
+                AgentState::AwaitingChildren,
+                &AgentInput::SubagentActivityChanged {
+                    operation,
+                    revision: 7,
+                }
+            ),
+            AgentState::AwaitingChildren
+        );
+        assert_eq!(
+            transition(AgentState::AwaitingChildren, &AgentInput::CancelRequested),
+            AgentState::Idle
+        );
     }
 }
 
@@ -1159,7 +1214,9 @@ mod run_loop_integration {
         .await
         .unwrap();
         match approval {
-            AgentEvent::ApprovalRequested { request_id, calls } => {
+            AgentEvent::ApprovalRequested {
+                request_id, calls, ..
+            } => {
                 assert_eq!(request_id, "sandbox-1");
                 assert_eq!(calls.len(), 1);
                 assert_eq!(calls[0].id, "sandbox-1");
@@ -1349,7 +1406,9 @@ mod run_loop_integration {
         let first_request = tokio::time::timeout(Duration::from_secs(1), async {
             loop {
                 match event_rx.recv().await.unwrap() {
-                    AgentEvent::ApprovalRequested { request_id, calls } => {
+                    AgentEvent::ApprovalRequested {
+                        request_id, calls, ..
+                    } => {
                         assert_eq!(calls[0].id, "ask-first");
                         break request_id;
                     }
@@ -1413,7 +1472,9 @@ mod run_loop_integration {
         tokio::time::timeout(Duration::from_secs(1), async {
             loop {
                 match event_rx.recv().await.unwrap() {
-                    AgentEvent::ApprovalRequested { request_id, calls } => {
+                    AgentEvent::ApprovalRequested {
+                        request_id, calls, ..
+                    } => {
                         assert_eq!(request_id, "ask-third");
                         assert_eq!(calls[0].id, "ask-third");
                         break;
@@ -1549,7 +1610,9 @@ mod run_loop_integration {
         let (request_id, calls) = tokio::time::timeout(Duration::from_secs(1), async {
             loop {
                 match event_rx.recv().await.unwrap() {
-                    AgentEvent::ApprovalRequested { request_id, calls } => {
+                    AgentEvent::ApprovalRequested {
+                        request_id, calls, ..
+                    } => {
                         break (request_id, calls);
                     }
                     AgentEvent::Error(message) => panic!("unexpected error: {message}"),
@@ -5862,9 +5925,9 @@ mod provider_retry {
         assert_eq!(assistant[0].content, "hello");
     }
 
-    /// The retry happens inside one budget tick. Three requests reach the
-    /// provider but only two are charged, so a budget of two is exhausted by
-    /// the third *model* request and reports exactly two.
+    // The retry stays inside one model-request budget tick, while source
+    // usage records every provider attempt. A budget of two is exhausted by
+    // the third logical model request after three provider attempts.
     #[tokio::test]
     async fn a_retry_is_not_charged_to_the_model_request_budget() {
         let calls_a_tool = |id: &str| {
@@ -5893,7 +5956,10 @@ mod provider_retry {
             panic!("expected the budget to be exhausted: {events:?}");
         };
         assert_eq!(*kind, BudgetKind::ModelRequests);
-        assert_eq!(usage.model_requests, 2, "the retry was charged: {usage:?}");
+        assert_eq!(
+            usage.model_requests, 3,
+            "all provider attempts are source work: {usage:?}"
+        );
         assert_eq!(provider.requests(), 3);
     }
 

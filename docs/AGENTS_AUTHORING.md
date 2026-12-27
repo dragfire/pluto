@@ -3,8 +3,7 @@
 An agent is a system prompt plus a tool allowlist, a turn limit, and optionally a
 pinned model. Pluto ships two — `build` and `plan` — and loads yours from
 `~/.pluto/agents/`. Every frontend reads the same catalog, so an agent you write
-once is available in the TUI, in `pluto run`, and to any future ACP or pipeline
-frontend.
+once is available in the TUI, in `pluto run`, and in ACP.
 
 ## File format
 
@@ -45,13 +44,38 @@ replaces it on the next request without adding synthetic conversation messages.
 | `name` | file stem | A value that disagrees with the stem wins, and is warned about. |
 | `provider` | unpinned | Unpinned agents follow whatever model is active, which keeps "which agent" and "which model" independent choices. A value pins the agent to one model regardless of `/model`. |
 | `description` | none | Shown beside the name in `/agent` and the picker. |
-| `tools` | `"all"` | `"all"`, `"none"`, or a list of tool names. Registered tools: `read_file`, `list_directory`, `write_file`, `edit_file`, `search_files`, `bash`. |
+| `tools` | `"all"` | `"all"`, `"none"`, or a list of tool names. Registered tools include `read_file`, `list_directory`, `write_file`, `edit_file`, `search_files`, `bash`, and the root-only delegation tools listed below. See [filesystem write and revision guarantees](#filesystem-writes-and-revision-evidence). |
 | `budget` | see below | Per-prompt-turn resource limits. A TOML table, so it must come after every scalar key in the block. |
 | `max_history_bytes` | derived | Omit it: the budget is then sized from the serving model's context window, and re-sized on every model switch. |
 
 An unknown key is an error, not a silently ignored setting — a `max_tokens` typo
 for `max_history_bytes` would otherwise run the agent under a limit nobody chose.
 The same rule is what rejects the removed `max_turns` key.
+
+### Filesystem writes and revision evidence
+
+`write_file` may replace an existing file only when the current revision matches
+either this session's `read_file` record or an explicitly supplied
+`expected_sha256`. This applies to root and child agents. A child's read ledger
+is fresh, so reading a file in the parent does not authorize a child to replace
+it. Creating a new file is unaffected. Unless the agent already has the current
+explicit digest, this adds a read step for agents that previously overwrote
+files without first seeing their current contents. The rule also applies to
+root writes: a child may finish after the root's last read, so an ungated root
+overwrite could erase the child's completed update. This adds provider and
+tool-token work to single-agent workflows that previously overwrote blindly.
+After a missing or stale revision refusal, read the current file and base the
+replacement on it, or provide its current `expected_sha256` if already known.
+
+Writes through `write_file` and `edit_file` share a process-wide per-path lock
+and revision checks. `bash`, editors, and other processes do not use that lock
+and are not attributed in the bounded changed-file report. If their update is
+still visible at a digest check and differs from the caller's read or expected
+revision, the filesystem tool refuses the write. An external update that races
+after the final check and before rename can still be overwritten. Shell and
+external writes are not guaranteed to be detected. See
+[the `edit_file` small-model friction notes](plans/done/EDIT_TOOL_SMALL_MODEL_FRICTION.md)
+for related edit refusal and recovery tradeoffs.
 
 ### The prompt turn budget
 
@@ -91,6 +115,77 @@ Loaded in this order, which is also the order they cycle in:
 is an unambiguous one-shot decision. Two persistent definitions of one name is a
 hard error rather than a precedence rule, so editing the wrong file can never
 look like a change that did nothing.
+
+## Delegating to another catalog agent
+
+An agent can delegate only to a name already in the active `AgentCatalog`:
+built-ins `build` and `plan`, configured `[[agents]]`, files under
+`~/.pluto/agents/`, or the command-line `--agent-file`. There is no separate
+subagent definition format or frontmatter key. The `delegate` tool builds its
+agent-name enum from that catalog, so unknown names fail at the tool boundary.
+
+The root agent gets five delegation tools when its runtime supports them:
+`delegate`, `subagent_status`, `subagent_send`, `subagent_result`, and
+`subagent_cancel`. They are depth-one: a child receives its own model, session,
+budget, tool filter, and transcript, but it does not receive these five tools
+and cannot delegate again.
+
+`delegate` takes an agent, a prompt, and an optional title. It returns the
+child ID so the root can keep working. Before the turn finishes, Pluto waits
+for outstanding children and delivers notices that identify their stored
+reports. Use `subagent_result` to read those reports. Cancelling the turn
+cancels its children.
+
+Older callers can still pass `mode = "spawn"`. Calls requesting `await` or
+`detached` return a tool error. Existing sessions can still display reports
+from both former modes.
+
+Pass the terminal child ID as `continue_from` to continue its conversation
+with a new prompt. The continuation runs under the current parent turn and
+returns a new run ID for report collection. The previous run keeps its report.
+
+The child runtime appends reporting instructions to the child's system prompt;
+it does not change the root prompt or add a catalog setting. A child report uses
+`Summary`, `Verification`, and `Unresolved` sections (or `Remaining work` for
+the last section), lists checks it actually ran and their outcomes, says
+`Not run` with a reason when it ran no checks, and states remaining work or
+`None`. The outcome parser only extracts text the child supplied. Partial or
+unstructured reports retain the bounded fallback and do not acquire fabricated
+verification claims.
+
+For existing detached children, Pluto can still deliver pending completion
+notices at the next accepted model request. Each notice points to a stored
+report. Resuming the root leaves the report available without restarting
+child work.
+
+Open the TUI's subagent list with `Alt+a` or `/subagents` from the command
+palette. Use the task titles to find a conversation and press Enter to open
+its transcript. Press `Esc` to return to the list. Press `m` to message or
+`c` to cancel a running child. When the parent is idle, press `f` on a finished
+child to continue its conversation in a new turn.
+
+The TUI also exposes the selected live child as a visible cancellation target.
+`Alt+j` / `Alt+k` selects root or child work, `Esc` cancels
+that selected child, and `Ctrl+o` opens its transcript. A transcript opened
+from the child band closes to the parent with `Esc`. With no selected child,
+`Esc` keeps its normal root-cancellation behavior. Child output and token use
+stay scoped to the child view; they do not replace the root response or root
+context meter.
+Host-bound child tool calls enter the same approval modal. Pluto routes each
+decision by child ID and request ID. Root approvals have priority.
+
+Headless `pluto run` denies host-bound approvals because it has no trusted
+human channel. ACP v1 uses ordinary tool-call updates for child activity. The
+updates identify the parent scope and exact issuing occurrence in `_meta`.
+ACP supports host approvals.
+
+The runtime allows at most four live children. Status pages, `subagent_result`
+id lists and pages, and `subagent_cancel` id lists are each capped at 32; a status page is
+at most 40 KiB. A terminal child outcome is at most 16 KiB. The shared tracked
+change ledger holds at most 1,024 paths written through `write_file` and
+`edit_file`; repeated edits collapse to one path, and shell writes are not
+observable in that ledger. A reported change list can therefore be incomplete
+and marks that limitation.
 
 ## Using them
 

@@ -1,0 +1,8 @@
+---
+source: pluto-cli/src/ui/view/tests.rs
+expression: busy_frame
+---
+Live: ╭─ 1 call
+Live: │ ⠋ Read  src/main.rs
+Live: ╰─
+Status: 2 subagents · Alt+a list

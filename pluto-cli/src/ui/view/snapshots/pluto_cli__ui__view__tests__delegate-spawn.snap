@@ -1,0 +1,10 @@
+---
+source: pluto-cli/src/ui/view/tests.rs
+assertion_line: 2087
+expression: joined
+---
+❯ summarize
+
+bold and code table
+
+∴ reasoning text

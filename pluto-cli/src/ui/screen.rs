@@ -11,12 +11,15 @@
 
 use std::time::Duration;
 
+use pluto_engine::agent::SubagentOccupancySnapshot;
+
 use crate::ui::modal::ModalStack;
 use crate::ui::task_list::TaskListState;
 use crate::ui::transcript::Transcript;
 
 mod agent;
 mod context;
+pub(crate) mod subagents;
 
 /// Test-only conveniences (`ScreenTestExt`): fixture adapters for injected
 /// registries plus direct field accessors for setup that is impractical to
@@ -83,6 +86,13 @@ pub struct Screen {
     /// layout the line belongs to. See `statusline`.
     statusline: statusline::StatuslineState,
     turn: turn::TurnState,
+    /// Child status, scoped transcripts, spend, and inspection selection.
+    /// Child events never enter the root `on_event` transition above.
+    subagents: subagents::SubagentUiState,
+    /// Last admission snapshot copied from the runtime for status rendering.
+    subagent_occupancy: SubagentOccupancySnapshot,
+    /// Direct child action IDs stay unique across picker close/reopen cycles.
+    subagent_action_request: crate::ui::contract::SubagentActionRequestId,
 }
 
 pub(crate) const IMPLEMENTATION_HANDOFF_INSTRUCTION: &str = "Implement the approved plan from the preceding plan response. Use the available build tools, make the changes, and carry the work through verification.";
@@ -128,6 +138,28 @@ impl Screen {
 
     pub(crate) fn context_state(&self) -> &context::ContextState {
         &self.context
+    }
+
+    pub(crate) fn subagent_occupancy(&self) -> SubagentOccupancySnapshot {
+        self.subagent_occupancy
+    }
+
+    pub(crate) fn update_subagent_occupancy(
+        &mut self,
+        occupancy: SubagentOccupancySnapshot,
+    ) -> bool {
+        if self.subagent_occupancy == occupancy {
+            return false;
+        }
+        self.subagent_occupancy = occupancy;
+        true
+    }
+
+    pub(crate) fn next_subagent_action_request(
+        &mut self,
+    ) -> crate::ui::contract::SubagentActionRequestId {
+        self.subagent_action_request = self.subagent_action_request.next();
+        self.subagent_action_request
     }
 
     pub(crate) fn context_report(&self) -> String {
@@ -188,6 +220,9 @@ impl Screen {
             modals: ModalStack::default(),
             statusline: statusline::StatuslineState::new(),
             turn: turn::TurnState::new(),
+            subagents: subagents::SubagentUiState::default(),
+            subagent_occupancy: SubagentOccupancySnapshot::default(),
+            subagent_action_request: crate::ui::contract::SubagentActionRequestId::default(),
         }
     }
 }

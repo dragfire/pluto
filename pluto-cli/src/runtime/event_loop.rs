@@ -4,9 +4,14 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use futures::StreamExt;
-use pluto_engine::agent::{AgentEvent, AgentRunner};
+use pluto_engine::agent::{AgentEvent, AgentRunner, SubagentRuntimeHandle};
 use pluto_engine::config::ModelDescriptor;
-use pluto_engine::history::{History, HistoryEntry, SessionSummary};
+use pluto_engine::history::{
+    History, HistoryEntry, IdentifiedHistoryEntry, SessionSummary, SubagentRecord,
+};
+use pluto_engine::identity::SubagentId;
+use pluto_engine::tools::MutationDrain;
+use pluto_engine::tools::subagent::{ChildCleanupOutcome, CleanupIncompleteReason};
 use tokio::sync::{mpsc, watch};
 
 use super::effects::{EffectDeps, EffectParts, ExecutionOutcome, HostState};
@@ -42,6 +47,11 @@ pub(super) struct RunAppArgs<'a> {
     /// Entries of a resumed session, replayed into the transcript. Empty for a
     /// fresh session.
     pub(super) resumed: Vec<HistoryEntry>,
+    /// Durable row ids needed to attach restored children to their exact root
+    /// delegate-call occurrence.
+    pub(super) resumed_identified: Vec<IdentifiedHistoryEntry>,
+    /// Valid child records captured from the same resumed root session.
+    pub(super) resumed_subagents: Vec<SubagentRecord>,
     /// Context window the status meter counts against, in tokens.
     pub(super) context_limit: u32,
     /// The active model id, shown in the status line and persisted on switch.
@@ -121,6 +131,8 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
         catalog,
         mock_mode,
         resumed,
+        resumed_identified,
+        resumed_subagents,
         context_limit,
         model,
         models,
@@ -144,6 +156,7 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
     } = args;
     let mut configured_provider_names = configured_provider_names;
     let runner = Arc::clone(runtime_session.runner());
+    let subagent_runtime = runtime_session.subagents().cloned();
     let event_rx = runtime_session.take_event_rx()?;
 
     let mut state = UiState::new(Arc::new(
@@ -210,9 +223,16 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
     } else if !provider_state.is_ready() {
         state.begin_provider_onboarding();
     }
-    if !resumed.is_empty() {
+    if !resumed_identified.is_empty() {
+        state.restore_identified_transcript(
+            &resumed_identified,
+            super::bootstrap::RESUMED_BLOCKS_SHOWN,
+        );
+    } else if !resumed.is_empty() {
         state.restore_transcript(&resumed, super::bootstrap::RESUMED_BLOCKS_SHOWN);
     }
+    state.restore_subagents(resumed_subagents);
+    refresh_subagent_occupancy(&mut state, subagent_runtime.as_ref());
     crossterm::terminal::enable_raw_mode()?;
     let mut input_modes = InputModeGuard::entered();
     // Bracketed paste keeps a paste as one payload. Without it, crossterm's
@@ -270,6 +290,7 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
     let (control_tx, control_rx) = mpsc::channel::<UiCommand>(16);
     let deps = EffectDeps::new(EffectParts {
         runner: Arc::clone(&runner),
+        subagents: subagent_runtime.clone(),
         session_id: session_id.to_string(),
         catalog,
         workspace,
@@ -588,7 +609,20 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
     if let Some(service) = deps.refresh_service() {
         service.cancel_all().await;
     }
+    // Keep the event bridge's destination flowing while shutdown closes child
+    // admission and drains each relay. The terminal loop has ended, so these
+    // final events cannot change the departing frame; consuming them here keeps
+    // a full UI queue from making durable child cleanup wait for its deadline.
+    let mut shutdown_messages = ui_rx;
+    let message_drain =
+        tokio::spawn(async move { while shutdown_messages.recv().await.is_some() {} });
     let shutdown_report = runtime_session.shutdown().await;
+    message_drain.abort();
+    if let Err(error) = message_drain.await
+        && !error.is_cancelled()
+    {
+        tracing::warn!(%error, "shutdown event drain task did not join cleanly");
+    }
     if let Some(service) = deps.refresh_service() {
         service.cancel_all().await;
     }
@@ -598,6 +632,21 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
             "runtime shut down cleanly"
         );
     } else {
+        if let Some(report) = &shutdown_report.child_cleanup {
+            for child in &report.children {
+                log_child_shutdown(&child.id, &child.outcome);
+            }
+        }
+        if let Some(report) = &shutdown_report.retained_children {
+            for child in &report.children {
+                log_child_shutdown(&child.id, &child.outcome);
+            }
+            for (id, drain) in &report.mutations {
+                if *drain == MutationDrain::StillRunning {
+                    tracing::warn!(subagent_id = %id, "child file mutations are still running after shutdown");
+                }
+            }
+        }
         for task in &shutdown_report.tasks {
             match (&task.path, &task.failure) {
                 (super::session::ShutdownPath::Joined, None) => {
@@ -650,6 +699,35 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
     bracketed_paste_result?;
     raw_mode_result?;
     Ok(None)
+}
+
+fn log_child_shutdown(id: &SubagentId, outcome: &ChildCleanupOutcome) {
+    match outcome {
+        ChildCleanupOutcome::Finalized => {}
+        ChildCleanupOutcome::FinalizationFailed(_) => {
+            tracing::warn!(subagent_id = %id, "child result persistence is pending recovery");
+        }
+        ChildCleanupOutcome::Aborted => {
+            tracing::warn!(subagent_id = %id, "child task was aborted during shutdown");
+        }
+        ChildCleanupOutcome::Panicked(_) => {
+            tracing::warn!(subagent_id = %id, "child task panicked during shutdown");
+        }
+        ChildCleanupOutcome::Incomplete(reason) => match reason {
+            CleanupIncompleteReason::ProducerStopPending => {
+                tracing::warn!(subagent_id = %id, "child producer shutdown is still pending");
+            }
+            CleanupIncompleteReason::MutationsStillRunning => {
+                tracing::warn!(subagent_id = %id, "child file mutations are still running after shutdown");
+            }
+            CleanupIncompleteReason::FinalizationPending => {
+                tracing::warn!(subagent_id = %id, "child result persistence is pending recovery");
+            }
+            CleanupIncompleteReason::EventRelayPending => {
+                tracing::warn!(subagent_id = %id, "child event relay did not drain before shutdown");
+            }
+        },
+    }
 }
 
 /// Draw content cemented by the quit reducer before the terminal is released.
@@ -1149,11 +1227,22 @@ async fn handle_ui_message(
     deps: &EffectDeps,
     host: &mut HostState,
 ) -> Result<(bool, ExecutionOutcome)> {
+    let occupancy_changed = refresh_subagent_occupancy(state, deps.subagents());
     let (effects, dispatch, needs_draw) = reduce_ui_message(message, state);
 
     execute_effects(effects, dispatch, state, deps, host)
         .await
-        .map(|outcome| (needs_draw, outcome))
+        .map(|outcome| (needs_draw || occupancy_changed, outcome))
+}
+
+fn refresh_subagent_occupancy(
+    state: &mut UiState,
+    runtime: Option<&SubagentRuntimeHandle>,
+) -> bool {
+    let occupancy = runtime
+        .map(SubagentRuntimeHandle::occupancy)
+        .unwrap_or_default();
+    state.update_subagent_occupancy(occupancy)
 }
 
 /// Reduce an event whose effects this call site has nowhere to send.
@@ -1207,6 +1296,8 @@ pub(crate) fn reduce_ui_message(
                 | UiCommand::PermissionsPicker(_)
                 | UiCommand::GrantRevoked(_)
                 | UiCommand::DiffScanned(_)
+                | UiCommand::SubagentTranscriptLoaded { .. }
+                | UiCommand::SubagentActionFinished { .. }
                 | UiCommand::ModelCatalogRefreshed(_) => PromptDispatch::SubmitToRunner,
             };
             (
@@ -1216,8 +1307,7 @@ pub(crate) fn reduce_ui_message(
             )
         }
         UiMessage::Tick => {
-            let needs_draw = state.screen().turn().is_busy()
-                || state.screen().composer().exit_confirmation_visible();
+            let needs_draw = state.tick_needs_draw();
             reduce_without_effects(state, UiEvent::Tick);
             (Vec::new(), PromptDispatch::SubmitToRunner, needs_draw)
         }
@@ -1318,6 +1408,7 @@ mod tests {
         let (control_tx, _control_rx) = mpsc::channel(16);
         let deps = EffectDeps::new(EffectParts {
             runner,
+            subagents: None,
             session_id: "stream-cancel-regression".to_string(),
             catalog: ThemeCatalog::load(workspace.path()),
             workspace: workspace.path().to_path_buf(),
@@ -1419,6 +1510,90 @@ mod tests {
                 "reuse after acknowledgement".to_string()
             )]
         );
+    }
+
+    #[tokio::test]
+    async fn idle_tick_clears_stale_subagent_occupancy_and_redraws_once() {
+        use super::{UiMessage, handle_ui_message};
+        use crate::paths::StateLayout;
+        use crate::runtime::effects::{EffectDeps, EffectParts, ExecutionOutcome, HostState};
+        use crate::runtime::renderer::ActiveRenderer;
+        use crate::runtime::session::TaskRegistrar;
+        use crate::state::CliState;
+        use crate::theme::ThemeSelection;
+        use crate::ui::command::test_registry;
+        use crate::ui::state::UiState;
+        use pluto_engine::agent::{
+            Agent, AgentRunner, AgentSpec, PromptTurnBudget, SubagentOccupancySnapshot, ToolFilter,
+        };
+        use pluto_engine::history::History;
+        use pluto_engine::registry::Registry;
+        use pluto_engine::tools::ExecutionContext;
+        use pluto_tui::geometry::Position;
+        use pluto_tui::theme::{Theme, ThemeCatalog};
+        use std::sync::Arc;
+        use tokio::sync::mpsc;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let store = Arc::new(History::in_memory().await.unwrap());
+        let (event_tx, _event_rx) = mpsc::channel(16);
+        let (input_tx, _input_rx) = mpsc::channel(16);
+        let runner = Arc::new(AgentRunner::new(
+            store,
+            Registry::new(),
+            Registry::new(),
+            ExecutionContext::with_test_policy(workspace.path().to_path_buf()),
+            event_tx,
+            input_tx,
+            Arc::new(AgentSpec {
+                name: "build".to_string(),
+                provider: String::new(),
+                system_prompt: "test".to_string(),
+                tools: ToolFilter::All,
+                budget: PromptTurnBudget::default(),
+                max_history_bytes: None,
+            }) as Arc<dyn Agent>,
+        ));
+        let (task_tx, _task_rx) = mpsc::unbounded_channel();
+        let (control_tx, _control_rx) = mpsc::channel(16);
+        let deps = EffectDeps::new(EffectParts {
+            runner,
+            subagents: None,
+            session_id: "idle-occupancy-refresh".to_string(),
+            catalog: ThemeCatalog::load(workspace.path()),
+            workspace: workspace.path().to_path_buf(),
+            control: control_tx,
+            tasks: TaskRegistrar::for_test(task_tx),
+            refresh: None,
+            layout: StateLayout::at(workspace.path()),
+        });
+        let mut host = HostState::new(
+            ActiveRenderer::new(Theme::dark(), 80, 24, Position::new(0, 0), None),
+            ThemeSelection::Bundled("kanagawa".to_string()),
+            CliState::default(),
+        );
+        let mut state = UiState::new(test_registry());
+        let capacity = SubagentOccupancySnapshot::default().capacity;
+        assert!(state.update_subagent_occupancy(SubagentOccupancySnapshot {
+            capacity,
+            operation_owned: usize::from(capacity > 0),
+        }));
+
+        let (draw, outcome) = handle_ui_message(UiMessage::Tick, &mut state, &deps, &mut host)
+            .await
+            .unwrap();
+        assert!(draw);
+        assert_eq!(outcome, ExecutionOutcome::Continue);
+        assert_eq!(
+            state.screen().subagent_occupancy(),
+            SubagentOccupancySnapshot::default()
+        );
+
+        let (draw, outcome) = handle_ui_message(UiMessage::Tick, &mut state, &deps, &mut host)
+            .await
+            .unwrap();
+        assert!(!draw);
+        assert_eq!(outcome, ExecutionOutcome::Continue);
     }
 
     /// The full matrix, not just the interesting corner. Three of these four

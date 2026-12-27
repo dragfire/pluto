@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use dotenvy::dotenv;
 use pluto_engine::agent::{AgentCatalog, AgentSource};
 use pluto_engine::config::EngineConfig;
-use pluto_engine::history::{History, SessionSelector, WorkspaceKey};
+use pluto_engine::history::{History, SessionSelector, SubagentRecord, WorkspaceKey};
 use pluto_engine::runtime::{self, RuntimeOptions};
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::fmt::format::FmtSpan;
@@ -142,29 +142,44 @@ pub async fn run() -> Result<()> {
     loop {
         // Resolved after the store is open, since both listing and "latest"
         // also need it.
-        let (session_id, resumed, iteration_agent, initial_prompt) = if let Some(
-            SessionLaunch::Fresh {
-                session_id,
-                agent,
-                initial_prompt,
-            },
-        ) = fresh_pending.take()
+        let (
+            session_id,
+            resumed,
+            resumed_identified,
+            resumed_subagents,
+            iteration_agent,
+            initial_prompt,
+        ) = if let Some(SessionLaunch::Fresh {
+            session_id,
+            agent,
+            initial_prompt,
+        }) = fresh_pending.take()
         {
             active_agent = agent;
             (
                 session_id,
                 Vec::new(),
+                Vec::new(),
+                Vec::new(),
                 active_agent.clone(),
                 Some(initial_prompt),
             )
         } else {
-            let (session_id, resumed) = match resume_pending {
+            let (session_id, resumed, resumed_identified, resumed_subagents) = match resume_pending
+            {
                 Some(target) => {
                     let selector = match target {
                         ResumeTarget::Latest => SessionSelector::LatestIn(workspace_key.clone()),
                         ResumeTarget::Id(id) => SessionSelector::Id(id),
                     };
                     let resumed = db.resume(selector).await?;
+                    let resumed_identified = match db.load_identified_entries(&resumed.id).await {
+                        Ok(entries) => entries,
+                        Err(error) => {
+                            tracing::error!(%error, session_id = %resumed.id, "could not load identified rows for restored child attachments");
+                            Vec::new()
+                        }
+                    };
                     // The process working directory stays authoritative — `bash`,
                     // the fs sandbox and the system prompt already agree on it, and
                     // relocating the agent under a transcript the user is about to
@@ -191,11 +206,24 @@ pub async fn run() -> Result<()> {
                             );
                         }
                     }
-                    (resumed.id, resumed.entries)
+                    let subagents = load_subagents(&db, &resumed.id).await;
+                    (resumed.id, resumed.entries, resumed_identified, subagents)
                 }
-                None => (uuid::Uuid::new_v4().to_string(), Vec::new()),
+                None => (
+                    uuid::Uuid::new_v4().to_string(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                ),
             };
-            (session_id, resumed, active_agent.clone(), None)
+            (
+                session_id,
+                resumed,
+                resumed_identified,
+                resumed_subagents,
+                active_agent.clone(),
+                None,
+            )
         };
         // Bound before the UI starts, so the binding is in place when the first
         // message lands. A session only *lists* once it has a message —
@@ -219,6 +247,10 @@ pub async fn run() -> Result<()> {
         .with_compaction_mode(config.context.compaction)
         .with_models(model_descriptors.clone())
         .with_credentials(pluto_engine::credentials::load(layout.credentials()));
+        runtime_options =
+            runtime_options.with_delegation_capability(
+                pluto_engine::tools::subagent::DelegationCapability::full(),
+            );
         if mock_mode.is_some() {
             runtime_options = runtime_options.without_providers();
         }
@@ -272,6 +304,8 @@ pub async fn run() -> Result<()> {
             catalog: theme_catalog.clone(),
             mock_mode: mock_mode.clone(),
             resumed,
+            resumed_identified,
+            resumed_subagents,
             context_limit,
             model: active_model.clone(),
             models,
@@ -307,6 +341,65 @@ pub async fn run() -> Result<()> {
             None => return Ok(()),
         }
     }
+}
+
+async fn load_subagents(db: &History, parent_session_id: &str) -> Vec<SubagentRecord> {
+    let mut records = Vec::new();
+    let mut after = None;
+    let mut high_water = None;
+    loop {
+        let page = match db
+            .list_subagents_page(
+                parent_session_id,
+                after,
+                high_water,
+                pluto_engine::history::MAX_SUBAGENT_PAGE_SIZE,
+            )
+            .await
+        {
+            Ok(page) => page,
+            Err(_) => {
+                tracing::warn!(
+                    parent_session_id,
+                    "child records could not be enumerated; root transcript will still resume"
+                );
+                break;
+            }
+        };
+        high_water.get_or_insert(page.high_water_ordinal);
+        let has_more = page.has_more;
+        let mut last_ordinal = after;
+        for entry in page.entries {
+            let ordinal = entry.ordinal();
+            let subagent_id = entry
+                .id()
+                .map(|id| id.as_str())
+                .unwrap_or("<invalid>")
+                .to_string();
+            last_ordinal = Some(ordinal);
+            match entry.into_record() {
+                Ok(record) => records.push(record),
+                Err(_) => tracing::warn!(
+                    parent_session_id,
+                    subagent_id = %subagent_id,
+                    ordinal,
+                    "child row failed validation; leaving it available for later recovery"
+                ),
+            }
+        }
+        if !has_more {
+            break;
+        }
+        if last_ordinal == after {
+            tracing::warn!(
+                parent_session_id,
+                "child page made no ordinal progress; stopping enumeration"
+            );
+            break;
+        }
+        after = last_ordinal;
+    }
+    records
 }
 
 /// Load every agent this run can choose between, in precedence order.

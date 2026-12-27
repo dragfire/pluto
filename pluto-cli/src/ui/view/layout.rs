@@ -1,8 +1,10 @@
 //! Region composition and live-layout normalization.
 
+use crate::ui::child_session::ChildSessionBody;
 use crate::ui::command::CommandRegistry;
 use crate::ui::components::agent_picker::AgentPickerView;
 use crate::ui::components::approval::ApprovalView;
+use crate::ui::components::child_session::ChildSessionView;
 use crate::ui::components::exit_confirmation::ExitConfirmationView;
 use crate::ui::components::input::InputView;
 use crate::ui::components::model_picker::ModelPickerView;
@@ -13,12 +15,15 @@ use crate::ui::components::provider_setup::ProviderSetupView;
 use crate::ui::components::session_picker::SessionPickerView;
 use crate::ui::components::state_band::StateBandView;
 use crate::ui::components::status::StatusView;
+use crate::ui::components::subagent::SubagentInspectionView;
+use crate::ui::components::subagent_picker::SubagentPickerView;
 use crate::ui::components::transcript::{TranscriptHistoryState, TranscriptView};
 use crate::ui::components::{RegionView, ViewContext, ViewEnv};
 use crate::ui::modal::Modal;
 use crate::ui::overlay::OverlayState;
 use crate::ui::screen::Screen;
 use crate::ui::transcript::LiveContent;
+use pluto_engine::identity::SubagentId;
 use pluto_tui::theme::Theme;
 use pluto_tui::view::FrameBuilder;
 
@@ -35,6 +40,7 @@ pub(crate) struct TrackedLayout {
     pub frame: Frame,
     pub history: TranscriptHistoryState,
     pub first_id_prefix: Option<CementPrefix>,
+    pub feedback: LayoutFeedback,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -48,6 +54,15 @@ enum TranscriptLayoutMode {
 pub fn layout(screen: &Screen, width: u16, term_height: u16, theme: &Theme) -> Frame {
     let registry = test_registry();
     layout_with_registry(screen, width, term_height, theme, &registry)
+}
+
+/// What one layout pass learned that key handling needs before the next frame.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct LayoutFeedback {
+    /// Children whose band rows were rendered, in band order.
+    pub(crate) visible_subagents: Vec<SubagentId>,
+    /// The body shape of the open child session view.
+    pub(crate) child_session_body: Option<ChildSessionBody>,
 }
 
 pub fn layout_with_registry(
@@ -84,6 +99,24 @@ pub fn layout_live_with_registry(
         TranscriptLayoutMode::LiveOnly,
     )
     .frame
+}
+
+pub(crate) fn layout_live_with_registry_visibility(
+    screen: &Screen,
+    width: u16,
+    term_height: u16,
+    theme: &Theme,
+    registry: &CommandRegistry,
+) -> (Frame, LayoutFeedback) {
+    let layout = layout_impl(
+        screen,
+        width,
+        term_height,
+        theme,
+        registry,
+        TranscriptLayoutMode::LiveOnly,
+    );
+    (layout.frame, layout.feedback)
 }
 
 pub(crate) fn layout_tracked_with_registry(
@@ -128,8 +161,29 @@ fn layout_impl(
             }
         }
     };
+    // The child session view covers the root's live rows. They are volatile,
+    // so they return intact on close; root cement still takes the
+    // covered-append path.
+    if child_session_is_front(screen) {
+        ctx.lines.retain(|line| line.region == Region::Cement);
+    }
+    let overlay_visible = screen.modals().overlay().is_some();
+    let has_live = ctx.lines.iter().any(|line| line.region == Region::Live);
+    let root_transcript_live_height = ctx
+        .lines
+        .iter()
+        .filter(|line| line.region != Region::Cement)
+        .count();
+    // An inline overlay must remain volatile even when the combined live
+    // frame is taller than the viewport; otherwise its rows could be
+    // accidentally promoted into transcript history.
+    // The state band is volatile chrome. It is budgeted against the composer
+    // above, and it may not turn that chrome pressure into a paragraph split
+    // in the model's in-progress answer.
+    let cement_live =
+        !overlay_visible && has_live && root_transcript_live_height > term_height.max(1) as usize;
 
-    compose_live_tail(
+    let feedback = compose_live_tail(
         &mut ctx,
         screen,
         width,
@@ -139,71 +193,19 @@ fn layout_impl(
         transcript.hints,
     );
 
-    let overlay_visible = screen.modals().overlay().is_some();
-
-    let has_live = ctx.lines.iter().any(|line| line.region == Region::Live);
-    let transcript_live_height = ctx
-        .lines
-        .iter()
-        .filter(|line| line.region != Region::Cement && line.region != Region::StateBand)
-        .count();
-    // An inline overlay must remain volatile even when the combined live
-    // frame is taller than the viewport; otherwise its rows could be
-    // accidentally promoted into transcript history.
-    // The state band is volatile chrome. It is budgeted against the composer
-    // above, and it may not turn that chrome pressure into a paragraph split
-    // in the model's in-progress answer.
-    let cement_live =
-        !overlay_visible && has_live && transcript_live_height > term_height.max(1) as usize;
-
     TrackedLayout {
         frame: FrameBuilder::new().cement_live(cement_live).finish(ctx),
         history: transcript.history,
         first_id_prefix: transcript.first_id_prefix,
+        feedback,
     }
 }
 
-/// Normalize live overflow once and format only history that has not already
-/// been placed. An unsplittable live block may remain oversized; when the
-/// cement attempt changes nothing, its first layout is already the final one.
-pub(crate) fn normalize_tracked_with_registry(
-    screen: &mut Screen,
-    theme: &Theme,
-    width: u16,
-    term_height: u16,
-    registry: &CommandRegistry,
-    previous: Option<TranscriptHistoryState>,
-) -> TrackedLayout {
-    normalize_mode(
-        screen,
-        theme,
-        width,
-        term_height,
-        registry,
-        TranscriptLayoutMode::Incremental(previous),
+fn child_session_is_front(screen: &Screen) -> bool {
+    matches!(
+        screen.modals().top(),
+        Some(Modal::Overlay(OverlayState::ChildSession(_)))
     )
-}
-
-fn normalize_mode(
-    screen: &mut Screen,
-    theme: &Theme,
-    width: u16,
-    term_height: u16,
-    registry: &CommandRegistry,
-    mode: TranscriptLayoutMode,
-) -> TrackedLayout {
-    let mut next = layout_impl(screen, width, term_height, theme, registry, mode);
-    if next.frame.cement_live {
-        let item_count = screen.transcript().cemented().len();
-        screen.cement_live_prefix();
-        // Every successful cement transition appends at least one item. The
-        // clipped activity path leaves this count unchanged, as does an
-        // unsplittable Markdown block, so both retain the first layout pass.
-        if screen.transcript().cemented().len() > item_count {
-            next = layout_impl(screen, width, term_height, theme, registry, mode);
-        }
-    }
-    next
 }
 
 /// Compose the live tail: the front modal or palette, then the pinned state
@@ -218,22 +220,41 @@ fn compose_live_tail(
     theme: &Theme,
     registry: &CommandRegistry,
     hints: crate::ui::components::TranscriptHints,
-) {
+) -> LayoutFeedback {
+    let approval_is_front = matches!(screen.modals().top(), Some(Modal::Approval(_)));
+    // Render the composer/status tail first into a scratch context. This is
+    // the actual production view path, not a hand-maintained row estimate, so
+    // wrapping input or statusline segments cannot let state chrome push the
+    // composer below the viewport.
+    let mut tail_without_spacer = ViewContext::new(ViewEnv { screen, registry }, width, theme);
+    if approval_is_front {
+        ExitConfirmationView.render(&mut tail_without_spacer);
+    } else {
+        render_input_tail(&mut tail_without_spacer);
+    }
+
     // Keep modal precedence singular. Approval remains the existing dedicated
     // action surface; an ordinary overlay remains the front surface and
     // temporarily covers the band just as it covers other live chrome.
-    let (front_is_overlay, approval_is_front) = match screen.modals().top() {
+    let mut front = ViewContext::new(ViewEnv { screen, registry }, width, theme);
+    let mut child_session_body = None;
+    let front_is_overlay = match screen.modals().top() {
         Some(Modal::Approval(_)) => {
-            ApprovalView::render_with_cement_boundary(ctx, hints.cement_before_front_surface);
-            (true, true)
+            ApprovalView::render_with_cement_boundary(
+                &mut front,
+                hints.cement_before_front_surface,
+            );
+            true
         }
         Some(Modal::Overlay(overlay)) => {
-            render_overlay(overlay, ctx);
-            (true, false)
+            let overlay_rows =
+                (term_height.max(1) as usize).saturating_sub(tail_without_spacer.lines.len());
+            child_session_body = render_overlay(overlay, &mut front, overlay_rows);
+            true
         }
         None => {
-            PaletteView::render_with_cement_boundary(ctx, hints.cement_before_front_surface);
-            (false, false)
+            PaletteView::render_with_cement_boundary(&mut front, hints.cement_before_front_surface);
+            false
         }
     };
 
@@ -254,23 +275,49 @@ fn compose_live_tail(
             .palette()
             .is_some_and(|palette| !palette.dismissed);
     let overlay_visible = screen.modals().overlay().is_some();
-    let input_spacer = needs_input_spacer(
-        screen.statusline_state().layout().shows_input_chrome(),
-        hints.cement_live_separator,
-        compact_session_update,
-        palette_visible || overlay_visible,
-    );
 
-    // Render the composer/status tail first into a scratch context. This is
-    // the actual production view path, not a hand-maintained row estimate, so
-    // wrapping input or statusline segments cannot let state chrome push the
-    // composer below the viewport.
-    let mut tail_without_spacer = ViewContext::new(ViewEnv { screen, registry }, width, theme);
-    if approval_is_front {
-        ExitConfirmationView.render(&mut tail_without_spacer);
-    } else {
-        render_input_tail(&mut tail_without_spacer);
+    let band_gap_rows = usize::from(hints.live_activity || hints.state_band_boundary);
+    let band_can_render = !front_is_overlay && !palette_visible;
+    let input_spacer = !approval_is_front
+        && needs_input_spacer(
+            screen.statusline_state().layout().shows_input_chrome(),
+            hints.cement_live_separator,
+            compact_session_update,
+            palette_visible || overlay_visible,
+        );
+    let selected_target_rows =
+        usize::from(band_can_render && StateBandView::selected_child_target_fits(ctx));
+    let panel_is_open = screen.expanded_subagent_child().is_some() && child_session_body.is_none();
+    let panel_boundary_rows = usize::from(
+        panel_is_open && matches!(ctx.lines.last(), Some(line) if line.region != Region::Cement),
+    );
+    if panel_is_open {
+        let composer_boundary_rows =
+            (band_gap_rows * usize::from(band_can_render)).max(usize::from(input_spacer));
+        let panel_budget = (term_height.max(1) as usize).saturating_sub(
+            ctx.lines
+                .iter()
+                .filter(|line| line.region != Region::Cement)
+                .count()
+                .saturating_add(front.lines.len())
+                .saturating_add(tail_without_spacer.lines.len())
+                .saturating_add(composer_boundary_rows)
+                .saturating_add(selected_target_rows)
+                .saturating_add(panel_boundary_rows),
+        );
+        SubagentInspectionView.render_limited(ctx, panel_budget);
     }
+    if (approval_is_front || palette_visible)
+        && matches!(ctx.lines.last(), Some(line) if line.region == Region::Cement)
+        && !front
+            .lines
+            .first()
+            .is_some_and(|line| line.plain_text().is_empty())
+    {
+        ctx.push_plain(Region::Palette, "", None);
+    }
+    ctx.lines.extend(front.lines);
+
     let occupied_live = ctx
         .lines
         .iter()
@@ -280,7 +327,6 @@ fn compose_live_tail(
     // Separate transcript content from every state-band phase. Count the
     // boundary as part of the band so a short terminal drops both together
     // instead of sacrificing the composer.
-    let band_gap_rows = usize::from(hints.live_activity || hints.state_band_boundary);
     // The band is useful status chrome, but it may not displace either the
     // composer or the model's live content. With no remaining row budget it
     // yields for this frame; the next repaint can restore it as soon as the
@@ -288,24 +334,22 @@ fn compose_live_tail(
     let band_budget =
         (term_height.max(1) as usize).saturating_sub(occupied_live.saturating_add(band_gap_rows));
     let mut band = ViewContext::new(ViewEnv { screen, registry }, width, theme);
-    let band_rendered = band_budget > 0
-        && !front_is_overlay
-        && !palette_visible
-        && StateBandView::render_limited(&mut band, band_budget);
+    let (band_rendered, visible_subagents) = if band_budget > 0 && band_can_render {
+        StateBandView::render_limited(&mut band, band_budget)
+    } else {
+        (false, Vec::new())
+    };
 
     if band_rendered {
         if band_gap_rows > 0 {
             ctx.push_plain(Region::StateBand, "", None);
         }
         ctx.lines.extend(band.lines);
-        trim_activity_live_to_fit(
-            ctx,
-            term_height,
-            tail_without_spacer.lines.len(),
-            hints.live_activity,
-        );
         append_tail(ctx, tail_without_spacer);
-        return;
+        return LayoutFeedback {
+            visible_subagents,
+            child_session_body,
+        };
     }
 
     // No model/provider state exists, or a dedicated surface is in front, so
@@ -322,6 +366,10 @@ fn compose_live_tail(
     }
     trim_activity_live_to_fit(ctx, term_height, tail.lines.len(), hints.live_activity);
     append_tail(ctx, tail);
+    LayoutFeedback {
+        visible_subagents: Vec::new(),
+        child_session_body,
+    }
 }
 
 /// Keep the composer visible when the activity rail is taller than the live
@@ -369,7 +417,13 @@ fn trim_activity_live_to_fit(
     });
 }
 
-fn render_overlay(overlay: &OverlayState, ctx: &mut ViewContext) {
+/// Render the front overlay. Only the child session view uses the row budget,
+/// and only it reports its body shape back.
+fn render_overlay(
+    overlay: &OverlayState,
+    ctx: &mut ViewContext,
+    rows: usize,
+) -> Option<ChildSessionBody> {
     match overlay {
         OverlayState::ModelPicker(_) => ModelPickerView.render(ctx),
         OverlayState::AgentPicker(_) => AgentPickerView.render(ctx),
@@ -377,7 +431,14 @@ fn render_overlay(overlay: &OverlayState, ctx: &mut ViewContext) {
         OverlayState::SessionPicker(_) => SessionPickerView.render(ctx),
         OverlayState::PermissionsPicker(_) => PermissionsPickerView.render(ctx),
         OverlayState::PlanHandoff(_) => PlanHandoffView.render(ctx),
+        OverlayState::ChildSession(state) => {
+            return Some(ChildSessionView::render_limited(ctx, state, rows));
+        }
+        OverlayState::SubagentPicker(_) => {
+            SubagentPickerView.render_limited(ctx, rows);
+        }
     }
+    None
 }
 
 /// The portion below the state band. It is rendered into the final context on
@@ -390,6 +451,7 @@ fn render_input_tail(ctx: &mut ViewContext) {
     if ctx.env.screen.statusline_state().layout().shows_status()
         || ctx.env.screen.auto_approve()
         || ctx.env.screen.context_state().is_compacting()
+        || ctx.env.screen.subagent_occupancy().total() > 0
     {
         StatusView.render(ctx);
     }
@@ -447,6 +509,74 @@ pub fn normalize_with_registry(
     .frame
 }
 
+pub(crate) fn normalize_with_registry_visibility(
+    screen: &mut Screen,
+    theme: &Theme,
+    width: u16,
+    term_height: u16,
+    registry: &CommandRegistry,
+) -> (Frame, LayoutFeedback) {
+    let next = normalize_mode(
+        screen,
+        theme,
+        width,
+        term_height,
+        registry,
+        TranscriptLayoutMode::Full,
+    );
+    (next.frame, next.feedback)
+}
+
+/// Normalize live overflow once and format only history that has not already
+/// been placed. An unsplittable live block may remain oversized; when the
+/// cement attempt changes nothing, its first layout is already the final one.
+pub(crate) fn normalize_tracked_with_registry(
+    screen: &mut Screen,
+    theme: &Theme,
+    width: u16,
+    term_height: u16,
+    registry: &CommandRegistry,
+    previous: Option<TranscriptHistoryState>,
+) -> TrackedLayout {
+    normalize_mode(
+        screen,
+        theme,
+        width,
+        term_height,
+        registry,
+        TranscriptLayoutMode::Incremental(previous),
+    )
+}
+
+fn normalize_mode(
+    screen: &mut Screen,
+    theme: &Theme,
+    width: u16,
+    term_height: u16,
+    registry: &CommandRegistry,
+    mode: TranscriptLayoutMode,
+) -> TrackedLayout {
+    let mut next = layout_impl(screen, width, term_height, theme, registry, mode);
+    if next.frame.cement_live {
+        let item_count = screen.transcript().cemented().len();
+        screen.cement_live_prefix();
+        // Every successful cement transition appends at least one item. The
+        // clipped activity path leaves this count unchanged, as does an
+        // unsplittable Markdown block, so both retain the first layout pass.
+        if screen.transcript().cemented().len() > item_count {
+            next = layout_impl(screen, width, term_height, theme, registry, mode);
+        }
+    }
+    observe_child_session_scroll(screen, &next.feedback);
+    next
+}
+
+fn observe_child_session_scroll(screen: &mut Screen, feedback: &LayoutFeedback) {
+    if let Some(body) = &feedback.child_session_body {
+        screen.observe_child_session_body(body.clone());
+    }
+}
+
 pub fn normalize_live_with_registry(
     screen: &mut Screen,
     theme: &Theme,
@@ -463,6 +593,24 @@ pub fn normalize_live_with_registry(
         TranscriptLayoutMode::LiveOnly,
     )
     .frame
+}
+
+pub(crate) fn normalize_live_with_registry_visibility(
+    screen: &mut Screen,
+    theme: &Theme,
+    width: u16,
+    term_height: u16,
+    registry: &CommandRegistry,
+) -> (Frame, LayoutFeedback) {
+    let next = normalize_mode(
+        screen,
+        theme,
+        width,
+        term_height,
+        registry,
+        TranscriptLayoutMode::LiveOnly,
+    );
+    (next.frame, next.feedback)
 }
 
 #[cfg(test)]

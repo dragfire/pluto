@@ -71,9 +71,11 @@ For any new integration, tool, provider, or configurable subsystem:
 - Derive `Debug` on public types.
 
 ### Comments
-- Comments are optional. Add one only when it supplies a non-obvious constraint,
-  invariant, or reason a plausible alternative is unsafe. Prefer clearer names
-  and assertions when they can express the same information.
+- Comments are optional. Add one only where the code needs clarification: a
+  non-obvious constraint, an invariant, or the reason a plausible alternative is
+  unsafe. Prefer clearer names and assertions when they can express the same
+  information.
+- Never narrate. A comment that restates the code below it MUST NOT be written.
 - Default to one to three lines per implementation or test comment. Longer
   explanations must be necessary to preserve correctness, such as a subtle
   safety argument or protocol constraint; do not compress essential reasoning
@@ -103,11 +105,14 @@ For any new integration, tool, provider, or configurable subsystem:
 ## Communication Style
 - Be direct and neutral. No flattery. No "Great question!".
 - Be concise. No preamble or padding.
+- Short sentences.
+- RFC 2119 keywords for obligations: MUST, MUST NOT, SHOULD, SHOULD NOT, MAY.
 - Tables for comparisons, ASCII for architecture, code blocks for code.
 
 ## Commit Messages
-- Use a conventional, scoped subject: `type(scope): concise change`.
-- Follow it with a blank line and concise bullets covering the meaningful changes and preserved invariants.
+- Conventional, scoped, imperative subject: `type(scope): add X`.
+- Body only for a fact the diff cannot show. A body that restates the diff MUST
+  be dropped.
 
 ## Documentation
 - Plans for shipped work belong in `docs/plans/done/`. A plan that no longer describes the future gets a `## Status` block saying so, or gets deleted.

@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -12,9 +13,16 @@ use pluto_engine::agent::{
     AgentEvent, ApprovalDecision, BudgetUsage, CompactionFailure, PromptTurnBudget, ToolStatus,
 };
 use pluto_engine::config::{EngineConfig, ModelDescriptor};
+use pluto_engine::history::SubagentMode;
 use pluto_engine::history::{History, WorkspaceKey};
+use pluto_engine::identity::SubagentId;
 use pluto_engine::providers;
+use pluto_engine::providers::ToolCallId;
 use pluto_engine::runtime::HeadlessOptions;
+use pluto_engine::tools::subagent::{
+    ApprovalRouteOutcome, CleanupEventOutcome, CleanupIncompleteReason, SubagentEvent,
+    SubagentStatus,
+};
 use pluto_engine::tools::{ApprovalPolicy, ApprovalReason, MutationDrain};
 use serde::Serialize;
 
@@ -22,14 +30,13 @@ use super::session;
 use crate::config::ensure_config_file;
 use crate::paths::StateLayout;
 
-/// v4 adds summarization lifecycle records and separate auxiliary-request
-/// usage. Older schema files stay on disk unchanged as the historical
-/// contract; the binary emits the newest only.
+/// v5 adds scoped child lifecycle events. Older schema files stay on disk
+/// unchanged as historical contracts; the binary emits the newest only.
 ///
 /// v3 added `progress` and `session_diff`. `session_diff` predates it and was
 /// emitted under the v2 discriminator without ever appearing in its enum, so v2
 /// streams from that period do not validate against v2.
-const EVENT_SCHEMA: &str = "pluto.events/v4";
+const EVENT_SCHEMA: &str = "pluto.events/v5";
 
 /// One rendered `/diff` file in a `SessionDone` payload: the workspace-relative
 /// path, what the session did to it, and the unified diff against the session
@@ -116,6 +123,10 @@ struct EventRecord<'a> {
     pluto_version: &'static str,
     provider_id: &'a str,
     model_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subagent_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_session_id: Option<&'a str>,
     #[serde(flatten)]
     event: EventData,
 }
@@ -207,6 +218,70 @@ enum EventData {
         limit: u64,
         usage: BudgetUsage,
     },
+    SubagentSpawned {
+        ordinal: u16,
+        agent: String,
+        title: String,
+        mode: &'static str,
+        child_session_id: String,
+        parent_issuing_message_id: i64,
+        parent_call_id: String,
+    },
+    SubagentState {
+        ordinal: u16,
+        agent: String,
+        title: String,
+        status: &'static str,
+        terminal_status: Option<pluto_engine::history::SubagentTerminalStatus>,
+    },
+    SubagentTerminal {
+        status: pluto_engine::history::SubagentTerminalStatus,
+        tracked_file_count: usize,
+        shared_file_count: usize,
+        verification_count: usize,
+        unresolved_count: usize,
+        outcome_truncated: bool,
+        usage: BudgetUsage,
+    },
+    SubagentCleanup {
+        id: String,
+        outcome: &'static str,
+        reason: Option<&'static str>,
+    },
+    SubagentMessage {
+        request_id: String,
+        disposition: &'static str,
+        reason: Option<&'static str>,
+        text_bytes: usize,
+    },
+    SubagentApproval {
+        request_id: String,
+        decision: &'static str,
+        route: &'static str,
+        route_error: Option<String>,
+        calls: usize,
+        reasons: Vec<ApprovalReason>,
+    },
+    SubagentTurnStatus {
+        status: &'static str,
+    },
+    SubagentNotice {
+        message: String,
+    },
+    SubagentError {
+        message: String,
+    },
+    SubagentBudgetExhausted {
+        budget: &'static str,
+        limit: u64,
+        usage: BudgetUsage,
+    },
+    SubagentUnscoped {
+        id: String,
+        ordinal: u16,
+        event: &'static str,
+        reason: &'static str,
+    },
     Terminal {
         status: &'static str,
     },
@@ -217,6 +292,43 @@ struct Recorder {
     sequence: u64,
     session_id: String,
     runtime: ResolvedRuntime,
+}
+
+#[derive(Debug, Clone)]
+struct ChildEventScope {
+    subagent_id: String,
+    parent_session_id: String,
+    session_id: String,
+    model_id: String,
+}
+
+impl ChildEventScope {
+    fn event_scope(&self) -> EventScope<'_> {
+        EventScope {
+            subagent_id: &self.subagent_id,
+            parent_session_id: &self.parent_session_id,
+            session_id: &self.session_id,
+            model_id: &self.model_id,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct EventScope<'a> {
+    subagent_id: &'a str,
+    parent_session_id: &'a str,
+    session_id: &'a str,
+    model_id: &'a str,
+}
+
+struct SubagentMessageRecord<'a> {
+    scope: Option<&'a ChildEventScope>,
+    id: &'a str,
+    ordinal: u16,
+    request_id: String,
+    disposition: &'static str,
+    reason: Option<&'static str>,
+    text_bytes: usize,
 }
 
 impl Recorder {
@@ -236,6 +348,10 @@ impl Recorder {
     }
 
     fn record(&mut self, event: EventData) -> Result<()> {
+        self.record_scoped(event, None)
+    }
+
+    fn record_scoped(&mut self, event: EventData, scope: Option<EventScope<'_>>) -> Result<()> {
         self.sequence += 1;
         serde_json::to_writer(
             &mut self.writer,
@@ -243,10 +359,12 @@ impl Recorder {
                 schema_version: EVENT_SCHEMA,
                 sequence: self.sequence,
                 timestamp: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
-                session_id: &self.session_id,
+                session_id: scope.map_or(&self.session_id, |scope| scope.session_id),
                 pluto_version: env!("CARGO_PKG_VERSION"),
                 provider_id: &self.runtime.provider_id,
-                model_id: &self.runtime.model,
+                model_id: scope.map_or(&self.runtime.model, |scope| scope.model_id),
+                subagent_id: scope.map(|scope| scope.subagent_id),
+                parent_session_id: scope.map(|scope| scope.parent_session_id),
                 event,
             },
         )?;
@@ -366,6 +484,7 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
     let mut runtime_session =
         session::RuntimeSession::new(pluto_engine::runtime::build_headless(runtime_options)?);
     let runner = Arc::clone(runtime_session.runner());
+    let subagents = runtime_session.subagents().cloned();
     let mut event_rx = runtime_session.take_event_rx()?;
     let input_rx = runtime_session.take_input_rx()?;
     let session_id = uuid::Uuid::new_v4().to_string();
@@ -384,221 +503,262 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
         tokio::spawn(async move { loop_runner.run_loop(&loop_session, input_rx).await });
     runner.prompt(prompt).await?;
     let mut final_text = String::new();
+    let mut child_scopes = HashMap::new();
+    let mut terminal_status = None;
+    let mut record_final_diff = false;
 
-    loop {
-        tokio::select! {
-            result = &mut loop_handle => {
-                let message = match result {
-                    Ok(Ok(())) => "agent loop stopped before a terminal event".to_string(),
-                    Ok(Err(error)) => format!("agent loop failed: {error:#}"),
-                    Err(error) => format!("agent loop task failed: {error}"),
-                };
-                eprintln!("pluto infrastructure: {message}");
-                recorder.record(EventData::Error { message })?;
-                recorder.record(EventData::Terminal { status: "infrastructure_failure" })?;
-                return Ok(1);
-            }
-            signal = tokio::signal::ctrl_c() => {
-                signal.context("unable to install cancellation handler")?;
-                runner.cancel().await?;
-            }
-            event = event_rx.recv() => {
-                let Some(event) = event else {
-                    bail!("agent event channel closed before a terminal event");
-                };
-                match event {
-                    AgentEvent::TextChunk(content) => {
-                        final_text.push_str(&content);
-                        recorder.record(EventData::AssistantDelta { content })?;
-                    }
-                    AgentEvent::ReasoningChunk(_) => {}
-                    // This is a volatile UI liveness receipt while the model
-                    // assembles hidden tool arguments. Recording it would add
-                    // a non-executable pseudo-call to the stable JSONL schema;
-                    // the real call remains `ToolStarted` below.
-                    AgentEvent::ToolCallPreparing { .. } => {}
-                    AgentEvent::ApprovalRequested { request_id, calls } => {
-                        // Headless mode has no authenticated human interaction
-                        // channel. Fail closed and return tool errors to the
-                        // model instead of inventing an implicit approval flag.
-                        recorder.record(EventData::ApprovalDenied {
-                            request_id: request_id.clone(),
-                            calls: calls.len(),
-                            reasons: calls.iter().map(|call| call.reason).collect(),
-                        })?;
-                        runner
-                            .resolve_approval(request_id, ApprovalDecision::Deny)
-                            .await?;
-                    }
-                    // The roster only exists to let the TUI group calls it has
-                    // not seen start yet. The JSONL already carries every call
-                    // individually as `ToolStarted`, so recording it would add
-                    // a redundant event to a stable schema.
-                    AgentEvent::ToolBatch { .. } => {}
-                    AgentEvent::ToolStarted { id, name, args } => {
-                        recorder.record(EventData::ToolStarted { id, name, args })?;
-                    }
-                    AgentEvent::ToolResult { id, name, output, status } => {
-                        recorder.record(EventData::ToolResult {
-                            id,
-                            name,
-                            output,
-                            status: match status {
-                                ToolStatus::Ok => "ok",
-                                ToolStatus::Err => "error",
-                                ToolStatus::Cancelled => "cancelled",
-                            },
-                        })?;
-                    }
-                    AgentEvent::StreamUsage {
-                        input_tokens,
-                        output_tokens,
-                        cached_input_tokens,
-                        cache_write_tokens,
-                    } => {
-                        recorder.record(EventData::Usage {
+    let run_result = async {
+        loop {
+            tokio::select! {
+                result = &mut loop_handle => {
+                    let message = match result {
+                        Ok(Ok(())) => "agent loop stopped before a terminal event".to_string(),
+                        Ok(Err(error)) => format!("agent loop failed: {error:#}"),
+                        Err(error) => format!("agent loop task failed: {error}"),
+                    };
+                    eprintln!("pluto infrastructure: {message}");
+                    recorder.record(EventData::Error { message })?;
+                    terminal_status = Some("infrastructure_failure");
+                    return Ok(1);
+                }
+                signal = tokio::signal::ctrl_c() => {
+                    signal.context("unable to install cancellation handler")?;
+                    runner.cancel().await?;
+                }
+                event = event_rx.recv() => {
+                    let Some(event) = event else {
+                        bail!("agent event channel closed before a terminal event");
+                    };
+                    match event {
+                        AgentEvent::TextChunk(content) => {
+                            final_text.push_str(&content);
+                            recorder.record(EventData::AssistantDelta { content })?;
+                        }
+                        AgentEvent::ReasoningChunk(_) => {}
+                        // This is a volatile UI liveness receipt while the model
+                        // assembles hidden tool arguments. Recording it would add
+                        // a non-executable pseudo-call to the stable JSONL schema;
+                        // the real call remains `ToolStarted` below.
+                        AgentEvent::ToolCallPreparing { .. } => {}
+                        AgentEvent::ApprovalRequested {
+                            request_id, calls, ..
+                        } => {
+                            // Headless mode has no authenticated human interaction
+                            // channel. Fail closed and return tool errors to the
+                            // model instead of inventing an implicit approval flag.
+                            recorder.record(EventData::ApprovalDenied {
+                                request_id: request_id.clone(),
+                                calls: calls.len(),
+                                reasons: calls.iter().map(|call| call.reason).collect(),
+                            })?;
+                            runner
+                                .resolve_approval(request_id, ApprovalDecision::Deny)
+                                .await?;
+                        }
+                        // The roster only exists to let the TUI group calls it has
+                        // not seen start yet. The JSONL already carries every call
+                        // individually as `ToolStarted`, so recording it would add
+                        // a redundant event to a stable schema.
+                        AgentEvent::ToolBatch { .. } => {}
+                        AgentEvent::ToolStarted { id, name, args } => {
+                            recorder.record(EventData::ToolStarted { id, name, args })?;
+                        }
+                        AgentEvent::ToolResult { id, name, output, status } => {
+                            recorder.record(EventData::ToolResult {
+                                id,
+                                name,
+                                output,
+                                status: match status {
+                                    ToolStatus::Ok => "ok",
+                                    ToolStatus::Err => "error",
+                                    ToolStatus::Cancelled => "cancelled",
+                                },
+                            })?;
+                        }
+                        AgentEvent::StreamUsage {
                             input_tokens,
                             output_tokens,
                             cached_input_tokens,
                             cache_write_tokens,
-                        })?;
-                    }
-                    AgentEvent::AuxiliaryUsage { usage: Some(usage) } => {
-                        recorder.record(EventData::AuxiliaryUsage {
-                            input_tokens: usage.input_tokens,
-                            output_tokens: usage.output_tokens,
-                            cached_input_tokens: usage.cached_input_tokens,
-                            cache_write_tokens: usage.cache_write_tokens,
-                        })?;
-                    }
-                    AgentEvent::AuxiliaryUsage { usage: None }
-                    | AgentEvent::ContextSnapshot(_) => {}
-                    AgentEvent::BudgetWarning(warning) => {
-                        eprintln!("pluto: {}", warning.message());
-                        recorder.record(EventData::Warning {
-                            warning: warning.as_str(),
-                            message: warning.message(),
-                        })?;
-                    }
-                    // Terminal, but not a failure: the run stopped because it
-                    // used its allowance. Distinct from both `completed` and
-                    // `faulted` so a caller can tell "the task is done" from
-                    // "the task needs more budget" without parsing prose, and
-                    // exit code 3 says the same thing to a shell.
-                    AgentEvent::BudgetExhausted { kind, limit, usage } => {
-                        eprintln!(
-                            "pluto: stopped after exhausting its {} budget ({limit})",
-                            kind.label()
-                        );
-                        recorder.record(EventData::BudgetExhausted {
-                            budget: kind.as_str(),
-                            limit,
-                            usage,
-                        })?;
-                        recorder.record(EventData::Terminal { status: "budget_exhausted" })?;
-                        shutdown_actor(&runner, &mut loop_handle).await;
-                        // Partial work is real work: whatever the model
-                        // produced before it ran out still goes to stdout.
-                        let mut stdout = std::io::stdout().lock();
-                        stdout.write_all(final_text.as_bytes())?;
-                        stdout.flush()?;
-                        return Ok(3);
-                    }
-                    AgentEvent::PromptTurnComplete { response: _ } => {
-                        // Record the request-end diff (when `--diff` was given)
-                        // before the terminal event, so a consumer sees the
-                        // final state this run produced.
-                        record_diff(args.diff, &runner, &mut recorder).await?;
-                        recorder.record(EventData::Terminal { status: "completed" })?;
-                        shutdown_actor(&runner, &mut loop_handle).await;
-                        let mut stdout = std::io::stdout().lock();
-                        stdout.write_all(final_text.as_bytes())?;
-                        stdout.flush()?;
-                        return Ok(0);
-                    }
-                    AgentEvent::PromptTurnCancelled => {
-                        recorder.record(EventData::Terminal { status: "cancelled" })?;
-                        shutdown_actor(&runner, &mut loop_handle).await;
-                        return Ok(130);
-                    }
-                    // Headless is launched with one agent on one model and
-                    // never switches, so these cannot occur here.
-                    AgentEvent::ModelSwitchAccepted { .. }
-                    | AgentEvent::ModelSwitchRejected { .. }
-                    | AgentEvent::AgentSwitchAccepted { .. }
-                    | AgentEvent::AgentSwitchQueued { .. }
-                    | AgentEvent::AgentSwitchRejected { .. }
-                    | AgentEvent::SteerQueued { .. }
-                    | AgentEvent::SteerApplied { .. }
-                    | AgentEvent::SteerRejected { .. } => {}
-                    // A terminal, reply-less outcome is still a completed turn
-                    // in headless terms — there is simply nothing to write to
-                    // stdout. The reason goes to stderr so the run does not
-                    // exit 0 with no explanation anywhere.
-                    AgentEvent::Notice(message) => {
-                        eprintln!("pluto: {message}");
-                        recorder.record(EventData::Terminal { status: "completed" })?;
-                        shutdown_actor(&runner, &mut loop_handle).await;
-                        let mut stdout = std::io::stdout().lock();
-                        stdout.write_all(final_text.as_bytes())?;
-                        stdout.flush()?;
-                        return Ok(0);
-                    }
-                    // Context trimming and similar diagnostics are progress
-                    // from an active turn. They must not terminate a
-                    // headless run before the model's actual response.
-                    AgentEvent::Progress(message) => {
-                        eprintln!("pluto: {message}");
-                        recorder.record(EventData::Progress { message })?;
-                    }
-                    // Nonterminal, exactly like `Progress`: compaction happens
-                    // inside a turn that is still waiting for the model.
-                    AgentEvent::ContextCompacting => {
-                        eprintln!("pluto: Summarizing context…");
-                        recorder.record(EventData::ContextCompacting)?;
-                    }
-                    AgentEvent::ContextCompacted {
-                        reclaimed_bytes,
-                        covered_entries,
-                    } => {
-                        eprintln!(
-                            "pluto: Context summarized ({covered_entries} entries, \
-                             {} KB reclaimed)",
-                            reclaimed_bytes / 1024
-                        );
-                        recorder.record(EventData::ContextCompacted {
+                        } => {
+                            recorder.record(EventData::Usage {
+                                input_tokens,
+                                output_tokens,
+                                cached_input_tokens,
+                                cache_write_tokens,
+                            })?;
+                        }
+                        AgentEvent::AuxiliaryUsage { usage: Some(usage) } => {
+                            recorder.record(EventData::AuxiliaryUsage {
+                                input_tokens: usage.input_tokens,
+                                output_tokens: usage.output_tokens,
+                                cached_input_tokens: usage.cached_input_tokens,
+                                cache_write_tokens: usage.cache_write_tokens,
+                            })?;
+                        }
+                        AgentEvent::AuxiliaryUsage { usage: None }
+                        | AgentEvent::ContextSnapshot(_) => {}
+                        AgentEvent::Subagent { id, ordinal, event } => {
+                            record_subagent_event(
+                                &mut recorder,
+                                &mut child_scopes,
+                                &session_id,
+                                subagents.as_ref(),
+                                id,
+                                ordinal,
+                                *event,
+                            )
+                            .await?;
+                        }
+                        AgentEvent::BudgetWarning(warning) => {
+                            eprintln!("pluto: {}", warning.message());
+                            recorder.record(EventData::Warning {
+                                warning: warning.as_str(),
+                                message: warning.message(),
+                            })?;
+                        }
+                        // Terminal, but not a failure: the run stopped because it
+                        // used its allowance. Distinct from both `completed` and
+                        // `faulted` so a caller can tell "the task is done" from
+                        // "the task needs more budget" without parsing prose, and
+                        // exit code 3 says the same thing to a shell.
+                        AgentEvent::BudgetExhausted { kind, limit, usage } => {
+                            eprintln!(
+                                "pluto: stopped after exhausting its {} budget ({limit})",
+                                kind.label()
+                            );
+                            recorder.record(EventData::BudgetExhausted {
+                                budget: kind.as_str(),
+                                limit,
+                                usage,
+                            })?;
+                            terminal_status = Some("budget_exhausted");
+                            return Ok(3);
+                        }
+                        AgentEvent::PromptTurnComplete { response: _ } => {
+                            // Record the request-end diff (when `--diff` was given)
+                            // before the terminal event, so a consumer sees the
+                            // final state this run produced.
+                            record_final_diff = true;
+                            terminal_status = Some("completed");
+                            return Ok(0);
+                        }
+                        AgentEvent::PromptTurnCancelled => {
+                            terminal_status = Some("cancelled");
+                            return Ok(130);
+                        }
+                        // Headless is launched with one agent on one model and
+                        // never switches, so these cannot occur here.
+                        AgentEvent::ModelSwitchAccepted { .. }
+                        | AgentEvent::ModelSwitchRejected { .. }
+                        | AgentEvent::AgentSwitchAccepted { .. }
+                        | AgentEvent::AgentSwitchQueued { .. }
+                        | AgentEvent::AgentSwitchRejected { .. }
+                        | AgentEvent::SteerQueued { .. }
+                        | AgentEvent::SteerApplied { .. }
+                        | AgentEvent::SteerRejected { .. } => {}
+                        // A terminal, reply-less outcome is still a completed turn
+                        // in headless terms — there is simply nothing to write to
+                        // stdout. The reason goes to stderr so the run does not
+                        // exit 0 with no explanation anywhere.
+                        AgentEvent::Notice(message) => {
+                            eprintln!("pluto: {message}");
+                            terminal_status = Some("completed");
+                            return Ok(0);
+                        }
+                        // Context trimming and similar diagnostics are progress
+                        // from an active turn. They must not terminate a
+                        // headless run before the model's actual response.
+                        AgentEvent::Progress(message) => {
+                            eprintln!("pluto: {message}");
+                            recorder.record(EventData::Progress { message })?;
+                        }
+                        // Waiting for owned children and ending that wait are
+                        // lifecycle progress inside one prompt, not turn
+                        // boundaries in the headless event log.
+                        AgentEvent::ChildrenWaitStarted => {
+                            let message = "Waiting for subagents".to_string();
+                            eprintln!("pluto: {message}");
+                            recorder.record(EventData::Progress { message })?;
+                        }
+                        AgentEvent::ChildrenWaitEnded => {
+                            let message = "Finished waiting for subagents".to_string();
+                            eprintln!("pluto: {message}");
+                            recorder.record(EventData::Progress { message })?;
+                        }
+                        // Nonterminal, exactly like `Progress`: compaction happens
+                        // inside a turn that is still waiting for the model.
+                        AgentEvent::ContextCompacting => {
+                            eprintln!("pluto: Summarizing context…");
+                            recorder.record(EventData::ContextCompacting)?;
+                        }
+                        AgentEvent::ContextCompacted {
                             reclaimed_bytes,
                             covered_entries,
-                        })?;
-                    }
-                    AgentEvent::ContextCompactionFailed {
-                        reason,
-                        elided,
-                        dropped,
-                    } => {
-                        let message = reason.message();
-                        eprintln!(
-                            "pluto: context summarization failed — {message}; trimmed instead \
-                             (elided {elided}, dropped {dropped})"
-                        );
-                        recorder.record(EventData::ContextCompactionFailed {
+                        } => {
+                            eprintln!(
+                                "pluto: Context summarized ({covered_entries} entries, \
+                                 {} KB reclaimed)",
+                                reclaimed_bytes / 1024
+                            );
+                            recorder.record(EventData::ContextCompacted {
+                                reclaimed_bytes,
+                                covered_entries,
+                            })?;
+                        }
+                        AgentEvent::ContextCompactionFailed {
                             reason,
-                            message,
                             elided,
                             dropped,
-                        })?;
-                    }
-                    AgentEvent::Error(message) => {
-                        eprintln!("pluto agent: {message}");
-                        recorder.record(EventData::Error { message })?;
-                        recorder.record(EventData::Terminal { status: "faulted" })?;
-                        shutdown_actor(&runner, &mut loop_handle).await;
-                        return Ok(2);
+                        } => {
+                            let message = reason.message();
+                            eprintln!(
+                                "pluto: context summarization failed — {message}; trimmed instead \
+                                 (elided {elided}, dropped {dropped})"
+                            );
+                            recorder.record(EventData::ContextCompactionFailed {
+                                reason,
+                                message,
+                                elided,
+                                dropped,
+                            })?;
+                        }
+                        AgentEvent::Error(message) => {
+                            eprintln!("pluto agent: {message}");
+                            recorder.record(EventData::Error { message })?;
+                            terminal_status = Some("faulted");
+                            return Ok(2);
+                        }
                     }
                 }
             }
         }
     }
+    .await;
+    shutdown_actor(
+        &runner,
+        &mut loop_handle,
+        &mut event_rx,
+        &mut recorder,
+        &mut child_scopes,
+        &session_id,
+        subagents.as_ref(),
+    )
+    .await;
+    if let Ok(code) = &run_result {
+        if record_final_diff {
+            record_diff(args.diff.clone(), &runner, &mut recorder).await?;
+        }
+        if let Some(status) = terminal_status {
+            recorder.record(EventData::Terminal { status })?;
+        }
+        if matches!(*code, 0 | 3) {
+            let mut stdout = std::io::stdout().lock();
+            stdout.write_all(final_text.as_bytes())?;
+            stdout.flush()?;
+        }
+    }
+    run_result
 }
 
 /// Render the session's cumulative diff into the event stream when `--diff`
@@ -644,6 +804,538 @@ async fn record_diff(
     Ok(())
 }
 
+async fn record_subagent_event(
+    recorder: &mut Recorder,
+    scopes: &mut HashMap<String, ChildEventScope>,
+    root_session_id: &str,
+    runtime: Option<&pluto_engine::agent::SubagentRuntimeHandle>,
+    id: SubagentId,
+    ordinal: u16,
+    event: SubagentEvent,
+) -> Result<()> {
+    let id_string = id.to_string();
+    match event {
+        SubagentEvent::Spawned {
+            snapshot,
+            occurrence,
+            model,
+            child_session_id,
+        } => {
+            if snapshot.id != id
+                || snapshot.ordinal != ordinal
+                || occurrence.parent_session_id != root_session_id
+            {
+                return record_unscoped_subagent(
+                    recorder,
+                    &id_string,
+                    ordinal,
+                    "spawned",
+                    "spawn_scope_mismatch",
+                );
+            }
+            let scope = ChildEventScope {
+                subagent_id: id_string,
+                parent_session_id: occurrence.parent_session_id,
+                session_id: child_session_id.clone(),
+                model_id: model,
+            };
+            recorder.record_scoped(
+                EventData::SubagentSpawned {
+                    ordinal,
+                    agent: bounded_event_text(&snapshot.agent, 160),
+                    title: bounded_event_text(&snapshot.title, 120),
+                    mode: delegate_mode_label(snapshot.mode),
+                    child_session_id,
+                    parent_issuing_message_id: occurrence.issuing_message_id.as_i64(),
+                    parent_call_id: bounded_event_text(occurrence.call_id.as_str(), 512),
+                },
+                Some(scope.event_scope()),
+            )?;
+            scopes.insert(scope.subagent_id.clone(), scope);
+        }
+        SubagentEvent::State(snapshot) => {
+            if snapshot.id != id || snapshot.ordinal != ordinal {
+                return record_unscoped_subagent(
+                    recorder,
+                    &id_string,
+                    ordinal,
+                    "state",
+                    "child_identity_mismatch",
+                );
+            }
+            let Some(scope) = scopes.get(&id_string) else {
+                return record_unscoped_subagent(
+                    recorder,
+                    &id_string,
+                    ordinal,
+                    "state",
+                    "spawn_metadata_missing",
+                );
+            };
+            let (status, terminal_status) = child_status(&snapshot.status);
+            recorder.record_scoped(
+                EventData::SubagentState {
+                    ordinal,
+                    agent: bounded_event_text(&snapshot.agent, 160),
+                    title: bounded_event_text(&snapshot.title, 120),
+                    status,
+                    terminal_status,
+                },
+                Some(scope.event_scope()),
+            )?;
+        }
+        SubagentEvent::Inner(inner) => {
+            let Some(scope) = scopes.get(&id_string) else {
+                return record_unscoped_subagent(
+                    recorder,
+                    &id_string,
+                    ordinal,
+                    "inner",
+                    "spawn_metadata_missing",
+                );
+            };
+            record_subagent_inner_event(recorder, scope, runtime, &id, *inner).await?;
+        }
+        SubagentEvent::Terminal {
+            snapshot,
+            outcome,
+            usage,
+        } => {
+            if snapshot.id != id || snapshot.ordinal != ordinal {
+                return record_unscoped_subagent(
+                    recorder,
+                    &id_string,
+                    ordinal,
+                    "terminal",
+                    "child_identity_mismatch",
+                );
+            }
+            let Some(scope) = scopes.get(&id_string) else {
+                return record_unscoped_subagent(
+                    recorder,
+                    &id_string,
+                    ordinal,
+                    "terminal",
+                    "spawn_metadata_missing",
+                );
+            };
+            recorder.record_scoped(
+                EventData::SubagentTerminal {
+                    status: outcome.status,
+                    tracked_file_count: outcome.changed_files.tracked.len(),
+                    shared_file_count: outcome.changed_files.shared.len(),
+                    verification_count: outcome.verification.len(),
+                    unresolved_count: outcome.unresolved.len(),
+                    outcome_truncated: outcome.truncation.summary
+                        || outcome.truncation.verification
+                        || outcome.truncation.unresolved
+                        || outcome.changed_files.truncated,
+                    usage,
+                },
+                Some(scope.event_scope()),
+            )?;
+        }
+        SubagentEvent::Cleanup(children) => {
+            for child in children {
+                let child_id = child.id.to_string();
+                if child_id != id_string {
+                    record_unscoped_subagent(
+                        recorder,
+                        &id_string,
+                        ordinal,
+                        "cleanup",
+                        "child_identity_mismatch",
+                    )?;
+                    continue;
+                }
+                let Some(scope) = scopes.get(&child_id) else {
+                    record_unscoped_subagent(
+                        recorder,
+                        &child_id,
+                        ordinal,
+                        "cleanup",
+                        "spawn_metadata_missing",
+                    )?;
+                    continue;
+                };
+                let (outcome, reason) = cleanup_label(&child.outcome);
+                recorder.record_scoped(
+                    EventData::SubagentCleanup {
+                        id: child_id,
+                        outcome,
+                        reason,
+                    },
+                    Some(scope.event_scope()),
+                )?;
+            }
+        }
+        SubagentEvent::ApprovalWithdrawn { request_id } => {
+            let Some(scope) = scopes.get(&id_string) else {
+                return record_unscoped_subagent(
+                    recorder,
+                    &id_string,
+                    ordinal,
+                    "approval_withdrawn",
+                    "spawn_metadata_missing",
+                );
+            };
+            let request = ToolCallId::from(request_id.as_str());
+            let route = match runtime {
+                Some(runtime) => match runtime.withdraw_child_approval(&id, &request).await {
+                    Ok(outcome) => approval_route_label(outcome),
+                    Err(error) => {
+                        tracing::warn!(subagent_id = %id, %error, "failed to withdraw headless child approval");
+                        "route_failed"
+                    }
+                },
+                None => "handle_unavailable",
+            };
+            recorder.record_scoped(
+                EventData::SubagentApproval {
+                    request_id: bounded_event_text(&request_id, 256),
+                    decision: "withdraw",
+                    route,
+                    route_error: None,
+                    calls: 0,
+                    reasons: Vec::new(),
+                },
+                Some(scope.event_scope()),
+            )?;
+        }
+        SubagentEvent::MessageRouted { request_id, text } => {
+            record_subagent_message(
+                recorder,
+                SubagentMessageRecord {
+                    scope: scopes.get(&id_string),
+                    id: &id_string,
+                    ordinal,
+                    request_id,
+                    disposition: "routed",
+                    reason: None,
+                    text_bytes: text.len(),
+                },
+            )?;
+        }
+        SubagentEvent::MessageRejected {
+            request_id,
+            text,
+            reason,
+        } => {
+            record_subagent_message(
+                recorder,
+                SubagentMessageRecord {
+                    scope: scopes.get(&id_string),
+                    id: &id_string,
+                    ordinal,
+                    request_id,
+                    disposition: "rejected",
+                    reason: Some(message_rejection_label(reason)),
+                    text_bytes: text.len(),
+                },
+            )?;
+        }
+    }
+    Ok(())
+}
+
+async fn record_subagent_inner_event(
+    recorder: &mut Recorder,
+    scope: &ChildEventScope,
+    runtime: Option<&pluto_engine::agent::SubagentRuntimeHandle>,
+    id: &SubagentId,
+    event: AgentEvent,
+) -> Result<()> {
+    let event_scope = Some(scope.event_scope());
+    let data = match event {
+        AgentEvent::TextChunk(content) => Some(EventData::AssistantDelta {
+            content: bounded_event_text(&content, 8 * 1024),
+        }),
+        AgentEvent::ReasoningChunk(_)
+        | AgentEvent::ToolCallPreparing { .. }
+        | AgentEvent::ToolBatch { .. }
+        | AgentEvent::AuxiliaryUsage { usage: None }
+        | AgentEvent::ContextSnapshot(_) => None,
+        AgentEvent::ApprovalRequested {
+            request_id, calls, ..
+        } => {
+            let reasons = approval_reason_categories(calls.iter().map(|call| call.reason));
+            let decisions = calls
+                .iter()
+                .map(|call| (ToolCallId::from(call.id.as_str()), ApprovalDecision::Deny))
+                .collect();
+            let request = ToolCallId::from(request_id.as_str());
+            let (route, route_error) = match runtime {
+                Some(runtime) => match runtime
+                    .resolve_child_approval(id, &request, decisions)
+                    .await
+                {
+                    Ok(outcome) => (approval_route_label(outcome), None),
+                    Err(error) => {
+                        tracing::warn!(subagent_id = %id, %error, "failed to route headless child approval");
+                        ("route_failed", Some("approval_route_failed".to_string()))
+                    }
+                },
+                None => (
+                    "handle_unavailable",
+                    Some("subagent_handle_unavailable".to_string()),
+                ),
+            };
+            Some(EventData::SubagentApproval {
+                request_id: bounded_event_text(&request_id, 256),
+                decision: "deny",
+                route,
+                route_error,
+                calls: calls.len(),
+                reasons,
+            })
+        }
+        AgentEvent::ToolStarted { id, name, args } => Some(EventData::ToolStarted {
+            id: bounded_event_text(&id, 256),
+            name: bounded_event_text(&name, 128),
+            args: bounded_event_text(&args, 8 * 1024),
+        }),
+        AgentEvent::ToolResult {
+            id,
+            name,
+            output,
+            status,
+        } => Some(EventData::ToolResult {
+            id: bounded_event_text(&id, 256),
+            name: bounded_event_text(&name, 128),
+            output: bounded_event_text(&output, 8 * 1024),
+            status: match status {
+                ToolStatus::Ok => "ok",
+                ToolStatus::Err => "error",
+                ToolStatus::Cancelled => "cancelled",
+            },
+        }),
+        AgentEvent::StreamUsage {
+            input_tokens,
+            output_tokens,
+            cached_input_tokens,
+            cache_write_tokens,
+        } => Some(EventData::Usage {
+            input_tokens,
+            output_tokens,
+            cached_input_tokens,
+            cache_write_tokens,
+        }),
+        AgentEvent::AuxiliaryUsage { usage: Some(usage) } => Some(EventData::AuxiliaryUsage {
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            cached_input_tokens: usage.cached_input_tokens,
+            cache_write_tokens: usage.cache_write_tokens,
+        }),
+        AgentEvent::BudgetWarning(warning) => Some(EventData::Warning {
+            warning: warning.as_str(),
+            message: warning.message(),
+        }),
+        AgentEvent::BudgetExhausted { kind, limit, usage } => {
+            Some(EventData::SubagentBudgetExhausted {
+                budget: kind.as_str(),
+                limit,
+                usage,
+            })
+        }
+        AgentEvent::PromptTurnComplete { .. } => Some(EventData::SubagentTurnStatus {
+            status: "completed",
+        }),
+        AgentEvent::PromptTurnCancelled => Some(EventData::SubagentTurnStatus {
+            status: "cancelled",
+        }),
+        AgentEvent::Notice(message) => Some(EventData::SubagentNotice {
+            message: bounded_event_text(&message, 4 * 1024),
+        }),
+        AgentEvent::Progress(message) => Some(EventData::Progress {
+            message: bounded_event_text(&message, 4 * 1024),
+        }),
+        AgentEvent::ChildrenWaitStarted => Some(EventData::Progress {
+            message: "Waiting for subagents".to_string(),
+        }),
+        AgentEvent::ChildrenWaitEnded => Some(EventData::Progress {
+            message: "Finished waiting for subagents".to_string(),
+        }),
+        AgentEvent::ContextCompacting => Some(EventData::ContextCompacting),
+        AgentEvent::ContextCompacted {
+            reclaimed_bytes,
+            covered_entries,
+        } => Some(EventData::ContextCompacted {
+            reclaimed_bytes,
+            covered_entries,
+        }),
+        AgentEvent::ContextCompactionFailed {
+            reason,
+            elided,
+            dropped,
+        } => {
+            let message = reason.message();
+            Some(EventData::ContextCompactionFailed {
+                reason,
+                message,
+                elided,
+                dropped,
+            })
+        }
+        AgentEvent::Subagent { .. } => Some(EventData::SubagentTurnStatus {
+            status: "nested_subagent_unsupported",
+        }),
+        AgentEvent::ModelSwitchAccepted { .. }
+        | AgentEvent::ModelSwitchRejected { .. }
+        | AgentEvent::AgentSwitchAccepted { .. }
+        | AgentEvent::AgentSwitchQueued { .. }
+        | AgentEvent::AgentSwitchRejected { .. }
+        | AgentEvent::SteerQueued { .. }
+        | AgentEvent::SteerApplied { .. }
+        | AgentEvent::SteerRejected { .. } => None,
+        AgentEvent::Error(message) => Some(EventData::SubagentError {
+            message: bounded_event_text(&message, 4 * 1024),
+        }),
+    };
+    if let Some(data) = data {
+        recorder.record_scoped(data, event_scope)?;
+    }
+    Ok(())
+}
+
+fn record_subagent_message(
+    recorder: &mut Recorder,
+    message: SubagentMessageRecord<'_>,
+) -> Result<()> {
+    if let Some(scope) = message.scope {
+        recorder.record_scoped(
+            EventData::SubagentMessage {
+                request_id: bounded_event_text(&message.request_id, 256),
+                disposition: message.disposition,
+                reason: message.reason,
+                text_bytes: message.text_bytes,
+            },
+            Some(scope.event_scope()),
+        )
+    } else {
+        record_unscoped_subagent(
+            recorder,
+            message.id,
+            message.ordinal,
+            "message",
+            "spawn_metadata_missing",
+        )
+    }
+}
+
+fn record_unscoped_subagent(
+    recorder: &mut Recorder,
+    id: &str,
+    ordinal: u16,
+    event: &'static str,
+    reason: &'static str,
+) -> Result<()> {
+    recorder.record(EventData::SubagentUnscoped {
+        id: id.to_string(),
+        ordinal,
+        event,
+        reason,
+    })
+}
+
+fn delegate_mode_label(mode: SubagentMode) -> &'static str {
+    match mode {
+        SubagentMode::Await => "await",
+        SubagentMode::Spawn => "spawn",
+        SubagentMode::Detached => "detached",
+    }
+}
+
+fn child_status(
+    status: &SubagentStatus,
+) -> (
+    &'static str,
+    Option<pluto_engine::history::SubagentTerminalStatus>,
+) {
+    match status {
+        SubagentStatus::Working => ("working", None),
+        SubagentStatus::WaitingApproval => ("waiting_approval", None),
+        SubagentStatus::WaitingWriter { .. } => ("waiting_writer", None),
+        SubagentStatus::Cancelling => ("cancelling", None),
+        SubagentStatus::RecoveryPending => ("recovery_pending", None),
+        SubagentStatus::Finished(status) => ("finished", Some(*status)),
+    }
+}
+
+fn cleanup_label(outcome: &CleanupEventOutcome) -> (&'static str, Option<&'static str>) {
+    use pluto_engine::tools::subagent::CleanupEventOutcome as Outcome;
+    match outcome {
+        Outcome::Finalized => ("finalized", None),
+        Outcome::FinalizationFailed => ("finalization_failed", None),
+        Outcome::Aborted => ("aborted", None),
+        Outcome::Panicked { .. } => ("panicked", None),
+        Outcome::Incomplete(reason) => (
+            "incomplete",
+            Some(match reason {
+                CleanupIncompleteReason::ProducerStopPending => "producer_stop_pending",
+                CleanupIncompleteReason::MutationsStillRunning => "mutations_still_running",
+                CleanupIncompleteReason::FinalizationPending => "finalization_pending",
+                CleanupIncompleteReason::EventRelayPending => "event_relay_pending",
+            }),
+        ),
+    }
+}
+
+fn message_rejection_label(
+    reason: pluto_engine::tools::subagent::MessageRejectionReason,
+) -> &'static str {
+    use pluto_engine::tools::subagent::MessageRejectionReason as Reason;
+    match reason {
+        Reason::QueueFull => "queue_full",
+        Reason::PayloadTooLarge => "payload_too_large",
+        Reason::DuplicatePending => "duplicate_pending",
+        Reason::AdmissionClosed => "admission_closed",
+        Reason::PersistenceFailed => "persistence_failed",
+    }
+}
+
+fn approval_route_label(outcome: ApprovalRouteOutcome) -> &'static str {
+    match outcome {
+        ApprovalRouteOutcome::Applied => "applied",
+        ApprovalRouteOutcome::Withdrawn => "withdrawn",
+        ApprovalRouteOutcome::AlreadyResolved => "already_resolved",
+    }
+}
+
+fn approval_reason_categories(
+    reasons: impl IntoIterator<Item = ApprovalReason>,
+) -> Vec<ApprovalReason> {
+    let mut present = [false; 3];
+    for reason in reasons {
+        let slot = match reason {
+            ApprovalReason::ExplicitHostRequest => 0,
+            ApprovalReason::SandboxUnavailable => 1,
+            ApprovalReason::ExternalNetworkRequest => 2,
+        };
+        present[slot] = true;
+    }
+    [
+        ApprovalReason::ExplicitHostRequest,
+        ApprovalReason::SandboxUnavailable,
+        ApprovalReason::ExternalNetworkRequest,
+    ]
+    .into_iter()
+    .zip(present)
+    .filter_map(|(reason, present)| present.then_some(reason))
+    .collect()
+}
+
+fn bounded_event_text(text: &str, max_bytes: usize) -> String {
+    const MARKER: &str = "…[truncated]";
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let mut end = max_bytes.saturating_sub(MARKER.len());
+    while !text.is_char_boundary(end) {
+        end = end.saturating_sub(1);
+    }
+    format!("{}{}", &text[..end], MARKER)
+}
+
 /// Stop the headless actor, then drain its file mutations.
 ///
 /// The drain is here and not left to the actor for the same reason as in
@@ -655,7 +1347,68 @@ async fn record_diff(
 async fn shutdown_actor(
     runner: &Arc<pluto_engine::agent::AgentRunner>,
     handle: &mut tokio::task::JoinHandle<Result<(), pluto_engine::agent::AgentError>>,
+    event_rx: &mut tokio::sync::mpsc::Receiver<AgentEvent>,
+    recorder: &mut Recorder,
+    scopes: &mut HashMap<String, ChildEventScope>,
+    root_session_id: &str,
+    subagents: Option<&pluto_engine::agent::SubagentRuntimeHandle>,
 ) {
+    if let Some(subagents) = subagents {
+        let shutdown = subagents.shutdown_all(pluto_engine::agent::SUBAGENT_JOIN_TIMEOUT);
+        tokio::pin!(shutdown);
+        let report = loop {
+            tokio::select! {
+                report = &mut shutdown => break report,
+                event = event_rx.recv() => match event {
+                    Some(AgentEvent::Subagent { id, ordinal, event }) => {
+                        if let Err(error) = record_subagent_event(
+                            recorder,
+                            scopes,
+                            root_session_id,
+                            Some(subagents),
+                            id,
+                            ordinal,
+                            *event,
+                        ).await {
+                            tracing::error!(%error, "could not record child event during headless shutdown");
+                        }
+                    }
+                    Some(_) => {}
+                    None => break shutdown.await,
+                }
+            }
+        };
+        for child in &report.children {
+            match &child.outcome {
+                pluto_engine::tools::subagent::ChildCleanupOutcome::Finalized => {}
+                pluto_engine::tools::subagent::ChildCleanupOutcome::FinalizationFailed(_) => {
+                    tracing::warn!(subagent_id = %child.id, "headless child result persistence is pending recovery");
+                }
+                pluto_engine::tools::subagent::ChildCleanupOutcome::Incomplete(reason) => {
+                    match reason {
+                        CleanupIncompleteReason::ProducerStopPending => {
+                            tracing::warn!(subagent_id = %child.id, "headless child producer shutdown is still pending");
+                        }
+                        CleanupIncompleteReason::MutationsStillRunning => {
+                            tracing::warn!(subagent_id = %child.id, "headless child mutations are still running");
+                        }
+                        CleanupIncompleteReason::FinalizationPending => {
+                            tracing::warn!(subagent_id = %child.id, "headless child result persistence is pending");
+                        }
+                        CleanupIncompleteReason::EventRelayPending => {
+                            tracing::warn!(subagent_id = %child.id, "headless child event relay did not drain before shutdown");
+                        }
+                    }
+                }
+                pluto_engine::tools::subagent::ChildCleanupOutcome::Aborted => {
+                    tracing::warn!(subagent_id = %child.id, "headless child task was aborted");
+                }
+                pluto_engine::tools::subagent::ChildCleanupOutcome::Panicked(_) => {
+                    tracing::warn!(subagent_id = %child.id, "headless child task panicked");
+                }
+            }
+        }
+    }
     if let Err(error) = runner.shutdown().await {
         tracing::debug!(%error, "headless actor was already unavailable during shutdown");
     }
@@ -665,6 +1418,29 @@ async fn shutdown_actor(
     {
         handle.abort();
     }
+    if let Some(subagents) = subagents {
+        let report = subagents
+            .drain_retained(pluto_engine::agent::SUBAGENT_DRAIN_TIMEOUT)
+            .await;
+        for child in report.children.iter().filter(|child| {
+            !matches!(
+                &child.outcome,
+                pluto_engine::tools::subagent::ChildCleanupOutcome::Finalized
+            )
+        }) {
+            tracing::warn!(
+                subagent_id = %child.id,
+                outcome = ?child.outcome,
+                "headless child cleanup remains pending"
+            );
+        }
+        for (id, drain) in &report.mutations {
+            if *drain == MutationDrain::StillRunning {
+                tracing::warn!(subagent_id = %id, "headless child file mutations are still running");
+            }
+        }
+    }
+    drain_pending_subagent_events(event_rx, recorder, scopes, root_session_id, subagents).await;
     if runner
         .execution_context()
         .mutations()
@@ -676,6 +1452,31 @@ async fn shutdown_actor(
             timeout_ms = session::MUTATION_DRAIN_TIMEOUT.as_millis(),
             "a file mutation was still running when the headless run ended"
         );
+    }
+}
+
+async fn drain_pending_subagent_events(
+    event_rx: &mut tokio::sync::mpsc::Receiver<AgentEvent>,
+    recorder: &mut Recorder,
+    scopes: &mut HashMap<String, ChildEventScope>,
+    root_session_id: &str,
+    subagents: Option<&pluto_engine::agent::SubagentRuntimeHandle>,
+) {
+    while let Ok(event) = event_rx.try_recv() {
+        if let AgentEvent::Subagent { id, ordinal, event } = event
+            && let Err(error) = record_subagent_event(
+                recorder,
+                scopes,
+                root_session_id,
+                subagents,
+                id,
+                ordinal,
+                *event,
+            )
+            .await
+        {
+            tracing::error!(%error, "could not record child event after headless shutdown");
+        }
     }
 }
 
@@ -968,12 +1769,34 @@ mod tests {
         IsolatedHome::new()
     }
 
+    fn test_runtime() -> ResolvedRuntime {
+        ResolvedRuntime {
+            provider_id: "openai-compatible".to_string(),
+            model: "provider/model".to_string(),
+            catalog_id: None,
+            extra_body: None,
+            base_url: "https://example.test/v1".to_string(),
+            api_key_env: "OPENAI_API_KEY".to_string(),
+            budget: PromptTurnBudget::default(),
+            command_timeout_secs: 120,
+            max_output_bytes: 1_024,
+            max_file_bytes: 1_024,
+            sandbox_runner: None,
+            no_sandbox: false,
+        }
+    }
+
+    fn test_recorder(path: &Path) -> Recorder {
+        Recorder::create(path, "root-session".to_string(), test_runtime())
+            .expect("create test recorder")
+    }
+
     /// The published schema is a contract with consumers who never compile
     /// against these types, so it has to be checked against real emitted
     /// records rather than reviewed by eye.
     ///
-    /// Records are produced through the same `Recorder` production writes with,
-    /// and every payload is built from the engine's own types
+    /// Records are produced through the same production `Recorder` writes, and
+    /// every payload is built from the engine's own types
     /// (`BudgetKind::as_str`, `BudgetUsage`, `BudgetWarning`), so a renamed
     /// field or a new terminal status fails here instead of silently shipping
     /// a stream the schema rejects.
@@ -988,16 +1811,16 @@ mod tests {
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .parent()
                 .expect("workspace root")
-                .join("docs/pluto.events.v4.schema.json"),
+                .join("docs/pluto.events.v5.schema.json"),
         )
-        .expect("read the published v4 schema");
+        .expect("read the published v5 schema");
         let schema: serde_json::Value =
             serde_json::from_str(&schema_source).expect("the published schema is valid JSON");
         assert_eq!(
             schema["properties"]["schema_version"]["const"], EVENT_SCHEMA,
             "the schema file and the emitted discriminator disagree"
         );
-        let validator = jsonschema::validator_for(&schema).expect("compile the v4 schema");
+        let validator = jsonschema::validator_for(&schema).expect("compile the v5 schema");
 
         let usage = pluto_engine::agent::BudgetUsage {
             model_requests: 800,
@@ -1155,6 +1978,70 @@ mod tests {
                     diff: "@@ -1 +1 @@\n-a\n+b\n".to_string(),
                 }],
             },
+            EventData::SubagentSpawned {
+                ordinal: 1,
+                agent: "review".to_string(),
+                title: "Inspect the patch".to_string(),
+                mode: "spawn",
+                child_session_id: "child-session-1".to_string(),
+                parent_issuing_message_id: 17,
+                parent_call_id: "delegate-call-1".to_string(),
+            },
+            EventData::SubagentState {
+                ordinal: 1,
+                agent: "review".to_string(),
+                title: "Inspect the patch".to_string(),
+                status: "waiting_approval",
+                terminal_status: None,
+            },
+            EventData::SubagentTerminal {
+                status: pluto_engine::history::SubagentTerminalStatus::Completed,
+                tracked_file_count: 2,
+                shared_file_count: 1,
+                verification_count: 3,
+                unresolved_count: 0,
+                outcome_truncated: false,
+                usage: BudgetUsage::default(),
+            },
+            EventData::SubagentCleanup {
+                id: format!("sa_{:032x}", 1),
+                outcome: "incomplete",
+                reason: Some("event_relay_pending"),
+            },
+            EventData::SubagentMessage {
+                request_id: "message-1".to_string(),
+                disposition: "routed",
+                reason: None,
+                text_bytes: 42,
+            },
+            EventData::SubagentApproval {
+                request_id: "approval-1".to_string(),
+                decision: "deny",
+                route: "applied",
+                route_error: None,
+                calls: 1,
+                reasons: vec![ApprovalReason::SandboxUnavailable],
+            },
+            EventData::SubagentTurnStatus {
+                status: "completed",
+            },
+            EventData::SubagentNotice {
+                message: "The child had no textual response.".to_string(),
+            },
+            EventData::SubagentError {
+                message: "provider stream failed".to_string(),
+            },
+            EventData::SubagentBudgetExhausted {
+                budget: pluto_engine::agent::BudgetKind::TotalTokens.as_str(),
+                limit: 2_000,
+                usage,
+            },
+            EventData::SubagentUnscoped {
+                id: format!("sa_{:032x}", 2),
+                ordinal: 2,
+                event: "state",
+                reason: "spawn_metadata_missing",
+            },
         ];
         for status in ["error", "cancelled"] {
             events.push(EventData::ToolResult {
@@ -1235,6 +2122,17 @@ mod tests {
                 EventKind::SessionDiff => "session_diff",
                 EventKind::Warning => "warning",
                 EventKind::BudgetExhausted => "budget_exhausted",
+                EventKind::SubagentSpawned => "subagent_spawned",
+                EventKind::SubagentState => "subagent_state",
+                EventKind::SubagentTerminal => "subagent_terminal",
+                EventKind::SubagentCleanup => "subagent_cleanup",
+                EventKind::SubagentMessage => "subagent_message",
+                EventKind::SubagentApproval => "subagent_approval",
+                EventKind::SubagentTurnStatus => "subagent_turn_status",
+                EventKind::SubagentNotice => "subagent_notice",
+                EventKind::SubagentError => "subagent_error",
+                EventKind::SubagentBudgetExhausted => "subagent_budget_exhausted",
+                EventKind::SubagentUnscoped => "subagent_unscoped",
                 EventKind::Terminal => "terminal",
             }
         }
@@ -1268,22 +2166,106 @@ mod tests {
              binary never emits is a promise nothing keeps"
         );
 
-        let expected = events.len();
+        let expected = events.len() + 1;
+        let child_scope = ChildEventScope {
+            subagent_id: format!("sa_{:032x}", 1),
+            parent_session_id: "session-1".to_string(),
+            session_id: "child-session-1".to_string(),
+            model_id: "child/model".to_string(),
+        };
         for event in events {
-            recorder.record(event).expect("record event");
+            let kind = kind_of(EventKind::from(&event));
+            if kind.starts_with("subagent_") && kind != "subagent_unscoped" {
+                recorder
+                    .record_scoped(event, Some(child_scope.event_scope()))
+                    .expect("record scoped child event");
+            } else {
+                recorder.record(event).expect("record event");
+            }
         }
+        recorder
+            .record_scoped(
+                EventData::AssistantDelta {
+                    content: "child output".to_string(),
+                },
+                Some(child_scope.event_scope()),
+            )
+            .expect("record generic event inside child scope");
         drop(recorder);
 
         let written = fs::read_to_string(&events_path).expect("read events");
         let lines: Vec<&str> = written.lines().collect();
         assert_eq!(lines.len(), expected, "every event must be written");
-        for &line in &lines {
+        let mut child_spawn = None;
+        for (index, &line) in lines.iter().enumerate() {
             let record: serde_json::Value =
                 serde_json::from_str(line).expect("each line is one JSON object");
             if let Err(error) = validator.validate(&record) {
                 panic!("emitted record violates the published schema: {error}\n{line}");
             }
+            assert_eq!(record["sequence"], index as u64 + 1);
+            if record["kind"] == "subagent_unscoped" {
+                assert!(record.get("subagent_id").is_none());
+                assert!(record.get("parent_session_id").is_none());
+            } else if record.get("subagent_id").is_some() {
+                assert_eq!(record["session_id"], "child-session-1");
+                assert_eq!(record["model_id"], "child/model");
+                assert_eq!(record["subagent_id"], child_scope.subagent_id);
+                assert_eq!(record["parent_session_id"], "session-1");
+                if record["kind"] == "subagent_spawned" {
+                    assert_eq!(record["child_session_id"], record["session_id"]);
+                    child_spawn = Some(record);
+                }
+            } else {
+                assert!(record.get("subagent_id").is_none());
+                assert!(record.get("parent_session_id").is_none());
+            }
         }
+        let mut invalid_child = child_spawn.expect("spawn event was recorded");
+        invalid_child
+            .as_object_mut()
+            .unwrap()
+            .remove("parent_session_id");
+        assert!(validator.validate(&invalid_child).is_err());
+        let mut invalid_scoped_delta = lines
+            .iter()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .find(|record| {
+                record["kind"] == "assistant_delta" && record.get("subagent_id").is_some()
+            })
+            .expect("generic child events carry scope metadata");
+        invalid_scoped_delta
+            .as_object_mut()
+            .unwrap()
+            .remove("subagent_id");
+        assert!(validator.validate(&invalid_scoped_delta).is_err());
+        let mut invalid_finished_state = lines
+            .iter()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .find(|record| record["kind"] == "subagent_state")
+            .expect("state sample exists");
+        invalid_finished_state["status"] = serde_json::json!("finished");
+        assert!(validator.validate(&invalid_finished_state).is_err());
+        let mut invalid_cleanup = lines
+            .iter()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .find(|record| record["kind"] == "subagent_cleanup")
+            .expect("cleanup sample exists");
+        invalid_cleanup.as_object_mut().unwrap().remove("reason");
+        assert!(validator.validate(&invalid_cleanup).is_err());
+        let mut invalid_message = lines
+            .iter()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .find(|record| record["kind"] == "subagent_message")
+            .expect("message sample exists");
+        invalid_message["disposition"] = serde_json::json!("rejected");
+        assert!(validator.validate(&invalid_message).is_err());
+        let mut invalid_root = lines
+            .first()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .expect("root event exists");
+        invalid_root["subagent_id"] = serde_json::json!(format!("sa_{:032x}", 1));
+        assert!(validator.validate(&invalid_root).is_err());
 
         let failed_compaction = lines
             .iter()
@@ -1303,6 +2285,124 @@ mod tests {
                 "schema accepted an unknown or malformed CompactionFailure: {invalid_record}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn child_tool_and_progress_payloads_are_bounded_before_recording() {
+        let temp = tempfile::tempdir().expect("temporary event directory");
+        let path = temp.path().join("events.jsonl");
+        let mut recorder = test_recorder(&path);
+        let id = SubagentId::try_from(format!("sa_{:032x}", 3)).expect("canonical child id");
+        let scope = ChildEventScope {
+            subagent_id: id.to_string(),
+            parent_session_id: "root-session".to_string(),
+            session_id: "child-session".to_string(),
+            model_id: "child/model".to_string(),
+        };
+
+        record_subagent_inner_event(
+            &mut recorder,
+            &scope,
+            None,
+            &id,
+            AgentEvent::TextChunk("t".repeat(16 * 1024)),
+        )
+        .await
+        .expect("record bounded child text");
+        record_subagent_inner_event(
+            &mut recorder,
+            &scope,
+            None,
+            &id,
+            AgentEvent::ToolStarted {
+                id: "c".repeat(400),
+                name: "n".repeat(200),
+                args: "a".repeat(16 * 1024),
+            },
+        )
+        .await
+        .expect("record bounded tool start");
+        record_subagent_inner_event(
+            &mut recorder,
+            &scope,
+            None,
+            &id,
+            AgentEvent::ToolResult {
+                id: "c".repeat(400),
+                name: "n".repeat(200),
+                output: "o".repeat(16 * 1024),
+                status: ToolStatus::Ok,
+            },
+        )
+        .await
+        .expect("record bounded tool result");
+        record_subagent_inner_event(
+            &mut recorder,
+            &scope,
+            None,
+            &id,
+            AgentEvent::Progress("p".repeat(8 * 1024)),
+        )
+        .await
+        .expect("record bounded progress");
+        let calls = (0..300)
+            .map(|index| pluto_engine::agent::ApprovalCall {
+                id: format!("approval-call-{index}"),
+                name: "bash".to_string(),
+                args: "{}".to_string(),
+                reason: ApprovalReason::SandboxUnavailable,
+            })
+            .collect();
+        record_subagent_inner_event(
+            &mut recorder,
+            &scope,
+            None,
+            &id,
+            AgentEvent::ApprovalRequested {
+                issuing_message_id: pluto_engine::history::MessageId::from(1),
+                request_id: "r".repeat(400),
+                calls,
+            },
+        )
+        .await
+        .expect("record bounded approval summary");
+        drop(recorder);
+
+        let schema_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root")
+            .join("docs/pluto.events.v5.schema.json");
+        let schema: serde_json::Value =
+            serde_json::from_slice(&fs::read(schema_path).expect("read schema"))
+                .expect("parse schema");
+        let validator = jsonschema::validator_for(&schema).expect("compile v5 schema");
+        let records = fs::read_to_string(&path)
+            .expect("read event records")
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("valid JSON"))
+            .collect::<Vec<_>>();
+        assert_eq!(records.len(), 5);
+        for record in &records {
+            validator
+                .validate(record)
+                .unwrap_or_else(|error| panic!("invalid child record: {error}\n{record}"));
+            assert_eq!(record["session_id"], "child-session");
+            assert_eq!(record["subagent_id"], id.to_string());
+            assert_eq!(record["parent_session_id"], "root-session");
+        }
+        assert!(records[0]["content"].as_str().unwrap().len() <= 8 * 1024);
+        assert!(records[1]["id"].as_str().unwrap().len() <= 256);
+        assert!(records[1]["name"].as_str().unwrap().len() <= 128);
+        assert!(records[1]["args"].as_str().unwrap().len() <= 8 * 1024);
+        assert!(records[2]["output"].as_str().unwrap().len() <= 8 * 1024);
+        assert!(records[3]["message"].as_str().unwrap().len() <= 4 * 1024);
+        assert!(records[4]["request_id"].as_str().unwrap().len() <= 256);
+        assert_eq!(records[4]["calls"], 300);
+        assert_eq!(records[4]["reasons"].as_array().unwrap().len(), 1);
+
+        let mut oversized_tool_result = records[2].clone();
+        oversized_tool_result["output"] = serde_json::Value::String("x".repeat(8 * 1024 + 1));
+        assert!(validator.validate(&oversized_tool_result).is_err());
     }
 
     /// Valueless flags must not swallow the flag after them. `--yolo` had this
@@ -1722,7 +2822,7 @@ max_output_size = 4000
 
         assert_eq!(run_inner(&args).await.unwrap(), 0);
         let recorded = fs::read_to_string(events).unwrap();
-        assert!(recorded.contains("\"schema_version\":\"pluto.events/v4\""));
+        assert!(recorded.contains("\"schema_version\":\"pluto.events/v5\""));
         assert!(recorded.contains("\"status\":\"completed\""));
         assert!(recorded.contains("\"content\":\"done\""));
         assert!(!recorded.contains("private"));

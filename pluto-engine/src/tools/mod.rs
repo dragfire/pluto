@@ -7,6 +7,7 @@ pub mod plan;
 pub mod sandbox;
 pub mod search;
 pub mod session_changes;
+pub mod subagent;
 pub mod web_search;
 
 use std::{fmt, sync::Arc};
@@ -27,13 +28,17 @@ pub enum ToolConfigError {
 }
 
 pub use context::{
-    ApprovalPolicy, ExecutionContext, ExecutionPolicy, MutationDrain, MutationSupervisor,
-    WorkspacePath,
+    ApprovalPolicy, ExecutionContext, ExecutionPolicy, MutationAdmissionError, MutationDrain,
+    MutationSupervisor, WorkspacePath,
 };
 pub use grants::{GrantKey, GrantScope, PermissionRule};
 pub use plan::{PlanItem, PlanReport, PlanStatus};
 pub use sandbox::{ExternalRunnerConfig, SandboxBackend};
 pub use session_changes::{ChangeKind, ChangeLedgerHandle, DiffError, DiffOutcome};
+pub use subagent::{
+    ChildCleanup, ChildCleanupOutcome, CleanupIncompleteReason, CleanupReport, DelegateMode,
+    MessageRejectionReason, SubagentCleanup, SubagentError, SubagentHost, TerminalStatus,
+};
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -377,10 +382,35 @@ pub(crate) fn schema_json<T: schemars::JsonSchema>() -> serde_json::Value {
     })
 }
 
+/// How this tool can change workspace files.
+///
+/// `Tracked` writes use the shared mutation lock and change ledger. `Untracked`
+/// tools can change files through another channel, as `bash` can.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WriteCapability {
+    #[default]
+    ReadOnly,
+    Tracked,
+    Untracked,
+}
+
+/// Immutable metadata for one dispatched tool call.
+///
+/// It travels with the call instead of living in [`ExecutionContext`], which
+/// is shared by concurrently executing calls in the same response.
+#[derive(Clone, Debug, Default)]
+pub struct ToolInvocation {
+    pub occurrence: Option<crate::history::ToolCallOccurrence>,
+    pub operation_id: Option<crate::identity::OperationId>,
+}
+
 #[async_trait]
 pub trait Tool: Named + Send + Sync + fmt::Debug {
     fn description(&self) -> &'static str;
     fn schema(&self) -> serde_json::Value;
+    fn write_capability(&self) -> WriteCapability {
+        WriteCapability::ReadOnly
+    }
     fn execution_requirement(
         &self,
         _raw_args: &str,
@@ -407,6 +437,16 @@ pub trait Tool: Named + Send + Sync + fmt::Debug {
         ctx: &ExecutionContext,
         grant: ExecutionGrant,
     ) -> Result<ToolOutput>;
+
+    async fn execute_invocation(
+        &self,
+        raw_args: &str,
+        ctx: &ExecutionContext,
+        grant: ExecutionGrant,
+        _invocation: &ToolInvocation,
+    ) -> Result<ToolOutput> {
+        self.execute(raw_args, ctx, grant).await
+    }
 }
 
 pub type ToolRegistry = Registry<dyn Tool>;
@@ -462,6 +502,40 @@ impl ToolRegistry {
         ctx: &ExecutionContext,
         grant: ExecutionGrant,
     ) -> std::result::Result<ToolOutput, ToolError> {
+        self.execute_invocation(call, ctx, grant, ToolInvocation::default())
+            .await
+    }
+
+    /// Executes one persisted call with its immutable transcript occurrence
+    /// and accepted-operation identity.
+    pub async fn execute_call_at(
+        &self,
+        call: &ToolCall,
+        occurrence: crate::history::ToolCallOccurrence,
+        operation_id: Option<crate::identity::OperationId>,
+        ctx: &ExecutionContext,
+        grant: ExecutionGrant,
+    ) -> std::result::Result<ToolOutput, ToolError> {
+        self.execute_invocation(
+            call,
+            ctx,
+            grant,
+            ToolInvocation {
+                occurrence: Some(occurrence),
+                operation_id,
+            },
+        )
+        .await
+    }
+
+    /// Executes a call carrying metadata prepared by the runtime.
+    pub async fn execute_invocation(
+        &self,
+        call: &ToolCall,
+        ctx: &ExecutionContext,
+        grant: ExecutionGrant,
+        invocation: ToolInvocation,
+    ) -> std::result::Result<ToolOutput, ToolError> {
         match self.get(&call.name) {
             Some(tool) => {
                 let args = executable_args(call)?;
@@ -475,7 +549,7 @@ impl ToolRegistry {
                         }
                     }
                 }
-                tool.execute(args, ctx, grant).await
+                tool.execute_invocation(args, ctx, grant, &invocation).await
             }
             None => Err(ToolError::UnknownTool(call.name.clone())),
         }

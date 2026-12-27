@@ -734,6 +734,7 @@ fn an_approval_cements_the_partial_answer_it_interrupts() {
     let mut screen = Screen::new();
     screen.on_text_chunk("partial answer".to_string());
     screen.on_event(AgentEvent::ApprovalRequested {
+        issuing_message_id: pluto_engine::history::MessageId::from(1),
         request_id: "r-1".to_string(),
         calls: Vec::new(),
     });
@@ -1136,7 +1137,7 @@ fn palette_state_is_registry_backed() {
     let registry = test_registry();
     let mut screen = Screen::new();
     screen.push_char_with_registry('/', &registry);
-    assert_eq!(screen.palette_candidates_with_registry(&registry).len(), 16);
+    assert_eq!(screen.palette_candidates_with_registry(&registry).len(), 17);
     // Drill in by name: the grouped root selects the first *available*
     // row, which is not the group this test is about.
     for character in "provider".chars() {
@@ -1409,6 +1410,7 @@ use pluto_engine::agent::ToolBatchCall;
 fn dispatch_batch(screen: &mut Screen, name: &str, count: usize) -> Vec<String> {
     let ids: Vec<String> = (0..count).map(|index| format!("batch-{index}")).collect();
     screen.on_event(AgentEvent::ToolBatch {
+        issuing_message_id: 1.into(),
         calls: ids
             .iter()
             .map(|id| ToolBatchCall {
@@ -1598,6 +1600,7 @@ fn mixed_batch_groups_only_the_groupable_calls() {
     let read_ids: Vec<String> = (0..3).map(|index| format!("read-{index}")).collect();
     let bash_id = "bash-0".to_string();
     screen.on_event(AgentEvent::ToolBatch {
+        issuing_message_id: 1.into(),
         calls: [
             read_ids
                 .iter()
@@ -1802,6 +1805,7 @@ fn verbose_live_rows_hide_update_plan() {
     let mut screen = Screen::new();
     screen.set_activity_detail(ActivityDetail::Verbose);
     screen.on_event(AgentEvent::ToolBatch {
+        issuing_message_id: 12.into(),
         calls: vec![
             ToolBatchCall {
                 id: "plan-batch".to_string(),
@@ -2249,6 +2253,7 @@ fn a_steer_after_a_hidden_only_turn_cements_its_echo_and_no_empty_frame() {
 fn verbose_batch_settles_hidden_plan_without_cementing_it() {
     let mut screen = Screen::new();
     screen.on_event(AgentEvent::ToolBatch {
+        issuing_message_id: 1.into(),
         calls: vec![
             pluto_engine::agent::ToolBatchCall {
                 id: "plan".into(),

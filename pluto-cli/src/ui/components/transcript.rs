@@ -7,8 +7,8 @@ mod header;
 mod render;
 
 pub(crate) use render::{
-    LiveRenderLiveness, render_cemented_block, render_item_with_policy,
-    render_item_with_policy_for_activity_rail,
+    LiveRenderLiveness, render_cemented_block, render_child_live_item, render_item_with_policy,
+    render_item_with_policy_for_activity_rail, render_running,
 };
 #[cfg(test)]
 pub(crate) use render::{render_cemented_item, render_item, render_tool};
@@ -17,8 +17,6 @@ use crate::ui::components::{RegionView, TranscriptHints, ViewContext};
 use crate::ui::transcript::LiveContent;
 use pluto_tui::frame::CementPrefix;
 use pluto_tui::render::Region;
-
-use self::render::render_running;
 
 /// Lays out the transcript: every rendered cemented item is a semantic block,
 /// separated from the next rendered block (or live content) by one cement-owned
@@ -77,7 +75,7 @@ impl TranscriptView {
         // `/expand <n>` ordinals are stable because the prior count is cached;
         // the key path never scans the settled prefix to rediscover it.
         for item in cemented.iter().skip(start) {
-            let truncated_ordinal = item.content.is_expandable_tool().then(|| {
+            let truncated_ordinal = item.is_expandable_tool().then(|| {
                 history.truncated_tools += 1;
                 history.truncated_tools
             });
@@ -179,7 +177,7 @@ impl TranscriptView {
             ctx.env.screen.turn().model_update_age(),
         );
         let mut live_spans = render_running(
-            ctx.env.screen,
+            ctx.env.screen.transcript(),
             ctx.width,
             ctx.env.screen.turn().tick(),
             ctx.theme,
@@ -204,6 +202,7 @@ impl TranscriptView {
                 liveness,
                 ctx.theme,
                 ctx.env.screen.statusline_state().layout(),
+                ctx.env.screen.transcript().children(),
             ),
             // The state band already reports this model phase. A generic
             // `Working` rail row adds no activity detail and makes the two
@@ -224,14 +223,18 @@ impl TranscriptView {
                 liveness,
                 ctx.theme,
                 ctx.env.screen.statusline_state().layout(),
+                ctx.env.screen.transcript().children(),
             ),
             LiveContent::Empty
             | LiveContent::Spinner { .. }
+            | LiveContent::WaitingChildren
             | LiveContent::ToolComplete { .. }
             | LiveContent::ToolExpanded { .. }
             | LiveContent::ToolGroup { .. }
             | LiveContent::ToolGroupExpanded { .. }
             | LiveContent::SessionHeader { .. }
+            | LiveContent::ChildAttachment { .. }
+            | LiveContent::ChildOutcome { .. }
             | LiveContent::SessionUpdate(_) => Vec::new(),
         };
         let has_activity_detail = !activity_detail.is_empty();

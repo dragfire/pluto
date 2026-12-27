@@ -11,18 +11,26 @@ use crate::agent::{AgentInput, AgentState, LlmPhase};
 pub fn transition(state: AgentState, input: &AgentInput) -> AgentState {
     match state {
         AgentState::Idle => match input {
-            AgentInput::Prompt(_) => AgentState::AwaitingLlm {
-                phase: LlmPhase::Connecting,
-            },
+            AgentInput::Prompt(_) | AgentInput::ContinueSubagent { .. } => {
+                AgentState::AwaitingLlm {
+                    phase: LlmPhase::Connecting,
+                }
+            }
             AgentInput::CancelRequested
             | AgentInput::ShutdownRequested
             | AgentInput::ApprovalResolved { .. }
             | AgentInput::ApprovalCallResolved { .. }
             | AgentInput::AgentSwitchRequested { .. }
             | AgentInput::Steer(_)
+            | AgentInput::SubagentSteer { .. }
+            | AgentInput::SubagentApprovalResolved { .. }
+            | AgentInput::SubagentApprovalWithdrawn { .. }
+            | AgentInput::SubagentActivityChanged { .. }
             | AgentInput::StreamingStarted
             | AgentInput::ReasoningStarted
             | AgentInput::LlmCompleted { .. }
+            | AgentInput::ContinueAfterChildren { .. }
+            | AgentInput::CompleteAfterChildren { .. }
             | AgentInput::LlmFailed(_)
             | AgentInput::LlmCancelled
             | AgentInput::ToolCompleted { .. }
@@ -49,17 +57,52 @@ pub fn transition(state: AgentState, input: &AgentInput) -> AgentState {
             // the wait for this turn's model request, so the phase the UI shows
             // must not move. They carry budget accounting, not control flow.
             AgentInput::Prompt(_)
+            | AgentInput::ContinueSubagent { .. }
             | AgentInput::CancelRequested
             | AgentInput::ShutdownRequested
             | AgentInput::ApprovalResolved { .. }
             | AgentInput::ApprovalCallResolved { .. }
             | AgentInput::AgentSwitchRequested { .. }
             | AgentInput::Steer(_)
+            | AgentInput::SubagentSteer { .. }
+            | AgentInput::SubagentApprovalResolved { .. }
+            | AgentInput::SubagentApprovalWithdrawn { .. }
+            | AgentInput::SubagentActivityChanged { .. }
+            | AgentInput::ContinueAfterChildren { .. }
+            | AgentInput::CompleteAfterChildren { .. }
             | AgentInput::ToolCompleted { .. }
             | AgentInput::ToolFailed { .. }
             | AgentInput::ToolTaskFailed { .. }
             | AgentInput::CompactionStarted { .. }
             | AgentInput::CompactionFinished { .. } => AgentState::AwaitingLlm { phase },
+        },
+        AgentState::AwaitingChildren => match input {
+            AgentInput::ContinueAfterChildren { .. } => AgentState::AwaitingLlm {
+                phase: LlmPhase::Connecting,
+            },
+            AgentInput::CompleteAfterChildren { .. } => AgentState::Idle,
+            AgentInput::CancelRequested => AgentState::Idle,
+            AgentInput::Prompt(_)
+            | AgentInput::ContinueSubagent { .. }
+            | AgentInput::ShutdownRequested
+            | AgentInput::ApprovalResolved { .. }
+            | AgentInput::ApprovalCallResolved { .. }
+            | AgentInput::AgentSwitchRequested { .. }
+            | AgentInput::Steer(_)
+            | AgentInput::SubagentSteer { .. }
+            | AgentInput::SubagentApprovalResolved { .. }
+            | AgentInput::SubagentApprovalWithdrawn { .. }
+            | AgentInput::SubagentActivityChanged { .. }
+            | AgentInput::StreamingStarted
+            | AgentInput::ReasoningStarted
+            | AgentInput::LlmCompleted { .. }
+            | AgentInput::LlmFailed(_)
+            | AgentInput::LlmCancelled
+            | AgentInput::ToolCompleted { .. }
+            | AgentInput::ToolFailed { .. }
+            | AgentInput::ToolTaskFailed { .. }
+            | AgentInput::CompactionStarted { .. }
+            | AgentInput::CompactionFinished { .. } => AgentState::AwaitingChildren,
         },
         AgentState::AwaitingApproval {
             request_id,
@@ -78,9 +121,16 @@ pub fn transition(state: AgentState, input: &AgentInput) -> AgentState {
             AgentInput::ApprovalResolved { .. }
             | AgentInput::ApprovalCallResolved { .. }
             | AgentInput::Prompt(_)
+            | AgentInput::ContinueSubagent { .. }
             | AgentInput::ShutdownRequested
             | AgentInput::AgentSwitchRequested { .. }
             | AgentInput::Steer(_)
+            | AgentInput::SubagentSteer { .. }
+            | AgentInput::SubagentApprovalResolved { .. }
+            | AgentInput::SubagentApprovalWithdrawn { .. }
+            | AgentInput::SubagentActivityChanged { .. }
+            | AgentInput::ContinueAfterChildren { .. }
+            | AgentInput::CompleteAfterChildren { .. }
             | AgentInput::StreamingStarted
             | AgentInput::ReasoningStarted
             | AgentInput::LlmCompleted { .. }
@@ -125,11 +175,18 @@ pub fn transition(state: AgentState, input: &AgentInput) -> AgentState {
             | AgentInput::CompactionStarted { .. }
             | AgentInput::CompactionFinished { .. }
             | AgentInput::Prompt(_)
+            | AgentInput::ContinueSubagent { .. }
             | AgentInput::ShutdownRequested
             | AgentInput::ApprovalResolved { .. }
             | AgentInput::ApprovalCallResolved { .. }
             | AgentInput::AgentSwitchRequested { .. }
             | AgentInput::Steer(_)
+            | AgentInput::SubagentSteer { .. }
+            | AgentInput::SubagentApprovalResolved { .. }
+            | AgentInput::SubagentApprovalWithdrawn { .. }
+            | AgentInput::SubagentActivityChanged { .. }
+            | AgentInput::ContinueAfterChildren { .. }
+            | AgentInput::CompleteAfterChildren { .. }
             | AgentInput::StreamingStarted
             | AgentInput::ReasoningStarted
             | AgentInput::LlmCompleted { .. }
@@ -137,7 +194,7 @@ pub fn transition(state: AgentState, input: &AgentInput) -> AgentState {
             | AgentInput::LlmCancelled => AgentState::ExecutingTools { pending },
         },
         AgentState::Faulted(message) => match input {
-            AgentInput::Prompt(_) => AgentState::AwaitingLlm {
+            AgentInput::Prompt(_) | AgentInput::ContinueSubagent { .. } => AgentState::AwaitingLlm {
                 phase: LlmPhase::Connecting,
             },
             AgentInput::CancelRequested
@@ -146,6 +203,12 @@ pub fn transition(state: AgentState, input: &AgentInput) -> AgentState {
             | AgentInput::ApprovalCallResolved { .. }
             | AgentInput::AgentSwitchRequested { .. }
             | AgentInput::Steer(_)
+            | AgentInput::SubagentSteer { .. }
+            | AgentInput::SubagentApprovalResolved { .. }
+            | AgentInput::SubagentApprovalWithdrawn { .. }
+            | AgentInput::SubagentActivityChanged { .. }
+            | AgentInput::ContinueAfterChildren { .. }
+            | AgentInput::CompleteAfterChildren { .. }
             | AgentInput::StreamingStarted
             | AgentInput::ReasoningStarted
             | AgentInput::LlmCompleted { .. }

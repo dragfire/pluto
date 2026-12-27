@@ -1,0 +1,64 @@
+---
+source: pluto-cli/src/ui/view/tests.rs
+expression: text
+---
+--- wide (80 columns), following ---
+────────────────────────────────────────────────────────────────────────────────
+#1 review · Review the change · Working · 0s
+Esc close · Alt+j/k switch · ↑↓ PgUp PgDn scroll
+child step 93
+child step 94
+child step 95
+child step 96
+child step 97
+child step 98
+child step 99
+╭──────────────────────────────────────────────────────────────────────────────╮
+│ ❯                                                                            │
+╰──────────────────────────────────────────────────────────────────────────────╯
+[build] · transcript · 0/200k · ↑0 · ↓0 · model · 1 subagent · Alt+a list
+--- wide (80 columns), oldest ---
+────────────────────────────────────────────────────────────────────────────────
+#1 review · Review the change · Working · 0s
+Esc close · End follow newest · 90 newer rows below
+… older child output omitted …
+child step 4
+child step 5
+child step 6
+child step 7
+child step 8
+child step 9
+╭──────────────────────────────────────────────────────────────────────────────╮
+│ ❯                                                                            │
+╰──────────────────────────────────────────────────────────────────────────────╯
+[build] · transcript · 0/200k · ↑0 · ↓0 · model · 1 subagent · Alt+a list
+--- narrow (24 columns), following ---
+────────────────────────
+#1 review · Review the …
+Esc · Alt+j/k switch
+child step 96
+child step 97
+child step 98
+child step 99
+╭──────────────────────╮
+│ ❯                    │
+╰──────────────────────╯
+[build] · transcript · 
+0/200k · ↑0 · ↓0 · 
+model · 1 subagent · 
+Alt+a list
+--- narrow (24 columns), oldest ---
+────────────────────────
+#1 review · Review the …
+Esc · End · 93 below
+… older child output om…
+child step 4
+child step 5
+child step 6
+╭──────────────────────╮
+│ ❯                    │
+╰──────────────────────╯
+[build] · transcript · 
+0/200k · ↑0 · ↓0 · 
+model · 1 subagent · 
+Alt+a list

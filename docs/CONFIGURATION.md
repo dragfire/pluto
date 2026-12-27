@@ -255,10 +255,16 @@ configurable.
 |---|---|---|
 | `layout` | `transcript`, `zen` | `transcript` |
 | `activity_detail` | `compact`, `verbose` | `compact` |
-| `statusline` / `statusline_order` | indicator names (`agent`, `layout`, `context`, `input`, `output`, `model`, `approval`) | all seven shown, in that order |
+| `statusline` / `statusline_order` | indicator names (`agent`, `layout`, `context`, `input`, `output`, `model`, `approval`, `subagents`) | all eight shown, in that order |
 | `resize_reflow_max_rows` | rows replayed after a resize; `0` = unlimited | `10000` |
 | `context_limit` | tokens; overrides the model context window for request sizing | catalog metadata |
 | `experiments` | opt-in experiment labels | `[]`; unknown labels warn and are ignored |
+
+The `subagents` indicator shows the `Alt+a` list shortcut alongside the
+occupied child count. While slots are occupied, the indicator stays visible in
+Zen and when omitted from `statusline`. When idle, a visible indicator shows
+the conversation count, including finished children. `statusline_order`
+controls the indicator's position.
 
 ## `[tools]`
 

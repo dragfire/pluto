@@ -5,12 +5,14 @@
 //! and palette handling without introducing a dynamic component registry.
 
 use crate::ui::agent_picker::AgentPickerState;
-use crate::ui::contract::{Key, UiEffect};
+use crate::ui::child_session::ChildSessionState;
+use crate::ui::contract::{Key, SubagentActionKind, UiEffect};
 use crate::ui::model_picker::ModelPickerState;
 use crate::ui::permissions_picker::PermissionsPickerState;
 use crate::ui::plan::PlanHandoffState;
 use crate::ui::provider_setup::{ProviderSetupState, SetupStep};
 use crate::ui::session_picker::SessionPickerState;
+use crate::ui::subagent_picker::SubagentPickerState;
 
 /// The currently active overlay.
 ///
@@ -32,6 +34,10 @@ pub enum OverlayState {
     /// revoking the selection. See `ui::permissions_picker`.
     PermissionsPicker(PermissionsPickerState),
     PlanHandoff(PlanHandoffState),
+    /// `Alt+o`. The full session of the selected child.
+    ChildSession(ChildSessionState),
+    /// `Alt+a`. Lists child conversations and offers direct actions.
+    SubagentPicker(SubagentPickerState),
 }
 
 /// Lifecycle result produced by an overlay key handler.
@@ -39,8 +45,25 @@ pub enum OverlayState {
 pub enum OverlayAction {
     Noop,
     Close,
+    ReturnToSubagentPicker,
     Emit(UiEffect),
     CloseAndEmit(UiEffect),
+    /// Move the subagent selection the overlay is showing. Only the host
+    /// knows the children, so it applies the move.
+    CycleSubagent {
+        forward: bool,
+    },
+    /// Expand the latest clipped block of the viewed child, as `ctrl+o` does
+    /// for the root transcript.
+    ExpandSubagentOutput,
+    MoveSubagentPicker {
+        forward: bool,
+    },
+    OpenSelectedSubagent,
+    StartSubagentAction(SubagentActionKind),
+    SubmitSubagentAction {
+        draft: crate::ui::subagent_picker::SubagentDraft,
+    },
 }
 
 /// The shared key handling for a search-filtered list picker.
@@ -167,6 +190,8 @@ overlay_accessors! {
     SessionPicker     => SessionPickerState     { session_picker_ref },
     PermissionsPicker => PermissionsPickerState { permissions_picker_ref, mut permissions_picker_mut },
     PlanHandoff       => PlanHandoffState       { plan_handoff_ref },
+    ChildSession      => ChildSessionState      { child_session_ref, mut child_session_mut },
+    SubagentPicker    => SubagentPickerState    { subagent_picker_ref, mut subagent_picker_mut },
 }
 
 impl OverlayState {
@@ -192,6 +217,14 @@ impl OverlayState {
 
     pub fn plan_handoff(state: PlanHandoffState) -> Self {
         Self::PlanHandoff(state)
+    }
+
+    pub fn child_session(state: ChildSessionState) -> Self {
+        Self::ChildSession(state)
+    }
+
+    pub fn subagent_picker(state: SubagentPickerState) -> Self {
+        Self::SubagentPicker(state)
     }
 
     /// Handle a key without knowing anything about the surrounding screen.
@@ -420,6 +453,162 @@ impl OverlayState {
                 | Key::ShiftRight
                 | Key::Char(_) => OverlayAction::Noop,
             },
+            // Read-only. Escape leaves the view, and never cancels the child.
+            Self::ChildSession(view) => match key {
+                Key::Esc if view.returns_to_subagent_picker() => {
+                    OverlayAction::ReturnToSubagentPicker
+                }
+                Key::Esc => OverlayAction::Close,
+                Key::Alt('j') => OverlayAction::CycleSubagent { forward: true },
+                Key::Alt('k') => OverlayAction::CycleSubagent { forward: false },
+                Key::Up => {
+                    view.scroll_older(1);
+                    OverlayAction::Noop
+                }
+                Key::Down => {
+                    view.scroll_newer(1);
+                    OverlayAction::Noop
+                }
+                Key::PageUp => {
+                    view.scroll_older(crate::ui::child_session::PAGE_ROWS);
+                    OverlayAction::Noop
+                }
+                Key::PageDown => {
+                    view.scroll_newer(crate::ui::child_session::PAGE_ROWS);
+                    OverlayAction::Noop
+                }
+                Key::End => {
+                    view.follow_newest();
+                    OverlayAction::Noop
+                }
+                Key::Ctrl('o') => OverlayAction::ExpandSubagentOutput,
+                Key::Enter
+                | Key::Backspace
+                | Key::Tab
+                | Key::BackTab
+                | Key::Left
+                | Key::Right
+                | Key::ShiftUp
+                | Key::ShiftDown
+                | Key::Ctrl(_)
+                | Key::Alt(_)
+                | Key::Home
+                | Key::Delete
+                | Key::Insert
+                | Key::Function(_)
+                | Key::ShiftLeft
+                | Key::ShiftRight
+                | Key::Char(_) => OverlayAction::Noop,
+            },
+            Self::SubagentPicker(picker) => {
+                if picker.pending().is_some() {
+                    return match key {
+                        Key::Esc => OverlayAction::Close,
+                        Key::Enter
+                        | Key::Backspace
+                        | Key::Tab
+                        | Key::BackTab
+                        | Key::Up
+                        | Key::Down
+                        | Key::Left
+                        | Key::Right
+                        | Key::ShiftUp
+                        | Key::ShiftDown
+                        | Key::Ctrl(_)
+                        | Key::Alt(_)
+                        | Key::Home
+                        | Key::End
+                        | Key::PageUp
+                        | Key::PageDown
+                        | Key::Delete
+                        | Key::Insert
+                        | Key::Function(_)
+                        | Key::ShiftLeft
+                        | Key::ShiftRight
+                        | Key::Char(_) => OverlayAction::Noop,
+                    };
+                }
+                if picker.editing().is_some() {
+                    return match key {
+                        Key::Esc => {
+                            picker.cancel_edit();
+                            OverlayAction::Noop
+                        }
+                        Key::Backspace => {
+                            picker.pop_char();
+                            OverlayAction::Noop
+                        }
+                        Key::Char(character) => {
+                            picker.push_char(character);
+                            OverlayAction::Noop
+                        }
+                        Key::Enter => {
+                            let Some(draft) = picker.take_edit() else {
+                                return OverlayAction::Noop;
+                            };
+                            if draft.text.trim().is_empty() {
+                                picker.begin_edit(draft);
+                                OverlayAction::Noop
+                            } else {
+                                OverlayAction::SubmitSubagentAction { draft }
+                            }
+                        }
+                        Key::Tab
+                        | Key::BackTab
+                        | Key::Up
+                        | Key::Down
+                        | Key::Left
+                        | Key::Right
+                        | Key::ShiftUp
+                        | Key::ShiftDown
+                        | Key::Ctrl(_)
+                        | Key::Alt(_)
+                        | Key::Home
+                        | Key::End
+                        | Key::PageUp
+                        | Key::PageDown
+                        | Key::Delete
+                        | Key::Insert
+                        | Key::Function(_)
+                        | Key::ShiftLeft
+                        | Key::ShiftRight => OverlayAction::Noop,
+                    };
+                }
+                match key {
+                    Key::Esc => OverlayAction::Close,
+                    Key::Up => OverlayAction::MoveSubagentPicker { forward: false },
+                    Key::Down => OverlayAction::MoveSubagentPicker { forward: true },
+                    Key::Enter => OverlayAction::OpenSelectedSubagent,
+                    Key::Char('m' | 'M') => {
+                        OverlayAction::StartSubagentAction(SubagentActionKind::Message)
+                    }
+                    Key::Char('c' | 'C') => {
+                        OverlayAction::StartSubagentAction(SubagentActionKind::Cancel)
+                    }
+                    Key::Char('f' | 'F') => {
+                        OverlayAction::StartSubagentAction(SubagentActionKind::FollowUp)
+                    }
+                    Key::Backspace
+                    | Key::Tab
+                    | Key::BackTab
+                    | Key::Left
+                    | Key::Right
+                    | Key::ShiftUp
+                    | Key::ShiftDown
+                    | Key::Ctrl(_)
+                    | Key::Alt(_)
+                    | Key::Home
+                    | Key::End
+                    | Key::PageUp
+                    | Key::PageDown
+                    | Key::Delete
+                    | Key::Insert
+                    | Key::Function(_)
+                    | Key::ShiftLeft
+                    | Key::ShiftRight
+                    | Key::Char(_) => OverlayAction::Noop,
+                }
+            }
         }
     }
 }

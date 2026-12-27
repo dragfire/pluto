@@ -1,7 +1,15 @@
 //! Test-only helpers for the renderer tests. Everything here is
 //! `#[cfg(test)]`, so it never ships.
 
-use pluto_engine::agent::{AgentEvent, BudgetKind, BudgetUsage, ToolStatus};
+use pluto_engine::agent::{
+    AgentEvent, BudgetKind, BudgetUsage, SubagentOccupancySnapshot, ToolBatchCall, ToolStatus,
+};
+use pluto_engine::history::{MessageId, ToolCallOccurrence};
+use pluto_engine::identity::SubagentId;
+use pluto_engine::providers::ToolCallId;
+use pluto_engine::tools::subagent::{
+    DelegateMode, SubagentEvent, SubagentSnapshot, SubagentStatus,
+};
 use proptest::prelude::*;
 
 use crate::ui::screen::Screen;
@@ -12,6 +20,53 @@ use crate::ui::screen::test_api::ScreenTestExt;
 /// masked.
 pub fn norm(s: &str) -> String {
     s.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// A root turn with one working child that emitted `progress_items` notices,
+/// selected and open in the full session view. More than 96 items makes the
+/// child drop its oldest history.
+pub fn screen_with_child_session(
+    ui_layout: crate::ui::screen::statusline::UiLayout,
+    progress_items: usize,
+) -> Screen {
+    let mut screen = Screen::new();
+    screen.start_session("root");
+    screen.set_layout(ui_layout);
+    screen.set_model("provider/model".into());
+    screen.set_input("delegate the review");
+    assert!(screen.submit_input().is_some());
+    let id = SubagentId::try_from(format!("sa_{:032x}", 41)).expect("canonical fixture id");
+    screen.on_subagent_event(
+        id.clone(),
+        1,
+        SubagentEvent::Spawned {
+            snapshot: SubagentSnapshot {
+                id: id.clone(),
+                ordinal: 1,
+                agent: "review".to_string(),
+                title: "Review the change".to_string(),
+                mode: DelegateMode::Spawn,
+                status: SubagentStatus::Working,
+            },
+            occurrence: ToolCallOccurrence {
+                parent_session_id: "root".to_string(),
+                issuing_message_id: MessageId::from(5),
+                call_id: ToolCallId::from("child-view-call"),
+            },
+            model: "test/model".to_string(),
+            child_session_id: "child-view-session".to_string(),
+        },
+    );
+    for item in 0..progress_items {
+        screen.on_subagent_event(
+            id.clone(),
+            1,
+            SubagentEvent::Inner(Box::new(AgentEvent::Progress(format!("child step {item}")))),
+        );
+    }
+    screen.cycle_subagent_selection(true);
+    assert!(screen.open_child_session().is_some());
+    screen
 }
 
 /// A random mutation applied to the screen by the repaint sweep.
@@ -37,6 +92,8 @@ pub enum Step {
     Cancel,
     PromptTurnCancelled,
     PromptTurnComplete,
+    ChildrenWaitStarted,
+    ChildrenWaitEnded,
     Usage(u64, u64),
     Error(String),
     /// A terminal budget stop. Distinct from `Error`: it clears the turn the
@@ -50,6 +107,29 @@ pub enum Step {
     Tick,
     /// Expand the most recent truncated tool output.
     Expand,
+    /// Spawn one bounded child transcript and open its inspection attachment.
+    ExpandChild,
+    /// Settle one `delegate` call, awaited when `true`.
+    ///
+    /// Distinct from `ToolOk`, which is always `bash`: a subagent row builds
+    /// its target from *both* payloads and cuts a title by display column, so
+    /// it is the one row shape whose width accounting is its own. The awaited
+    /// form also carries a body the row did not get from its output lines.
+    Delegate(bool),
+    /// Cement one collection report with a long, wide child summary.
+    SubagentReport,
+    /// A `subagent_send`, whose row names its child from neither payload: the
+    /// ordinal and agent are joined from child records.
+    ///
+    /// In the sweep because the join changes the row's *width* — `#1 审查
+    /// review` against `sa_00000000…` — and which of the two a row gets
+    /// depends on whether a child has been spawned yet. Drawn independently of
+    /// `ExpandChild` so both forms are in the search space.
+    Steer,
+    /// Update the cached runtime occupancy shown in the status line.
+    SubagentOccupancy {
+        operation_owned: usize,
+    },
     /// Move the slash-command palette selection (no-op when closed).
     PaletteUp,
     PaletteDown,
@@ -57,6 +137,14 @@ pub enum Step {
     /// exercises only the slash palette incidentally through typed `/` input,
     /// leaving the other four shared-picker branches outside its search space.
     OpenPicker(PickerSurface),
+    /// Open the full session view on the selected child. A no-op until
+    /// `ExpandChild` has spawned and selected one.
+    OpenChildSession,
+    /// Stream enough child output to fill the view at every swept height, so
+    /// root cement can arrive while the overlay covers the whole viewport.
+    ChildOutput,
+    /// One key to the open child session view: scroll, switch, or close.
+    ChildSessionKey(crate::ui::contract::Key),
 }
 
 /// A picker surface the repaint sweep can open through the same `Screen`
@@ -86,6 +174,9 @@ pub fn step_strategy() -> impl Strategy<Value = Step> {
         Just('/'),
         Just('\u{301}'),
     ];
+    let capacity = SubagentOccupancySnapshot::default().capacity;
+    let occupancy =
+        (0..=capacity).prop_map(|operation_owned| Step::SubagentOccupancy { operation_owned });
     prop_oneof![
         characters.prop_map(Step::Push).boxed(),
         Just(Step::Pop).boxed(),
@@ -129,6 +220,8 @@ pub fn step_strategy() -> impl Strategy<Value = Step> {
         Just(Step::Cancel).boxed(),
         Just(Step::PromptTurnCancelled).boxed(),
         Just(Step::PromptTurnComplete).boxed(),
+        Just(Step::ChildrenWaitStarted).boxed(),
+        Just(Step::ChildrenWaitEnded).boxed(),
         (0u64..500, 0u64..500)
             .prop_map(|(input, output)| Step::Usage(input, output))
             .boxed(),
@@ -137,6 +230,11 @@ pub fn step_strategy() -> impl Strategy<Value = Step> {
         Just(Step::Progress).boxed(),
         Just(Step::Tick).boxed(),
         Just(Step::Expand).boxed(),
+        Just(Step::ExpandChild).boxed(),
+        any::<bool>().prop_map(Step::Delegate).boxed(),
+        Just(Step::SubagentReport).boxed(),
+        Just(Step::Steer).boxed(),
+        occupancy.boxed(),
         Just(Step::PaletteUp).boxed(),
         Just(Step::PaletteDown).boxed(),
         Just(Step::OpenPicker(PickerSurface::Palette)).boxed(),
@@ -144,6 +242,18 @@ pub fn step_strategy() -> impl Strategy<Value = Step> {
         Just(Step::OpenPicker(PickerSurface::Agent)).boxed(),
         Just(Step::OpenPicker(PickerSurface::Session)).boxed(),
         Just(Step::OpenPicker(PickerSurface::Permissions)).boxed(),
+        Just(Step::OpenChildSession).boxed(),
+        Just(Step::ChildOutput).boxed(),
+        prop_oneof![
+            Just(crate::ui::contract::Key::Esc),
+            Just(crate::ui::contract::Key::Up),
+            Just(crate::ui::contract::Key::PageUp),
+            Just(crate::ui::contract::Key::PageDown),
+            Just(crate::ui::contract::Key::End),
+            Just(crate::ui::contract::Key::Alt('j')),
+        ]
+        .prop_map(Step::ChildSessionKey)
+        .boxed(),
     ]
 }
 
@@ -164,6 +274,7 @@ pub struct Fixture {
     /// being merely settled does not make it reusable, because production never
     /// issues the same id twice within a turn either.
     spent: std::collections::HashSet<u8>,
+    child_spawned: bool,
 }
 
 impl Fixture {
@@ -306,6 +417,12 @@ pub fn apply(screen: &mut Screen, step: &Step, seq: usize, fixture: &mut Fixture
             });
             fixture.end_turn();
         }
+        Step::ChildrenWaitStarted => {
+            screen.on_event(AgentEvent::ChildrenWaitStarted);
+        }
+        Step::ChildrenWaitEnded => {
+            screen.on_event(AgentEvent::ChildrenWaitEnded);
+        }
         Step::Usage(input_tokens, output_tokens) => screen.on_event(AgentEvent::StreamUsage {
             input_tokens: *input_tokens,
             output_tokens: *output_tokens,
@@ -339,12 +456,203 @@ pub fn apply(screen: &mut Screen, step: &Step, seq: usize, fixture: &mut Fixture
         Step::Expand => {
             screen.expand_latest();
         }
+        Step::ExpandChild if fixture.child_spawned => {}
+        Step::ExpandChild => {
+            let id = SubagentId::try_from(format!("sa_{:032x}", 7))
+                .expect("fixture child ID is canonical");
+            let issuing_message_id = MessageId::from(77);
+            let call_id = ToolCallId::from("repaint-delegate-call");
+            screen.on_event(AgentEvent::ToolBatch {
+                issuing_message_id,
+                calls: vec![ToolBatchCall {
+                    id: call_id.as_str().to_string(),
+                    name: "delegate".to_string(),
+                }],
+            });
+            let snapshot = SubagentSnapshot {
+                id: id.clone(),
+                ordinal: 1,
+                // Wide characters: the agent name is what a joined
+                // `subagent_send` or `subagent_cancel` row renders as its
+                // target, so its column accounting belongs under the sweep's
+                // width axis rather than at one fixed width.
+                agent: "审查 review".to_string(),
+                title: "repaint child transcript".to_string(),
+                mode: DelegateMode::Spawn,
+                status: SubagentStatus::Working,
+            };
+            screen.on_subagent_event(
+                id.clone(),
+                1,
+                SubagentEvent::Spawned {
+                    snapshot,
+                    occurrence: ToolCallOccurrence {
+                        parent_session_id: "repaint-root".to_string(),
+                        issuing_message_id,
+                        call_id,
+                    },
+                    model: "repaint/model".to_string(),
+                    child_session_id: "repaint-child-session".to_string(),
+                },
+            );
+            screen.on_subagent_event(
+                id.clone(),
+                1,
+                SubagentEvent::Inner(Box::new(AgentEvent::TextChunk(
+                    "child inspection detail remains bounded while root content and the composer stay available"
+                        .to_string(),
+                ))),
+            );
+            screen.cycle_subagent_selection(true);
+            screen.select_subagent_for_inspection();
+            fixture.child_spawned = true;
+        }
+        Step::Delegate(awaited) => {
+            let id = format!("d{seq}");
+            screen.on_event(AgentEvent::ToolStarted {
+                id: id.clone(),
+                name: "delegate".to_string(),
+                // A wide-character title and a prompt longer than any row, so
+                // the column accounting and the exclusion are both under the
+                // width and layout axes rather than asserted once at 80.
+                args: serde_json::json!({
+                    "agent": "review",
+                    "prompt": "界 ".repeat(60),
+                    "mode": if *awaited { "await" } else { "spawn" },
+                    "title": "汉界 repaint title that outruns the row"
+                })
+                .to_string(),
+            });
+            let outcome = awaited.then(|| {
+                serde_json::json!({
+                    "status": "completed",
+                    "summary": "e\u{301}cole 界 summary over\ntwo lines",
+                    "changed_files": {
+                        "tracked": ["a.rs"], "shared": [],
+                        "untracked_writes_possible": false, "truncated": false
+                    },
+                    "verification": [],
+                    "unresolved": [],
+                    "truncation": {
+                        "summary": false, "verification": false, "unresolved": false
+                    }
+                })
+            });
+            let mut output = serde_json::json!({
+                "id": format!("sa_{:032x}", 9),
+                "ordinal": 2,
+                "outcome": outcome
+            });
+            if *awaited {
+                output["reported_input_tokens"] = serde_json::json!(37);
+                output["reported_output_tokens"] = serde_json::json!(11);
+                output["elapsed_ms"] = serde_json::json!(2_100);
+            }
+            screen.on_event(AgentEvent::ToolResult {
+                id,
+                name: "delegate".to_string(),
+                output: output.to_string(),
+                status: ToolStatus::Ok,
+            });
+        }
+        Step::SubagentReport => {
+            let id = format!("report-{seq}");
+            screen.on_event(AgentEvent::ToolStarted {
+                id: id.clone(),
+                name: "subagent_result".to_string(),
+                args: r#"{"mode":"all"}"#.to_string(),
+            });
+            screen.on_event(AgentEvent::ToolResult {
+                id,
+                name: "subagent_result".to_string(),
+                output: serde_json::json!({
+                    "finished": [[format!("sa_{:032x}", 11), {
+                        "status": "completed",
+                        "summary": format!(
+                            "界 summary evidence {}\nretained report tail",
+                            "界 审查 evidence ".repeat(10)
+                        ),
+                        "changed_files": {
+                            "tracked": [],
+                            "shared": [],
+                            "untracked_writes_possible": false,
+                            "truncated": false
+                        },
+                        "verification": [],
+                        "unresolved": [],
+                        "truncation": {
+                            "summary": false,
+                            "verification": false,
+                            "unresolved": false
+                        }
+                    }]],
+                    "pending": [],
+                    "failed": [],
+                    "timed_out": false
+                })
+                .to_string(),
+                status: ToolStatus::Ok,
+            });
+        }
+        Step::Steer => {
+            let id = format!("s{seq}");
+            let args = serde_json::json!({
+                "id": format!("sa_{:032x}", 7),
+                // Longer than any row, like `delegate`'s prompt: `text` is the
+                // other unbounded field that must never reach a target.
+                "text": "界 ".repeat(60)
+            })
+            .to_string();
+            screen.on_event(AgentEvent::ToolStarted {
+                id: id.clone(),
+                name: "subagent_send".to_string(),
+                args,
+            });
+            screen.on_event(AgentEvent::ToolResult {
+                id,
+                name: "subagent_send".to_string(),
+                output: r#"{"route":"steered"}"#.to_string(),
+                status: ToolStatus::Ok,
+            });
+        }
+        Step::SubagentOccupancy { operation_owned } => {
+            screen.update_subagent_occupancy(SubagentOccupancySnapshot {
+                capacity: SubagentOccupancySnapshot::default().capacity,
+                operation_owned: *operation_owned,
+            });
+        }
         Step::PaletteUp => screen.palette_up(),
         Step::PaletteDown => screen.palette_down(),
         // The experiment selects the renderer, not whether the overlay exists.
         // Exercise both paths: picker chrome is a variable-height live region,
         // and a legacy width failure is still a repaint invariant failure.
         Step::OpenPicker(surface) => open_picker(screen, *surface),
+        // The transcript load is a runtime effect; the sweep keeps the live
+        // child transcript, which is the case root cement can race.
+        Step::OpenChildSession => drop(screen.open_child_session()),
+        Step::ChildOutput if !fixture.child_spawned => {}
+        Step::ChildOutput => {
+            let id = SubagentId::try_from(format!("sa_{:032x}", 7))
+                .expect("fixture child ID is canonical");
+            let lines = (0..48)
+                .map(|line| format!("child line {seq}.{line}\n\n"))
+                .collect::<String>();
+            screen.on_subagent_event(
+                id,
+                1,
+                SubagentEvent::Inner(Box::new(AgentEvent::TextChunk(lines))),
+            );
+        }
+        Step::ChildSessionKey(key) => {
+            if screen
+                .modals()
+                .overlay()
+                .and_then(crate::ui::overlay::OverlayState::child_session_ref)
+                .is_some()
+            {
+                drop(screen.handle_overlay_key(*key));
+            }
+        }
     }
 }
 

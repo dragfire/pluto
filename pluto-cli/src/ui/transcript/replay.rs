@@ -25,6 +25,9 @@ fn interruption_notice(cause: &InterruptionCause) -> String {
         InterruptionCause::AgentFault => {
             "Interrupted: a tool result could not be saved".to_string()
         }
+        InterruptionCause::Killed => {
+            "Interrupted: child stopped after cancellation grace period".to_string()
+        }
         // Restored from history, so the usage numbers the live notice carried
         // are gone. The dimension is what a reader of an old transcript needs
         // anyway.

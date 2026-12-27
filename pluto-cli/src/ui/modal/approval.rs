@@ -6,6 +6,8 @@
 
 use crate::ui::transcript::LiveContent;
 use pluto_engine::agent::{ApprovalCall, ApprovalDecision};
+use pluto_engine::identity::SubagentId;
+use pluto_engine::providers::ToolCallId;
 
 /// The closed set of actions shown while a tool call awaits approval.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +73,7 @@ impl ApprovalAction {
 /// The immutable request details plus the current list selection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovalState {
+    subagent_id: Option<SubagentId>,
     request_id: String,
     calls: Vec<ApprovalCall>,
     selected: usize,
@@ -79,13 +82,30 @@ pub struct ApprovalState {
 impl ApprovalState {
     pub(crate) fn new(request_id: String, calls: Vec<ApprovalCall>) -> Self {
         Self {
+            subagent_id: None,
             request_id,
             calls,
             selected: 0,
         }
     }
 
-    #[cfg(test)]
+    pub(crate) fn for_subagent(
+        id: SubagentId,
+        request_id: String,
+        calls: Vec<ApprovalCall>,
+    ) -> Self {
+        Self {
+            subagent_id: Some(id),
+            request_id,
+            calls,
+            selected: 0,
+        }
+    }
+
+    pub(crate) fn subagent_id(&self) -> Option<&SubagentId> {
+        self.subagent_id.as_ref()
+    }
+
     pub(crate) fn request_id(&self) -> &str {
         &self.request_id
     }
@@ -134,8 +154,14 @@ impl ApprovalState {
         };
         (
             ApprovalResolution {
+                subagent_id: self.subagent_id,
                 request_id: self.request_id,
                 decision,
+                call_ids: self
+                    .calls
+                    .into_iter()
+                    .map(|call| ToolCallId::from(call.id))
+                    .collect(),
             },
             feedback,
         )
@@ -158,6 +184,8 @@ pub(crate) fn rejected_approval(calls: &[ApprovalCall]) -> LiveContent {
 /// A confirmed action that the reducer can turn into an external effect.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ApprovalResolution {
+    pub(crate) subagent_id: Option<SubagentId>,
     pub(crate) request_id: String,
     pub(crate) decision: ApprovalDecision,
+    pub(crate) call_ids: Vec<ToolCallId>,
 }

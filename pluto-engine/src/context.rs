@@ -873,6 +873,7 @@ mod tests {
                 InterruptionCause::UserCancellation,
                 InterruptionCause::ProcessEnded,
                 InterruptionCause::AgentFault,
+                InterruptionCause::Killed,
                 InterruptionCause::BudgetExhausted(BudgetKind::ModelRequests),
                 InterruptionCause::BudgetExhausted(BudgetKind::ActiveTime),
                 InterruptionCause::BudgetExhausted(BudgetKind::TotalTokens),

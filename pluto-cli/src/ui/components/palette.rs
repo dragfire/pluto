@@ -14,6 +14,7 @@ use crate::ui::components::picker::{
 use crate::ui::components::{Behavior, RegionView, ViewContext};
 use crate::ui::contract::{Key, UiEffect};
 use crate::ui::screen::Screen;
+use crate::ui::screen::statusline::StatusLine;
 use pluto_tui::render::{Attributes, Region, RenderLine, Span};
 use pluto_tui::text::{split_at_width, styled, styled_bold, truncate_plain};
 use pluto_tui::theme::Theme;
@@ -232,7 +233,12 @@ fn render_statusline_editor(screen: &Screen, width: u16, theme: &Theme) -> Vec<R
             } else {
                 " "
             };
-            let text = truncate_plain(&format!("{marker} [{check}] {}", status.label()), max_width);
+            let label = if status == StatusLine::Subagents {
+                "subagents (while occupied)"
+            } else {
+                status.label()
+            };
+            let text = truncate_plain(&format!("{marker} [{check}] {label}"), max_width);
             RenderLine {
                 region: Region::Palette,
                 spans: vec![styled(&text, theme.foreground)],

@@ -17,8 +17,8 @@ use crate::ui::command::{
     CommandRegistryBuilder, DIFF_COMMAND, EXPAND_COMMAND, EnumSchema, EnumValue, GroupDescriptor,
     GroupId, LAYOUT_COMMAND, MODEL_REFRESH_COMMAND, MODEL_SAVE_COMMAND, MODEL_SELECT_COMMAND,
     PERMISSIONS_COMMAND, PROVIDER_ADD_COMMAND, PaletteAffordance, PaletteGroup, PaletteRisk,
-    QUIT_COMMAND, RESUME_COMMAND, RegistryError, STATUSLINE_COMMAND, THEME_SELECT_COMMAND,
-    YOLO_COMMAND,
+    QUIT_COMMAND, RESUME_COMMAND, RegistryError, STATUSLINE_COMMAND, SUBAGENTS_COMMAND,
+    THEME_SELECT_COMMAND, YOLO_COMMAND,
 };
 
 /// Theme entries, dark group first.
@@ -284,6 +284,15 @@ pub fn builtin_registry_with_providers(
                 RESUME_COMMAND,
                 &["resume"],
                 "resume a past session",
+                ArgumentSchema::None,
+            )?
+            .with_palette_affordance(PaletteAffordance::Open),
+        ),
+        session(
+            command(
+                SUBAGENTS_COMMAND,
+                &["subagents"],
+                "list and open subagent conversations",
                 ArgumentSchema::None,
             )?
             .with_palette_affordance(PaletteAffordance::Open),

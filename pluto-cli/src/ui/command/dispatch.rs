@@ -7,7 +7,7 @@ use super::{
     CommandId, CommandInvocation, CommandOrigin, CommandRegistry, CompletionItem, DIFF_COMMAND,
     EXPAND_COMMAND, LAYOUT_COMMAND, MODEL_REFRESH_COMMAND, MODEL_SAVE_COMMAND,
     MODEL_SELECT_COMMAND, PERMISSIONS_COMMAND, PROVIDER_ADD_COMMAND, ParsedArgument, QUIT_COMMAND,
-    RESUME_COMMAND, THEME_SELECT_COMMAND, YOLO_COMMAND,
+    RESUME_COMMAND, SUBAGENTS_COMMAND, THEME_SELECT_COMMAND, YOLO_COMMAND,
 };
 use crate::ui::command::availability::AvailabilityFacts;
 use crate::ui::contract::UiEffect;
@@ -144,6 +144,7 @@ enum DispatchPlan {
     Agent(String),
     ProviderAdd,
     Resume,
+    Subagents,
     Permissions,
     Diff(Option<String>),
     Clear,
@@ -298,6 +299,10 @@ pub(crate) fn dispatch(
             no_arguments(&invocation, "resume accepts no arguments")?;
             DispatchPlan::Resume
         }
+        SUBAGENTS_COMMAND => {
+            no_arguments(&invocation, "subagents accepts no arguments")?;
+            DispatchPlan::Subagents
+        }
         PERMISSIONS_COMMAND => {
             no_arguments(&invocation, "permissions accepts no arguments")?;
             DispatchPlan::Permissions
@@ -427,6 +432,11 @@ pub(crate) fn dispatch(
             screen.composer_mut().clear_input_and_dismiss();
             vec![UiEffect::OpenResumePicker]
         }
+        DispatchPlan::Subagents => {
+            screen.composer_mut().clear_input_and_dismiss();
+            screen.open_subagent_picker();
+            Vec::new()
+        }
         DispatchPlan::Diff(path) => {
             screen.composer_mut().clear_input_and_dismiss();
             // The /diff blocks are rendered by the runtime from the engine's
@@ -490,7 +500,8 @@ mod tests {
         AGENT_SELECT_COMMAND, ArgumentSchema, CLEAR_COMMAND, CommandDescriptor, CommandId,
         CommandInvocation, CommandOrigin, CommandPath, CommandRegistryBuilder, DIFF_COMMAND,
         MODEL_REFRESH_COMMAND, MODEL_SAVE_COMMAND, MODEL_SELECT_COMMAND, PROVIDER_ADD_COMMAND,
-        ParsedArgument, RESUME_COMMAND, YOLO_COMMAND, builtin_registry, test_registry,
+        ParsedArgument, RESUME_COMMAND, SUBAGENTS_COMMAND, YOLO_COMMAND, builtin_registry,
+        test_registry,
     };
     use crate::ui::contract::UiEffect;
     use crate::ui::provider_setup::ProviderOption;
@@ -606,6 +617,48 @@ mod tests {
             Err(DispatchError::InvalidInvocation(_))
         ));
         assert_eq!(screen.composer().text(), "/resume extra");
+    }
+
+    #[test]
+    fn dispatch_subagents_opens_the_existing_picker_without_an_effect() {
+        let registry = test_registry();
+        let mut screen = Screen::new();
+        screen.set_input("/subagents".to_string());
+
+        let effects = dispatch(
+            &registry,
+            &mut screen,
+            CommandInvocation::new(CommandId::new(SUBAGENTS_COMMAND).unwrap(), Vec::new()),
+        )
+        .expect("subagents dispatch");
+
+        assert!(effects.is_empty());
+        assert!(matches!(
+            screen.modals().overlay(),
+            Some(crate::ui::overlay::OverlayState::SubagentPicker(_))
+        ));
+        assert!(screen.composer().text().is_empty());
+    }
+
+    #[test]
+    fn dispatch_subagents_rejects_arguments_without_opening_the_picker() {
+        let registry = test_registry();
+        let mut screen = Screen::new();
+        screen.set_input("/subagents extra".to_string());
+
+        assert!(matches!(
+            dispatch(
+                &registry,
+                &mut screen,
+                CommandInvocation::new(
+                    CommandId::new(SUBAGENTS_COMMAND).unwrap(),
+                    vec![ParsedArgument::Text("extra".to_string())],
+                ),
+            ),
+            Err(DispatchError::InvalidInvocation(_))
+        ));
+        assert!(screen.modals().overlay().is_none());
+        assert_eq!(screen.composer().text(), "/subagents extra");
     }
 
     /// `/diff` is a pure effect emission: clear the composer and ask the

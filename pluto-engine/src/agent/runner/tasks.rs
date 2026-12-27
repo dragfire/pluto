@@ -6,10 +6,14 @@ use std::time::Duration;
 use futures::StreamExt;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
-use tokio_util::sync::CancellationToken;
 
 use super::AgentRunner;
 use super::compaction::CompactionAttempt;
+use super::turn::record_source_model_request;
+use super::turn::record_source_response;
+use crate::agent::budget::BudgetKind;
+use crate::agent::budget::SharedTokenCeiling;
+use crate::agent::child::ChildTerminalCause;
 use crate::agent::compaction::compaction_threshold_bytes;
 use crate::agent::protocol::{
     AgentEvent, AgentInput, ContextBudgetSource, ContextSnapshot, LlmPhase, ToolStatus,
@@ -20,11 +24,13 @@ use crate::context::{
     BYTES_PER_TOKEN, ContextAssembler, ResolvedHistoryBudget, explicit_context_limit_tokens,
     message_bytes, plain_message_bytes, system_message,
 };
+use crate::history::MessageId;
+use crate::history::ToolCallOccurrence;
 use crate::history::{History, Message, Role};
+use crate::identity::OperationId;
 use crate::providers::{ProviderError, ProviderTimeoutPhase, StreamEvent, ToolCall};
 use crate::store::HistoryStore as _;
-use crate::tools::ExecutionGrant;
-
+use std::sync::Mutex;
 /// File-producing tool calls can stream thousands of argument fragments. A
 /// heartbeat keeps the frontend's volatile preparation state fresh without
 /// turning each hidden JSON fragment into a terminal repaint.
@@ -46,14 +52,19 @@ impl AgentRunner {
         self: &Arc<Self>,
         session_id: &str,
         input_tx: mpsc::Sender<AgentInput>,
-        cancel_token: CancellationToken,
-        model_silence_timeout: Duration,
-        attempts: Arc<AtomicU32>,
+        cancel_token: tokio_util::sync::CancellationToken,
+        controls: LlmTaskControls,
     ) -> tokio::task::JoinHandle<Result<()>> {
+        let LlmTaskControls {
+            model_silence_timeout,
+            attempts,
+            token_ceiling,
+            source_usage,
+        } = controls;
         let this = Arc::clone(self);
         let session_id = session_id.to_string();
-        tokio::spawn(async move {
-            let outcome = async {
+        self.spawn_actor_task(async move {
+            let outcome: Result<()> = async {
                 let provider = this
                     .provider_for(this.spec().provider_id())
                     .ok_or_else(|| {
@@ -137,6 +148,8 @@ impl AgentRunner {
                         &session_id,
                         budget,
                         model_silence_timeout,
+                        token_ceiling.as_ref(),
+                        source_usage.as_ref(),
                         &cancel_token,
                     )
                     .await?;
@@ -305,11 +318,72 @@ impl AgentRunner {
                                 output.input(AgentInput::LlmCancelled).await?;
                                 return Ok::<(), AgentError>(());
                             }
-                            result = tokio::time::timeout(
-                                model_silence_timeout,
-                                provider.stream(&history, &schemas, this.request_options()),
-                            ) => match result {
-                                Ok(established) => established,
+                            result = tokio::time::timeout(model_silence_timeout, async {
+                                let admission = this.one_run.as_ref().map(|mode| {
+                                    mode.try_admit(|| {
+                                        if token_ceiling
+                                            .as_ref()
+                                            .is_some_and(SharedTokenCeiling::is_exhausted)
+                                        {
+                                            ModelRequestStart::TokenCeilingExhausted
+                                        } else {
+                                            record_source_model_request(source_usage.as_ref());
+                                            this.publish_one_run_source_usage();
+                                            ModelRequestStart::Started(provider.stream(
+                                                &history,
+                                                &schemas,
+                                                this.request_options(),
+                                            ))
+                                        }
+                                    })
+                                });
+                                let start = match admission {
+                                    Some(None) => ModelRequestStart::AdmissionClosed,
+                                    Some(Some(start)) => start,
+                                    None => {
+                                        record_source_model_request(source_usage.as_ref());
+                                        ModelRequestStart::Started(provider.stream(
+                                            &history,
+                                            &schemas,
+                                            this.request_options(),
+                                        ))
+                                    }
+                                };
+                                match start {
+                                    ModelRequestStart::Started(request) => match request.await {
+                                        Ok(stream) => ModelRequestStart::Started(stream),
+                                        Err(error) => ModelRequestStart::Failed(error),
+                                    },
+                                    ModelRequestStart::Failed(error) => {
+                                        ModelRequestStart::Failed(error)
+                                    }
+                                    ModelRequestStart::AdmissionClosed => {
+                                        ModelRequestStart::AdmissionClosed
+                                    }
+                                    ModelRequestStart::TokenCeilingExhausted => {
+                                        ModelRequestStart::TokenCeilingExhausted
+                                    }
+                                }
+                            }) => match result {
+                                Ok(ModelRequestStart::Started(stream)) => Ok(stream),
+                                Ok(ModelRequestStart::Failed(error)) => Err(error),
+                                Ok(ModelRequestStart::AdmissionClosed) => {
+                                    output.input(AgentInput::LlmCancelled).await?;
+                                    return Ok::<(), AgentError>(());
+                                }
+                                Ok(ModelRequestStart::TokenCeilingExhausted) => {
+                                    if let Some(mode) = &this.one_run {
+                                        this.finish_one_run_with_usage(
+                                            ChildTerminalCause::BudgetExhausted(
+                                                BudgetKind::TotalTokens,
+                                            ),
+                                            mode.source_usage_snapshot(),
+                                            None,
+                                        );
+                                    }
+                                    output.input(AgentInput::LlmCancelled).await?;
+                                    return Ok::<(), AgentError>(());
+                                }
                                 Err(_) => Err(ProviderError::TimedOut {
                                     provider: provider.name().to_string(),
                                     phase: ProviderTimeoutPhase::InitialResponse,
@@ -377,16 +451,16 @@ impl AgentRunner {
                                         }
                                         let produced_text = !assistant_text.is_empty();
                                         let response = assistant_text.clone();
-                                        save_assistant_turn(
+                                        let issuing_message_id = save_assistant_turn(
                                             this.history_store.as_ref(),
                                             &session_id,
                                             assistant_text,
                                             reasoning_text,
                                             calls.clone(),
-                                        )
-                                        .await?;
+                                        ).await?;
                                         output.input(AgentInput::LlmCompleted {
                                             calls,
+                                            issuing_message_id,
                                             response,
                                             stop_reason: None,
                                             produced_text,
@@ -406,6 +480,9 @@ impl AgentRunner {
                                                 phase = LlmPhase::Streaming;
                                             }
                                             assistant_text.push_str(&chunk);
+                                            if let Some(mode) = &this.one_run {
+                                                mode.update_assistant_text(&chunk);
+                                            }
                                             output.emit(AgentEvent::TextChunk(chunk)).await?;
                                         }
                                         StreamEvent::ReasoningChunk(chunk) => {
@@ -440,6 +517,12 @@ impl AgentRunner {
                                             calls.append(&mut stream_calls);
                                         }
                                         StreamEvent::Done { stop_reason, usage } => {
+                                            record_source_response(
+                                                source_usage.as_ref(),
+                                                token_ceiling.as_ref(),
+                                                usage.as_ref(),
+                                            );
+                                            this.publish_one_run_source_usage();
                                             tracing::info!(
                                                 session_id,
                                                 assembled_request_bytes,
@@ -448,12 +531,28 @@ impl AgentRunner {
                                                 "context request usage observation"
                                             );
                                             if let Some(usage) = &usage {
-                                                output.emit(AgentEvent::StreamUsage {
+                                                let usage_event = this.emit(AgentEvent::StreamUsage {
                                                     input_tokens: usage.input_tokens,
                                                     output_tokens: usage.output_tokens,
                                                     cached_input_tokens: usage.cached_input_tokens,
                                                     cache_write_tokens: usage.cache_write_tokens,
-                                                }).await?;
+                                                });
+                                                tokio::select! {
+                                                    biased;
+                                                    _ = cancel_token.cancelled() => {
+                                                        save_assistant_turn(
+                                                            this.history_store.as_ref(),
+                                                            &session_id,
+                                                            assistant_text.clone(),
+                                                            reasoning_text.clone(),
+                                                            calls.clone(),
+                                                        )
+                                                        .await?;
+                                                        input_tx.send(AgentInput::LlmCancelled).await?;
+                                                        return Ok::<(), AgentError>(());
+                                                    }
+                                                    result = usage_event => result?,
+                                                }
                                             }
                                             if let Err(error) = this.validate_model_tool_calls(&calls) {
                                                 save_assistant_turn(
@@ -468,16 +567,16 @@ impl AgentRunner {
                                             }
                                             let produced_text = !assistant_text.is_empty();
                                             let response = assistant_text.clone();
-                                            save_assistant_turn(
+                                            let issuing_message_id = save_assistant_turn(
                                                 this.history_store.as_ref(),
                                                 &session_id,
                                                 assistant_text,
                                                 reasoning_text,
                                                 calls.clone(),
-                                            )
-                                            .await?;
+                                            ).await?;
                                             output.input(AgentInput::LlmCompleted {
                                                 calls,
+                                                issuing_message_id,
                                                 response,
                                                 stop_reason: Some(stop_reason),
                                                 produced_text,
@@ -569,7 +668,7 @@ impl AgentRunner {
             {
                 tracing::debug!(%send_error, "LLM task could not report its failure");
             }
-            Ok(())
+            Ok::<(), AgentError>(())
         })
     }
 
@@ -601,12 +700,14 @@ impl AgentRunner {
         self: &Arc<Self>,
         session_id: &str,
         call: ToolCall,
-        grant: ExecutionGrant,
+        occurrence: ToolCallOccurrence,
+        operation_id: OperationId,
+        grant: crate::tools::ExecutionGrant,
         input_tx: mpsc::Sender<AgentInput>,
     ) -> tokio::task::JoinHandle<Result<()>> {
         let this = Arc::clone(self);
         let session_id = session_id.to_string();
-        tokio::spawn(async move {
+        self.spawn_actor_task(async move {
             let id = call.id.clone();
             let name = call.name.clone();
             let failure_tx = input_tx.clone();
@@ -620,7 +721,13 @@ impl AgentRunner {
 
                 let result = this
                     .tools
-                    .execute_call(&call, &this.execution_context, grant)
+                    .execute_call_at(
+                        &call,
+                        occurrence,
+                        Some(operation_id),
+                        &this.execution_context,
+                        grant,
+                    )
                     .await;
                 let (output, status, input) = match result {
                     Ok(output) => {
@@ -685,7 +792,7 @@ impl AgentRunner {
                 })
                 .await?;
                 input_tx.send(input).await?;
-                Ok(())
+                Ok::<(), AgentError>(())
             }
             .await;
             if let Err(error) = result {
@@ -699,11 +806,10 @@ impl AgentRunner {
                     })
                     .await?;
             }
-            Ok(())
+            Ok::<(), AgentError>(())
         })
     }
 }
-
 /// Everything the LLM task lets out of itself.
 ///
 /// Whether a failed request may be retried depends on whether any of its
@@ -757,19 +863,18 @@ impl<'a> LlmOutput<'a> {
         self.runner.emit(AgentEvent::Progress(detail)).await
     }
 }
-
 async fn save_assistant_turn(
     history_store: &History,
     session_id: &str,
     content: String,
     reasoning: String,
     tool_calls: Vec<ToolCall>,
-) -> Result<()> {
+) -> Result<Option<MessageId>> {
     if content.is_empty() && reasoning.is_empty() && tool_calls.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     history_store
-        .save_message(
+        .append_message_identified(
             session_id,
             Message {
                 role: Role::Assistant,
@@ -783,5 +888,33 @@ async fn save_assistant_turn(
             },
         )
         .await
+        .map(Some)
         .map_err(AgentError::from)
+}
+
+pub(super) struct LlmTaskControls {
+    pub(super) model_silence_timeout: Duration,
+    pub(super) attempts: Arc<AtomicU32>,
+    pub(super) token_ceiling: Option<SharedTokenCeiling>,
+    pub(super) source_usage: Arc<Mutex<crate::agent::BudgetUsage>>,
+}
+
+pub(super) enum ModelRequestStart<T> {
+    Started(T),
+    Failed(ProviderError),
+    AdmissionClosed,
+    TokenCeilingExhausted,
+}
+
+impl AgentRunner {
+    fn spawn_actor_task<F, T>(&self, task: F) -> tokio::task::JoinHandle<T>
+    where
+        F: std::future::Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
+        match &self.one_run {
+            Some(mode) => mode.producers.spawn(task),
+            None => tokio::spawn(task),
+        }
+    }
 }

@@ -1,0 +1,65 @@
+---
+source: pluto-cli/src/ui/view/tests.rs
+assertion_line: 4901
+expression: text
+---
+--- wide (80 columns), following ---
+────────────────────────────────────────────────────────────────────────────────
+#1 review · Review the change · Working · 0s
+Esc close · Alt+j/k switch · ↑↓ PgUp PgDn scroll
+child step 90
+child step 91
+child step 92
+child step 93
+child step 94
+child step 95
+child step 96
+child step 97
+child step 98
+child step 99
+❯ 
+--- wide (80 columns), oldest ---
+────────────────────────────────────────────────────────────────────────────────
+#1 review · Review the change · Working · 0s
+Esc close · End follow newest · 87 newer rows below
+… older child output omitted …
+child step 4
+child step 5
+child step 6
+child step 7
+child step 8
+child step 9
+child step 10
+child step 11
+child step 12
+❯ 
+--- narrow (24 columns), following ---
+────────────────────────
+#1 review · Review the …
+Esc · Alt+j/k switch
+child step 90
+child step 91
+child step 92
+child step 93
+child step 94
+child step 95
+child step 96
+child step 97
+child step 98
+child step 99
+❯ 
+--- narrow (24 columns), oldest ---
+────────────────────────
+#1 review · Review the …
+Esc · End · 87 below
+… older child output om…
+child step 4
+child step 5
+child step 6
+child step 7
+child step 8
+child step 9
+child step 10
+child step 11
+child step 12
+❯

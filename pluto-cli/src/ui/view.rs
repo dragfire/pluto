@@ -15,7 +15,9 @@ pub use pluto_tui::frame::Frame;
 
 pub use history::render_history_tail;
 pub(crate) use layout::{
-    TrackedLayout, layout_tracked_with_registry, normalize_tracked_with_registry,
+    LayoutFeedback, TrackedLayout, layout_live_with_registry_visibility,
+    layout_tracked_with_registry, normalize_live_with_registry_visibility,
+    normalize_tracked_with_registry, normalize_with_registry_visibility,
 };
 #[cfg(test)]
 pub use layout::{layout, normalize};

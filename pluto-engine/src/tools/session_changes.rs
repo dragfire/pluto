@@ -14,7 +14,8 @@
 //! as [`Baseline::TooLarge`] (path + last digest only), so `/diff` still names
 //! it and reports the over-cap condition instead of growing unboundedly.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::fmt;
 use std::fs;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -23,6 +24,7 @@ use thiserror::Error;
 
 use super::context::WorkspacePath;
 use super::diff::{FileDiff, MAX_DIFF_INPUT_BYTES, unified_diff};
+use crate::identity::WriterId;
 
 /// Guard against unbounded ledger growth in a very long session.
 const MAX_TRACKED_PATHS: usize = 1024;
@@ -71,12 +73,38 @@ pub enum Baseline {
 pub(in crate::tools) struct TrackedFile {
     kind: ChangeKind,
     baseline: Baseline,
+    writers: BTreeSet<WriterId>,
     /// The digest of the file as the session's last tracked write left it. A
     /// current read that disagrees means the file moved outside the session.
     post_digest: String,
 }
 
-pub(in crate::tools) type ChangeLedger = Arc<Mutex<HashMap<WorkspacePath, TrackedFile>>>;
+#[derive(Debug, Default)]
+pub(in crate::tools) struct ChangeLedgerState {
+    entries: HashMap<WorkspacePath, TrackedFile>,
+    overflowed: bool,
+}
+
+pub(in crate::tools) type ChangeLedger = Arc<Mutex<ChangeLedgerState>>;
+
+/// Writer-filtered paths from the shared tracked-write ledger.
+#[derive(Clone, PartialEq, Eq)]
+pub struct WriterChanges {
+    pub tracked: Vec<String>,
+    pub shared: Vec<String>,
+    pub truncated: bool,
+}
+
+impl fmt::Debug for WriterChanges {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("WriterChanges")
+            .field("tracked_count", &self.tracked.len())
+            .field("shared_count", &self.shared.len())
+            .field("truncated", &self.truncated)
+            .finish()
+    }
+}
 
 /// The change ledger detached from its [`ExecutionContext`], so a blocking
 /// worker can consult and update it inside the per-path mutation lock it
@@ -98,11 +126,35 @@ impl ChangeLedgerHandle {
     /// The ledger the handle names. Recovered from poison rather than
     /// propagated, like the read ledger: a panic in another thread must not
     /// take this session's diff history down with it.
-    fn ledger(&self) -> MutexGuard<'_, HashMap<WorkspacePath, TrackedFile>> {
+    fn ledger(&self) -> MutexGuard<'_, ChangeLedgerState> {
         self.0.lock().unwrap_or_else(|poisoned| {
             tracing::warn!("change ledger lock was poisoned; continuing with its contents");
             poisoned.into_inner()
         })
+    }
+
+    /// Return tracked paths attributed to one writer and the subset also
+    /// touched by another writer. Overflow applies to every writer's view.
+    pub fn snapshot_for_writer(&self, writer: &WriterId) -> WriterChanges {
+        let ledger = self.ledger();
+        let mut tracked = BTreeSet::new();
+        let mut shared = BTreeSet::new();
+        for (path, entry) in &ledger.entries {
+            if !entry.writers.contains(writer) {
+                continue;
+            }
+            let path = path.display_relative();
+            tracked.insert(path.clone());
+            if entry.writers.iter().any(|candidate| candidate != writer) {
+                shared.insert(path);
+            }
+        }
+        WriterChanges {
+            tracked: tracked.into_iter().collect(),
+            shared: shared.into_iter().collect(),
+            // Overflow is session-wide, so every writer is conservatively marked.
+            truncated: ledger.overflowed,
+        }
     }
 }
 
@@ -114,24 +166,29 @@ impl ChangeLedgerHandle {
 /// `session floor`/cumulative property the plan pins with a test.
 pub fn record_change(
     ledger: ChangeLedgerHandle,
+    writer: &WriterId,
     target: &WorkspacePath,
     previous: &str,
     kind: ChangeKind,
     content: &str,
 ) {
     let post_digest = sha256_string(content.as_bytes());
-    let mut entries = ledger.ledger();
-    if let Some(existing) = entries.get_mut(target) {
+    let mut ledger = ledger.ledger();
+    if let Some(existing) = ledger.entries.get_mut(target) {
         // The floor stands; only the digest `/diff` compares against moves, so
         // a chain of mutations still reads as one cumulative change.
+        existing.writers.insert(writer.clone());
         existing.post_digest = post_digest;
         return;
     }
-    if entries.len() >= MAX_TRACKED_PATHS {
-        tracing::warn!(
-            path = target.display().to_string(),
-            "session change ledger reached its {MAX_TRACKED_PATHS}-path cap"
-        );
+    if ledger.entries.len() >= MAX_TRACKED_PATHS {
+        if !ledger.overflowed {
+            tracing::warn!(
+                path = target.display().to_string(),
+                "session change ledger reached its {MAX_TRACKED_PATHS}-path cap"
+            );
+        }
+        ledger.overflowed = true;
         return;
     }
     let digest = sha256_string(previous.as_bytes());
@@ -142,11 +199,12 @@ pub fn record_change(
     } else {
         Baseline::String(previous.to_string())
     };
-    entries.insert(
+    ledger.entries.insert(
         target.clone(),
         TrackedFile {
             kind,
             baseline,
+            writers: BTreeSet::from([writer.clone()]),
             post_digest,
         },
     );
@@ -205,8 +263,9 @@ pub enum DiffOutcome {
 /// Render `/diff` for every tracked path, sorted by display path.
 pub fn render_changes(handle: ChangeLedgerHandle) -> Vec<DiffOutcome> {
     let snapshot: Vec<(WorkspacePath, TrackedFile)> = {
-        let entries = handle.ledger();
-        entries
+        let ledger = handle.ledger();
+        ledger
+            .entries
             .iter()
             .map(|(path, tracked)| (path.clone(), tracked.clone()))
             .collect()
@@ -238,8 +297,8 @@ pub fn render_change(
         return not_tracked();
     };
     let tracked = {
-        let entries = handle.ledger();
-        entries.get(&path).cloned()
+        let ledger = handle.ledger();
+        ledger.entries.get(&path).cloned()
     };
     match tracked {
         Some(tracked) => render_tracked(&path, &tracked),
@@ -313,7 +372,9 @@ fn sha256_string(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
     use crate::tools::ExecutionContext;
-    use crate::tools::fs::tests::{context, execute, read_whole};
+    use crate::tools::fs::tests::{
+        context, execute, execute_registered, fs_tool_registry, read_whole,
+    };
     use crate::tools::fs::{EditFileTool, WriteFileTool};
 
     #[tokio::test]
@@ -482,6 +543,7 @@ mod tests {
             let target = ctx.resolve_write_target(name).unwrap();
             record_change(
                 ctx.change_handle(),
+                &WriterId::Root,
                 &target,
                 "",
                 ChangeKind::Created,
@@ -495,6 +557,145 @@ mod tests {
         let mut sorted = paths.clone();
         sorted.sort();
         assert_eq!(paths, sorted);
+    }
+
+    #[tokio::test]
+    async fn writer_attribution_accumulates_without_moving_the_session_floor() {
+        let (root, mut ctx) = context(4096, 4096);
+        let shared = root.path().join("shared.txt");
+        let root_only = root.path().join("root-only.txt");
+        let child_only = root.path().join("child-only.txt");
+        std::fs::write(&shared, "shared floor").unwrap();
+        std::fs::write(&root_only, "root floor").unwrap();
+        read_whole(&ctx, &shared).await;
+        read_whole(&ctx, &root_only).await;
+
+        let registry = fs_tool_registry();
+        execute_registered(
+            &registry,
+            "write_file",
+            serde_json::json!({"absolute_path": shared, "content": "root change"}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        execute_registered(
+            &registry,
+            "write_file",
+            serde_json::json!({"absolute_path": root_only, "content": "root only changed"}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+        let child_id =
+            crate::identity::SubagentId::try_from("sa_0123456789abcdef0123456789abcdef").unwrap();
+        let child_writer = WriterId::Subagent(child_id.clone());
+        ctx.set_writer_id(child_writer.clone());
+        execute_registered(
+            &registry,
+            "edit_file",
+            serde_json::json!({
+                "absolute_path": shared,
+                "edits": [{"old_text": "root change", "new_text": "child change"}]
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        execute_registered(
+            &registry,
+            "write_file",
+            serde_json::json!({"absolute_path": child_only, "content": "child created"}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+        let shared_key = ctx.resolve_lookup("shared.txt").unwrap();
+        let root_key = ctx.resolve_lookup("root-only.txt").unwrap();
+        let child_key = ctx.resolve_lookup("child-only.txt").unwrap();
+        let change_handle = ctx.change_handle();
+        let entries = change_handle.ledger();
+        let shared_record = entries.entries.get(&shared_key).unwrap();
+        assert_eq!(
+            shared_record.writers,
+            BTreeSet::from([WriterId::Root, child_writer.clone()])
+        );
+        assert!(matches!(
+            &shared_record.baseline,
+            Baseline::String(floor) if floor == "shared floor"
+        ));
+        assert_eq!(shared_record.post_digest, sha256_string(b"child change"));
+        assert_eq!(
+            entries.entries.get(&root_key).unwrap().writers,
+            BTreeSet::from([WriterId::Root])
+        );
+        assert_eq!(
+            entries.entries.get(&child_key).unwrap().writers,
+            BTreeSet::from([child_writer])
+        );
+        drop(entries);
+
+        let DiffOutcome::Rendered { diff, .. } = render_change(
+            ctx.change_handle(),
+            "shared.txt",
+            ctx.resolve_lookup("shared.txt"),
+        ) else {
+            panic!("the shared path remains diffable");
+        };
+        assert!(diff.text.contains("-shared floor"), "{}", diff.text);
+        assert!(diff.text.contains("+child change"), "{}", diff.text);
+    }
+
+    #[test]
+    fn writer_snapshots_are_sorted_shared_and_mark_ledger_overflow() {
+        let root = tempfile::tempdir().unwrap();
+        let ctx = ExecutionContext::with_test_policy(root.path().to_path_buf());
+        let child_id =
+            crate::identity::SubagentId::try_from("sa_0123456789abcdef0123456789abcdef").unwrap();
+        let child = WriterId::Subagent(child_id);
+
+        for (path, writer) in [
+            ("z-shared.txt", WriterId::Root),
+            ("a-root.txt", WriterId::Root),
+            ("z-shared.txt", child.clone()),
+            ("m-child.txt", child.clone()),
+        ] {
+            record_change(
+                ctx.change_handle(),
+                &writer,
+                &ctx.resolve_write_target(path).unwrap(),
+                "",
+                ChangeKind::Created,
+                "content",
+            );
+        }
+
+        let root_changes = ctx.change_handle().snapshot_for_writer(&WriterId::Root);
+        assert_eq!(root_changes.tracked, ["a-root.txt", "z-shared.txt"]);
+        assert_eq!(root_changes.shared, ["z-shared.txt"]);
+        assert!(!root_changes.truncated);
+
+        let child_changes = ctx.change_handle().snapshot_for_writer(&child);
+        assert_eq!(child_changes.tracked, ["m-child.txt", "z-shared.txt"]);
+        assert_eq!(child_changes.shared, ["z-shared.txt"]);
+        assert!(!child_changes.truncated);
+
+        for index in 0..=MAX_TRACKED_PATHS {
+            let path = format!("overflow-{index:04}.txt");
+            record_change(
+                ctx.change_handle(),
+                &WriterId::Root,
+                &ctx.resolve_write_target(&path).unwrap(),
+                "",
+                ChangeKind::Created,
+                "content",
+            );
+        }
+        let root_changes = ctx.change_handle().snapshot_for_writer(&WriterId::Root);
+        assert!(root_changes.truncated);
+        assert_eq!(root_changes.tracked.len(), MAX_TRACKED_PATHS - 1);
     }
 
     fn outcome_path_of(outcome: &DiffOutcome) -> String {
@@ -517,6 +718,7 @@ mod tests {
         // landed). Either way the tracked path is gone.
         record_change(
             ctx.change_handle(),
+            &WriterId::Root,
             &ctx.resolve_write_target("ghost.txt").unwrap(),
             "",
             ChangeKind::Created,
@@ -590,6 +792,7 @@ mod tests {
         let huge = "x\n".repeat(MAX_DIFF_INPUT_BYTES + 1);
         record_change(
             ctx.change_handle(),
+            &WriterId::Root,
             &ctx.resolve_write_target("f.txt").unwrap(),
             &huge,
             ChangeKind::Modified,

@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
@@ -6,7 +7,9 @@ use super::AgentError;
 use super::budget::{BudgetKind, BudgetUsage, BudgetWarning};
 use crate::config::{CompactionMode, ReasoningEffort};
 use crate::history::MessageId;
+use crate::identity::{OperationId, SubagentId};
 use crate::providers::{StopReason, TokenUsage, ToolCall, ToolCallId};
+use crate::tools::subagent::{ApprovalRouteOutcome, SubagentEvent};
 use crate::tools::{ApprovalReason, GrantResolution};
 
 pub const MAX_PENDING_STEERS: usize = 8;
@@ -87,6 +90,42 @@ pub struct SteerRequest {
     pub text: String,
 }
 
+/// A direct follow-up request for an existing child conversation.
+///
+/// The prompt is user content and must not appear in diagnostic formatting.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SubagentContinuationRequest {
+    id: SubagentId,
+    prompt: String,
+}
+
+impl SubagentContinuationRequest {
+    pub fn new(id: SubagentId, prompt: impl Into<String>) -> Self {
+        Self {
+            id,
+            prompt: prompt.into(),
+        }
+    }
+
+    pub fn id(&self) -> &SubagentId {
+        &self.id
+    }
+
+    pub fn prompt(&self) -> &str {
+        &self.prompt
+    }
+}
+
+impl fmt::Debug for SubagentContinuationRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SubagentContinuationRequest")
+            .field("id", &self.id)
+            .field("prompt_bytes", &self.prompt.len())
+            .finish()
+    }
+}
+
 impl SteerRequest {
     pub fn new(id: impl Into<SteerId>, text: impl Into<String>) -> Self {
         Self {
@@ -99,12 +138,22 @@ impl SteerRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SteerRejection {
     NoActivePromptTurn,
+    OperationMismatch,
     DuplicateId,
     QueueLimit,
     ByteLimit,
     PromptTurnCancelled,
     PromptTurnTerminated,
     PersistenceFailed,
+}
+
+/// Result of routing one supervisor-owned message into a child actor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubagentSteerAck {
+    /// The actor accepted the message for its next model-request boundary.
+    Queued,
+    /// The operation no longer owns an active prompt turn, or its queue refused the message.
+    Rejected(SteerRejection),
 }
 
 // ---------------------------------------------------------------------------
@@ -128,6 +177,9 @@ pub enum AgentPhase<P> {
     Idle,
     /// An LLM stream is in flight. A background `spawn_llm_task` is running.
     AwaitingLlm { phase: LlmPhase },
+    /// The root has returned its answer but is holding the operation open for
+    /// owned child results before making the continuation request.
+    AwaitingChildren,
     /// Tool calls are paused before dispatch because at least one call needs
     /// approval. The complete batch and each call's reason are retained so an
     /// approval cannot be applied to different arguments than the user
@@ -185,6 +237,13 @@ pub enum AgentInput {
     /// A prompt from any source (CLI, CI, web, test). In `Idle` this begins a
     /// prompt turn; in `Faulted` this recovers; in other states it is dropped+logged.
     Prompt(String),
+    /// Continue one finished child conversation as the next action of a new
+    /// parent prompt turn. The actor persists this as a normal `delegate` tool
+    /// occurrence and acknowledges admission after that occurrence is queued.
+    ContinueSubagent {
+        request: SubagentContinuationRequest,
+        ack: Option<tokio::sync::oneshot::Sender<std::result::Result<(), AgentError>>>,
+    },
     /// The frontend requested to cancel the current prompt turn.
     CancelRequested,
     /// The owning runtime is shutting down. Unlike cancellation, shutdown
@@ -216,6 +275,32 @@ pub enum AgentInput {
     AgentSwitchRequested { agent: String },
     /// Queue a user message for the next model request in the active prompt turn.
     Steer(SteerRequest),
+    /// Route one message to the matching child operation's active actor.
+    ///
+    /// The supervisor owns the reply channel and maps actor admission to its
+    /// public route result. Child messages are rejected during cleanup rather
+    /// than replayed into a later operation.
+    SubagentSteer {
+        operation: OperationId,
+        request: SteerRequest,
+        ack: tokio::sync::oneshot::Sender<SubagentSteerAck>,
+    },
+    /// Atomically resolve every outstanding permission in one exact child
+    /// approval request. The acknowledgement is sent before the FSM consumes
+    /// this input, after exact request and call-id validation.
+    SubagentApprovalResolved {
+        operation: OperationId,
+        request_id: ToolCallId,
+        decisions: Vec<(ToolCallId, ApprovalDecision)>,
+        ack: Option<tokio::sync::oneshot::Sender<Result<ApprovalRouteOutcome, AgentError>>>,
+    },
+    /// Withdraw one exact child approval request, resolving all of its pending
+    /// calls as denied so the child can continue without stale UI approval.
+    SubagentApprovalWithdrawn {
+        operation: OperationId,
+        request_id: ToolCallId,
+        ack: Option<tokio::sync::oneshot::Sender<Result<ApprovalRouteOutcome, AgentError>>>,
+    },
 
     // ── Internal (background tasks → run_loop via private input_tx) ──
     /// Assistant tokens started arriving. Updates `AwaitingLlm.phase` to
@@ -232,6 +317,10 @@ pub enum AgentInput {
     /// saves accumulated text before sending this.
     LlmCompleted {
         calls: Vec<ToolCall>,
+        /// Durable row that contains these calls. The runner attaches it to
+        /// each immutable invocation so persisted tool occurrences cannot be
+        /// confused when a provider reuses a call id later.
+        issuing_message_id: Option<MessageId>,
         /// The exact terminal assistant content, preserved for consumers that
         /// need to parse the completed response rather than rendered UI.
         response: String,
@@ -262,6 +351,19 @@ pub enum AgentInput {
         /// it does mean a configured token cap cannot be enforced against this
         /// request, which is what `BudgetWarning::TokenUsageUnavailable` says.
         usage: Option<TokenUsage>,
+    },
+    /// The runner's operation-scoped child guard has cleared, or an accepted
+    /// steer requires a continuation while that guard is still waiting.
+    ContinueAfterChildren { operation: OperationId },
+    /// The owned-child guard cleared without adding new context, so the saved
+    /// root answer can complete the prompt turn without another provider call.
+    CompleteAfterChildren { operation: OperationId },
+    /// A source activity transition committed under the operation authority's
+    /// lock. The revision invalidates the actor's deadline snapshot; the actor
+    /// rereads the authority before deciding whether active time expired.
+    SubagentActivityChanged {
+        operation: OperationId,
+        revision: u64,
     },
     /// A summarization request is about to be sent.
     ///
@@ -423,6 +525,7 @@ pub enum AgentEvent {
         args_bytes: usize,
     },
     ApprovalRequested {
+        issuing_message_id: MessageId,
         request_id: String,
         calls: Vec<ApprovalCall>,
     },
@@ -436,7 +539,15 @@ pub enum AgentEvent {
     /// `ToolStarted`, so a consumer can tell when a batch is complete by
     /// counting results against it.
     ToolBatch {
+        issuing_message_id: MessageId,
         calls: Vec<ToolBatchCall>,
+    },
+    /// A child lifecycle or output event, scoped by its durable identity and
+    /// stable operation-local ordinal.
+    Subagent {
+        id: SubagentId,
+        ordinal: u16,
+        event: Box<SubagentEvent>,
     },
     ToolStarted {
         id: String,
@@ -492,6 +603,11 @@ pub enum AgentEvent {
     PromptTurnComplete {
         response: String,
     },
+    /// A root answer is visible while the same operation waits for owned child
+    /// outcomes before requesting another model turn.
+    ChildrenWaitStarted,
+    /// The root has left the owned-child wait and is continuing or completing.
+    ChildrenWaitEnded,
     PromptTurnCancelled,
     SteerQueued {
         id: SteerId,

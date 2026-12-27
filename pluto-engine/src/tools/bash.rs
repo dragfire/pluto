@@ -99,6 +99,10 @@ impl Named for BashTool {
 
 #[async_trait]
 impl Tool for BashTool {
+    fn write_capability(&self) -> crate::tools::WriteCapability {
+        crate::tools::WriteCapability::Untracked
+    }
+
     /// Deliberately does not promise a sandbox.
     ///
     /// This string is `&'static` and the same in every configuration, but

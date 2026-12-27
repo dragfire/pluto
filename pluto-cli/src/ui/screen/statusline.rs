@@ -68,10 +68,11 @@ pub enum StatusLine {
     Output,
     Model,
     Approval,
+    Subagents,
 }
 
 impl StatusLine {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Agent,
         Self::Layout,
         Self::Context,
@@ -79,6 +80,7 @@ impl StatusLine {
         Self::Output,
         Self::Model,
         Self::Approval,
+        Self::Subagents,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -89,6 +91,7 @@ impl StatusLine {
             Self::Output => "output",
             Self::Model => "model",
             Self::Approval => "approval",
+            Self::Subagents => "subagents",
         }
     }
 
@@ -109,7 +112,7 @@ impl StatusLine {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StatusLineConfig {
-    order: [StatusLine; 7],
+    order: [StatusLine; 8],
     visible: u8,
 }
 

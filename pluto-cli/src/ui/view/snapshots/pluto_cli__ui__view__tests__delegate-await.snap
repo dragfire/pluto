@@ -1,0 +1,12 @@
+---
+source: pluto-cli/src/ui/view/tests.rs
+expression: joined
+---
+❯ summarize
+
+bold and code table
+
+∴ reasoning text
+
+✓ Delegated  #2 reviewer · "supervisor review" — completed · 3 files
+  finalization retry cap is correct; two tests do not restore state

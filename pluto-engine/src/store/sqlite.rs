@@ -7,20 +7,85 @@ use sqlx::{
 };
 
 use std::collections::HashSet;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::{
     agent::{AgentCapabilitySnapshot, AgentState, AgentTransition},
+    history::{ToolCallOccurrence, unresolved_calls},
+    identity::{NoticeId, RuntimeKey, SubagentId},
     providers::{ToolCall, ToolCallId},
     store::{
-        Checkpoint, CompactedHistory, GrantId, HistoryEntry, HistoryError, HistoryStore,
-        IdentifiedHistoryEntry, InterruptionCause, Message, MessageId, Result, Role,
-        SessionSummary, StoredGrant, ToolOutcome, WorkspaceKey,
+        Checkpoint, CompactedHistory, CompletionNoticeKind, CompletionNoticePage,
+        CompletionNoticePageEntry, DeliveryOutcome, GrantId, HistoryEntry, HistoryError,
+        HistoryStore, IdentifiedHistoryEntry, InterruptionCause, MAX_COMPLETION_NOTICE_PAGE_SIZE,
+        MAX_NOTICE_BYTES, MAX_SUBAGENT_OUTCOME_BYTES, MAX_SUBAGENT_PAGE_SIZE, Message, MessageId,
+        NoticeState, PendingCompletionNotice, Result, Role, SessionSummary, StoredGrant,
+        SubagentFinalizationCheckpoint, SubagentMode, SubagentOperationScope, SubagentPage,
+        SubagentPageEntry, SubagentRecord, SubagentRecordStatus, SubagentRegistration,
+        SubagentRegistrationResult, SubagentTerminalStatus, SubagentTerminalUpdate,
+        SubagentTerminalWrite, ToolOutcome, WorkspaceKey,
     },
     tools::{ApprovalReason, GrantKey, GrantScope, PermissionRule},
 };
+use serde_json::Value;
 
 static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+
+#[derive(Debug, sqlx::FromRow)]
+struct RawSubagent {
+    id: String,
+    parent_session_id: String,
+    child_session_id: String,
+    continuation_of_id: Option<String>,
+    history_start_message_id: i64,
+    ordinal: i64,
+    issuing_message_id: i64,
+    delegate_call_id: String,
+    operation_id: Option<String>,
+    agent: String,
+    model: String,
+    mode: String,
+    prompt: String,
+    title: String,
+    status: String,
+    outcome: Option<String>,
+    input_tokens: Option<i64>,
+    output_tokens: Option<i64>,
+    started_at: i64,
+    ended_at: Option<i64>,
+    retired_at: Option<i64>,
+    notice_id: Option<String>,
+    notified_at: Option<i64>,
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+struct RegistrationPause {
+    entered: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+struct CompletionNoticePause {
+    entered: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+struct TerminalReadPause {
+    entered: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommitReplyLossPoint {
+    Registration,
+    Terminal,
+    CompletionNotice,
+}
 
 /// Private on-disk representation. The store owns this wire shape so the
 /// provider-neutral history contract is not coupled to SQLite column names or
@@ -169,6 +234,14 @@ fn prepare_database_file(path: &str) -> Result<()> {
 #[derive(Debug)]
 pub(crate) struct SqliteStore {
     pool: SqlitePool,
+    #[cfg(test)]
+    registration_pause: std::sync::Mutex<Option<RegistrationPause>>,
+    #[cfg(test)]
+    completion_notice_pause: std::sync::Mutex<Option<CompletionNoticePause>>,
+    #[cfg(test)]
+    terminal_read_pauses: std::sync::Mutex<Vec<(SubagentId, TerminalReadPause)>>,
+    #[cfg(test)]
+    commit_reply_loss: std::sync::Mutex<Option<CommitReplyLossPoint>>,
 }
 
 impl SqliteStore {
@@ -198,7 +271,143 @@ impl SqliteStore {
         MIGRATOR.run(&pool).await?;
         restrict_database_files(path);
 
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            #[cfg(test)]
+            registration_pause: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            completion_notice_pause: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            terminal_read_pauses: std::sync::Mutex::new(Vec::new()),
+            #[cfg(test)]
+            commit_reply_loss: std::sync::Mutex::new(None),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pause_next_registration_for_test(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered_sender, entered_receiver) = tokio::sync::oneshot::channel();
+        let (release_sender, release_receiver) = tokio::sync::oneshot::channel();
+        *self
+            .registration_pause
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(RegistrationPause {
+            entered: entered_sender,
+            release: release_receiver,
+        });
+        (entered_receiver, release_sender)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pause_next_completion_notice_before_commit_for_test(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered_sender, entered_receiver) = tokio::sync::oneshot::channel();
+        let (release_sender, release_receiver) = tokio::sync::oneshot::channel();
+        *self
+            .completion_notice_pause
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(CompletionNoticePause {
+            entered: entered_sender,
+            release: release_receiver,
+        });
+        (entered_receiver, release_sender)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pause_terminal_after_read_for_test(
+        &self,
+        id: &SubagentId,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered_sender, entered_receiver) = tokio::sync::oneshot::channel();
+        let (release_sender, release_receiver) = tokio::sync::oneshot::channel();
+        self.terminal_read_pauses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((
+                id.clone(),
+                TerminalReadPause {
+                    entered: entered_sender,
+                    release: release_receiver,
+                },
+            ));
+        (entered_receiver, release_sender)
+    }
+
+    #[cfg(test)]
+    fn take_terminal_read_pause_for_test(&self, id: &SubagentId) -> Option<TerminalReadPause> {
+        let mut pauses = self
+            .terminal_read_pauses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pauses
+            .iter()
+            .position(|(paused_id, _)| paused_id == id)
+            .map(|index| pauses.remove(index).1)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lose_next_registration_commit_reply_for_test(&self) {
+        self.set_commit_reply_loss_for_test(CommitReplyLossPoint::Registration);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lose_next_terminal_commit_reply_for_test(&self) {
+        self.set_commit_reply_loss_for_test(CommitReplyLossPoint::Terminal);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lose_next_completion_notice_commit_reply_for_test(&self) {
+        self.set_commit_reply_loss_for_test(CommitReplyLossPoint::CompletionNotice);
+    }
+
+    #[cfg(test)]
+    fn set_commit_reply_loss_for_test(&self, point: CommitReplyLossPoint) {
+        *self
+            .commit_reply_loss
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(point);
+    }
+
+    #[cfg(test)]
+    fn take_commit_reply_loss(&self, point: CommitReplyLossPoint) -> bool {
+        let mut pending = self
+            .commit_reply_loss
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *pending == Some(point) {
+            *pending = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    async fn get_completion_notice_delivery(
+        &self,
+        parent_session_id: &str,
+        notice_id: &NoticeId,
+    ) -> Result<Option<SubagentRecord>> {
+        let mut connection = self.pool.acquire().await?;
+        let notice = fetch_subagent_by_notice_id(&mut connection, notice_id).await?;
+        match notice {
+            Some(record) if record.parent_session_id == parent_session_id => Ok(Some(record)),
+            Some(_) => Err(HistoryError::CompletionNoticeParentMismatch {
+                notice_id: notice_id.as_str().to_string(),
+            }),
+            None => Ok(None),
+        }
     }
 
     async fn reject_legacy_database(pool: &SqlitePool) -> Result<()> {
@@ -367,6 +576,897 @@ fn decode_entry(session_id: &str, raw: RawEntry) -> Result<(MessageId, HistoryEn
     ))
 }
 
+async fn append_message_identified_to(
+    connection: &mut sqlx::SqliteConnection,
+    session_id: &str,
+    message: &Message,
+) -> Result<MessageId> {
+    let tool_calls_json = if message.tool_calls.is_empty() {
+        None
+    } else {
+        Some(
+            serde_json::to_string(&message.tool_calls).map_err(|source| {
+                HistoryError::Serialization {
+                    kind: "tool calls",
+                    source,
+                }
+            })?,
+        )
+    };
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO messages
+         (role, session_id, tool_call_id, content, tool_calls_json, reasoning, tool_status,
+          created_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+    )
+    .bind(&message.role)
+    .bind(session_id)
+    .bind(&message.tool_call_id)
+    .bind(&message.content)
+    .bind(tool_calls_json)
+    .bind(&message.reasoning)
+    .bind(message.tool_status.map(|status| match status {
+        ToolOutcome::Ok => "ok",
+        ToolOutcome::Err => "err",
+        ToolOutcome::Cancelled => "cancelled",
+    }))
+    .bind(now_unix_millis())
+    .fetch_one(&mut *connection)
+    .await?;
+    Ok(MessageId::from(id))
+}
+
+macro_rules! subagent_columns {
+    () => {
+        "id, parent_session_id, child_session_id, continuation_of_id, \
+         history_start_message_id, ordinal, issuing_message_id, \
+         delegate_call_id, operation_id, agent, model, mode, prompt, title, status, outcome, \
+         input_tokens, output_tokens, started_at, ended_at, retired_at, notice_id, notified_at"
+    };
+}
+
+fn invalid_subagent(id: &str, detail: impl Into<String>) -> HistoryError {
+    HistoryError::InvalidSubagentRecord {
+        subagent_id: id.to_string(),
+        detail: detail.into(),
+    }
+}
+
+fn mode_as_db_str(mode: SubagentMode) -> &'static str {
+    match mode {
+        SubagentMode::Await => "await",
+        SubagentMode::Spawn => "spawn",
+        SubagentMode::Detached => "detached",
+    }
+}
+
+fn mode_from_db_str(id: &str, mode: &str) -> Result<SubagentMode> {
+    match mode {
+        "await" => Ok(SubagentMode::Await),
+        "spawn" => Ok(SubagentMode::Spawn),
+        "detached" => Ok(SubagentMode::Detached),
+        other => Err(invalid_subagent(id, format!("unknown mode {other:?}"))),
+    }
+}
+
+fn terminal_status_as_db_str(status: SubagentTerminalStatus) -> &'static str {
+    match status {
+        SubagentTerminalStatus::Completed => "completed",
+        SubagentTerminalStatus::Cancelled => "cancelled",
+        SubagentTerminalStatus::Killed => "killed",
+        SubagentTerminalStatus::Failed => "failed",
+        SubagentTerminalStatus::BudgetExhausted => "budget_exhausted",
+    }
+}
+
+fn record_status_from_db_str(id: &str, status: &str) -> Result<SubagentRecordStatus> {
+    match status {
+        "running" => Ok(SubagentRecordStatus::Running),
+        "cancelling" => Ok(SubagentRecordStatus::Cancelling),
+        "finalization_failed" => Ok(SubagentRecordStatus::FinalizationFailed),
+        "completed" => Ok(SubagentRecordStatus::Terminal(
+            SubagentTerminalStatus::Completed,
+        )),
+        "cancelled" => Ok(SubagentRecordStatus::Terminal(
+            SubagentTerminalStatus::Cancelled,
+        )),
+        "killed" => Ok(SubagentRecordStatus::Terminal(
+            SubagentTerminalStatus::Killed,
+        )),
+        "failed" => Ok(SubagentRecordStatus::Terminal(
+            SubagentTerminalStatus::Failed,
+        )),
+        "budget_exhausted" => Ok(SubagentRecordStatus::Terminal(
+            SubagentTerminalStatus::BudgetExhausted,
+        )),
+        other => Err(invalid_subagent(id, format!("unknown status {other:?}"))),
+    }
+}
+
+fn unix_millis(time: SystemTime, id: &str, field: &str) -> Result<i64> {
+    let duration = time
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| invalid_subagent(id, format!("{field} predates the Unix epoch")))?;
+    i64::try_from(duration.as_millis())
+        .map_err(|_| invalid_subagent(id, format!("{field} exceeds SQLite's integer range")))
+}
+
+fn from_unix_millis(value: i64, id: &str, field: &str) -> Result<SystemTime> {
+    let millis =
+        u64::try_from(value).map_err(|_| invalid_subagent(id, format!("{field} is negative")))?;
+    UNIX_EPOCH
+        .checked_add(Duration::from_millis(millis))
+        .ok_or_else(|| invalid_subagent(id, format!("{field} exceeds the system time range")))
+}
+
+fn optional_from_unix_millis(
+    value: Option<i64>,
+    id: &str,
+    field: &str,
+) -> Result<Option<SystemTime>> {
+    value
+        .map(|value| from_unix_millis(value, id, field))
+        .transpose()
+}
+
+fn decode_completion_notice(
+    id: &SubagentId,
+    id_text: &str,
+    notice_id: Option<NoticeId>,
+    notified_at: Option<SystemTime>,
+    is_terminal: bool,
+    ended_at: Option<SystemTime>,
+    kind: CompletionNoticeKind,
+) -> Result<NoticeState> {
+    let expected_notice_id = NoticeId::for_subagent(id);
+    let Some(notice_id) = notice_id.filter(|notice_id| notice_id == &expected_notice_id) else {
+        let detail = match kind {
+            CompletionNoticeKind::Detached => {
+                "detached record has a mismatched completion notice id"
+            }
+            CompletionNoticeKind::Spawn => "spawned record has a mismatched completion notice id",
+        };
+        return Err(invalid_subagent(id_text, detail));
+    };
+    if !is_terminal && notified_at.is_some() {
+        let detail = match kind {
+            CompletionNoticeKind::Detached => {
+                "nonterminal detached record is already marked notified"
+            }
+            CompletionNoticeKind::Spawn => "nonterminal spawned record is already marked notified",
+        };
+        return Err(invalid_subagent(id_text, detail));
+    }
+    if notified_at.is_some_and(|notified| ended_at.is_some_and(|ended| notified < ended)) {
+        return Err(invalid_subagent(
+            id_text,
+            "completion notice predates terminal completion",
+        ));
+    }
+    Ok(match notified_at {
+        Some(notified_at) => NoticeState::Delivered {
+            kind,
+            notice_id,
+            notified_at,
+        },
+        None => NoticeState::Pending { kind, notice_id },
+    })
+}
+
+fn decode_subagent(raw: RawSubagent) -> Result<SubagentRecord> {
+    let id_text = raw.id;
+    let id = SubagentId::try_from(id_text.clone())
+        .map_err(|_| invalid_subagent("<invalid>", "id is not canonical"))?;
+    let ordinal = u16::try_from(raw.ordinal)
+        .map_err(|_| invalid_subagent(&id_text, "ordinal is outside the supported range"))?;
+    if ordinal == 0 {
+        return Err(invalid_subagent(&id_text, "ordinal must be positive"));
+    }
+    let continuation_of = raw
+        .continuation_of_id
+        .as_deref()
+        .map(|continuation_id| {
+            SubagentId::try_from(continuation_id.to_string())
+                .map_err(|_| invalid_subagent(&id_text, "continuation id is not canonical"))
+        })
+        .transpose()?;
+    if continuation_of.as_ref() == Some(&id) {
+        return Err(invalid_subagent(&id_text, "run cannot continue itself"));
+    }
+    if raw.history_start_message_id < 0 {
+        return Err(invalid_subagent(
+            &id_text,
+            "history start message id is negative",
+        ));
+    }
+    let history_start_message_id = MessageId::from(raw.history_start_message_id);
+    let mode = mode_from_db_str(&id_text, &raw.mode)?;
+    let status = record_status_from_db_str(&id_text, &raw.status)?;
+    let outcome = raw
+        .outcome
+        .as_deref()
+        .map(|json| decode_subagent_outcome(&id_text, &raw.status, json))
+        .transpose()?;
+    let input_tokens = raw
+        .input_tokens
+        .map(|value| {
+            u64::try_from(value)
+                .map_err(|_| invalid_subagent(&id_text, "input token count is negative"))
+        })
+        .transpose()?;
+    let output_tokens = raw
+        .output_tokens
+        .map(|value| {
+            u64::try_from(value)
+                .map_err(|_| invalid_subagent(&id_text, "output token count is negative"))
+        })
+        .transpose()?;
+    let started_at = from_unix_millis(raw.started_at, &id_text, "started_at")?;
+    let ended_at = optional_from_unix_millis(raw.ended_at, &id_text, "ended_at")?;
+    let retired_at = optional_from_unix_millis(raw.retired_at, &id_text, "retired_at")?;
+    let notice_id = raw
+        .notice_id
+        .as_deref()
+        .map(|notice_id| {
+            NoticeId::try_from(notice_id)
+                .map_err(|_| invalid_subagent(&id_text, "completion notice id is not canonical"))
+        })
+        .transpose()?;
+    let notified_at = optional_from_unix_millis(raw.notified_at, &id_text, "notified_at")?;
+    let is_terminal = matches!(status, SubagentRecordStatus::Terminal(_));
+    if is_terminal {
+        let (Some(ended_at_value), Some(retired_at_value)) = (ended_at, retired_at) else {
+            return Err(invalid_subagent(
+                &id_text,
+                "terminal row is missing its outcome or lifecycle timestamps",
+            ));
+        };
+        if outcome.is_none() {
+            return Err(invalid_subagent(
+                &id_text,
+                "terminal row is missing its outcome or lifecycle timestamps",
+            ));
+        }
+        if ended_at_value < started_at || retired_at_value < ended_at_value {
+            return Err(invalid_subagent(
+                &id_text,
+                "terminal lifecycle timestamps are out of order",
+            ));
+        }
+    } else if outcome.is_some()
+        || input_tokens.is_some()
+        || output_tokens.is_some()
+        || ended_at.is_some()
+        || retired_at.is_some()
+    {
+        return Err(invalid_subagent(
+            &id_text,
+            "nonterminal row contains terminal outcome data",
+        ));
+    }
+    let notice = match mode {
+        SubagentMode::Detached => decode_completion_notice(
+            &id,
+            &id_text,
+            notice_id,
+            notified_at,
+            is_terminal,
+            ended_at,
+            CompletionNoticeKind::Detached,
+        )?,
+        SubagentMode::Spawn => decode_completion_notice(
+            &id,
+            &id_text,
+            notice_id,
+            notified_at,
+            is_terminal,
+            ended_at,
+            CompletionNoticeKind::Spawn,
+        )?,
+        SubagentMode::Await => {
+            if notice_id.is_some() || notified_at.is_some() {
+                return Err(invalid_subagent(
+                    &id_text,
+                    "operation-owned record contains completion notice data",
+                ));
+            }
+            NoticeState::Ineligible
+        }
+    };
+
+    Ok(SubagentRecord {
+        id,
+        parent_session_id: raw.parent_session_id.clone(),
+        child_session_id: raw.child_session_id,
+        continuation_of,
+        history_start_message_id,
+        ordinal,
+        occurrence: ToolCallOccurrence {
+            parent_session_id: raw.parent_session_id,
+            issuing_message_id: MessageId::from(raw.issuing_message_id),
+            call_id: ToolCallId::new(raw.delegate_call_id),
+        },
+        operation_id: raw.operation_id,
+        agent: raw.agent,
+        model: raw.model,
+        mode,
+        notice,
+        prompt: raw.prompt,
+        title: raw.title,
+        status,
+        outcome,
+        input_tokens,
+        output_tokens,
+        started_at,
+        ended_at,
+        retired_at,
+    })
+}
+
+fn decode_subagent_outcome(id: &str, stored_status: &str, json: &str) -> Result<Value> {
+    if json.len() > MAX_SUBAGENT_OUTCOME_BYTES {
+        return Err(HistoryError::SubagentOutcomeTooLarge {
+            actual_bytes: json.len(),
+            max_bytes: MAX_SUBAGENT_OUTCOME_BYTES,
+        });
+    }
+    let outcome: Value = serde_json::from_str(json)
+        .map_err(|source| invalid_subagent(id, format!("invalid outcome JSON: {source}")))?;
+    let status = outcome
+        .as_object()
+        .and_then(|object| object.get("status"))
+        .and_then(Value::as_str);
+    if status != Some(stored_status) {
+        return Err(invalid_subagent(
+            id,
+            format!("outcome status does not match stored status {stored_status:?}"),
+        ));
+    }
+    Ok(outcome)
+}
+
+fn encode_subagent_outcome(
+    id: &SubagentId,
+    status: SubagentTerminalStatus,
+    outcome: &Value,
+) -> Result<String> {
+    let stored_status = terminal_status_as_db_str(status);
+    let outcome_status = outcome
+        .as_object()
+        .and_then(|object| object.get("status"))
+        .and_then(Value::as_str);
+    if outcome_status != Some(stored_status) {
+        return Err(invalid_subagent(
+            id.as_str(),
+            format!("outcome status must be {stored_status:?}"),
+        ));
+    }
+    let encoded = serde_json::to_string(outcome).map_err(|source| HistoryError::Serialization {
+        kind: "subagent outcome",
+        source,
+    })?;
+    if encoded.len() > MAX_SUBAGENT_OUTCOME_BYTES {
+        return Err(HistoryError::SubagentOutcomeTooLarge {
+            actual_bytes: encoded.len(),
+            max_bytes: MAX_SUBAGENT_OUTCOME_BYTES,
+        });
+    }
+    Ok(encoded)
+}
+
+fn subagent_page_entry(raw: RawSubagent) -> SubagentPageEntry {
+    let ordinal = raw.ordinal;
+    let id = SubagentId::try_from(raw.id.clone()).ok();
+    let Some(id) = id else {
+        return SubagentPageEntry::Failure {
+            ordinal,
+            id: None,
+            error: invalid_subagent("<invalid>", "id is not canonical"),
+        };
+    };
+    let ordinal_error = if ordinal == 0 {
+        Some("ordinal must be positive")
+    } else if u16::try_from(ordinal).is_err() {
+        Some("ordinal is outside the supported range")
+    } else {
+        None
+    };
+    if let Some(detail) = ordinal_error {
+        let error = invalid_subagent(id.as_str(), detail);
+        return SubagentPageEntry::Failure {
+            ordinal,
+            id: Some(id),
+            error,
+        };
+    }
+    match decode_subagent(raw) {
+        Ok(record) => SubagentPageEntry::Record(Box::new(record)),
+        Err(error) => SubagentPageEntry::Failure {
+            ordinal,
+            id: Some(id),
+            error,
+        },
+    }
+}
+
+/// Builds a page from rows fetched with `LIMIT limit + 1`; the extra row only
+/// proves a continuation exists and is never emitted.
+fn subagent_page(rows: Vec<RawSubagent>, limit: u8, high_water_ordinal: i64) -> SubagentPage {
+    let has_more = rows.len() > usize::from(limit);
+    let entries = rows
+        .into_iter()
+        .take(usize::from(limit))
+        .map(subagent_page_entry)
+        .collect();
+    SubagentPage {
+        entries,
+        high_water_ordinal,
+        has_more,
+    }
+}
+
+fn completion_notice_page_entry(raw: RawSubagent) -> CompletionNoticePageEntry {
+    let id_text = raw.id.clone();
+    let subagent_id = SubagentId::try_from(id_text.clone()).ok();
+    let ordinal = raw.ordinal;
+    let notice = match &subagent_id {
+        None => Err(invalid_subagent("<invalid>", "id is not canonical")),
+        Some(id) => u16::try_from(ordinal)
+            .map_err(|_| invalid_subagent(id.as_str(), "ordinal is outside the supported range"))
+            .and_then(|parsed| {
+                if parsed == 0 {
+                    Err(invalid_subagent(id.as_str(), "ordinal must be positive"))
+                } else {
+                    Ok(parsed)
+                }
+            })
+            .and_then(|_| decode_subagent(raw))
+            .and_then(|record| {
+                let (kind, notice_id) = match record.notice {
+                    NoticeState::Ineligible => {
+                        return Err(HistoryError::CompletionNoticeIneligible {
+                            notice_id: NoticeId::for_subagent(&record.id).as_str().to_string(),
+                        });
+                    }
+                    NoticeState::Pending { kind, notice_id }
+                    | NoticeState::Delivered {
+                        kind, notice_id, ..
+                    } => (kind, notice_id),
+                };
+                let SubagentRecordStatus::Terminal(status) = record.status else {
+                    return Err(HistoryError::CompletionNoticeNotTerminal {
+                        notice_id: notice_id.as_str().to_string(),
+                    });
+                };
+                Ok(PendingCompletionNotice {
+                    kind,
+                    notice_id,
+                    subagent_id: record.id,
+                    ordinal: record.ordinal,
+                    title: crate::store::bounded_notice_title(kind, &record.title),
+                    status,
+                })
+            }),
+    };
+    CompletionNoticePageEntry {
+        subagent_id,
+        ordinal,
+        notice,
+    }
+}
+
+async fn update_subagent_finalization_failed(
+    connection: &mut sqlx::SqliteConnection,
+    parent_session_id: &str,
+    id: &SubagentId,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE subagents SET status = 'finalization_failed'
+          WHERE parent_session_id = ? AND id = ?
+            AND status IN ('running', 'cancelling')",
+    )
+    .bind(parent_session_id)
+    .bind(id.as_str())
+    .execute(&mut *connection)
+    .await?;
+    Ok(())
+}
+
+async fn fetch_subagent_by_id(
+    connection: &mut sqlx::SqliteConnection,
+    parent_session_id: &str,
+    id: &SubagentId,
+) -> Result<Option<SubagentRecord>> {
+    let raw = sqlx::query_as::<_, RawSubagent>(concat!(
+        "SELECT ",
+        subagent_columns!(),
+        " FROM subagents WHERE parent_session_id = ? AND id = ?"
+    ))
+    .bind(parent_session_id)
+    .bind(id.as_str())
+    .fetch_optional(connection)
+    .await?;
+    raw.map(decode_subagent).transpose()
+}
+
+async fn fetch_subagent_by_notice_id(
+    connection: &mut sqlx::SqliteConnection,
+    notice_id: &NoticeId,
+) -> Result<Option<SubagentRecord>> {
+    let raw = sqlx::query_as::<_, RawSubagent>(concat!(
+        "SELECT ",
+        subagent_columns!(),
+        " FROM subagents WHERE notice_id = ?"
+    ))
+    .bind(notice_id.as_str())
+    .fetch_optional(connection)
+    .await?;
+    raw.map(decode_subagent).transpose()
+}
+
+async fn validate_completion_notice_root(
+    connection: &mut sqlx::SqliteConnection,
+    parent_session_id: &str,
+) -> Result<()> {
+    let session: Option<(Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT parent_session_id, subagent_id FROM sessions WHERE session_id = ?")
+            .bind(parent_session_id)
+            .fetch_optional(&mut *connection)
+            .await?;
+    match session {
+        None => Err(HistoryError::UnknownSession {
+            session_id: parent_session_id.to_string(),
+        }),
+        Some((None, None)) => Ok(()),
+        Some(_) => Err(HistoryError::CompletionNoticeParentNotRoot {
+            session_id: parent_session_id.to_string(),
+        }),
+    }
+}
+
+async fn fetch_subagent_by_occurrence(
+    connection: &mut sqlx::SqliteConnection,
+    occurrence: &ToolCallOccurrence,
+) -> Result<Option<SubagentRecord>> {
+    let raw = sqlx::query_as::<_, RawSubagent>(concat!(
+        "SELECT ",
+        subagent_columns!(),
+        " FROM subagents WHERE parent_session_id = ? AND issuing_message_id = ? ",
+        "AND delegate_call_id = ?"
+    ))
+    .bind(&occurrence.parent_session_id)
+    .bind(occurrence.issuing_message_id.as_i64())
+    .bind(occurrence.call_id.as_str())
+    .fetch_optional(connection)
+    .await?;
+    raw.map(decode_subagent).transpose()
+}
+
+async fn validate_subagent_occurrence(
+    connection: &mut sqlx::SqliteConnection,
+    occurrence: &ToolCallOccurrence,
+) -> Result<()> {
+    let raw: Option<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT role, entry_kind, tool_calls_json FROM messages
+          WHERE session_id = ? AND id = ?",
+    )
+    .bind(&occurrence.parent_session_id)
+    .bind(occurrence.issuing_message_id.as_i64())
+    .fetch_optional(&mut *connection)
+    .await?;
+    let valid = match raw {
+        Some((role, entry_kind, Some(json))) if role == "assistant" && entry_kind == "message" => {
+            let calls: Vec<ToolCall> =
+                serde_json::from_str(&json).map_err(|source| HistoryError::InvalidMessage {
+                    session_id: occurrence.parent_session_id.clone(),
+                    source,
+                })?;
+            calls.iter().any(|call| call.id == occurrence.call_id)
+        }
+        _ => false,
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(HistoryError::InvalidSubagentOccurrence {
+            parent_session_id: occurrence.parent_session_id.clone(),
+            issuing_message_id: occurrence.issuing_message_id.as_i64(),
+        })
+    }
+}
+
+async fn register_subagent_in_transaction(
+    connection: &mut sqlx::SqliteConnection,
+    registration: &SubagentRegistration,
+    #[cfg(test)] registration_pause: Option<RegistrationPause>,
+) -> Result<SubagentRegistrationResult> {
+    let occurrence = &registration.occurrence;
+    validate_subagent_occurrence(connection, occurrence).await?;
+
+    if let Some(record) = fetch_subagent_by_occurrence(connection, occurrence).await? {
+        return Ok(SubagentRegistrationResult {
+            record,
+            created: false,
+        });
+    }
+
+    let parent: Option<(Option<String>,)> = sqlx::query_as(
+        "SELECT workspace FROM sessions
+          WHERE session_id = ? AND parent_session_id IS NULL AND subagent_id IS NULL",
+    )
+    .bind(&occurrence.parent_session_id)
+    .fetch_optional(&mut *connection)
+    .await?;
+    let Some((parent_workspace,)) = parent else {
+        return Err(HistoryError::UnknownSession {
+            session_id: occurrence.parent_session_id.clone(),
+        });
+    };
+
+    let id_exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM subagents WHERE id = ?)")
+        .bind(registration.id.as_str())
+        .fetch_one(&mut *connection)
+        .await?;
+    if id_exists {
+        return Err(HistoryError::SubagentIdentityConflict {
+            subagent_id: registration.id.as_str().to_string(),
+        });
+    }
+
+    let (continuation_of, history_start_message_id) = match &registration.continuation_of {
+        None => {
+            let session_exists: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sessions WHERE session_id = ?)")
+                    .bind(&registration.child_session_id)
+                    .fetch_one(&mut *connection)
+                    .await?;
+            if session_exists {
+                return Err(HistoryError::SubagentIdentityConflict {
+                    subagent_id: registration.id.as_str().to_string(),
+                });
+            }
+            let high_water: i64 = sqlx::query_scalar(
+                "SELECT COALESCE(MAX(id), 0) FROM messages WHERE session_id = ?",
+            )
+            .bind(&registration.child_session_id)
+            .fetch_one(&mut *connection)
+            .await?;
+            (None, high_water)
+        }
+        Some(source_id) => {
+            let source: Option<(String, String, String)> = sqlx::query_as(
+                "SELECT child_session_id, status, agent FROM subagents
+                  WHERE id = ? AND parent_session_id = ?",
+            )
+            .bind(source_id.as_str())
+            .bind(&occurrence.parent_session_id)
+            .fetch_optional(&mut *connection)
+            .await?;
+            let Some((source_session, source_status, source_agent)) = source else {
+                return Err(HistoryError::SubagentContinuationUnavailable {
+                    subagent_id: source_id.as_str().to_string(),
+                });
+            };
+            if source_session != registration.child_session_id || source_agent != registration.agent
+            {
+                return Err(HistoryError::SubagentContinuationUnavailable {
+                    subagent_id: source_id.as_str().to_string(),
+                });
+            }
+            if !matches!(
+                source_status.as_str(),
+                "completed" | "cancelled" | "killed" | "failed" | "budget_exhausted"
+            ) {
+                return Err(HistoryError::SubagentContinuationNotFinished {
+                    subagent_id: source_id.as_str().to_string(),
+                });
+            }
+
+            let session_owner: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+                "SELECT parent_session_id, subagent_id FROM sessions WHERE session_id = ?",
+            )
+            .bind(&registration.child_session_id)
+            .fetch_optional(&mut *connection)
+            .await?;
+            let Some((Some(parent_session_id), Some(session_subagent_id))) = session_owner else {
+                return Err(HistoryError::SubagentContinuationUnavailable {
+                    subagent_id: source_id.as_str().to_string(),
+                });
+            };
+            if parent_session_id != occurrence.parent_session_id {
+                return Err(HistoryError::SubagentContinuationUnavailable {
+                    subagent_id: source_id.as_str().to_string(),
+                });
+            }
+            let session_owner_exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM subagents
+                 WHERE id = ? AND parent_session_id = ? AND child_session_id = ?)",
+            )
+            .bind(&session_subagent_id)
+            .bind(&occurrence.parent_session_id)
+            .bind(&registration.child_session_id)
+            .fetch_one(&mut *connection)
+            .await?;
+            if !session_owner_exists {
+                return Err(HistoryError::SubagentContinuationUnavailable {
+                    subagent_id: source_id.as_str().to_string(),
+                });
+            }
+
+            let active_run: Option<(String,)> = sqlx::query_as(
+                "SELECT id FROM subagents WHERE child_session_id = ?
+                   AND status IN ('running', 'cancelling', 'finalization_failed')
+                  ORDER BY ordinal DESC LIMIT 1",
+            )
+            .bind(&registration.child_session_id)
+            .fetch_optional(&mut *connection)
+            .await?;
+            if let Some((subagent_id,)) = active_run {
+                return Err(HistoryError::SubagentContinuationInProgress { subagent_id });
+            }
+
+            let head: Option<(String, String, String)> = sqlx::query_as(
+                "SELECT id, status, agent FROM subagents
+                  WHERE child_session_id = ? AND parent_session_id = ?
+                  ORDER BY ordinal DESC LIMIT 1",
+            )
+            .bind(&registration.child_session_id)
+            .bind(&occurrence.parent_session_id)
+            .fetch_optional(&mut *connection)
+            .await?;
+            let Some((head_id, head_status, head_agent)) = head else {
+                return Err(HistoryError::SubagentContinuationUnavailable {
+                    subagent_id: source_id.as_str().to_string(),
+                });
+            };
+            if !matches!(
+                head_status.as_str(),
+                "completed" | "cancelled" | "killed" | "failed" | "budget_exhausted"
+            ) {
+                return Err(HistoryError::SubagentContinuationNotFinished {
+                    subagent_id: head_id,
+                });
+            }
+            if head_agent != registration.agent {
+                return Err(HistoryError::SubagentContinuationUnavailable {
+                    subagent_id: source_id.as_str().to_string(),
+                });
+            }
+            let head_id = SubagentId::try_from(head_id)
+                .map_err(|_| invalid_subagent(source_id.as_str(), "thread head id is invalid"))?;
+            let high_water: i64 = sqlx::query_scalar(
+                "SELECT COALESCE(MAX(id), 0) FROM messages WHERE session_id = ?",
+            )
+            .bind(&registration.child_session_id)
+            .fetch_one(&mut *connection)
+            .await?;
+            (Some(head_id), high_water)
+        }
+    };
+
+    let next_ordinal: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(ordinal), 0) + 1 FROM subagents WHERE parent_session_id = ?",
+    )
+    .bind(&occurrence.parent_session_id)
+    .fetch_one(&mut *connection)
+    .await?;
+    let ordinal =
+        u16::try_from(next_ordinal).map_err(|_| HistoryError::SubagentOrdinalExhausted {
+            parent_session_id: occurrence.parent_session_id.clone(),
+        })?;
+    let started_at = unix_millis(
+        registration.started_at,
+        registration.id.as_str(),
+        "started_at",
+    )?;
+    let notice_id = match registration.mode {
+        SubagentMode::Await => None,
+        SubagentMode::Spawn | SubagentMode::Detached => {
+            Some(NoticeId::for_subagent(&registration.id))
+        }
+    };
+
+    if registration.continuation_of.is_none() {
+        sqlx::query(
+            "INSERT INTO sessions (session_id, workspace, parent_session_id, subagent_id)
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(&registration.child_session_id)
+        .bind(parent_workspace)
+        .bind(&occurrence.parent_session_id)
+        .bind(registration.id.as_str())
+        .execute(&mut *connection)
+        .await
+        .map_err(|error| match &error {
+            sqlx::Error::Database(database) if database.is_unique_violation() => {
+                HistoryError::SubagentIdentityConflict {
+                    subagent_id: registration.id.as_str().to_string(),
+                }
+            }
+            _ => HistoryError::Database(error),
+        })?;
+    }
+
+    #[cfg(test)]
+    if let Some(pause) = registration_pause {
+        if pause.entered.send(()).is_err() {
+            return Err(invalid_subagent(
+                registration.id.as_str(),
+                "registration test checkpoint observer dropped",
+            ));
+        }
+        if pause.release.await.is_err() {
+            tracing::debug!(
+                subagent_id = %registration.id.as_str(),
+                "registration checkpoint released without a waiter"
+            );
+        }
+    }
+
+    sqlx::query(
+        "INSERT INTO subagents (
+             id, parent_session_id, child_session_id, continuation_of_id,
+             history_start_message_id, ordinal, issuing_message_id,
+             delegate_call_id, operation_id, runtime_key, agent, model, mode, prompt, title,
+             status, started_at, notice_id
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?)",
+    )
+    .bind(registration.id.as_str())
+    .bind(&occurrence.parent_session_id)
+    .bind(&registration.child_session_id)
+    .bind(continuation_of.as_ref().map(SubagentId::as_str))
+    .bind(history_start_message_id)
+    .bind(i64::from(ordinal))
+    .bind(occurrence.issuing_message_id.as_i64())
+    .bind(occurrence.call_id.as_str())
+    .bind(&registration.operation_id)
+    .bind(registration.runtime_key.as_str())
+    .bind(&registration.agent)
+    .bind(&registration.model)
+    .bind(mode_as_db_str(registration.mode))
+    .bind(&registration.prompt)
+    .bind(&registration.title)
+    .bind(started_at)
+    .bind(notice_id.as_ref().map(NoticeId::as_str))
+    .execute(&mut *connection)
+    .await
+    .map_err(|error| match &error {
+        sqlx::Error::Database(database) if database.is_unique_violation() => {
+            HistoryError::SubagentIdentityConflict {
+                subagent_id: registration.id.as_str().to_string(),
+            }
+        }
+        _ => HistoryError::Database(error),
+    })?;
+
+    let record = fetch_subagent_by_id(connection, &occurrence.parent_session_id, &registration.id)
+        .await?
+        .ok_or_else(|| {
+            invalid_subagent(registration.id.as_str(), "inserted row could not be read")
+        })?;
+    Ok(SubagentRegistrationResult {
+        record,
+        created: true,
+    })
+}
+
+fn same_terminal_write(
+    record: &SubagentRecord,
+    status: SubagentTerminalStatus,
+    outcome: &Value,
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    ended_at: SystemTime,
+    retired_at: SystemTime,
+) -> bool {
+    record.status == SubagentRecordStatus::Terminal(status)
+        && record.outcome.as_ref() == Some(outcome)
+        && record.input_tokens == input_tokens
+        && record.output_tokens == output_tokens
+        && record.ended_at == Some(ended_at)
+        && record.retired_at == Some(retired_at)
+}
+
 impl SqliteStore {
     /// Every entry with its id, oldest first.
     async fn load_identified(&self, session_id: &str) -> Result<Vec<(MessageId, HistoryEntry)>> {
@@ -382,16 +1482,217 @@ impl SqliteStore {
             .map(|raw| decode_entry(session_id, raw))
             .collect()
     }
+
+    /// Atomically reconciles one `finalization_failed` row with its child
+    /// interruption. Rows owned by another live runtime in this process are
+    /// left untouched so their owner can finish its own terminal write.
+    pub(crate) async fn reconcile_finalization_failed_subagent(
+        &self,
+        parent_session_id: &str,
+        id: &SubagentId,
+        requesting_runtime: &RuntimeKey,
+        outcome: &Value,
+    ) -> Result<Option<SubagentRecord>> {
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let Some(current) = fetch_subagent_by_id(&mut transaction, parent_session_id, id).await?
+        else {
+            transaction.rollback().await?;
+            return Ok(None);
+        };
+        if current.status != SubagentRecordStatus::FinalizationFailed {
+            transaction.rollback().await?;
+            return Ok(Some(current));
+        }
+        let owner_key: Option<String> = sqlx::query_scalar(
+            "SELECT runtime_key FROM subagents WHERE parent_session_id = ? AND id = ?",
+        )
+        .bind(parent_session_id)
+        .bind(id.as_str())
+        .fetch_one(&mut *transaction)
+        .await?;
+        if let Some(owner_key) = owner_key.as_deref()
+            && crate::identity::is_other_live_runtime(owner_key, requesting_runtime)
+        {
+            transaction.rollback().await?;
+            return Ok(Some(current));
+        }
+
+        let state_json: Option<String> =
+            sqlx::query_scalar("SELECT state_json FROM agent_states WHERE session_id = ?")
+                .bind(&current.child_session_id)
+                .fetch_optional(&mut *transaction)
+                .await?;
+        let state = match state_json {
+            Some(json) => {
+                serde_json::from_str(&json).map_err(|source| HistoryError::InvalidState {
+                    session_id: current.child_session_id.clone(),
+                    source,
+                })?
+            }
+            None => AgentState::Idle,
+        };
+        let unresolved = unresolved_calls(&state);
+        finalize_interruption_in_transaction(
+            &mut transaction,
+            &current.child_session_id,
+            &unresolved,
+            InterruptionCause::AgentFault,
+        )
+        .await?;
+
+        let outcome_json = encode_subagent_outcome(id, SubagentTerminalStatus::Failed, outcome)?;
+        let now = SystemTime::now();
+        let ended_millis = unix_millis(now, id.as_str(), "ended_at")?;
+        let retired_millis = unix_millis(now, id.as_str(), "retired_at")?;
+        sqlx::query(
+            "UPDATE subagents
+                SET status = ?, outcome = ?, input_tokens = NULL, output_tokens = NULL,
+                    ended_at = ?, retired_at = ?
+              WHERE parent_session_id = ? AND id = ? AND status = 'finalization_failed'",
+        )
+        .bind(terminal_status_as_db_str(SubagentTerminalStatus::Failed))
+        .bind(&outcome_json)
+        .bind(ended_millis)
+        .bind(retired_millis)
+        .bind(parent_session_id)
+        .bind(id.as_str())
+        .execute(&mut *transaction)
+        .await?;
+        let reconciled = fetch_subagent_by_id(&mut transaction, parent_session_id, id)
+            .await?
+            .ok_or_else(|| {
+                invalid_subagent(id.as_str(), "reconciled subagent row could not be read")
+            })?;
+        transaction.commit().await?;
+        Ok(Some(reconciled))
+    }
+}
+
+async fn finalize_interruption_in_transaction(
+    connection: &mut sqlx::SqliteConnection,
+    session_id: &str,
+    unresolved: &[ToolCallId],
+    cause: InterruptionCause,
+) -> Result<Vec<ToolCallId>> {
+    let already_interrupted: bool = sqlx::query_scalar(
+        "SELECT COALESCE((SELECT entry_kind = 'turn_interrupted'
+            FROM messages WHERE session_id = ? ORDER BY id DESC LIMIT 1), 0)",
+    )
+    .bind(session_id)
+    .fetch_one(&mut *connection)
+    .await?;
+    if already_interrupted {
+        return Ok(Vec::new());
+    }
+
+    // Provider call ids are request-local in practice. A model may reuse
+    // `call_1` on a later request, so a session-wide existence check would
+    // mistake the earlier result for the current occurrence and leave the
+    // later assistant tool call without a reply. Locate the newest
+    // assistant message that issued the unresolved calls and only inspect
+    // results written after that row.
+    let issuing_assistant_id = if unresolved.is_empty() {
+        0
+    } else {
+        let assistant_rows: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT id, tool_calls_json
+               FROM messages
+              WHERE session_id = ? AND role = 'assistant' AND entry_kind = 'message'
+                AND tool_calls_json IS NOT NULL
+              ORDER BY id DESC",
+        )
+        .bind(session_id)
+        .fetch_all(&mut *connection)
+        .await?;
+        assistant_rows
+            .into_iter()
+            .find_map(|(id, tool_calls_json)| {
+                let calls = serde_json::from_str::<Vec<ToolCall>>(&tool_calls_json).ok()?;
+                calls
+                    .iter()
+                    .any(|call| unresolved.contains(&call.id))
+                    .then_some(id)
+            })
+            .unwrap_or_else(|| {
+                // Zero admits every row, so the search stays session-wide.
+                // That is the safe direction of the two: a stale match only
+                // suppresses a cancellation record, where too narrow a
+                // window writes a second reply for a call that already has
+                // one.
+                tracing::warn!(
+                    session_id,
+                    unresolved = unresolved.len(),
+                    "no assistant message issues the unresolved tool calls; \
+                     falling back to a session-wide result search"
+                );
+                0
+            })
+    };
+
+    let cause_text = cause.as_db_str();
+    // One reading for the whole interruption, so a fault's cancelled tool
+    // rows and its closing marker carry the same time.
+    let interrupted_at_ms = now_unix_millis();
+    let mut cancelled = Vec::new();
+    for id in unresolved {
+        let has_result: bool = sqlx::query_scalar(
+            "SELECT COUNT(*) > 0 FROM messages
+             WHERE session_id = ? AND id > ? AND tool_call_id = ?
+               AND (role = 'tool' OR entry_kind = 'tool_cancelled')",
+        )
+        .bind(session_id)
+        .bind(issuing_assistant_id)
+        .bind(id.as_str())
+        .fetch_one(&mut *connection)
+        .await?;
+        if !has_result {
+            sqlx::query(
+                "INSERT INTO messages
+                 (session_id, role, content, tool_call_id, entry_kind, interruption_cause,
+                  created_at_ms)
+                 VALUES (?, 'tool', '', ?, 'tool_cancelled', ?, ?)",
+            )
+            .bind(session_id)
+            .bind(id.as_str())
+            .bind(cause_text)
+            .bind(interrupted_at_ms)
+            .execute(&mut *connection)
+            .await?;
+            cancelled.push(id.clone());
+        }
+    }
+    sqlx::query(
+        "INSERT INTO messages
+         (session_id, role, content, entry_kind, interruption_cause, created_at_ms)
+         VALUES (?, 'system', '', 'turn_interrupted', ?, ?)",
+    )
+    .bind(session_id)
+    .bind(cause_text)
+    .bind(interrupted_at_ms)
+    .execute(&mut *connection)
+    .await?;
+    sqlx::query(
+        "INSERT INTO agent_states (session_id, state_json) VALUES (?, ?)
+         ON CONFLICT(session_id) DO UPDATE SET state_json = excluded.state_json",
+    )
+    .bind(session_id)
+    .bind(Json(AgentState::Idle))
+    .execute(&mut *connection)
+    .await?;
+    Ok(cancelled)
 }
 
 #[async_trait]
 impl HistoryStore for SqliteStore {
-    async fn load_entries(&self, session_id: &str) -> Result<Vec<HistoryEntry>> {
+    async fn load_identified_entries(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<IdentifiedHistoryEntry>> {
         Ok(self
             .load_identified(session_id)
             .await?
             .into_iter()
-            .map(|(_, entry)| entry)
+            .map(|(id, entry)| IdentifiedHistoryEntry { id, entry })
             .collect())
     }
 
@@ -607,37 +1908,9 @@ impl HistoryStore for SqliteStore {
         Ok(boundary)
     }
 
-    async fn save_message(&self, session_id: &str, msg: Message) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO messages
-             (role, session_id, tool_call_id, content, tool_calls_json, reasoning, tool_status,
-              created_at_ms)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(&msg.role)
-        .bind(session_id)
-        .bind(&msg.tool_call_id)
-        .bind(&msg.content)
-        .bind(if msg.tool_calls.is_empty() {
-            None
-        } else {
-            Some(serde_json::to_string(&msg.tool_calls).map_err(|source| {
-                HistoryError::Serialization {
-                    kind: "tool calls",
-                    source,
-                }
-            })?)
-        })
-        .bind(&msg.reasoning)
-        .bind(msg.tool_status.map(|status| match status {
-            ToolOutcome::Ok => "ok",
-            ToolOutcome::Err => "err",
-            ToolOutcome::Cancelled => "cancelled",
-        }))
-        .bind(now_unix_millis())
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+    async fn append_message_identified(&self, session_id: &str, msg: Message) -> Result<MessageId> {
+        let mut connection = self.pool.acquire().await?;
+        append_message_identified_to(&mut connection, session_id, &msg).await
     }
 
     async fn save_messages(&self, session_id: &str, messages: &[Message]) -> Result<()> {
@@ -739,113 +2012,9 @@ impl HistoryStore for SqliteStore {
         unresolved: &[ToolCallId],
         cause: InterruptionCause,
     ) -> Result<Vec<ToolCallId>> {
-        let mut tx = self.pool.begin().await?;
-        let already_interrupted: bool = sqlx::query_scalar(
-            "SELECT COALESCE((SELECT entry_kind = 'turn_interrupted'
-                FROM messages WHERE session_id = ? ORDER BY id DESC LIMIT 1), 0)",
-        )
-        .bind(session_id)
-        .fetch_one(&mut *tx)
-        .await?;
-        if already_interrupted {
-            tx.rollback().await?;
-            return Ok(Vec::new());
-        }
-
-        // Provider call ids are request-local in practice. A model may reuse
-        // `call_1` on a later request, so a session-wide existence check would
-        // mistake the earlier result for the current occurrence and leave the
-        // later assistant tool call without a reply. Locate the newest
-        // assistant message that issued the unresolved calls and only inspect
-        // results written after that row.
-        let issuing_assistant_id = if unresolved.is_empty() {
-            0
-        } else {
-            let assistant_rows: Vec<(i64, String)> = sqlx::query_as(
-                "SELECT id, tool_calls_json
-                   FROM messages
-                  WHERE session_id = ? AND role = 'assistant' AND entry_kind = 'message'
-                    AND tool_calls_json IS NOT NULL
-                  ORDER BY id DESC",
-            )
-            .bind(session_id)
-            .fetch_all(&mut *tx)
-            .await?;
-            assistant_rows
-                .into_iter()
-                .find_map(|(id, tool_calls_json)| {
-                    let calls = serde_json::from_str::<Vec<ToolCall>>(&tool_calls_json).ok()?;
-                    calls
-                        .iter()
-                        .any(|call| unresolved.contains(&call.id))
-                        .then_some(id)
-                })
-                .unwrap_or_else(|| {
-                    // Zero admits every row, so the search stays session-wide.
-                    // That is the safe direction of the two: a stale match only
-                    // suppresses a cancellation record, where too narrow a
-                    // window writes a second reply for a call that already has
-                    // one.
-                    tracing::warn!(
-                        session_id,
-                        unresolved = unresolved.len(),
-                        "no assistant message issues the unresolved tool calls; \
-                         falling back to a session-wide result search"
-                    );
-                    0
-                })
-        };
-
-        let cause_text = cause.as_db_str();
-        // One reading for the whole interruption, so a fault's cancelled tool
-        // rows and its closing marker carry the same time.
-        let interrupted_at_ms = now_unix_millis();
-        let mut cancelled = Vec::new();
-        for id in unresolved {
-            let has_result: bool = sqlx::query_scalar(
-                "SELECT COUNT(*) > 0 FROM messages
-                 WHERE session_id = ? AND id > ? AND tool_call_id = ?
-                   AND (role = 'tool' OR entry_kind = 'tool_cancelled')",
-            )
-            .bind(session_id)
-            .bind(issuing_assistant_id)
-            .bind(id.as_str())
-            .fetch_one(&mut *tx)
-            .await?;
-            if !has_result {
-                sqlx::query(
-                    "INSERT INTO messages
-                     (session_id, role, content, tool_call_id, entry_kind, interruption_cause,
-                      created_at_ms)
-                     VALUES (?, 'tool', '', ?, 'tool_cancelled', ?, ?)",
-                )
-                .bind(session_id)
-                .bind(id.as_str())
-                .bind(cause_text)
-                .bind(interrupted_at_ms)
-                .execute(&mut *tx)
-                .await?;
-                cancelled.push(id.clone());
-            }
-        }
-        sqlx::query(
-            "INSERT INTO messages
-             (session_id, role, content, entry_kind, interruption_cause, created_at_ms)
-             VALUES (?, 'system', '', 'turn_interrupted', ?, ?)",
-        )
-        .bind(session_id)
-        .bind(cause_text)
-        .bind(interrupted_at_ms)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "INSERT INTO agent_states (session_id, state_json) VALUES (?, ?)
-             ON CONFLICT(session_id) DO UPDATE SET state_json = excluded.state_json",
-        )
-        .bind(session_id)
-        .bind(Json(AgentState::Idle))
-        .execute(&mut *tx)
-        .await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let cancelled =
+            finalize_interruption_in_transaction(&mut tx, session_id, unresolved, cause).await?;
         tx.commit().await?;
         Ok(cancelled)
     }
@@ -879,6 +2048,8 @@ impl HistoryStore for SqliteStore {
                     (SELECT workspace FROM sessions WHERE session_id = m.session_id),
                     MAX(m.created_at_ms)
                FROM messages m
+              LEFT JOIN sessions s ON s.session_id = m.session_id
+              WHERE s.parent_session_id IS NULL
               GROUP BY m.session_id
               ORDER BY MAX(m.id) DESC",
         )
@@ -993,6 +2164,700 @@ impl HistoryStore for SqliteStore {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    async fn register_subagent(
+        &self,
+        registration: SubagentRegistration,
+    ) -> Result<SubagentRegistrationResult> {
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        #[cfg(test)]
+        let registration_pause = self
+            .registration_pause
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let result = register_subagent_in_transaction(
+            &mut transaction,
+            &registration,
+            #[cfg(test)]
+            registration_pause,
+        )
+        .await;
+        match result {
+            Ok(result) => {
+                let created_by_this_transaction = result.created;
+                let commit_result = transaction.commit().await;
+                #[cfg(test)]
+                let commit_result = if commit_result.is_ok()
+                    && self.take_commit_reply_loss(CommitReplyLossPoint::Registration)
+                {
+                    Err(sqlx::Error::Protocol(
+                        "test-only lost registration commit acknowledgement".to_string(),
+                    ))
+                } else {
+                    commit_result
+                };
+                match commit_result {
+                    Ok(()) => Ok(result),
+                    Err(commit_error) => {
+                        match self
+                            .get_subagent_by_occurrence(&registration.occurrence)
+                            .await
+                        {
+                            Ok(Some(record)) => {
+                                let created = created_by_this_transaction
+                                    && record.id == registration.id
+                                    && record.child_session_id == registration.child_session_id;
+                                tracing::warn!(
+                                    subagent_id = %record.id.as_str(),
+                                    created,
+                                    %commit_error,
+                                    "subagent registration commit failed but its occurrence was found"
+                                );
+                                Ok(SubagentRegistrationResult { record, created })
+                            }
+                            Ok(None) => Err(HistoryError::Database(commit_error)),
+                            Err(reread_error) => {
+                                tracing::error!(
+                                    subagent_id = %registration.id.as_str(),
+                                    %commit_error,
+                                    %reread_error,
+                                    "subagent registration commit and occurrence confirmation both failed"
+                                );
+                                Err(HistoryError::Database(commit_error))
+                            }
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                if let Err(rollback_error) = transaction.rollback().await {
+                    tracing::warn!(
+                        subagent_id = %registration.id.as_str(),
+                        %rollback_error,
+                        "could not roll back failed subagent registration"
+                    );
+                }
+                Err(error)
+            }
+        }
+    }
+
+    async fn get_subagent(
+        &self,
+        parent_session_id: &str,
+        id: &SubagentId,
+    ) -> Result<Option<SubagentRecord>> {
+        let mut connection = self.pool.acquire().await?;
+        fetch_subagent_by_id(&mut connection, parent_session_id, id).await
+    }
+
+    async fn get_subagent_by_occurrence(
+        &self,
+        occurrence: &ToolCallOccurrence,
+    ) -> Result<Option<SubagentRecord>> {
+        let mut connection = self.pool.acquire().await?;
+        fetch_subagent_by_occurrence(&mut connection, occurrence).await
+    }
+
+    async fn list_subagents_page(
+        &self,
+        parent_session_id: &str,
+        after_ordinal: Option<i64>,
+        high_water_ordinal: Option<i64>,
+        limit: u8,
+    ) -> Result<SubagentPage> {
+        if !(1..=MAX_SUBAGENT_PAGE_SIZE).contains(&limit) {
+            return Err(HistoryError::InvalidSubagentPageLimit {
+                requested: limit,
+                max: MAX_SUBAGENT_PAGE_SIZE,
+            });
+        }
+
+        let high_water_ordinal =
+            match high_water_ordinal {
+                Some(high_water_ordinal) => high_water_ordinal,
+                None => sqlx::query_scalar(
+                    "SELECT COALESCE(MAX(ordinal), 0) FROM subagents WHERE parent_session_id = ?",
+                )
+                .bind(parent_session_id)
+                .fetch_one(&self.pool)
+                .await?,
+            };
+
+        let rows: Vec<RawSubagent> = sqlx::query_as(concat!(
+            "SELECT ",
+            subagent_columns!(),
+            " FROM subagents WHERE parent_session_id = ? AND (? IS NULL OR ordinal > ?) ",
+            "AND ordinal <= ? ",
+            "ORDER BY ordinal LIMIT ?"
+        ))
+        .bind(parent_session_id)
+        .bind(after_ordinal)
+        .bind(after_ordinal)
+        .bind(high_water_ordinal)
+        .bind(i64::from(limit) + 1)
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(subagent_page(rows, limit, high_water_ordinal))
+    }
+
+    async fn list_operation_subagents_page(
+        &self,
+        scope: SubagentOperationScope<'_>,
+        after_ordinal: Option<i64>,
+        high_water_ordinal: Option<i64>,
+        limit: u8,
+    ) -> Result<SubagentPage> {
+        if !(1..=MAX_SUBAGENT_PAGE_SIZE).contains(&limit) {
+            return Err(HistoryError::InvalidSubagentPageLimit {
+                requested: limit,
+                max: MAX_SUBAGENT_PAGE_SIZE,
+            });
+        }
+
+        let high_water_ordinal = match high_water_ordinal {
+            Some(high_water_ordinal) => high_water_ordinal,
+            None => {
+                sqlx::query_scalar(concat!(
+                    "SELECT COALESCE(MAX(ordinal), 0) FROM subagents ",
+                    "WHERE parent_session_id = ? AND operation_id = ? AND runtime_key = ?"
+                ))
+                .bind(scope.parent_session_id)
+                .bind(scope.operation_id)
+                .bind(scope.runtime_key.as_str())
+                .fetch_one(&self.pool)
+                .await?
+            }
+        };
+
+        let rows: Vec<RawSubagent> = sqlx::query_as(concat!(
+            "SELECT ",
+            subagent_columns!(),
+            " FROM subagents WHERE parent_session_id = ? AND operation_id = ? ",
+            "AND runtime_key = ? AND (? IS NULL OR ordinal > ?) AND ordinal <= ? ",
+            "ORDER BY ordinal LIMIT ?"
+        ))
+        .bind(scope.parent_session_id)
+        .bind(scope.operation_id)
+        .bind(scope.runtime_key.as_str())
+        .bind(after_ordinal)
+        .bind(after_ordinal)
+        .bind(high_water_ordinal)
+        .bind(i64::from(limit) + 1)
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(subagent_page(rows, limit, high_water_ordinal))
+    }
+
+    async fn mark_subagent_cancelling(
+        &self,
+        parent_session_id: &str,
+        id: &SubagentId,
+    ) -> Result<Option<SubagentRecord>> {
+        let mut connection = self.pool.acquire().await?;
+        sqlx::query(
+            "UPDATE subagents SET status = 'cancelling'
+              WHERE parent_session_id = ? AND id = ? AND status = 'running'",
+        )
+        .bind(parent_session_id)
+        .bind(id.as_str())
+        .execute(&mut *connection)
+        .await?;
+        fetch_subagent_by_id(&mut connection, parent_session_id, id).await
+    }
+
+    async fn mark_subagent_finalization_failed(
+        &self,
+        parent_session_id: &str,
+        id: &SubagentId,
+    ) -> Result<Option<SubagentRecord>> {
+        let mut connection = self.pool.acquire().await?;
+        update_subagent_finalization_failed(&mut connection, parent_session_id, id).await?;
+        fetch_subagent_by_id(&mut connection, parent_session_id, id).await
+    }
+
+    async fn checkpoint_subagent_finalization_failed(
+        &self,
+        parent_session_id: &str,
+        id: &SubagentId,
+    ) -> Result<SubagentFinalizationCheckpoint> {
+        let mut connection = self.pool.acquire().await?;
+        update_subagent_finalization_failed(&mut connection, parent_session_id, id).await?;
+        let status: Option<String> = sqlx::query_scalar(
+            "SELECT status FROM subagents WHERE parent_session_id = ? AND id = ?",
+        )
+        .bind(parent_session_id)
+        .bind(id.as_str())
+        .fetch_optional(&mut *connection)
+        .await?;
+        let Some(status) = status else {
+            return Ok(SubagentFinalizationCheckpoint::Missing);
+        };
+        match record_status_from_db_str(id.as_str(), &status)? {
+            SubagentRecordStatus::FinalizationFailed => Ok(SubagentFinalizationCheckpoint::Marked),
+            SubagentRecordStatus::Terminal(_) => {
+                Ok(SubagentFinalizationCheckpoint::AlreadyTerminal)
+            }
+            SubagentRecordStatus::Running | SubagentRecordStatus::Cancelling => {
+                Err(HistoryError::SubagentTerminalCommitUnconfirmed {
+                    subagent_id: id.as_str().to_string(),
+                })
+            }
+        }
+    }
+
+    async fn finish_subagent(
+        &self,
+        parent_session_id: &str,
+        id: &SubagentId,
+        update: SubagentTerminalUpdate,
+    ) -> Result<SubagentTerminalWrite> {
+        let outcome_json = encode_subagent_outcome(id, update.status, &update.outcome)?;
+        if update.retired_at < update.ended_at {
+            return Err(invalid_subagent(
+                id.as_str(),
+                "retired_at precedes ended_at",
+            ));
+        }
+        let input_tokens = update
+            .input_tokens
+            .map(|tokens| {
+                i64::try_from(tokens).map_err(|_| {
+                    invalid_subagent(
+                        id.as_str(),
+                        "input token count exceeds SQLite's integer range",
+                    )
+                })
+            })
+            .transpose()?;
+        let output_tokens = update
+            .output_tokens
+            .map(|tokens| {
+                i64::try_from(tokens).map_err(|_| {
+                    invalid_subagent(
+                        id.as_str(),
+                        "output token count exceeds SQLite's integer range",
+                    )
+                })
+            })
+            .transpose()?;
+        let ended_millis = unix_millis(update.ended_at, id.as_str(), "ended_at")?;
+        let retired_millis = unix_millis(update.retired_at, id.as_str(), "retired_at")?;
+        let ended_at = from_unix_millis(ended_millis, id.as_str(), "ended_at")?;
+        let retired_at = from_unix_millis(retired_millis, id.as_str(), "retired_at")?;
+        if retired_at < ended_at {
+            return Err(invalid_subagent(
+                id.as_str(),
+                "retired_at precedes ended_at",
+            ));
+        }
+
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let Some(current) = fetch_subagent_by_id(&mut transaction, parent_session_id, id).await?
+        else {
+            transaction.rollback().await?;
+            return Ok(SubagentTerminalWrite::NotFound);
+        };
+        #[cfg(test)]
+        if let Some(pause) = self.take_terminal_read_pause_for_test(id) {
+            if pause.entered.send(()).is_err() {
+                return Err(invalid_subagent(
+                    id.as_str(),
+                    "terminal test checkpoint observer dropped",
+                ));
+            }
+            if pause.release.await.is_err() {
+                tracing::debug!(
+                    subagent_id = %id.as_str(),
+                    "terminal test checkpoint released without a waiter"
+                );
+            }
+        }
+        if let SubagentRecordStatus::Terminal(_) = current.status {
+            transaction.rollback().await?;
+            return if same_terminal_write(
+                &current,
+                update.status,
+                &update.outcome,
+                input_tokens.map(|value| value as u64),
+                output_tokens.map(|value| value as u64),
+                ended_at,
+                retired_at,
+            ) {
+                Ok(SubagentTerminalWrite::AlreadyApplied)
+            } else {
+                Ok(SubagentTerminalWrite::AlreadyTerminal(Box::new(current)))
+            };
+        }
+        if update.ended_at < current.started_at {
+            transaction.rollback().await?;
+            return Err(invalid_subagent(
+                id.as_str(),
+                "ended_at precedes started_at",
+            ));
+        }
+
+        let result = sqlx::query(
+            "UPDATE subagents
+                SET status = ?, outcome = ?, input_tokens = ?, output_tokens = ?,
+                    ended_at = ?, retired_at = ?
+              WHERE parent_session_id = ? AND id = ?
+                AND status IN ('running', 'cancelling', 'finalization_failed')",
+        )
+        .bind(terminal_status_as_db_str(update.status))
+        .bind(&outcome_json)
+        .bind(input_tokens)
+        .bind(output_tokens)
+        .bind(ended_millis)
+        .bind(retired_millis)
+        .bind(parent_session_id)
+        .bind(id.as_str())
+        .execute(&mut *transaction)
+        .await?;
+        if result.rows_affected() == 0 {
+            let latest = fetch_subagent_by_id(&mut transaction, parent_session_id, id).await?;
+            transaction.rollback().await?;
+            return match latest {
+                Some(record) if matches!(record.status, SubagentRecordStatus::Terminal(_)) => {
+                    if same_terminal_write(
+                        &record,
+                        update.status,
+                        &update.outcome,
+                        input_tokens.map(|value| value as u64),
+                        output_tokens.map(|value| value as u64),
+                        ended_at,
+                        retired_at,
+                    ) {
+                        Ok(SubagentTerminalWrite::AlreadyApplied)
+                    } else {
+                        Ok(SubagentTerminalWrite::AlreadyTerminal(Box::new(record)))
+                    }
+                }
+                Some(_) => Err(HistoryError::SubagentTerminalCommitUnconfirmed {
+                    subagent_id: id.as_str().to_string(),
+                }),
+                None => Ok(SubagentTerminalWrite::NotFound),
+            };
+        }
+
+        let commit_result = transaction.commit().await;
+        #[cfg(test)]
+        let commit_result = if commit_result.is_ok()
+            && self.take_commit_reply_loss(CommitReplyLossPoint::Terminal)
+        {
+            Err(sqlx::Error::Protocol(
+                "test-only lost terminal commit acknowledgement".to_string(),
+            ))
+        } else {
+            commit_result
+        };
+        match commit_result {
+            Ok(()) => Ok(SubagentTerminalWrite::Applied),
+            Err(commit_error) => match self.get_subagent(parent_session_id, id).await {
+                Ok(Some(record))
+                    if same_terminal_write(
+                        &record,
+                        update.status,
+                        &update.outcome,
+                        input_tokens.map(|value| value as u64),
+                        output_tokens.map(|value| value as u64),
+                        ended_at,
+                        retired_at,
+                    ) =>
+                {
+                    Ok(SubagentTerminalWrite::AlreadyApplied)
+                }
+                Ok(Some(record)) if matches!(record.status, SubagentRecordStatus::Terminal(_)) => {
+                    Ok(SubagentTerminalWrite::AlreadyTerminal(Box::new(record)))
+                }
+                Ok(_) => {
+                    tracing::error!(
+                        subagent_id = %id.as_str(),
+                        %commit_error,
+                        "terminal subagent commit could not be confirmed after reread"
+                    );
+                    Err(HistoryError::SubagentTerminalCommitUnconfirmed {
+                        subagent_id: id.as_str().to_string(),
+                    })
+                }
+                Err(read_error) => {
+                    tracing::error!(
+                        subagent_id = %id.as_str(),
+                        %commit_error,
+                        %read_error,
+                        "terminal subagent commit and confirmation reread both failed"
+                    );
+                    Err(HistoryError::SubagentTerminalCommitUnconfirmed {
+                        subagent_id: id.as_str().to_string(),
+                    })
+                }
+            },
+        }
+    }
+
+    async fn load_reconcilable_subagents(
+        &self,
+        parent_session_id: &str,
+    ) -> Result<Vec<SubagentPageEntry>> {
+        let rows: Vec<RawSubagent> = sqlx::query_as(concat!(
+            "SELECT ",
+            subagent_columns!(),
+            " FROM subagents WHERE parent_session_id = ? ",
+            "AND status IN ('running', 'cancelling', 'finalization_failed') ORDER BY ordinal"
+        ))
+        .bind(parent_session_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(subagent_page_entry).collect())
+    }
+
+    async fn insert_completion_notice(
+        &self,
+        parent_session_id: &str,
+        notice_id: &NoticeId,
+        message: Message,
+    ) -> Result<DeliveryOutcome> {
+        if message.content.len() > MAX_NOTICE_BYTES {
+            return Err(HistoryError::CompletionNoticeTooLarge {
+                actual_bytes: message.content.len(),
+                max_bytes: MAX_NOTICE_BYTES,
+            });
+        }
+
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        validate_completion_notice_root(&mut transaction, parent_session_id).await?;
+        let Some(record) = fetch_subagent_by_notice_id(&mut transaction, notice_id).await? else {
+            return Err(HistoryError::UnknownCompletionNotice {
+                notice_id: notice_id.as_str().to_string(),
+            });
+        };
+        if record.parent_session_id != parent_session_id {
+            return Err(HistoryError::CompletionNoticeParentMismatch {
+                notice_id: notice_id.as_str().to_string(),
+            });
+        }
+        let (kind, validated_notice_id, already_delivered) = match &record.notice {
+            NoticeState::Ineligible => {
+                return Err(HistoryError::CompletionNoticeIneligible {
+                    notice_id: notice_id.as_str().to_string(),
+                });
+            }
+            NoticeState::Pending { kind, notice_id } => (kind, notice_id, false),
+            NoticeState::Delivered {
+                kind, notice_id, ..
+            } => (kind, notice_id, true),
+        };
+        let SubagentRecordStatus::Terminal(status) = record.status else {
+            return Err(HistoryError::CompletionNoticeNotTerminal {
+                notice_id: validated_notice_id.as_str().to_string(),
+            });
+        };
+        let expected_message = PendingCompletionNotice {
+            kind: *kind,
+            notice_id: validated_notice_id.clone(),
+            subagent_id: record.id.clone(),
+            ordinal: record.ordinal,
+            title: crate::store::bounded_notice_title(*kind, &record.title),
+            status,
+        }
+        .message();
+        if message != expected_message {
+            return Err(HistoryError::InvalidCompletionNotice {
+                notice_id: validated_notice_id.as_str().to_string(),
+                detail:
+                    "message must be the bounded id, title, status, and result-retrieval notice"
+                        .to_string(),
+            });
+        }
+        if already_delivered {
+            transaction.rollback().await?;
+            return Ok(DeliveryOutcome::AlreadyDelivered);
+        }
+
+        let now = SystemTime::now();
+        let notified_at = unix_millis(now, validated_notice_id.as_str(), "notified_at")?;
+        let ended_at = record
+            .ended_at
+            .ok_or_else(|| HistoryError::InvalidCompletionNotice {
+                notice_id: validated_notice_id.as_str().to_string(),
+                detail: "terminal child is missing its end time".to_string(),
+            })?;
+        let ended_at = unix_millis(ended_at, validated_notice_id.as_str(), "ended_at")?;
+        if notified_at < ended_at {
+            return Err(HistoryError::InvalidCompletionNotice {
+                notice_id: validated_notice_id.as_str().to_string(),
+                detail: "delivery clock is before the child terminal time".to_string(),
+            });
+        }
+
+        append_message_identified_to(&mut transaction, parent_session_id, &message).await?;
+        let update = sqlx::query(
+            "UPDATE subagents SET notified_at = ?
+              WHERE parent_session_id = ? AND notice_id = ? AND mode IN ('detached', 'spawn')
+                AND notified_at IS NULL
+                AND status IN ('completed', 'cancelled', 'killed', 'failed', 'budget_exhausted')",
+        )
+        .bind(notified_at)
+        .bind(parent_session_id)
+        .bind(validated_notice_id.as_str())
+        .execute(&mut *transaction)
+        .await?;
+        if update.rows_affected() != 1 {
+            return Err(HistoryError::CompletionNoticeDeliveryUnconfirmed {
+                notice_id: validated_notice_id.as_str().to_string(),
+            });
+        }
+
+        #[cfg(test)]
+        {
+            let pause = self
+                .completion_notice_pause
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(pause) = pause {
+                if pause.entered.send(()).is_err() {
+                    return Err(HistoryError::InvalidCompletionNotice {
+                        notice_id: validated_notice_id.as_str().to_string(),
+                        detail: "delivery test checkpoint observer dropped".to_string(),
+                    });
+                }
+                if pause.release.await.is_err() {
+                    tracing::debug!(
+                        notice_id = %validated_notice_id.as_str(),
+                        "completion notice checkpoint released without a waiter"
+                    );
+                }
+            }
+        }
+
+        let commit_result = transaction.commit().await;
+        #[cfg(test)]
+        let commit_result = if commit_result.is_ok()
+            && self.take_commit_reply_loss(CommitReplyLossPoint::CompletionNotice)
+        {
+            Err(sqlx::Error::Protocol(
+                "test-only lost completion notice commit acknowledgement".to_string(),
+            ))
+        } else {
+            commit_result
+        };
+        match commit_result {
+            Ok(()) => Ok(DeliveryOutcome::Delivered),
+            Err(commit_error) => {
+                match self
+                    .get_completion_notice_delivery(parent_session_id, validated_notice_id)
+                    .await
+                {
+                    Ok(Some(record)) => {
+                        let confirmed = match record.notice {
+                            NoticeState::Ineligible | NoticeState::Pending { .. } => false,
+                            NoticeState::Delivered {
+                                kind: delivered_kind,
+                                notice_id: delivered_notice_id,
+                                ..
+                            } => {
+                                delivered_kind == *kind
+                                    && &delivered_notice_id == validated_notice_id
+                            }
+                        };
+                        if confirmed {
+                            Ok(DeliveryOutcome::AlreadyDelivered)
+                        } else {
+                            tracing::error!(
+                                notice_id = %validated_notice_id.as_str(),
+                                %commit_error,
+                                "completion notice commit could not be confirmed after reread"
+                            );
+                            Err(HistoryError::Database(commit_error))
+                        }
+                    }
+                    Ok(None) => {
+                        tracing::error!(
+                            notice_id = %validated_notice_id.as_str(),
+                            %commit_error,
+                            "completion notice commit could not be confirmed after reread"
+                        );
+                        Err(HistoryError::Database(commit_error))
+                    }
+                    Err(read_error) => {
+                        tracing::error!(
+                            notice_id = %validated_notice_id.as_str(),
+                            %commit_error,
+                            %read_error,
+                            "completion notice commit and confirmation reread both failed"
+                        );
+                        Err(HistoryError::Database(commit_error))
+                    }
+                }
+            }
+        }
+    }
+
+    async fn list_pending_completion_notices_page(
+        &self,
+        parent_session_id: &str,
+        after_ordinal: Option<i64>,
+        high_water_ordinal: Option<i64>,
+        limit: u8,
+    ) -> Result<CompletionNoticePage> {
+        if !(1..=MAX_COMPLETION_NOTICE_PAGE_SIZE).contains(&limit) {
+            return Err(HistoryError::InvalidCompletionNoticePageLimit {
+                requested: limit,
+                max: MAX_COMPLETION_NOTICE_PAGE_SIZE,
+            });
+        }
+
+        let mut connection = self.pool.acquire().await?;
+        validate_completion_notice_root(&mut connection, parent_session_id).await?;
+        let high_water_ordinal = match high_water_ordinal {
+            Some(high_water_ordinal) => high_water_ordinal,
+            None => {
+                let max_ordinal: i64 = sqlx::query_scalar(
+                    "SELECT COALESCE(MAX(ordinal), 0) FROM subagents
+                      WHERE parent_session_id = ? AND notified_at IS NULL
+                        AND (mode = 'detached' OR notice_id IS NOT NULL)
+                        AND status NOT IN ('running', 'cancelling', 'finalization_failed')",
+                )
+                .bind(parent_session_id)
+                .fetch_one(&mut *connection)
+                .await?;
+                max_ordinal
+            }
+        };
+
+        let rows: Vec<RawSubagent> = sqlx::query_as(concat!(
+            "SELECT ",
+            subagent_columns!(),
+            " FROM subagents WHERE parent_session_id = ? AND notified_at IS NULL ",
+            "AND (mode = 'detached' OR notice_id IS NOT NULL) ",
+            "AND status NOT IN ('running', 'cancelling', 'finalization_failed') ",
+            "AND (? IS NULL OR ordinal > ?) AND ordinal <= ? ",
+            "ORDER BY ordinal LIMIT ?"
+        ))
+        .bind(parent_session_id)
+        .bind(after_ordinal)
+        .bind(after_ordinal)
+        .bind(high_water_ordinal)
+        .bind(i64::from(limit) + 1)
+        .fetch_all(&mut *connection)
+        .await?;
+
+        let has_more = rows.len() > usize::from(limit);
+        let entries = rows
+            .into_iter()
+            .take(usize::from(limit))
+            .map(completion_notice_page_entry)
+            .collect::<Vec<_>>();
+        Ok(CompletionNoticePage {
+            entries,
+            high_water_ordinal,
+            has_more,
+        })
     }
 }
 
@@ -1122,6 +2987,1012 @@ mod tests {
     };
     use crate::tools::{ApprovalReason, GrantKey, GrantScope, PermissionRule};
     use std::time::{Duration, SystemTime};
+
+    mod subagents {
+        use super::super::SqliteStore;
+        use crate::{
+            history::ToolCallOccurrence,
+            identity::{RuntimeKey, SubagentId},
+            providers::{ToolCall, ToolCallId},
+            store::{
+                HistoryError, HistoryStore, MAX_SUBAGENT_OUTCOME_BYTES, MAX_SUBAGENT_PAGE_SIZE,
+                Message, MessageId, Role, SubagentFinalizationCheckpoint, SubagentMode,
+                SubagentOperationScope, SubagentPage, SubagentPageEntry, SubagentRecordStatus,
+                SubagentRegistration, SubagentTerminalStatus, SubagentTerminalUpdate,
+                SubagentTerminalWrite, WorkspaceKey,
+            },
+        };
+        use std::time::{Duration, SystemTime};
+
+        const ROOT: &str = "root";
+
+        fn id(number: u8) -> SubagentId {
+            let text = format!("sa_{number:032x}");
+            SubagentId::try_from(text).expect("fixture id is canonical")
+        }
+
+        fn message(role: Role, content: &str, tool_calls: Vec<ToolCall>) -> Message {
+            Message {
+                role,
+                content: content.to_string(),
+                tool_call_id: None,
+                tool_calls,
+                reasoning: None,
+                tool_status: None,
+            }
+        }
+
+        fn tool_call(id: &str) -> ToolCall {
+            ToolCall {
+                id: ToolCallId::from(id),
+                name: "delegate".to_string(),
+                args: "{}".to_string().into(),
+            }
+        }
+
+        fn registration(
+            id: SubagentId,
+            child_session_id: &str,
+            message_id: MessageId,
+            call_id: &str,
+            started_at: SystemTime,
+        ) -> SubagentRegistration {
+            SubagentRegistration {
+                id,
+                child_session_id: child_session_id.to_string(),
+                continuation_of: None,
+                occurrence: ToolCallOccurrence {
+                    parent_session_id: ROOT.to_string(),
+                    issuing_message_id: message_id,
+                    call_id: ToolCallId::from(call_id),
+                },
+                operation_id: Some("op-1".to_string()),
+                runtime_key: crate::identity::RuntimeKey::generate()
+                    .expect("runtime key generates"),
+                agent: "build".to_string(),
+                model: "test-model".to_string(),
+                mode: SubagentMode::Spawn,
+                prompt: "inspect the fixture".to_string(),
+                title: "fixture".to_string(),
+                started_at,
+            }
+        }
+
+        fn outcome(status: &str) -> serde_json::Value {
+            serde_json::json!({
+                "status": status,
+                "summary": "finished",
+                "changed_files": {
+                    "tracked": [],
+                    "shared": [],
+                    "untracked_writes_possible": false,
+                    "truncated": false
+                },
+                "verification": [],
+                "unresolved": [],
+                "truncation": {
+                    "summary": false,
+                    "verification": false,
+                    "unresolved": false
+                }
+            })
+        }
+
+        async fn seeded() -> (SqliteStore, MessageId) {
+            let store = SqliteStore::connect(":memory:").await.unwrap();
+            store
+                .register_session(ROOT, &WorkspaceKey::from("/tmp/subagents".to_string()))
+                .await
+                .unwrap();
+            store
+                .save_message(ROOT, message(Role::User, "root task", Vec::new()))
+                .await
+                .unwrap();
+            let message_id = store
+                .append_message_identified(
+                    ROOT,
+                    message(
+                        Role::Assistant,
+                        "delegating",
+                        vec![
+                            tool_call("call_1"),
+                            tool_call("call_2"),
+                            tool_call("call_3"),
+                        ],
+                    ),
+                )
+                .await
+                .unwrap();
+            (store, message_id)
+        }
+
+        async fn register(
+            store: &SqliteStore,
+            message_id: MessageId,
+            number: u8,
+            call_id: &str,
+        ) -> SubagentRegistrationResult {
+            store
+                .register_subagent(registration(
+                    id(number),
+                    &format!("child-{number}"),
+                    message_id,
+                    call_id,
+                    SystemTime::now(),
+                ))
+                .await
+                .unwrap()
+        }
+
+        use crate::store::SubagentRegistrationResult;
+
+        #[tokio::test]
+        async fn registration_validates_and_replays_the_exact_occurrence() {
+            let (store, message_id) = seeded().await;
+            let first = register(&store, message_id, 1, "call_1").await;
+            assert!(first.created);
+            assert_eq!(first.record.ordinal, 1);
+
+            let replay = store
+                .register_subagent(registration(
+                    id(9),
+                    "unused-child",
+                    message_id,
+                    "call_1",
+                    SystemTime::now() + Duration::from_secs(10),
+                ))
+                .await
+                .unwrap();
+            assert!(!replay.created);
+            assert_eq!(replay.record, first.record);
+
+            let invalid = store
+                .register_subagent(registration(
+                    id(2),
+                    "invalid-child",
+                    message_id,
+                    "unknown-call",
+                    SystemTime::now(),
+                ))
+                .await
+                .expect_err("a non-issued call cannot own a child");
+            assert!(matches!(
+                invalid,
+                HistoryError::InvalidSubagentOccurrence { .. }
+            ));
+            let child_count: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE parent_session_id = ?")
+                    .bind(ROOT)
+                    .fetch_one(&store.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(child_count, 1, "invalid registration must be atomic");
+        }
+
+        #[tokio::test]
+        async fn identified_append_and_full_load_keep_the_database_row_id() {
+            let (store, message_id) = seeded().await;
+            let identified = store.load_identified_entries(ROOT).await.unwrap();
+
+            assert!(identified.iter().any(|entry| {
+                entry.id == message_id
+                    && matches!(&entry.entry, crate::store::HistoryEntry::Message(message)
+                        if message.content == "delegating")
+            }));
+            let flattened = store.load_entries(ROOT).await.unwrap();
+            assert!(flattened.iter().any(|entry| {
+                matches!(entry, crate::store::HistoryEntry::Message(message)
+                    if message.content == "delegating")
+            }));
+        }
+
+        #[tokio::test]
+        async fn provider_call_id_reuse_is_scoped_to_its_message_row() {
+            let (store, first_message) = seeded().await;
+            let first = register(&store, first_message, 1, "call_1").await;
+            let second_message = store
+                .append_message_identified(
+                    ROOT,
+                    message(Role::Assistant, "later call", vec![tool_call("call_1")]),
+                )
+                .await
+                .unwrap();
+            let second = store
+                .register_subagent(registration(
+                    id(2),
+                    "child-2",
+                    second_message,
+                    "call_1",
+                    SystemTime::now(),
+                ))
+                .await
+                .unwrap();
+
+            let first_occurrence = ToolCallOccurrence {
+                parent_session_id: ROOT.to_string(),
+                issuing_message_id: first_message,
+                call_id: ToolCallId::from("call_1"),
+            };
+            let second_occurrence = ToolCallOccurrence {
+                issuing_message_id: second_message,
+                ..first_occurrence.clone()
+            };
+            assert_eq!(
+                store
+                    .get_subagent_by_occurrence(&first_occurrence)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .id,
+                first.record.id
+            );
+            assert_eq!(
+                store
+                    .get_subagent_by_occurrence(&second_occurrence)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .id,
+                second.record.id
+            );
+            assert_ne!(first.record.ordinal, second.record.ordinal);
+        }
+
+        #[tokio::test]
+        async fn keyset_pages_keep_corrupt_rows_as_slots_and_obey_high_water() {
+            let (store, message_id) = seeded().await;
+            for (number, call_id) in [(1, "call_1"), (2, "call_2"), (3, "call_3")] {
+                register(&store, message_id, number, call_id).await;
+            }
+            let page_one = store
+                .list_subagents_page(ROOT, None, None, 2)
+                .await
+                .unwrap();
+            assert_eq!(page_one.entries.len(), 2);
+            assert!(page_one.has_more);
+            assert_eq!(page_one.high_water_ordinal, 3);
+            assert_eq!(page_one.entries[0].ordinal(), 1);
+            assert_eq!(page_one.entries[1].ordinal(), 2);
+            assert!(matches!(&page_one.entries[1], SubagentPageEntry::Record(_)));
+
+            sqlx::query("UPDATE subagents SET outcome = '{bad json' WHERE ordinal = 2")
+                .execute(&store.pool)
+                .await
+                .unwrap();
+            let page_one = store
+                .list_subagents_page(ROOT, None, None, 2)
+                .await
+                .unwrap();
+            assert!(matches!(&page_one.entries[0], SubagentPageEntry::Record(_)));
+            assert!(matches!(
+                &page_one.entries[1],
+                SubagentPageEntry::Failure {
+                    ordinal: 2,
+                    id: Some(found),
+                    ..
+                } if found == &id(2)
+            ));
+
+            let page_two = store
+                .list_subagents_page(ROOT, Some(2), Some(page_one.high_water_ordinal), 2)
+                .await
+                .unwrap();
+            assert_eq!(page_two.entries.len(), 1);
+            assert_eq!(page_two.entries[0].ordinal(), 3);
+
+            store
+                .append_message_identified(
+                    ROOT,
+                    message(Role::Assistant, "later", vec![tool_call("call_4")]),
+                )
+                .await
+                .unwrap();
+            let later_message: i64 = sqlx::query_scalar(
+                "SELECT id FROM messages WHERE session_id = ? AND content = 'later'",
+            )
+            .bind(ROOT)
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+            let later_message = MessageId::from(later_message);
+            store
+                .register_subagent(registration(
+                    id(4),
+                    "child-4",
+                    later_message,
+                    "call_4",
+                    SystemTime::now(),
+                ))
+                .await
+                .unwrap();
+            assert!(
+                store
+                    .list_subagents_page(ROOT, Some(3), Some(page_one.high_water_ordinal), 2)
+                    .await
+                    .unwrap()
+                    .entries
+                    .is_empty()
+            );
+            let later_page = store
+                .list_subagents_page(ROOT, Some(3), None, 2)
+                .await
+                .unwrap();
+            let expected_id = id(4);
+            assert_eq!(later_page.entries[0].id(), Some(&expected_id));
+        }
+
+        async fn seeded_with_calls(count: u8) -> (SqliteStore, MessageId) {
+            let store = SqliteStore::connect(":memory:").await.unwrap();
+            store
+                .register_session(ROOT, &WorkspaceKey::from("/tmp/subagents".to_string()))
+                .await
+                .unwrap();
+            let calls = (1..=count)
+                .map(|number| tool_call(&format!("call_{number}")))
+                .collect();
+            let message_id = store
+                .append_message_identified(ROOT, message(Role::Assistant, "delegating", calls))
+                .await
+                .unwrap();
+            (store, message_id)
+        }
+
+        async fn register_scoped(
+            store: &SqliteStore,
+            message_id: MessageId,
+            number: u8,
+            operation: Option<&str>,
+            key: &RuntimeKey,
+        ) {
+            store
+                .register_subagent(SubagentRegistration {
+                    operation_id: operation.map(str::to_string),
+                    runtime_key: key.clone(),
+                    ..registration(
+                        id(number),
+                        &format!("child-{number}"),
+                        message_id,
+                        &format!("call_{number}"),
+                        SystemTime::now(),
+                    )
+                })
+                .await
+                .unwrap();
+        }
+
+        fn operation_scope<'a>(
+            operation: &'a str,
+            key: &'a RuntimeKey,
+        ) -> SubagentOperationScope<'a> {
+            SubagentOperationScope {
+                parent_session_id: ROOT,
+                operation_id: operation,
+                runtime_key: key,
+            }
+        }
+
+        fn ordinals(page: &SubagentPage) -> Vec<i64> {
+            page.entries
+                .iter()
+                .map(SubagentPageEntry::ordinal)
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn operation_pages_select_only_the_operation_and_runtime_rows() {
+            let (store, message_id) = seeded_with_calls(6).await;
+            let current = RuntimeKey::generate().unwrap();
+            let prior = RuntimeKey::generate().unwrap();
+            for (number, operation, key) in [
+                (1, Some("op-1"), &current),
+                (2, Some("op-2"), &current),
+                (3, Some("op-1"), &prior),
+                (4, None, &current),
+                (5, Some("op-1"), &current),
+                (6, Some("op-1"), &current),
+            ] {
+                register_scoped(&store, message_id, number, operation, key).await;
+            }
+            sqlx::query("UPDATE subagents SET runtime_key = NULL WHERE ordinal = 6")
+                .execute(&store.pool)
+                .await
+                .unwrap();
+
+            let page = store
+                .list_operation_subagents_page(operation_scope("op-1", &current), None, None, 32)
+                .await
+                .unwrap();
+            assert_eq!(ordinals(&page), vec![1, 5]);
+            assert_eq!(page.high_water_ordinal, 5);
+            assert!(!page.has_more);
+
+            let prior_page = store
+                .list_operation_subagents_page(operation_scope("op-1", &prior), None, None, 32)
+                .await
+                .unwrap();
+            assert_eq!(ordinals(&prior_page), vec![3]);
+
+            let other_root = store
+                .list_operation_subagents_page(
+                    SubagentOperationScope {
+                        parent_session_id: "other-root",
+                        ..operation_scope("op-1", &current)
+                    },
+                    None,
+                    None,
+                    32,
+                )
+                .await
+                .unwrap();
+            assert!(other_root.entries.is_empty());
+            assert_eq!(other_root.high_water_ordinal, 0);
+        }
+
+        #[tokio::test]
+        async fn operation_pages_fetch_one_extra_row_and_keep_the_captured_high_water() {
+            let (store, message_id) = seeded_with_calls(6).await;
+            let key = RuntimeKey::generate().unwrap();
+            for number in 1..=5 {
+                register_scoped(&store, message_id, number, Some("op-1"), &key).await;
+            }
+            let scope = operation_scope("op-1", &key);
+
+            let first = store
+                .list_operation_subagents_page(scope, None, None, 2)
+                .await
+                .unwrap();
+            assert_eq!(ordinals(&first), vec![1, 2]);
+            assert!(first.has_more);
+            assert_eq!(first.high_water_ordinal, 5);
+
+            let exact = store
+                .list_operation_subagents_page(scope, None, None, 5)
+                .await
+                .unwrap();
+            assert_eq!(ordinals(&exact), vec![1, 2, 3, 4, 5]);
+            assert!(!exact.has_more, "a page that ends the scope has no cursor");
+
+            register_scoped(&store, message_id, 6, Some("op-1"), &key).await;
+
+            let mut seen = ordinals(&first);
+            let mut cursor = (first.entries[1].ordinal(), first.high_water_ordinal);
+            loop {
+                let page = store
+                    .list_operation_subagents_page(scope, Some(cursor.0), Some(cursor.1), 2)
+                    .await
+                    .unwrap();
+                seen.extend(ordinals(&page));
+                match page.entries.last() {
+                    Some(last) if page.has_more => cursor.0 = last.ordinal(),
+                    Some(_) | None => break,
+                }
+            }
+            assert_eq!(seen, vec![1, 2, 3, 4, 5]);
+
+            let fresh = store
+                .list_operation_subagents_page(scope, None, None, 32)
+                .await
+                .unwrap();
+            assert_eq!(ordinals(&fresh), vec![1, 2, 3, 4, 5, 6]);
+            assert_eq!(fresh.high_water_ordinal, 6);
+        }
+
+        #[tokio::test]
+        async fn operation_pages_keep_malformed_ordinals_as_slots() {
+            let (store, message_id) = seeded_with_calls(4).await;
+            let key = RuntimeKey::generate().unwrap();
+            for number in 1..=4 {
+                register_scoped(&store, message_id, number, Some("op-1"), &key).await;
+            }
+            for (number, ordinal) in [(1_u8, -3_i64), (2, 0), (4, 70_000)] {
+                sqlx::query("UPDATE subagents SET ordinal = ? WHERE id = ?")
+                    .bind(ordinal)
+                    .bind(id(number).as_str())
+                    .execute(&store.pool)
+                    .await
+                    .unwrap();
+            }
+            let scope = operation_scope("op-1", &key);
+
+            let first = store
+                .list_operation_subagents_page(scope, None, None, 2)
+                .await
+                .unwrap();
+            assert_eq!(ordinals(&first), vec![-3, 0]);
+            assert!(first.has_more);
+            assert_eq!(first.high_water_ordinal, 70_000);
+            let second = store
+                .list_operation_subagents_page(scope, Some(0), Some(first.high_water_ordinal), 2)
+                .await
+                .unwrap();
+            assert_eq!(ordinals(&second), vec![3, 70_000]);
+            assert!(!second.has_more);
+        }
+
+        #[tokio::test]
+        async fn operation_pages_reject_a_limit_outside_the_page_bounds() {
+            let (store, _) = seeded_with_calls(1).await;
+            let key = RuntimeKey::generate().unwrap();
+            for limit in [0, MAX_SUBAGENT_PAGE_SIZE + 1] {
+                assert!(matches!(
+                    store
+                        .list_operation_subagents_page(
+                            operation_scope("op-1", &key),
+                            None,
+                            None,
+                            limit
+                        )
+                        .await,
+                    Err(HistoryError::InvalidSubagentPageLimit { .. })
+                ));
+            }
+        }
+
+        #[tokio::test]
+        async fn terminal_writes_are_bounded_conditional_and_immutable() {
+            let (store, message_id) = seeded().await;
+            let record = register(&store, message_id, 1, "call_1").await.record;
+            let started_at = record.started_at;
+            let ended_at = started_at + Duration::from_millis(3);
+            let retired_at = ended_at + Duration::from_millis(2);
+            assert_eq!(
+                store
+                    .mark_subagent_cancelling(ROOT, &record.id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                SubagentRecordStatus::Cancelling
+            );
+            assert!(matches!(
+                store
+                    .finish_subagent(
+                        ROOT,
+                        &record.id,
+                        SubagentTerminalUpdate {
+                            status: SubagentTerminalStatus::Completed,
+                            outcome: outcome("completed"),
+                            input_tokens: None,
+                            output_tokens: None,
+                            ended_at,
+                            retired_at: ended_at - Duration::from_millis(1),
+                        },
+                    )
+                    .await,
+                Err(HistoryError::InvalidSubagentRecord { .. })
+            ));
+            assert!(matches!(
+                store
+                    .finish_subagent(
+                        ROOT,
+                        &record.id,
+                        SubagentTerminalUpdate {
+                            status: SubagentTerminalStatus::Completed,
+                            outcome: outcome("completed"),
+                            input_tokens: None,
+                            output_tokens: None,
+                            ended_at: started_at - Duration::from_millis(1),
+                            retired_at,
+                        },
+                    )
+                    .await,
+                Err(HistoryError::InvalidSubagentRecord { .. })
+            ));
+            assert_eq!(
+                store
+                    .get_subagent(ROOT, &record.id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                SubagentRecordStatus::Cancelling
+            );
+            let terminal_outcome = outcome("completed");
+            assert_eq!(
+                store
+                    .finish_subagent(
+                        ROOT,
+                        &record.id,
+                        SubagentTerminalUpdate {
+                            status: SubagentTerminalStatus::Completed,
+                            outcome: terminal_outcome.clone(),
+                            input_tokens: Some(7),
+                            output_tokens: Some(11),
+                            ended_at,
+                            retired_at,
+                        },
+                    )
+                    .await
+                    .unwrap(),
+                SubagentTerminalWrite::Applied
+            );
+            assert_eq!(
+                store
+                    .finish_subagent(
+                        ROOT,
+                        &record.id,
+                        SubagentTerminalUpdate {
+                            status: SubagentTerminalStatus::Completed,
+                            outcome: terminal_outcome.clone(),
+                            input_tokens: Some(7),
+                            output_tokens: Some(11),
+                            ended_at,
+                            retired_at,
+                        },
+                    )
+                    .await
+                    .unwrap(),
+                SubagentTerminalWrite::AlreadyApplied
+            );
+            assert!(matches!(
+                store
+                    .finish_subagent(
+                        ROOT,
+                        &record.id,
+                        SubagentTerminalUpdate {
+                            status: SubagentTerminalStatus::Failed,
+                            outcome: outcome("failed"),
+                            input_tokens: None,
+                            output_tokens: None,
+                            ended_at,
+                            retired_at,
+                        },
+                    )
+                    .await
+                    .unwrap(),
+                SubagentTerminalWrite::AlreadyTerminal(_)
+            ));
+            assert_eq!(
+                store
+                    .mark_subagent_finalization_failed(ROOT, &record.id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                SubagentRecordStatus::Terminal(SubagentTerminalStatus::Completed)
+            );
+
+            let too_large = serde_json::json!({
+                "status": "failed",
+                "padding": "x".repeat(MAX_SUBAGENT_OUTCOME_BYTES)
+            });
+            assert!(matches!(
+                store
+                    .finish_subagent(
+                        ROOT,
+                        &id(2),
+                        SubagentTerminalUpdate {
+                            status: SubagentTerminalStatus::Failed,
+                            outcome: too_large,
+                            input_tokens: None,
+                            output_tokens: None,
+                            ended_at,
+                            retired_at,
+                        },
+                    )
+                    .await,
+                Err(HistoryError::SubagentOutcomeTooLarge { .. })
+            ));
+            assert_eq!(
+                store
+                    .finish_subagent(
+                        "other-root",
+                        &record.id,
+                        SubagentTerminalUpdate {
+                            status: SubagentTerminalStatus::Completed,
+                            outcome: terminal_outcome,
+                            input_tokens: Some(7),
+                            output_tokens: Some(11),
+                            ended_at,
+                            retired_at,
+                        },
+                    )
+                    .await
+                    .unwrap(),
+                SubagentTerminalWrite::NotFound
+            );
+            assert!(matches!(
+                store
+                    .list_subagents_page(ROOT, None, None, MAX_SUBAGENT_PAGE_SIZE + 1)
+                    .await,
+                Err(HistoryError::InvalidSubagentPageLimit { .. })
+            ));
+        }
+
+        #[tokio::test]
+        async fn finalization_checkpoint_uses_raw_status_and_confirms_safe_retirement() {
+            let (store, message_id) = seeded().await;
+            let marked = register(&store, message_id, 1, "call_1").await.record;
+            sqlx::query("UPDATE subagents SET outcome = ? WHERE id = ?")
+                .bind("not-json")
+                .bind(marked.id.as_str())
+                .execute(&store.pool)
+                .await
+                .unwrap();
+            assert_eq!(
+                store
+                    .checkpoint_subagent_finalization_failed(ROOT, &marked.id)
+                    .await
+                    .unwrap(),
+                SubagentFinalizationCheckpoint::Marked
+            );
+
+            sqlx::query("UPDATE subagents SET status = 'completed' WHERE id = ?")
+                .bind(marked.id.as_str())
+                .execute(&store.pool)
+                .await
+                .unwrap();
+            assert_eq!(
+                store
+                    .checkpoint_subagent_finalization_failed(ROOT, &marked.id)
+                    .await
+                    .unwrap(),
+                SubagentFinalizationCheckpoint::AlreadyTerminal
+            );
+            sqlx::query("DELETE FROM subagents WHERE parent_session_id = ? AND id = ?")
+                .bind(ROOT)
+                .bind(marked.id.as_str())
+                .execute(&store.pool)
+                .await
+                .unwrap();
+            assert_eq!(
+                store
+                    .checkpoint_subagent_finalization_failed(ROOT, &marked.id)
+                    .await
+                    .unwrap(),
+                SubagentFinalizationCheckpoint::Missing
+            );
+
+            let rewritten = register(&store, message_id, 2, "call_2").await.record;
+            sqlx::query(
+                "CREATE TRIGGER rewrite_finalization_checkpoint_status
+                 AFTER UPDATE OF status ON subagents
+                 WHEN NEW.status = 'finalization_failed'
+                 BEGIN
+                     UPDATE subagents SET status = 'running'
+                      WHERE parent_session_id = NEW.parent_session_id AND id = NEW.id;
+                 END",
+            )
+            .execute(&store.pool)
+            .await
+            .unwrap();
+            assert!(matches!(
+                store
+                    .checkpoint_subagent_finalization_failed(ROOT, &rewritten.id)
+                    .await,
+                Err(HistoryError::SubagentTerminalCommitUnconfirmed { .. })
+            ));
+            sqlx::query("DROP TRIGGER rewrite_finalization_checkpoint_status")
+                .execute(&store.pool)
+                .await
+                .unwrap();
+        }
+
+        #[tokio::test]
+        async fn terminal_decoder_checks_semantics_without_map_order_assumptions() {
+            let (store, message_id) = seeded().await;
+            let record = register(&store, message_id, 1, "call_1").await.record;
+            let now =
+                super::super::unix_millis(SystemTime::now(), record.id.as_str(), "test").unwrap();
+            sqlx::query(
+                "UPDATE subagents SET status = 'completed', outcome = ?, ended_at = ?, retired_at = ? WHERE id = ?",
+            )
+            .bind(r#"{"summary":"done","status":"completed"}"#)
+            .bind(now)
+            .bind(now)
+            .bind(record.id.as_str())
+            .execute(&store.pool)
+            .await
+            .unwrap();
+            assert!(
+                store
+                    .get_subagent(ROOT, &record.id)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+
+            sqlx::query("UPDATE subagents SET outcome = ? WHERE id = ?")
+                .bind(r#"{"status":"failed"}"#)
+                .bind(record.id.as_str())
+                .execute(&store.pool)
+                .await
+                .unwrap();
+            assert!(matches!(
+                store.get_subagent(ROOT, &record.id).await,
+                Err(HistoryError::InvalidSubagentRecord { .. })
+            ));
+
+            sqlx::query("UPDATE subagents SET outcome = NULL WHERE id = ?")
+                .bind(record.id.as_str())
+                .execute(&store.pool)
+                .await
+                .unwrap();
+            assert!(matches!(
+                store.get_subagent(ROOT, &record.id).await,
+                Err(HistoryError::InvalidSubagentRecord { .. })
+            ));
+            sqlx::query(
+                "UPDATE subagents SET status = 'running', outcome = NULL, ended_at = NULL, retired_at = NULL WHERE id = ?",
+            )
+            .bind(record.id.as_str())
+            .execute(&store.pool)
+            .await
+            .unwrap();
+            sqlx::query("UPDATE subagents SET outcome = ? WHERE id = ?")
+                .bind(r#"{"status":"completed"}"#)
+                .bind(record.id.as_str())
+                .execute(&store.pool)
+                .await
+                .unwrap();
+            assert!(matches!(
+                store.get_subagent(ROOT, &record.id).await,
+                Err(HistoryError::InvalidSubagentRecord { .. })
+            ));
+        }
+
+        #[tokio::test]
+        async fn malformed_identity_and_ordinals_remain_page_slots() {
+            let (store, message_id) = seeded().await;
+            for number in 1..=3 {
+                register(&store, message_id, number, &format!("call_{number}")).await;
+            }
+            let later_message = store
+                .append_message_identified(
+                    ROOT,
+                    message(
+                        Role::Assistant,
+                        "more delegations",
+                        vec![
+                            tool_call("call_4"),
+                            tool_call("call_5"),
+                            tool_call("call_6"),
+                        ],
+                    ),
+                )
+                .await
+                .unwrap();
+            for number in 4..=6 {
+                register(&store, later_message, number, &format!("call_{number}")).await;
+            }
+
+            sqlx::query("UPDATE subagents SET id = ? WHERE ordinal = 2")
+                .bind("x".repeat(10_000))
+                .execute(&store.pool)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE subagents SET ordinal = 0 WHERE id = ?")
+                .bind(id(3).as_str())
+                .execute(&store.pool)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE subagents SET ordinal = -1 WHERE id = ?")
+                .bind(id(5).as_str())
+                .execute(&store.pool)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE subagents SET ordinal = 70000 WHERE id = ?")
+                .bind(id(6).as_str())
+                .execute(&store.pool)
+                .await
+                .unwrap();
+
+            let first = store
+                .list_subagents_page(ROOT, None, None, 2)
+                .await
+                .unwrap();
+            assert_eq!(first.high_water_ordinal, 70000);
+            assert!(first.has_more);
+            assert!(matches!(
+                &first.entries[0],
+                SubagentPageEntry::Failure {
+                    ordinal: -1,
+                    id: Some(found),
+                    error: HistoryError::InvalidSubagentRecord { subagent_id, .. },
+                } if found == &id(5) && subagent_id == id(5).as_str()
+            ));
+            assert!(matches!(
+                &first.entries[1],
+                SubagentPageEntry::Failure {
+                    ordinal: 0,
+                    id: Some(found),
+                    error: HistoryError::InvalidSubagentRecord { subagent_id, detail },
+                } if found == &id(3)
+                    && subagent_id == id(3).as_str()
+                    && detail == "ordinal must be positive"
+            ));
+
+            let second = store
+                .list_subagents_page(
+                    ROOT,
+                    Some(first.entries[1].ordinal()),
+                    Some(first.high_water_ordinal),
+                    2,
+                )
+                .await
+                .unwrap();
+            assert!(second.has_more);
+            assert!(matches!(&second.entries[0], SubagentPageEntry::Record(_)));
+            assert!(matches!(
+                &second.entries[1],
+                SubagentPageEntry::Failure {
+                    ordinal: 2,
+                    id: None,
+                    error: HistoryError::InvalidSubagentRecord { subagent_id, .. },
+                } if subagent_id == "<invalid>"
+            ));
+            let error = match &second.entries[1] {
+                SubagentPageEntry::Failure { error, .. } => error,
+                SubagentPageEntry::Record(_) => panic!("invalid id must remain a failure slot"),
+            };
+            assert!(error.to_string().len() < 128);
+
+            let third = store
+                .list_subagents_page(
+                    ROOT,
+                    Some(second.entries[1].ordinal()),
+                    Some(second.high_water_ordinal),
+                    2,
+                )
+                .await
+                .unwrap();
+            assert!(!third.has_more);
+            assert!(matches!(&third.entries[0], SubagentPageEntry::Record(_)));
+            assert!(matches!(
+                &third.entries[1],
+                SubagentPageEntry::Failure {
+                    ordinal: 70000,
+                    id: Some(found),
+                    ..
+                } if found == &id(6)
+            ));
+        }
+
+        #[tokio::test]
+        async fn registration_accepts_a_root_with_no_workspace_binding() {
+            let (store, message_id) = seeded().await;
+            sqlx::query(
+                "CREATE TABLE sessions_nullable (
+                    session_id TEXT PRIMARY KEY,
+                    workspace TEXT,
+                    parent_session_id TEXT,
+                    subagent_id TEXT
+                 )",
+            )
+            .execute(&store.pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO sessions_nullable (session_id, workspace, parent_session_id, subagent_id)
+                 SELECT session_id, workspace, parent_session_id, subagent_id FROM sessions",
+            )
+            .execute(&store.pool)
+            .await
+            .unwrap();
+            sqlx::query("DROP TABLE sessions")
+                .execute(&store.pool)
+                .await
+                .unwrap();
+            sqlx::query("ALTER TABLE sessions_nullable RENAME TO sessions")
+                .execute(&store.pool)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE sessions SET workspace = NULL WHERE session_id = ?")
+                .bind(ROOT)
+                .execute(&store.pool)
+                .await
+                .unwrap();
+
+            let child = register(&store, message_id, 1, "call_1").await;
+            let workspace: Option<String> =
+                sqlx::query_scalar("SELECT workspace FROM sessions WHERE session_id = ?")
+                    .bind(&child.record.child_session_id)
+                    .fetch_one(&store.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(workspace, None);
+        }
+    }
 
     fn workspace_rule(command: &str, expires_in: Duration, now: SystemTime) -> PermissionRule {
         PermissionRule::from_call(
@@ -1535,7 +4406,7 @@ mod tests {
                 .fetch_all(&store.pool)
                 .await
                 .unwrap();
-        assert_eq!(versions, vec![1, 2, 3, 4]);
+        assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
 
         let messages_table: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'messages'",
@@ -1551,7 +4422,7 @@ mod tests {
             .fetch_one(&store.pool)
             .await
             .unwrap();
-        assert_eq!(applied_count, 4);
+        assert_eq!(applied_count as usize, versions.len());
     }
 
     #[tokio::test]
@@ -1650,12 +4521,36 @@ mod tests {
     #[tokio::test]
     async fn every_write_path_stamps_its_row_with_unix_milliseconds() {
         use crate::agent::{AgentCapabilitySnapshot, AgentTransition};
-        use crate::providers::ToolCallId;
+        use crate::history::{NoticeId, ToolCallOccurrence};
+        use crate::identity::SubagentId;
+        use crate::providers::{ToolCall, ToolCallId};
+        use crate::store::{
+            CompletionNoticeKind, PendingCompletionNotice, SubagentMode, SubagentRegistration,
+            SubagentTerminalStatus, SubagentTerminalUpdate,
+        };
 
         let store = SqliteStore::connect(":memory:").await.unwrap();
         let before = independent_clock_ms();
 
         store.save_message("s", plain_message("one")).await.unwrap();
+        let issuing_message_id = store
+            .append_message_identified(
+                "s",
+                Message {
+                    role: Role::Assistant,
+                    content: "delegating".to_string(),
+                    tool_call_id: None,
+                    tool_calls: vec![ToolCall {
+                        id: ToolCallId::from("timestamp-notice-call"),
+                        name: "delegate".to_string(),
+                        args: "{}".to_string().into(),
+                    }],
+                    reasoning: None,
+                    tool_status: None,
+                },
+            )
+            .await
+            .unwrap();
         store
             .save_messages("s", &[plain_message("two"), plain_message("three")])
             .await
@@ -1694,6 +4589,79 @@ mod tests {
             .await
             .unwrap();
 
+        let workspace = WorkspaceKey::new(&std::env::current_dir().unwrap());
+        store.register_session("s", &workspace).await.unwrap();
+        let subagent_id = SubagentId::generate().unwrap();
+        store
+            .register_subagent(SubagentRegistration {
+                id: subagent_id.clone(),
+                child_session_id: "timestamp-child".to_string(),
+                continuation_of: None,
+                occurrence: ToolCallOccurrence {
+                    parent_session_id: "s".to_string(),
+                    issuing_message_id,
+                    call_id: ToolCallId::from("timestamp-notice-call"),
+                },
+                operation_id: None,
+                runtime_key: crate::identity::RuntimeKey::generate()
+                    .expect("runtime key generates"),
+                agent: "build".to_string(),
+                model: "test-model".to_string(),
+                mode: SubagentMode::Detached,
+                prompt: "test completion notice timestamps".to_string(),
+                title: "timestamp test".to_string(),
+                started_at: SystemTime::now(),
+            })
+            .await
+            .unwrap();
+        let terminal_at = SystemTime::now();
+        store
+            .finish_subagent(
+                "s",
+                &subagent_id,
+                SubagentTerminalUpdate {
+                    status: SubagentTerminalStatus::Completed,
+                    outcome: serde_json::json!({
+                        "status": "completed",
+                        "summary": "finished",
+                        "changed_files": {
+                            "tracked": [],
+                            "shared": [],
+                            "untracked_writes_possible": false,
+                            "truncated": false
+                        },
+                        "verification": [],
+                        "unresolved": [],
+                        "truncation": {
+                            "summary": false,
+                            "verification": false,
+                            "unresolved": false
+                        }
+                    }),
+                    input_tokens: None,
+                    output_tokens: None,
+                    ended_at: terminal_at,
+                    retired_at: terminal_at,
+                },
+            )
+            .await
+            .unwrap();
+        let notice = PendingCompletionNotice {
+            kind: CompletionNoticeKind::Detached,
+            notice_id: NoticeId::for_subagent(&subagent_id),
+            subagent_id: subagent_id.clone(),
+            ordinal: 1,
+            title: "timestamp test".to_string(),
+            status: SubagentTerminalStatus::Completed,
+        };
+        assert_eq!(
+            store
+                .insert_completion_notice("s", &notice.notice_id, notice.message())
+                .await
+                .unwrap(),
+            crate::store::DeliveryOutcome::Delivered
+        );
+
         let after = independent_clock_ms();
         let rows: Vec<(String, Option<i64>)> =
             sqlx::query_as("SELECT entry_kind, created_at_ms FROM messages ORDER BY id")
@@ -1707,11 +4675,13 @@ mod tests {
                 "message",
                 "message",
                 "message",
+                "message",
                 "agent_transition",
                 "tool_cancelled",
                 "turn_interrupted",
                 "message",
-                "summary"
+                "summary",
+                "message"
             ]
         );
         for (kind, stamped) in rows {
@@ -1793,6 +4763,108 @@ mod tests {
         };
         assert_eq!(activity("before"), None);
         assert_eq!(activity("after"), stamped[1].1);
+    }
+
+    /// The runtime-key migration is additive: a row written under the shipped
+    /// schema keeps its bytes, stays readable by id, and never matches a page.
+    #[tokio::test]
+    async fn rows_written_before_the_runtime_key_stay_reachable_by_id_but_leave_pages() {
+        let directory = tempfile::tempdir().unwrap();
+        let old_migrations = directory.path().join("migrations");
+        std::fs::create_dir(&old_migrations).unwrap();
+        for name in [
+            "00000000000001_initial.sql",
+            "00000000000002_permission_grants.sql",
+            "00000000000003_context_checkpoints.sql",
+            "00000000000004_message_timestamps.sql",
+            "00000000000005_subagents.sql",
+            "00000000000006_completion_notices.sql",
+        ] {
+            std::fs::copy(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("migrations")
+                    .join(name),
+                old_migrations.join(name),
+            )
+            .unwrap();
+        }
+        let database = directory.path().join("pluto.db");
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(&database)
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        Migrator::new(old_migrations.as_path())
+            .await
+            .unwrap()
+            .run(&pool)
+            .await
+            .unwrap();
+        let legacy_id = crate::identity::SubagentId::generate().unwrap();
+        sqlx::query(
+            "INSERT INTO subagents (
+                 id, parent_session_id, child_session_id, ordinal, issuing_message_id,
+                 delegate_call_id, operation_id, agent, model, mode, prompt, title, status,
+                 started_at
+             ) VALUES (?, 'root', 'child', 1, 1, 'call_1', 'op-1', 'build', 'model',
+                       'spawn', 'prompt', 'title', 'running', 1000)",
+        )
+        .bind(legacy_id.as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
+        let shipped_checksums: Vec<(i64, Vec<u8>)> =
+            sqlx::query_as("SELECT version, checksum FROM _sqlx_migrations ORDER BY version")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        pool.close().await;
+
+        let store = SqliteStore::connect(database.to_str().unwrap())
+            .await
+            .unwrap();
+        let upgraded: Vec<(i64, Vec<u8>)> =
+            sqlx::query_as("SELECT version, checksum FROM _sqlx_migrations ORDER BY version")
+                .fetch_all(&store.pool)
+                .await
+                .unwrap();
+        assert_eq!(upgraded.len(), 9);
+        assert_eq!(&upgraded[..6], shipped_checksums.as_slice());
+
+        let record = store
+            .get_subagent("root", &legacy_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.id, legacy_id);
+        assert_eq!(record.continuation_of, None);
+        assert_eq!(record.history_start_message_id, MessageId::from(0));
+        assert_eq!(
+            record.notice,
+            crate::store::NoticeState::Pending {
+                kind: crate::store::CompletionNoticeKind::Spawn,
+                notice_id: crate::identity::NoticeId::for_subagent(&legacy_id),
+            }
+        );
+        let key = crate::identity::RuntimeKey::generate().unwrap();
+        let page = store
+            .list_operation_subagents_page(
+                crate::store::SubagentOperationScope {
+                    parent_session_id: "root",
+                    operation_id: "op-1",
+                    runtime_key: &key,
+                },
+                None,
+                None,
+                32,
+            )
+            .await
+            .unwrap();
+        assert!(page.entries.is_empty());
     }
 
     /// The merged migration follows master's v3 checkpoint schema and adds the
@@ -1886,7 +4958,7 @@ mod tests {
                 .fetch_all(&store.pool)
                 .await
                 .unwrap();
-        assert_eq!(versions, vec![1, 2, 3, 4]);
+        assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
 
         let compacted = store.load_compacted("master-v3").await.unwrap();
         let checkpoint = compacted.checkpoint.as_ref().unwrap();

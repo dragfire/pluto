@@ -25,7 +25,7 @@ pub fn render_history_tail(
         .transcript()
         .cemented()
         .iter()
-        .filter(|item| item.content.is_expandable_tool())
+        .filter(|item| item.is_expandable_tool())
         .count();
     // A live or held tool row needs the same separator as a rendered live
     // block, even when no tool remains in `running`.
@@ -43,6 +43,7 @@ pub fn render_history_tail(
             ),
             theme,
             screen.statusline_state().layout(),
+            screen.transcript().children(),
         )
         .is_empty();
     let mut truncated_ordinal = truncated_total;
@@ -72,7 +73,7 @@ pub fn render_history_tail(
         if initial_header.is_some_and(|header| header.id == item.id) {
             continue;
         }
-        let ordinal = item.content.is_expandable_tool().then(|| {
+        let ordinal = item.is_expandable_tool().then(|| {
             let ordinal = truncated_ordinal;
             truncated_ordinal = truncated_ordinal.saturating_sub(1);
             ordinal

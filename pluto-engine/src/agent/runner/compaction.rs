@@ -5,6 +5,9 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 use super::AgentRunner;
+use super::turn::record_source_model_request;
+use super::turn::record_source_response;
+use crate::agent::budget::SharedTokenCeiling;
 use crate::agent::compaction::{
     CompactionRequest, KEEP_RECENT_ENTRIES, MIN_BUDGET_FOR_SUMMARY_BYTES, ModelCompactor,
     SUMMARY_MAX_OUTPUT_TOKENS, SUMMARY_SYSTEM_PROMPT, compaction_threshold_bytes,
@@ -16,7 +19,7 @@ use crate::context::{BYTES_PER_TOKEN, message_bytes};
 use crate::history::{HistoryEntry, IdentifiedHistoryEntry, Message, MessageId, Role};
 use crate::providers::TokenUsage;
 use crate::store::{CompactedHistory, HistoryStore as _};
-
+use std::sync::Mutex;
 /// What the pre-assembly compaction attempt settled on.
 pub(super) enum CompactionAttempt {
     /// Assemble the request from these messages. `failure` is set when
@@ -79,7 +82,6 @@ impl From<&CompactedHistory> for CompactionHistorySnapshot {
         }
     }
 }
-
 fn track_compaction_group(entry: &HistoryEntry, pending: &mut HashSet<String>) {
     match entry {
         HistoryEntry::Message(message) => {
@@ -129,7 +131,9 @@ impl AgentRunner {
         session_id: &str,
         budget: Option<usize>,
         model_silence_timeout: Duration,
-        cancel_token: &CancellationToken,
+        token_ceiling: Option<&SharedTokenCeiling>,
+        source_usage: &Mutex<crate::agent::BudgetUsage>,
+        cancel_token: &tokio_util::sync::CancellationToken,
     ) -> Result<CompactionAttempt> {
         let mode = self.compaction_mode();
         let compacted = self.history_store.load_compacted(session_id).await?;
@@ -315,10 +319,15 @@ impl AgentRunner {
         let compactor = ModelCompactor::new(provider, model_silence_timeout);
         self.emit(AgentEvent::ContextCompacting).await?;
 
+        let summary_request = async {
+            record_source_model_request(source_usage);
+            self.publish_one_run_source_usage();
+            compactor.compact(input).await
+        };
         let outcome = tokio::select! {
             biased;
             _ = cancel_token.cancelled() => return Ok(CompactionAttempt::Cancelled),
-            outcome = compactor.compact(input) => outcome,
+            outcome = summary_request => outcome,
         };
 
         let outcome = match outcome {
@@ -345,6 +354,8 @@ impl AgentRunner {
                 ));
             }
         };
+        record_source_response(source_usage, token_ceiling, outcome.usage.as_ref());
+        self.publish_one_run_source_usage();
         if let Some(usage) = &outcome.usage {
             self.emit(AgentEvent::AuxiliaryUsage {
                 usage: Some(usage.clone()),

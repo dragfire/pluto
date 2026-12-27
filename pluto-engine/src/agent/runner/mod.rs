@@ -6,9 +6,12 @@ mod actor;
 mod compaction;
 mod grants;
 mod selection;
+mod subagent;
 mod tasks;
 mod turn;
 
+#[cfg(test)]
+mod children_wait_tests;
 #[cfg(test)]
 mod tests;
 
@@ -18,21 +21,34 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use tokio::sync::mpsc;
 
+pub(crate) use self::grants::SharedApprovalGrants;
+pub(crate) use self::selection::ChildRuntimeSnapshot;
 use self::selection::{Active, ProviderSnapshot};
+pub use self::selection::{AgentSelection, SpecResolver};
+#[cfg(test)]
+use self::subagent::MAX_COMPLETION_NOTICE_ATTEMPTS;
+use self::subagent::OneRunMode;
+#[cfg(test)]
+use self::tasks::LlmTaskControls;
+#[cfg(test)]
+use self::turn::{TurnState, Wake};
+#[cfg(test)]
+use super::budget::PromptTurnBudgetTracker;
 use super::compaction::CompactionRetry;
+#[cfg(test)]
+use super::protocol::MAX_PENDING_STEERS;
 use super::protocol::{
     AgentEvent, AgentInput, AgentState, ApprovalDecision, CompactionFailure, SteerRequest,
 };
 use super::spec::{Agent, ToolFilter};
 use super::{AgentError, Result};
+use crate::agent::child::ChildActivitySink;
+use crate::agent::child::SubagentRuntimeBridge;
 use crate::config::{CompactionMode, ReasoningEffort, RetryConfig};
 use crate::history::{History, Message, Role};
 use crate::providers::{LlmProviderRegistry, ToolCall, ToolCallId};
 use crate::store::{HistoryStore as _, WorkspaceKey};
-use crate::tools::{ExecutionContext, PermissionRule, ToolRegistry};
-
-pub use self::selection::{AgentSelection, SpecResolver};
-
+use crate::tools::{ExecutionContext, ToolRegistry};
 /// Smallest history budget an agent may declare.
 ///
 /// 4 KiB is ~1365 tokens at [`crate::context::BYTES_PER_TOKEN`] — about what a
@@ -71,21 +87,8 @@ pub struct AgentRunner {
     /// outside the model identity so a session-only effort change does not
     /// rebuild providers or alter persisted model selection.
     reasoning_effort: RwLock<Option<ReasoningEffort>>,
-    /// Host-execution grants that live for this runner only.
-    ///
-    /// A `Vec` rather than a set because matching is not equality: a rule
-    /// covers a *family* of calls (an argv prefix), so every rule has to be
-    /// offered the call. The list is one entry per approval the user gave, so
-    /// it stays small enough that a linear scan per call is the right shape.
-    session_grants: RwLock<Vec<PermissionRule>>,
-    /// Persisted grants for this workspace, mirrored in memory.
-    ///
-    /// Read from the store once at `run_loop` entry and updated on write, so
-    /// resolving a call never waits on the database. The mirror can only go
-    /// stale against another process editing the same workspace's grants,
-    /// which costs at most one extra prompt — resolution failing closed is
-    /// what makes a cache safe here at all.
-    workspace_grants: RwLock<Vec<PermissionRule>>,
+    /// Grant mirrors shared with every child runner in this session.
+    grants: SharedApprovalGrants,
     /// Where this runner's grants are scoped, derived once from the execution
     /// context so the store key and the confinement root cannot drift apart.
     workspace: WorkspaceKey,
@@ -110,6 +113,9 @@ pub struct AgentRunner {
     /// retried. Fixed for the runner's life: it is set once from configuration
     /// and nothing in a session changes it.
     retry: RetryConfig,
+    subagent_runtime: RwLock<Option<Arc<dyn SubagentRuntimeBridge>>>,
+    one_run: Option<Arc<OneRunMode>>,
+    child_activity_sink: Arc<Mutex<Option<ChildActivitySink>>>,
 }
 
 /// Hand-written because `resolver` is a boxed closure, which has no `Debug`
@@ -132,7 +138,7 @@ impl std::fmt::Debug for AgentRunner {
                 },
             )
             .field("reasoning_effort", &self.reasoning_effort)
-            .field("session_grants", &self.session_grants)
+            .field("grants", &self.grants)
             .field("trim_reported", &self.trim_reported)
             .field("compaction_mode", &self.compaction_mode)
             .field("compaction_retry", &self.compaction_retry)
@@ -146,11 +152,54 @@ impl AgentRunner {
         history_store: Arc<History>,
         llm_providers: LlmProviderRegistry,
         tools: ToolRegistry,
-        execution_context: ExecutionContext,
+        mut execution_context: ExecutionContext,
         event_tx: mpsc::Sender<AgentEvent>,
         input_tx: mpsc::Sender<AgentInput>,
         spec: Arc<dyn Agent>,
     ) -> Self {
+        let progress_tx = event_tx.clone();
+        let child_activity_sink = Arc::new(Mutex::new(None::<ChildActivitySink>));
+        let observed_child_activity = Arc::clone(&child_activity_sink);
+        execution_context.set_mutation_progress_observer(move |update| {
+            let sink = observed_child_activity
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            match update {
+                crate::tools::context::MutationLockUpdate::Waiting(contention) => {
+                    if let Some(sink) = sink {
+                        sink.transition(crate::agent::child::ChildActivityState::WaitingWriter {
+                            holder: contention.holder.clone(),
+                        });
+                    }
+                    let detail = format!(
+                        "Waiting to write {}; held by {}",
+                        contention.path, contention.holder
+                    );
+                    match progress_tx.try_send(AgentEvent::Progress(detail)) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(_)) => tracing::warn!(
+                            path = %contention.path,
+                            holder = %contention.holder,
+                            waiter = %contention.waiter,
+                            "mutation lock progress event was dropped because the event channel is full"
+                        ),
+                        Err(mpsc::error::TrySendError::Closed(_)) => tracing::warn!(
+                            path = %contention.path,
+                            holder = %contention.holder,
+                            waiter = %contention.waiter,
+                            "mutation lock progress event was dropped because the event channel is closed"
+                        ),
+                    }
+                }
+                crate::tools::context::MutationLockUpdate::WaitingEnded { .. } => {
+                    if let Some(sink) = sink {
+                        sink.transition(crate::agent::child::ChildActivityState::Working);
+                    }
+                }
+                crate::tools::context::MutationLockUpdate::Released { .. } => {}
+            }
+        });
         let selection = AgentSelection::new(spec.name(), spec.provider_id());
         let workspace = WorkspaceKey::new(execution_context.workspace_root());
         let provider = llm_providers.get(spec.provider_id());
@@ -170,14 +219,16 @@ impl AgentRunner {
                 provider,
             }),
             reasoning_effort: RwLock::new(None),
-            session_grants: RwLock::new(Vec::new()),
-            workspace_grants: RwLock::new(Vec::new()),
+            grants: SharedApprovalGrants::default(),
             workspace,
             trim_reported: AtomicUsize::new(0),
             compaction_mode: RwLock::new(CompactionMode::default()),
             compaction_retry: Mutex::new(CompactionRetry::default()),
             pending_compaction_failure: Mutex::new(None),
             retry: RetryConfig::default(),
+            subagent_runtime: RwLock::new(None),
+            one_run: None,
+            child_activity_sink,
         }
     }
 
@@ -223,10 +274,6 @@ impl AgentRunner {
         self.input_tx.clone()
     }
 
-    // -----------------------------------------------------------------------
-    // Public API for frontends (D9)
-    // -----------------------------------------------------------------------
-
     /// Send a prompt from any source (CLI, CI, web, test). Sends
     /// `AgentInput::Prompt(text)` on the internal channel. The engine doesn't
     /// know about "users" — a prompt is a neutral input.
@@ -239,6 +286,27 @@ impl AgentRunner {
     pub async fn prompt(&self, text: String) -> Result<()> {
         self.input_tx.send(AgentInput::Prompt(text)).await?;
         Ok(())
+    }
+
+    /// Continue one finished child conversation as a new parent prompt turn.
+    ///
+    /// The actor returns after it has persisted the user prompt and queued the
+    /// exact `delegate` tool occurrence. A parent that became busy before the
+    /// actor admitted the request returns a visible error instead of dropping
+    /// the follow-up.
+    pub async fn continue_subagent(
+        &self,
+        id: crate::identity::SubagentId,
+        prompt: String,
+    ) -> Result<()> {
+        let (ack, response) = tokio::sync::oneshot::channel();
+        self.input_tx
+            .send(AgentInput::ContinueSubagent {
+                request: super::protocol::SubagentContinuationRequest::new(id, prompt),
+                ack: Some(ack),
+            })
+            .await?;
+        response.await.map_err(|_| AgentError::InputChannelClosed)?
     }
 
     /// Queue a user message for the active prompt turn's next model request.

@@ -32,6 +32,7 @@ pub const AGENT_SELECT_COMMAND: &str = "pluto.agent.select";
 pub const PROVIDER_ADD_COMMAND: &str = "pluto.provider.add";
 pub const STATUSLINE_COMMAND: &str = "pluto.ui.statusline";
 pub const RESUME_COMMAND: &str = "pluto.session.resume";
+pub const SUBAGENTS_COMMAND: &str = "pluto.session.subagents";
 pub const PERMISSIONS_COMMAND: &str = "pluto.session.permissions";
 pub const YOLO_COMMAND: &str = "pluto.ui.yolo";
 pub const ACTIVITY_COMMAND: &str = "pluto.ui.activity";
@@ -1206,7 +1207,7 @@ mod tests {
     #[test]
     fn builtins_are_catalog_backed_and_deterministic() {
         let registry = test_registry();
-        assert_eq!(registry.commands().len(), 17);
+        assert_eq!(registry.commands().len(), 18);
         assert_eq!(registry.commands()[0].path().display(), "/theme");
         let theme = registry.command_by_str(THEME_SELECT_COMMAND).unwrap();
         let ArgumentSchema::Enum(values) = theme.schema() else {

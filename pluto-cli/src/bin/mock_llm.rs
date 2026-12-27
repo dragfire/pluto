@@ -18,17 +18,18 @@
 //! #   model = "mock/replay"
 //! ```
 //!
-//! Turn selection is stateless: an OpenAI request carries the whole
+//! Default turn selection is stateless: an OpenAI request carries the whole
 //! conversation, so the number of assistant messages in it *is* the index of
-//! the reply being asked for. That survives restarts and concurrent sessions
-//! without the server tracking anything.
+//! the reply being asked for. Sequential and conditional fixtures use small
+//! in-memory cursors so tests can exercise compaction and concurrent children.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 
 use anyhow::{Context, Result};
 use pluto_engine::history::{History, HistoryEntry, Message, Role};
+use pluto_engine::identity::SubagentId;
 use pluto_engine::providers::openai_types::{
     ChunkChoice, ChunkDelta, ChunkFunction, ChunkToolCall, ChunkUsage, StreamChunk,
 };
@@ -67,6 +68,9 @@ struct Turn {
     /// Wait for Pluto to close the request socket before responding. Useful
     /// for proving cancellation reaches the provider stream.
     wait_for_disconnect_ms: u64,
+    /// Hold this response until the fixture file exists, while still observing
+    /// whether Pluto closes the request first.
+    file_release_gate: Option<FileReleaseGate>,
     /// Return an HTTP error instead of an SSE stream.
     http_status: Option<u16>,
     /// Close after text chunks without a finish reason or `[DONE]`.
@@ -75,6 +79,16 @@ struct Turn {
     match_user_text: Option<String>,
     /// How the first `times` requests for this turn fail before it is served.
     fault: Option<FaultSpec>,
+    /// Consume the matching conditional turn once per conversation stream.
+    /// False preserves the original repeat-persistent matcher behavior.
+    match_user_text_once: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+struct FileReleaseGate {
+    path: String,
+    timeout_ms: u64,
 }
 
 const DEFAULT_TEXT_CHUNK_CHARS: usize = 24;
@@ -120,6 +134,21 @@ struct RecordedCall {
     id: String,
     name: String,
     args: String,
+}
+
+#[derive(Default)]
+struct SelectionState {
+    next_turn: usize,
+    next_summary: usize,
+    conditional_cursors: HashMap<(String, String), usize>,
+    requested: HashMap<(bool, usize), usize>,
+    retry_turns: HashMap<(bool, String), VecDeque<usize>>,
+}
+
+#[derive(Default)]
+struct ServerState {
+    selection: std::sync::Mutex<SelectionState>,
+    request_log: std::sync::Mutex<()>,
 }
 
 struct Options {
@@ -427,30 +456,24 @@ fn main() -> Result<()> {
         }
     );
 
-    // Two cursors, not one: a summarization request is interleaved with the
-    // conversation at a point a test cannot predict, so each queue advances on
-    // its own. Plain locals, because connections are served one at a time.
-    let mut next_turn = 0usize;
-    let mut next_summary = 0usize;
-    // How many times each turn has been asked for. Turn selection is otherwise
-    // stateless, but "fail the first request, then succeed" is not.
-    let mut requested: HashMap<usize, usize> = HashMap::new();
+    // Summaries and conversation responses have separate queues. Requests are
+    // served concurrently so a held child stream cannot block parent control.
+    let turns = std::sync::Arc::new(turns);
+    let state = std::sync::Arc::new(ServerState::default());
     for stream in listener.incoming() {
         match stream {
-            // Handled one at a time on purpose: a single Pluto session issues
-            // one request per turn, and serialising them keeps the log readable.
             Ok(stream) => {
-                if let Err(error) = serve(
-                    stream,
-                    &turns,
-                    options.sequential,
-                    &mut next_turn,
-                    &mut next_summary,
-                    &mut requested,
-                    options.request_log.as_deref(),
-                ) {
-                    eprintln!("mock-llm: {error:#}");
-                }
+                let turns = std::sync::Arc::clone(&turns);
+                let state = std::sync::Arc::clone(&state);
+                let sequential = options.sequential;
+                let request_log = options.request_log.clone();
+                std::thread::spawn(move || {
+                    if let Err(error) =
+                        serve(stream, &turns, sequential, &state, request_log.as_deref())
+                    {
+                        eprintln!("mock-llm: {error:#}");
+                    }
+                });
             }
             Err(error) => eprintln!("mock-llm: accept failed: {error}"),
         }
@@ -479,9 +502,7 @@ fn serve(
     mut stream: TcpStream,
     turns: &[Turn],
     sequential: bool,
-    next_turn: &mut usize,
-    next_summary: &mut usize,
-    requested: &mut HashMap<usize, usize>,
+    state: &ServerState,
     request_log: Option<&std::path::Path>,
 ) -> Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
@@ -520,6 +541,10 @@ fn serve(
     let request: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
     if let Some(path) = request_log {
         use std::io::Write as _;
+        let _log_guard = state
+            .request_log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -530,6 +555,7 @@ fn serve(
         file.flush()?;
     }
     let summary_request = is_summary_request(&request);
+    let retry_key = (summary_request, request["messages"].to_string());
     // A real endpoint validates the replayed history before it generates
     // anything. Without the same refusal here, a request carrying a truncated
     // argument string would be served happily and the defect that poisoned a
@@ -543,26 +569,65 @@ fn serve(
             body.to_string().as_bytes(),
         );
     }
-    let matching_user_text = request["messages"]
-        .as_array()
+    let mut selection = state
+        .selection
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let reserved_turn_index = selection
+        .retry_turns
+        .get_mut(&retry_key)
+        .and_then(VecDeque::pop_front);
+    if selection
+        .retry_turns
+        .get(&retry_key)
+        .is_some_and(VecDeque::is_empty)
+    {
+        selection.retry_turns.remove(&retry_key);
+    }
+    let messages = request["messages"].as_array();
+    let matching_user_text = messages.and_then(|messages| {
+        messages
+            .iter()
+            .rev()
+            .find(|message| message["role"] == "user")
+            .and_then(|message| message["content"].as_str())
+    });
+    let stream_key = messages
         .and_then(|messages| {
             messages
                 .iter()
-                .rev()
                 .find(|message| message["role"] == "user")
+                .map(|message| match message["content"].as_str() {
+                    Some(content) => content.to_owned(),
+                    None => message["content"].to_string(),
+                })
         })
-        .and_then(|message| message["content"].as_str());
-    let conditional_turn = (!summary_request)
-        .then(|| {
-            turns.iter().enumerate().find(|(_, turn)| {
-                turn.match_user_text
-                    .as_deref()
-                    .zip(matching_user_text)
-                    .is_some_and(|(needle, user)| user.contains(needle))
-            })
+        .unwrap_or_default();
+    let conditional_turn = if reserved_turn_index.is_none() && !summary_request {
+        turns.iter().enumerate().find(|(index, turn)| {
+            let Some((needle, user)) = turn.match_user_text.as_deref().zip(matching_user_text)
+            else {
+                return false;
+            };
+            if !user.contains(needle) {
+                return false;
+            }
+            !turn.match_user_text_once
+                || selection
+                    .conditional_cursors
+                    .get(&(stream_key.clone(), needle.to_owned()))
+                    .is_none_or(|cursor| *index >= *cursor)
         })
-        .flatten();
-    let sequential_cursor_consumed = sequential && conditional_turn.is_none();
+    } else {
+        None
+    };
+    if let Some((index, turn)) = conditional_turn
+        && turn.match_user_text_once
+        && let Some(needle) = turn.match_user_text.as_ref()
+    {
+        let key = (stream_key.clone(), needle.clone());
+        selection.conditional_cursors.insert(key.clone(), index + 1);
+    }
 
     // Stateless indexing, the default: the request carries the whole
     // conversation, so the number of assistant messages already in it is the
@@ -570,13 +635,15 @@ fn serve(
     // sessions, and it is wrong the moment a checkpoint replaces assistant
     // messages with one summary — the count drops and the server replays turns
     // the session already had. `--sequential` is for those tests.
-    let (served, turn) = if let Some((index, turn)) = conditional_turn {
-        (index, Some(turn))
+    let (served, selected_turn) = if let Some(index) = reserved_turn_index {
+        (index, turns.get(index).cloned())
+    } else if let Some((index, turn)) = conditional_turn {
+        (index, Some(turn.clone()))
     } else if sequential {
         let cursor = if summary_request {
-            &mut *next_summary
+            &mut selection.next_summary
         } else {
-            &mut *next_turn
+            &mut selection.next_turn
         };
         let turn = turns
             .iter()
@@ -585,7 +652,7 @@ fn serve(
             .nth(*cursor);
         *cursor += 1;
         match turn {
-            Some((index, turn)) => (index, Some(turn)),
+            Some((index, turn)) => (index, Some(turn.clone())),
             None => (*cursor - 1, None),
         }
     } else {
@@ -598,12 +665,20 @@ fn serve(
                     .count()
             })
             .unwrap_or(0);
-        (served, turns.get(served))
+        (served, turns.get(served).cloned())
     };
+    drop(selection);
+    let mut turn = selected_turn;
+    if let Some(turn) = turn.as_mut() {
+        let (last_ids, ids_by_call) = subagent_ids_from_request(&request);
+        for call in &mut turn.tool_calls {
+            call.args = expand_subagent_references(&call.args, &last_ids, &ids_by_call);
+        }
+    }
     eprintln!(
         "-> turn {served}{}{}",
         if summary_request { " [summary]" } else { "" },
-        match turn {
+        match turn.as_ref() {
             Some(turn) if !turn.tool_calls.is_empty() => format!(
                 " ({} tool call(s): {})",
                 turn.tool_calls.len(),
@@ -618,8 +693,19 @@ fn serve(
         }
     );
 
-    if let Some(turn) = turn {
+    if let Some(turn) = turn.as_ref() {
         if let Some(status) = turn.http_status {
+            if status_is_retryable(status) {
+                let mut selection = state
+                    .selection
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                selection
+                    .retry_turns
+                    .entry(retry_key.clone())
+                    .or_default()
+                    .push_back(served);
+            }
             return respond(
                 &mut stream,
                 &format!("{status} Mock Error"),
@@ -640,22 +726,42 @@ fn serve(
             }
             stream.set_nonblocking(false)?;
         }
+        if let Some(gate) = &turn.file_release_gate {
+            eprintln!(
+                "mock-llm: file_gate_started path={:?} timeout_ms={}",
+                gate.path, gate.timeout_ms
+            );
+            if wait_for_file_release_or_disconnect(&stream, gate)? {
+                return Ok(());
+            }
+        }
     }
-    let attempt = requested.entry(served).or_insert(0);
-    *attempt += 1;
-    if let Some(turn) = turn
+    let attempt = {
+        let mut selection = state
+            .selection
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let attempt = selection
+            .requested
+            .entry((summary_request, served))
+            .or_default();
+        *attempt += 1;
+        *attempt
+    };
+    if let Some(turn) = turn.as_ref()
         && let Some(spec) = &turn.fault
-        && *attempt <= spec.times
+        && attempt <= spec.times
     {
-        if sequential_cursor_consumed && fault_is_retryable_before_output(&spec.fault, turn) {
-            // A retry of an injected failure must select this same turn. Cancellation
-            // returns before this point and still consumes its cursor.
-            let cursor = if summary_request {
-                &mut *next_summary
-            } else {
-                &mut *next_turn
-            };
-            *cursor -= 1;
+        if fault_is_retryable_before_output(&spec.fault, turn) {
+            let mut selection = state
+                .selection
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            selection
+                .retry_turns
+                .entry(retry_key)
+                .or_default()
+                .push_back(served);
         }
         eprintln!(
             "   injecting {:?} (request {attempt} of {})",
@@ -664,15 +770,184 @@ fn serve(
         return inject_fault(&mut stream, turn, &spec.fault);
     }
 
-    stream_turn(&mut stream, turn)
+    stream_turn(&mut stream, turn.as_ref())
+}
+
+fn subagent_ids_from_request(
+    request: &serde_json::Value,
+) -> (Vec<String>, HashMap<String, String>) {
+    let Some(messages) = request["messages"].as_array() else {
+        return (Vec::new(), HashMap::new());
+    };
+    let mut ids_by_call = HashMap::new();
+    let mut trailing_tool_messages = Vec::new();
+    for message in messages.iter().rev() {
+        if message["role"] != "tool" {
+            break;
+        }
+        trailing_tool_messages.push(message);
+    }
+    trailing_tool_messages.reverse();
+
+    let mut last_ids = Vec::new();
+    let mut seen = HashSet::new();
+    for message in messages.iter().filter(|message| message["role"] == "tool") {
+        let Some(content) = message["content"].as_str() else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(content) else {
+            continue;
+        };
+        let mut ids = Vec::new();
+        collect_subagent_ids(&value, &mut ids);
+        let mut seen_ids = HashSet::new();
+        ids.retain(|id| seen_ids.insert(id.clone()));
+        if let Some(call_id) = message["tool_call_id"].as_str()
+            && let Some(id) = ids.last()
+        {
+            ids_by_call.insert(call_id.to_owned(), id.clone());
+        }
+    }
+    for message in trailing_tool_messages {
+        let Some(content) = message["content"].as_str() else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(content) else {
+            continue;
+        };
+        let mut ids = Vec::new();
+        collect_subagent_ids(&value, &mut ids);
+        for id in ids {
+            if seen.insert(id.clone()) {
+                last_ids.push(id);
+            }
+        }
+    }
+    (last_ids, ids_by_call)
+}
+
+fn collect_subagent_ids(value: &serde_json::Value, ids: &mut Vec<String>) {
+    match value {
+        serde_json::Value::String(id) if is_subagent_id(id) => ids.push(id.clone()),
+        serde_json::Value::Array(values) => {
+            for value in values {
+                collect_subagent_ids(value, ids);
+            }
+        }
+        serde_json::Value::Object(object) => {
+            if let Some(id) = object.get("id").and_then(serde_json::Value::as_str)
+                && is_subagent_id(id)
+            {
+                ids.push(id.to_owned());
+            }
+            let mut keys: Vec<_> = object.keys().filter(|key| key.as_str() != "id").collect();
+            keys.sort_unstable();
+            for key in keys {
+                if let Some(value) = object.get(key) {
+                    collect_subagent_ids(value, ids);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_subagent_id(value: &str) -> bool {
+    value.strip_prefix("sa_").is_some_and(|suffix| {
+        suffix.len() == 32 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+    })
+}
+
+fn expand_subagent_references(
+    arguments: &str,
+    last_ids: &[String],
+    ids_by_call: &HashMap<String, String>,
+) -> String {
+    let mut expanded = arguments.to_owned();
+    if expanded.contains("{{unknown_subagent_id}}") {
+        let mut known_ids = ids_by_call.values().cloned().collect::<Vec<_>>();
+        known_ids.extend_from_slice(last_ids);
+        known_ids.sort_unstable();
+        known_ids.dedup();
+        if let Some(id) = unknown_subagent_id(&known_ids) {
+            expanded = expanded.replace("{{unknown_subagent_id}}", &id);
+        } else {
+            eprintln!("mock-llm: unresolved fixture reference {{unknown_subagent_id}}");
+        }
+    }
+    for (placeholder, value) in [
+        ("{{last_subagent_id}}", last_ids.last().cloned()),
+        (
+            "{{last_subagent_ids}}",
+            Some(
+                last_ids
+                    .iter()
+                    .map(|id| serde_json::to_string(id).unwrap_or_else(|_| "null".to_owned()))
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ),
+        ),
+    ] {
+        if expanded.contains(placeholder) {
+            if let Some(value) = value {
+                expanded = expanded.replace(placeholder, &value);
+            } else {
+                eprintln!("mock-llm: unresolved fixture reference {placeholder}");
+            }
+        }
+    }
+    while let Some(start) = expanded.find("{{subagent_id:") {
+        let value_start = start + "{{subagent_id:".len();
+        let Some(relative_end) = expanded[value_start..].find("}}") else {
+            break;
+        };
+        let end = value_start + relative_end;
+        let call_id = &expanded[value_start..end];
+        let reference = &expanded[start..end + 2];
+        if let Some(id) = ids_by_call.get(call_id) {
+            expanded = expanded.replacen(reference, id, 1);
+        } else {
+            eprintln!("mock-llm: unresolved fixture reference {reference}");
+            break;
+        }
+    }
+    expanded
+}
+
+fn unknown_subagent_id(actual_ids: &[String]) -> Option<String> {
+    let base = actual_ids.last()?;
+    let parsed = SubagentId::try_from(base.as_str()).ok()?;
+    let encoded = parsed.as_str().strip_prefix("sa_")?;
+    let value = u128::from_str_radix(encoded, 16).ok()?;
+    let existing = actual_ids
+        .iter()
+        .map(String::as_str)
+        .collect::<HashSet<_>>();
+
+    // Increment an actual, parsed ID. Trying one more value than the number of
+    // fixture IDs guarantees a canonical candidate absent from this set.
+    let attempts = u128::try_from(actual_ids.len()).ok()?.saturating_add(1);
+    for offset in 1..=attempts {
+        let candidate = format!("sa_{:032x}", value.wrapping_add(offset));
+        if SubagentId::try_from(candidate.as_str()).is_ok()
+            && !existing.contains(candidate.as_str())
+        {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 fn fault_is_retryable_before_output(fault: &Fault, turn: &Turn) -> bool {
     match fault {
         Fault::UpstreamErrorFrame => true,
         Fault::TextThenErrorFrame => turn.content.is_empty(),
-        Fault::Status { code } => matches!(*code, 408 | 429 | 500..=599),
+        Fault::Status { code } => status_is_retryable(*code),
     }
+}
+
+fn status_is_retryable(code: u16) -> bool {
+    matches!(code, 408 | 429 | 500..=599)
 }
 
 fn wait_for_client_disconnect(stream: &TcpStream, timeout_ms: u64) -> Result<bool> {
@@ -697,6 +972,43 @@ fn wait_for_client_disconnect(stream: &TcpStream, timeout_ms: u64) -> Result<boo
             return Ok(false);
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+fn wait_for_file_release_or_disconnect(stream: &TcpStream, gate: &FileReleaseGate) -> Result<bool> {
+    let timeout = std::time::Duration::from_millis(gate.timeout_ms);
+    let deadline = std::time::Instant::now()
+        .checked_add(timeout)
+        .context("file-release gate timeout is too large")?;
+    let path = std::path::Path::new(&gate.path);
+    stream.set_nonblocking(true)?;
+    let mut probe = [0u8; 1];
+    loop {
+        match stream.peek(&mut probe) {
+            Ok(0) => {
+                eprintln!("mock-llm: file_gate_disconnected path={:?}", gate.path);
+                return Ok(true);
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(error) => return Err(error.into()),
+        }
+        if path
+            .try_exists()
+            .with_context(|| format!("checking file-release gate {}", path.display()))?
+        {
+            eprintln!("mock-llm: file_gate_released path={:?}", gate.path);
+            stream.set_nonblocking(false)?;
+            return Ok(false);
+        }
+        if std::time::Instant::now() >= deadline {
+            anyhow::bail!(
+                "file_release_gate_timeout path={:?} timeout_ms={}",
+                gate.path,
+                gate.timeout_ms
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(40));
     }
 }
 
@@ -993,7 +1305,11 @@ fn respond(stream: &mut TcpStream, status: &str, kind: &str, body: &[u8]) -> Res
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_TEXT_CHUNK_CHARS, chunks_of};
+    use std::net::{TcpListener, TcpStream};
+
+    use super::{
+        DEFAULT_TEXT_CHUNK_CHARS, FileReleaseGate, chunks_of, wait_for_file_release_or_disconnect,
+    };
 
     #[test]
     fn text_chunks_keep_unicode_scalars_and_respect_the_configured_size() {
@@ -1014,5 +1330,30 @@ mod tests {
                 .collect::<Vec<_>>(),
             [24, 1]
         );
+    }
+
+    #[test]
+    fn file_release_gate_timeout_is_reported_instead_of_releasing_the_turn() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind mock socket");
+        let client = TcpStream::connect(listener.local_addr().expect("read socket address"))
+            .expect("connect mock socket");
+        let (server, _) = listener.accept().expect("accept mock socket");
+        let directory = tempfile::tempdir().expect("create gate directory");
+        let gate = FileReleaseGate {
+            path: directory
+                .path()
+                .join("unreleased")
+                .to_string_lossy()
+                .into_owned(),
+            timeout_ms: 1,
+        };
+
+        let error = wait_for_file_release_or_disconnect(&server, &gate)
+            .expect_err("a missing gate file must fail after its bound");
+        assert!(
+            format!("{error:#}").contains("file_release_gate_timeout"),
+            "timeout error omitted its gate marker: {error:#}"
+        );
+        drop(client);
     }
 }

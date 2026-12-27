@@ -1,18 +1,26 @@
 use std::collections::VecDeque;
 use std::time::SystemTime;
 
+use super::actor::ControlDisposition;
 use super::compaction::{
     CompactionContinuation, CompactionHistorySnapshot, await_compaction_continuation,
     selected_user_prompts_are_pinned,
 };
 use super::grants::resolve_grant;
+use super::turn::survives_cleanup;
 use super::turn::{drain_prompt_turn_inputs, preempts_budget};
 use super::{AgentEvent, AgentInput, AgentRunner, CompactionFailure};
 use crate::agent::compaction::{SUMMARY_MAX_OUTPUT_TOKENS, SUMMARY_SYSTEM_PROMPT};
+use crate::agent::protocol::AgentState;
+use crate::agent::protocol::LlmPhase;
+use crate::agent::protocol::SteerRejection;
+use crate::agent::protocol::SteerRequest;
+use crate::agent::protocol::SubagentSteerAck;
 use crate::agent::protocol::{CompactionBudgetDecision, ContextSnapshot};
+use crate::identity::OperationId;
 use crate::providers::ProviderError;
 use crate::providers::ToolCallId;
-use crate::store::HistoryStore;
+use crate::store::HistoryStore as _;
 use crate::tools::{
     ApprovalPolicy, ApprovalReason, ExecutionPolicy, GrantKey, GrantResolution, GrantScope,
     PermissionRule,
@@ -22,7 +30,6 @@ use async_trait::async_trait;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
-
 #[derive(Debug, Clone)]
 struct ProbeRequest {
     history: Vec<crate::history::Message>,
@@ -81,7 +88,6 @@ impl crate::providers::LlmProvider for CompactionProbe {
         }))
     }
 }
-
 #[derive(Debug, Default)]
 struct BlockingSummaryProbe {
     calls: std::sync::atomic::AtomicUsize,
@@ -125,7 +131,6 @@ impl crate::providers::LlmProvider for BlockingSummaryProbe {
         }))
     }
 }
-
 fn probe_message(
     role: crate::history::Role,
     content: impl Into<String>,
@@ -442,12 +447,17 @@ fn capture_runner_compaction_failure(payload_logging: bool) -> (String, String) 
     let mut failure_detail = None;
     let captured = crate::log_capture::capture(|| {
         let _setting = crate::providers::forced_payload_logging::force(payload_logging);
+        tracing::warn!(
+            session_id = NEIGHBORING_COMPACTION_LOG_SESSION,
+            failure_kind = "ineffective",
+            "context summarization did not produce an effective request; trimming instead"
+        );
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap()
             .block_on(async {
-                let session_id = "compaction-log";
+                let session_id = COMPACTION_LOG_SESSION;
                 let store = Arc::new(crate::history::History::in_memory().await.unwrap());
                 store
                     .save_message(
@@ -574,15 +584,7 @@ fn capture_runner_compaction_failure(payload_logging: bool) -> (String, String) 
 #[test]
 fn compaction_provider_fault_details_stay_out_of_default_logs() {
     let (default_log, failure_detail) = capture_runner_compaction_failure(false);
-    // The capture is global, so a test running beside this one that fails a
-    // summary logs the same sentence into the same buffer. Its warning
-    // carries a different session id, and counting it made this assertion a
-    // race: seen as 4 lines where the one this test emits is 1.
-    let ours = |line: &&str| {
-        line.contains("context summarization did not produce an effective request")
-            && line.contains("session_id=\"compaction-log\"")
-    };
-    let default_warnings: Vec<&str> = default_log.lines().filter(ours).collect();
+    let default_warnings = compaction_warnings_for_session(&default_log, COMPACTION_LOG_SESSION);
     assert_eq!(default_warnings.len(), 1, "{default_log}");
     assert!(
         default_warnings[0].contains("failure_kind=\"provider\""),
@@ -600,7 +602,7 @@ fn compaction_provider_fault_details_stay_out_of_default_logs() {
     );
 
     let (payload_log, payload_failure_detail) = capture_runner_compaction_failure(true);
-    let payload_warnings: Vec<&str> = payload_log.lines().filter(ours).collect();
+    let payload_warnings = compaction_warnings_for_session(&payload_log, COMPACTION_LOG_SESSION);
     assert_eq!(payload_warnings.len(), 1, "{payload_log}");
     assert!(
         payload_warnings[0].contains(COMPACTION_PROVIDER_SENTINEL),
@@ -760,8 +762,12 @@ async fn cancellation_while_waiting_for_compaction_ack_stops_before_primary_requ
         "finish-ack-cancel",
         input_tx,
         cancel.clone(),
-        Duration::from_secs(5),
-        Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        super::LlmTaskControls {
+            model_silence_timeout: Duration::from_secs(5),
+            attempts: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            token_ceiling: None,
+            source_usage: Arc::new(std::sync::Mutex::new(crate::agent::BudgetUsage::default())),
+        },
     );
 
     match tokio::time::timeout(Duration::from_secs(5), input_rx.recv())
@@ -925,6 +931,7 @@ impl crate::registry::Named for AlwaysUpstream500 {
 }
 
 #[async_trait::async_trait]
+#[async_trait]
 impl crate::providers::LlmProvider for AlwaysUpstream500 {
     async fn stream(
         &self,
@@ -940,7 +947,6 @@ impl crate::providers::LlmProvider for AlwaysUpstream500 {
         })
     }
 }
-
 /// The fault that left no trace: `emit` logs `Error` at debug and the
 /// default filter is `pluto=info`, so a session that faulted repeatedly
 /// had nothing in its logs. Driven through the real runner and read from
@@ -1077,6 +1083,7 @@ fn default_filter_lines(captured: &str) -> String {
 }
 
 const BODY_SENTINEL: &str = "BODY_SENTINEL_5d2a91";
+
 const URL_SENTINEL: &str = "URL_SENTINEL_77c0be";
 
 #[derive(Debug, Clone, Copy)]
@@ -1097,6 +1104,7 @@ impl crate::registry::Named for FaultingProvider {
 }
 
 #[async_trait::async_trait]
+#[async_trait]
 impl crate::providers::LlmProvider for FaultingProvider {
     async fn stream(
         &self,
@@ -1123,7 +1131,6 @@ impl crate::providers::LlmProvider for FaultingProvider {
         })
     }
 }
-
 struct Observed {
     /// WARN and ERROR lines: what the default filter writes.
     default_log: String,
@@ -1349,6 +1356,7 @@ impl crate::registry::Named for BadBashCallThenAnswer {
 }
 
 #[async_trait::async_trait]
+#[async_trait]
 impl crate::providers::LlmProvider for BadBashCallThenAnswer {
     async fn stream(
         &self,
@@ -1387,7 +1395,6 @@ impl crate::providers::LlmProvider for BadBashCallThenAnswer {
         Ok(Box::pin(futures::stream::iter(events)))
     }
 }
-
 struct BadCall {
     full_log: String,
     tool_result: String,
@@ -1621,13 +1628,21 @@ fn diagnostic_kinds_are_stable_snake_case_and_ignore_payloads() {
 #[tokio::test]
 async fn cleanup_drops_prompt_turn_traffic_and_keeps_control_inputs() {
     let (tx, mut rx) = mpsc::channel(16);
+    let operation = OperationId::generate().expect("operation identity is available");
+    let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
     for input in [
         AgentInput::ToolCompleted {
             id: ToolCallId::from("settled"),
             result: "output".to_string(),
         },
+        AgentInput::Steer(SteerRequest::new("root-message", "later")),
         AgentInput::AgentSwitchRequested {
             agent: "plan".to_string(),
+        },
+        AgentInput::SubagentSteer {
+            operation,
+            request: SteerRequest::new("child-message", "later"),
+            ack: ack_tx,
         },
         AgentInput::StreamingStarted,
         AgentInput::ShutdownRequested,
@@ -1637,7 +1652,39 @@ async fn cleanup_drops_prompt_turn_traffic_and_keeps_control_inputs() {
     }
 
     let mut deferred = VecDeque::new();
-    drain_prompt_turn_inputs(&mut rx, &mut deferred, "test");
+    let rejected = drain_prompt_turn_inputs(&mut rx, &mut deferred, "test");
+    assert_eq!(rejected.len(), 2);
+    let (event_tx, mut event_rx) = mpsc::channel(8);
+    let (input_tx, _input_rx) = mpsc::channel(8);
+    let runner = super::AgentRunner::new(
+        Arc::new(crate::history::History::in_memory().await.unwrap()),
+        crate::registry::Registry::new(),
+        crate::registry::Registry::new(),
+        crate::tools::ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
+        event_tx,
+        input_tx,
+        Arc::new(crate::agent::AgentSpec {
+            name: "test".to_string(),
+            provider: "unused".to_string(),
+            system_prompt: "test".to_string(),
+            tools: crate::agent::ToolFilter::All,
+            budget: crate::agent::PromptTurnBudget::default(),
+            max_history_bytes: None,
+        }),
+    );
+    runner
+        .reject_drained_prompt_inputs(rejected, SteerRejection::PromptTurnCancelled)
+        .await
+        .unwrap();
+    assert!(matches!(
+        event_rx.recv().await,
+        Some(AgentEvent::SteerRejected { id, reason: SteerRejection::PromptTurnCancelled })
+            if id.as_str() == "root-message"
+    ));
+    assert_eq!(
+        ack_rx.await.unwrap(),
+        SubagentSteerAck::Rejected(SteerRejection::PromptTurnCancelled)
+    );
 
     // Order is preserved: a switch queued before a shutdown is still
     // applied before the actor stops.
@@ -1674,6 +1721,12 @@ fn only_control_inputs_outrank_an_expired_budget() {
         result: String::new(),
     }));
     assert!(!preempts_budget(&AgentInput::Prompt("later".to_string())));
+    let (ack, _ack_rx) = tokio::sync::oneshot::channel();
+    assert!(preempts_budget(&AgentInput::SubagentSteer {
+        operation: OperationId::generate().expect("operation identity is available"),
+        request: SteerRequest::new("child-message", "later"),
+        ack,
+    }));
 }
 
 fn session_rule(reason: ApprovalReason, command: &str) -> PermissionRule {
@@ -1850,4 +1903,2787 @@ fn a_live_rule_resolves_alongside_an_expired_one() {
         ),
         GrantResolution::AutoApproved(ApprovalReason::SandboxUnavailable)
     );
+}
+
+const COMPACTION_LOG_SESSION: &str = "compaction-log";
+
+const NEIGHBORING_COMPACTION_LOG_SESSION: &str = "duplicate-after-checkpoint";
+
+#[derive(Debug, Default)]
+struct CompletionNoticeProbe {
+    requests: std::sync::Mutex<Vec<Vec<crate::history::Message>>>,
+}
+
+#[derive(Debug, Default)]
+struct CompletionNoticeToolProbe {
+    requests: std::sync::Mutex<Vec<Vec<crate::history::Message>>>,
+}
+
+#[derive(Debug)]
+struct InvocationProbeTool {
+    observed: mpsc::UnboundedSender<(
+        Option<OperationId>,
+        Option<crate::history::ToolCallOccurrence>,
+    )>,
+}
+
+#[derive(Debug, Default)]
+struct OccurrenceProbeProvider {
+    requests: std::sync::atomic::AtomicUsize,
+}
+
+#[derive(Debug, Default)]
+struct ReusedApprovalCallProvider {
+    requests: std::sync::atomic::AtomicUsize,
+}
+
+#[derive(Debug, Default)]
+struct TokenWakeProvider {
+    requests: std::sync::atomic::AtomicUsize,
+}
+
+#[derive(Debug)]
+struct BudgetSnapshotProvider {
+    done_waiting: Arc<tokio::sync::Notify>,
+    release_done: Arc<tokio::sync::Notify>,
+}
+
+#[derive(Debug)]
+struct TokenWakeRuntime {
+    authority: crate::agent::subagent::ActivityAuthority,
+    runtime_key: crate::identity::RuntimeKey,
+    child_id: crate::identity::SubagentId,
+    child_activity: std::sync::Mutex<Option<crate::agent::child::ChildActivitySink>>,
+    observed_ceiling: std::sync::Mutex<Option<crate::agent::budget::SharedTokenCeiling>>,
+    cleanup: Arc<TokenWakeCleanup>,
+}
+
+#[derive(Debug, Default)]
+struct TokenWakeCleanup {
+    closes: std::sync::atomic::AtomicUsize,
+    report: std::sync::Mutex<crate::tools::subagent::CleanupReport>,
+}
+
+#[derive(Debug)]
+struct BlockingTool {
+    started: Arc<tokio::sync::Notify>,
+    dropped: Arc<tokio::sync::Notify>,
+}
+
+#[derive(Debug, Default)]
+struct BlockingSteerProvider {
+    requests: std::sync::atomic::AtomicUsize,
+    second_request_started: tokio::sync::Notify,
+}
+
+#[derive(Debug)]
+struct BlockingUsageProvider {
+    release_done: Arc<tokio::sync::Notify>,
+}
+
+#[derive(Debug, Default)]
+struct ChildFinalResponseProvider {
+    requests: std::sync::atomic::AtomicUsize,
+}
+
+#[derive(Debug)]
+struct NeverRespondProvider {
+    started: Arc<tokio::sync::Notify>,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+#[derive(Debug)]
+struct ContinuationProviderProbe {
+    calls: std::sync::atomic::AtomicUsize,
+    tool_finished: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[derive(Debug)]
+struct ContinuationToolProbe {
+    observed: mpsc::UnboundedSender<(
+        String,
+        Option<OperationId>,
+        Option<crate::history::ToolCallOccurrence>,
+    )>,
+    tool_finished: Arc<std::sync::atomic::AtomicBool>,
+}
+
+async fn create_pending_detached_children(
+    history: &crate::history::History,
+    root: &str,
+    count: u8,
+) -> Vec<crate::identity::SubagentId> {
+    use crate::history::{
+        SubagentMode, SubagentTerminalStatus, SubagentTerminalUpdate, ToolCallOccurrence,
+    };
+    use crate::store::{SubagentTerminalWrite, WorkspaceKey};
+
+    history
+        .register_session(root, &WorkspaceKey::new(&std::env::temp_dir()))
+        .await
+        .unwrap();
+    let calls = (1..=count)
+        .map(|number| crate::providers::ToolCall {
+            id: ToolCallId::from(format!("notice-call-{number}")),
+            name: "delegate".to_string(),
+            args: "{}".to_string().into(),
+        })
+        .collect();
+    let mut delegation_message = probe_message(crate::history::Role::Assistant, "delegating");
+    delegation_message.tool_calls = calls;
+    let issuing_message_id = history
+        .append_message_identified(root, delegation_message)
+        .await
+        .unwrap();
+
+    let mut ids = Vec::new();
+    for number in 1..=count {
+        let id = crate::identity::SubagentId::try_from(format!("sa_{number:032x}"))
+            .expect("fixture subagent id is canonical");
+        let child_session_id = format!("{root}-child-{number}");
+        let started_at = SystemTime::now();
+        let registered = history
+            .register_subagent(crate::history::SubagentRegistration {
+                id: id.clone(),
+                child_session_id,
+                occurrence: ToolCallOccurrence {
+                    parent_session_id: root.to_string(),
+                    issuing_message_id,
+                    call_id: ToolCallId::from(format!("notice-call-{number}")),
+                },
+                operation_id: None,
+                runtime_key: crate::identity::RuntimeKey::generate()
+                    .expect("runtime key generates"),
+                agent: "build".to_string(),
+                model: "test-model".to_string(),
+                mode: SubagentMode::Detached,
+                prompt: "inspect the fixture".to_string(),
+                title: format!("safe title {number}"),
+                started_at,
+                continuation_of: None,
+            })
+            .await
+            .unwrap();
+        let ended_at = started_at + std::time::Duration::from_millis(1);
+        assert_eq!(
+            history
+                .finish_subagent(
+                    root,
+                    &id,
+                    SubagentTerminalUpdate {
+                        status: SubagentTerminalStatus::Completed,
+                        outcome: serde_json::json!({
+                            "status": "completed",
+                            "summary": "PRIVATE_FULL_REPORT_MUST_NOT_BE_INCLUDED",
+                            "changed_files": { "tracked": [], "shared": [] }
+                        }),
+                        input_tokens: Some(3),
+                        output_tokens: Some(5),
+                        ended_at,
+                        retired_at: ended_at,
+                    },
+                )
+                .await
+                .unwrap(),
+            SubagentTerminalWrite::Applied
+        );
+        assert_eq!(registered.record.id, id);
+        ids.push(id);
+    }
+    ids
+}
+
+async fn run_completion_notice_prompt(
+    store: Arc<crate::history::History>,
+    root: &'static str,
+    provider: Arc<CompletionNoticeProbe>,
+) -> Vec<AgentEvent> {
+    let pending_before = store
+        .list_pending_completion_notices_page(
+            root,
+            None,
+            None,
+            crate::history::MAX_COMPLETION_NOTICE_PAGE_SIZE,
+        )
+        .await
+        .unwrap();
+    assert!(!pending_before.entries.is_empty());
+    let mut providers: crate::providers::LlmProviderRegistry = crate::registry::Registry::new();
+    let provider_trait: Arc<dyn crate::providers::LlmProvider> = provider.clone();
+    providers.add(provider_trait);
+    let (event_tx, mut event_rx) = mpsc::channel(128);
+    let (input_tx, input_rx) = mpsc::channel(128);
+    let runner = Arc::new(super::AgentRunner::new(
+        Arc::clone(&store),
+        providers,
+        crate::tools::ToolRegistry::new(),
+        crate::tools::ExecutionContext::with_test_policy(std::env::temp_dir()),
+        event_tx,
+        input_tx,
+        Arc::new(crate::agent::AgentSpec {
+            name: "notice-test".to_string(),
+            provider: "completion-notice-probe".to_string(),
+            system_prompt: "You are a test agent.".to_string(),
+            tools: crate::agent::ToolFilter::None,
+            budget: crate::agent::PromptTurnBudget::default(),
+            max_history_bytes: None,
+        }),
+    ));
+    let running = Arc::clone(&runner);
+    let loop_task = tokio::spawn(async move { running.run_loop(root, input_rx).await });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(provider.requests.lock().unwrap().is_empty());
+    let still_pending = store
+        .list_pending_completion_notices_page(
+            root,
+            None,
+            None,
+            crate::history::MAX_COMPLETION_NOTICE_PAGE_SIZE,
+        )
+        .await
+        .unwrap();
+    assert_eq!(still_pending.entries.len(), pending_before.entries.len());
+    runner.prompt("new user request".to_string()).await.unwrap();
+
+    let mut events = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(event) = event_rx.recv().await {
+            let complete = matches!(event, AgentEvent::PromptTurnComplete { .. });
+            events.push(event);
+            if complete {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("notice probe turn should complete");
+    runner.shutdown().await.unwrap();
+    loop_task.await.unwrap().unwrap();
+    events
+}
+
+async fn run_unregistered_notice_probe(
+    root: &'static str,
+    runtime: Option<Arc<dyn crate::agent::child::SubagentRuntimeBridge>>,
+) -> (Vec<AgentEvent>, bool) {
+    let store = Arc::new(crate::history::History::in_memory().await.unwrap());
+    store
+        .append_message_identified(
+            root,
+            probe_message(crate::history::Role::User, "existing standalone history"),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .list_pending_completion_notices_page(
+                root,
+                None,
+                None,
+                crate::history::MAX_COMPLETION_NOTICE_PAGE_SIZE,
+            )
+            .await,
+        Err(crate::history::HistoryError::UnknownSession { session_id }) if session_id == root
+    ));
+    let provider = Arc::new(CompletionNoticeProbe::default());
+    let mut providers: crate::providers::LlmProviderRegistry = crate::registry::Registry::new();
+    let provider_trait: Arc<dyn crate::providers::LlmProvider> = provider;
+    providers.add(provider_trait);
+    let (event_tx, mut event_rx) = mpsc::channel(128);
+    let (input_tx, input_rx) = mpsc::channel(128);
+    let runner = Arc::new(super::AgentRunner::new(
+        Arc::clone(&store),
+        providers,
+        crate::tools::ToolRegistry::new(),
+        crate::tools::ExecutionContext::with_test_policy(std::env::temp_dir()),
+        event_tx,
+        input_tx,
+        Arc::new(crate::agent::AgentSpec {
+            name: "notice-test".to_string(),
+            provider: "completion-notice-probe".to_string(),
+            system_prompt: "You are a test agent.".to_string(),
+            tools: crate::agent::ToolFilter::None,
+            budget: crate::agent::PromptTurnBudget::default(),
+            max_history_bytes: None,
+        }),
+    ));
+    if let Some(runtime) = runtime {
+        runner.install_subagent_runtime(runtime).unwrap();
+    }
+    let running = Arc::clone(&runner);
+    let loop_task = tokio::spawn(async move { running.run_loop(root, input_rx).await });
+    runner.prompt("new user request".to_string()).await.unwrap();
+
+    let mut events = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let event = event_rx
+                .recv()
+                .await
+                .expect("event channel should remain open");
+            let complete = matches!(event, AgentEvent::PromptTurnComplete { .. });
+            events.push(event);
+            if complete {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("notice probe turn should complete");
+    runner.shutdown().await.unwrap();
+    loop_task.await.unwrap().unwrap();
+    let remains_unregistered = matches!(
+        store
+            .list_pending_completion_notices_page(
+                root,
+                None,
+                None,
+                crate::history::MAX_COMPLETION_NOTICE_PAGE_SIZE,
+            )
+            .await,
+        Err(crate::history::HistoryError::UnknownSession { session_id }) if session_id == root
+    );
+    (events, remains_unregistered)
+}
+
+#[tokio::test]
+async fn standalone_runner_without_registered_session_skips_notice_delivery_error() {
+    let (events, remains_unregistered) =
+        run_unregistered_notice_probe("unregistered-standalone-root", None).await;
+
+    assert!(remains_unregistered);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::PromptTurnComplete { .. }))
+    );
+    assert!(!events.iter().any(|event| matches!(
+        event,
+        AgentEvent::Progress(detail)
+            if detail.contains("Could not confirm delivery for 1 detached completion notice slot")
+    )));
+}
+
+#[tokio::test]
+async fn configured_subagent_runtime_reports_unregistered_root_notice_error() {
+    let runtime: Arc<dyn crate::agent::child::SubagentRuntimeBridge> = Arc::new(TokenWakeRuntime {
+        authority: crate::agent::subagent::ActivityAuthority::default(),
+        runtime_key: crate::identity::RuntimeKey::generate().unwrap(),
+        child_id: crate::identity::SubagentId::generate().unwrap(),
+        child_activity: std::sync::Mutex::new(None),
+        observed_ceiling: std::sync::Mutex::new(None),
+        cleanup: Arc::new(TokenWakeCleanup::default()),
+    });
+    let (events, remains_unregistered) =
+        run_unregistered_notice_probe("unregistered-runtime-root", Some(runtime)).await;
+
+    assert!(remains_unregistered);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentEvent::Progress(detail)
+            if detail.contains("Could not confirm delivery for 1 detached completion notice slot")
+    )));
+}
+
+#[tokio::test]
+async fn accepted_prompt_delivers_valid_detached_notice_before_user_message_and_skips_bad_slot() {
+    use sqlx::Connection as _;
+
+    let directory = tempfile::tempdir().unwrap();
+    let database_path = directory.path().join("completion-notices.db");
+    let store = Arc::new(
+        crate::history::History::connect(&database_path)
+            .await
+            .unwrap(),
+    );
+    let ids = create_pending_detached_children(&store, "notice-boundary-root", 2).await;
+
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&database_path)
+        .create_if_missing(false);
+    let mut connection = sqlx::SqliteConnection::connect_with(&options)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE subagents SET id = ? WHERE id = ?")
+        .bind("not-a-canonical-subagent-id")
+        .bind(ids[0].as_str())
+        .execute(&mut connection)
+        .await
+        .unwrap();
+    connection.close().await.unwrap();
+
+    let provider = Arc::new(CompletionNoticeProbe::default());
+    let events = run_completion_notice_prompt(
+        Arc::clone(&store),
+        "notice-boundary-root",
+        Arc::clone(&provider),
+    )
+    .await;
+
+    {
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let model_history = &requests[0];
+        let valid_notice = format!("Detached subagent {}", ids[1]);
+        let notice_index = model_history
+            .iter()
+            .position(|message| message.content.starts_with(&valid_notice))
+            .expect("the valid detached notice should be in model history");
+        let prompt_index = model_history
+            .iter()
+            .position(|message| message.content == "new user request")
+            .expect("the accepted user prompt should be in model history");
+        assert!(notice_index < prompt_index);
+        assert!(model_history[notice_index].content.contains("safe title 2"));
+        assert_eq!(
+            model_history[notice_index].role,
+            crate::history::Role::System
+        );
+        assert!(
+            model_history[notice_index]
+                .content
+                .contains("Use subagent_result to read its report.")
+        );
+        assert!(!model_history.iter().any(|message| {
+            message
+                .content
+                .contains("PRIVATE_FULL_REPORT_MUST_NOT_BE_INCLUDED")
+        }));
+    }
+
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentEvent::Progress(detail)
+            if detail.contains("Added 1 detached completion notice")
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentEvent::Progress(detail)
+            if detail.contains("Could not confirm delivery for 1 detached completion notice slot")
+    )));
+    let pending = store
+        .list_pending_completion_notices_page(
+            "notice-boundary-root",
+            None,
+            None,
+            crate::history::MAX_COMPLETION_NOTICE_PAGE_SIZE,
+        )
+        .await
+        .unwrap();
+    assert_eq!(pending.entries.len(), 1);
+    assert!(pending.entries[0].notice.is_err());
+}
+
+#[tokio::test]
+async fn completion_notice_page_cap_reports_deferred_slots_at_the_real_model_boundary() {
+    let store = Arc::new(crate::history::History::in_memory().await.unwrap());
+    create_pending_detached_children(&store, "notice-cap-root", 33).await;
+    let provider = Arc::new(CompletionNoticeProbe::default());
+    let events =
+        run_completion_notice_prompt(Arc::clone(&store), "notice-cap-root", Arc::clone(&provider))
+            .await;
+
+    {
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let notice_count = requests[0]
+            .iter()
+            .filter(|message| message.content.starts_with("Detached subagent sa_"))
+            .count();
+        assert_eq!(notice_count, 32);
+    }
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentEvent::Progress(detail)
+            if detail.contains("More pending detached completion notices remain")
+    )));
+    let pending = store
+        .list_pending_completion_notices_page(
+            "notice-cap-root",
+            None,
+            None,
+            crate::history::MAX_COMPLETION_NOTICE_PAGE_SIZE,
+        )
+        .await
+        .unwrap();
+    assert_eq!(pending.entries.len(), 1);
+}
+
+#[tokio::test]
+async fn notice_cursor_reaches_valid_rows_after_malformed_prefix_across_model_requests() {
+    use sqlx::Connection as _;
+
+    let directory = tempfile::tempdir().unwrap();
+    let database_path = directory.path().join("notice-cursor.db");
+    let store = Arc::new(
+        crate::history::History::connect(&database_path)
+            .await
+            .unwrap(),
+    );
+    let ids = create_pending_detached_children(&store, "notice-cursor-root", 33).await;
+
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&database_path)
+        .create_if_missing(false);
+    let mut connection = sqlx::SqliteConnection::connect_with(&options)
+        .await
+        .unwrap();
+    for (index, id) in ids.iter().take(32).enumerate() {
+        sqlx::query("UPDATE subagents SET id = ? WHERE id = ?")
+            .bind(format!("malformed-{index}"))
+            .bind(id.as_str())
+            .execute(&mut connection)
+            .await
+            .unwrap();
+    }
+    connection.close().await.unwrap();
+
+    let provider = Arc::new(CompletionNoticeToolProbe::default());
+    let mut providers: crate::providers::LlmProviderRegistry = crate::registry::Registry::new();
+    providers.add(provider.clone());
+    let (invocation_tx, _invocation_rx) = mpsc::unbounded_channel();
+    let mut tools: crate::tools::ToolRegistry = crate::registry::Registry::new();
+    tools.add(Arc::new(InvocationProbeTool {
+        observed: invocation_tx,
+    }));
+    let (event_tx, mut event_rx) = mpsc::channel(256);
+    let (input_tx, input_rx) = mpsc::channel(64);
+    let runner = Arc::new(super::AgentRunner::new(
+        Arc::clone(&store),
+        providers,
+        tools,
+        crate::tools::ExecutionContext::with_test_policy(std::env::temp_dir()),
+        event_tx,
+        input_tx,
+        Arc::new(crate::agent::AgentSpec {
+            name: "notice-cursor".to_string(),
+            provider: "completion-notice-tool-probe".to_string(),
+            system_prompt: "You are a test agent.".to_string(),
+            tools: crate::agent::ToolFilter::All,
+            budget: crate::agent::PromptTurnBudget::default(),
+            max_history_bytes: None,
+        }),
+    ));
+    let running = Arc::clone(&runner);
+    let loop_task =
+        tokio::spawn(async move { running.run_loop("notice-cursor-root", input_rx).await });
+    runner.prompt("new user request".to_string()).await.unwrap();
+
+    let mut events = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(event) = event_rx.recv().await {
+            let complete = matches!(event, AgentEvent::PromptTurnComplete { .. });
+            events.push(event);
+            if complete {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("two provider requests should complete");
+    runner.shutdown().await.unwrap();
+    loop_task.await.unwrap().unwrap();
+
+    {
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let notice_prefix = format!("Detached subagent {}", ids[32]);
+        let first_request_notices = requests[0]
+            .iter()
+            .filter(|message| message.content.starts_with("Detached subagent sa_"))
+            .count();
+        assert_eq!(first_request_notices, 0);
+        let valid_notice_index = requests[1]
+            .iter()
+            .position(|message| message.content.starts_with(&notice_prefix))
+            .expect("the scan should continue past the malformed page prefix");
+        let user_prompt_index = requests[1]
+            .iter()
+            .position(|message| message.content == "new user request")
+            .expect("the user prompt should remain in history");
+        assert!(valid_notice_index > user_prompt_index);
+        assert!(!requests[1].iter().any(|message| {
+            message
+                .content
+                .contains("PRIVATE_FULL_REPORT_MUST_NOT_BE_INCLUDED")
+        }));
+    }
+
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentEvent::Progress(detail)
+            if detail.contains("Could not confirm delivery for 32 detached completion notice slot")
+                && detail.contains("More pending detached completion notices remain")
+    )));
+    let pending = store
+        .list_pending_completion_notices_page(
+            "notice-cursor-root",
+            None,
+            None,
+            crate::history::MAX_COMPLETION_NOTICE_PAGE_SIZE,
+        )
+        .await
+        .unwrap();
+    assert_eq!(pending.entries.len(), 32);
+    assert!(pending.entries.iter().all(|entry| entry.notice.is_err()));
+}
+
+#[tokio::test]
+async fn dispatched_tool_invocations_carry_the_persisted_assistant_occurrence() {
+    let store = Arc::new(crate::history::History::in_memory().await.unwrap());
+    let provider = Arc::new(OccurrenceProbeProvider::default());
+    let (observed_tx, mut observed_rx) = mpsc::unbounded_channel();
+    let mut providers: crate::providers::LlmProviderRegistry = crate::registry::Registry::new();
+    providers.add(provider.clone());
+    let mut tools: crate::tools::ToolRegistry = crate::registry::Registry::new();
+    tools.add(Arc::new(InvocationProbeTool {
+        observed: observed_tx,
+    }));
+    let (event_tx, mut event_rx) = mpsc::channel(32);
+    let (input_tx, input_rx) = mpsc::channel(32);
+    let runner = Arc::new(super::AgentRunner::new(
+        store.clone(),
+        providers,
+        tools,
+        crate::tools::ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
+        event_tx,
+        input_tx,
+        Arc::new(crate::agent::AgentSpec {
+            name: "test".to_string(),
+            provider: "occurrence-probe".to_string(),
+            system_prompt: "test".to_string(),
+            tools: crate::agent::ToolFilter::All,
+            budget: crate::agent::PromptTurnBudget::default(),
+            max_history_bytes: None,
+        }),
+    ));
+    let running = runner.clone();
+    let loop_task =
+        tokio::spawn(async move { running.run_loop("occurrence-probe-session", input_rx).await });
+    runner.prompt("start".to_string()).await.unwrap();
+
+    let mut invocations = Vec::new();
+    for _ in 0..2 {
+        invocations.push(
+            tokio::time::timeout(Duration::from_secs(5), observed_rx.recv())
+                .await
+                .expect("tool invocation should be observed")
+                .expect("tool invocation channel should remain open"),
+        );
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(event) = event_rx.recv().await {
+            if matches!(event, AgentEvent::PromptTurnComplete { .. }) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the probe turn should complete");
+
+    let observed_operations: Vec<_> = invocations
+        .iter()
+        .map(|(operation_id, occurrence)| {
+            let operation_id = operation_id.expect("accepted prompt has an operation id");
+            let occurrence = occurrence
+                .as_ref()
+                .expect("dispatched tool has a persisted occurrence");
+            assert_eq!(occurrence.parent_session_id, "occurrence-probe-session");
+            (operation_id, occurrence)
+        })
+        .collect();
+    assert_eq!(observed_operations[0].0, observed_operations[1].0);
+    let issuing_message_id = observed_operations[0].1.issuing_message_id;
+    assert_eq!(
+        observed_operations[1].1.issuing_message_id,
+        issuing_message_id
+    );
+    let mut call_ids = observed_operations
+        .iter()
+        .map(|(_, occurrence)| occurrence.call_id.as_str())
+        .collect::<Vec<_>>();
+    call_ids.sort_unstable();
+    assert_eq!(call_ids, ["first-call", "second-call"]);
+
+    let history = store
+        .load_identified_entries("occurrence-probe-session")
+        .await
+        .unwrap();
+    assert!(history.iter().any(|entry| {
+        entry.id == issuing_message_id
+            && matches!(
+                &entry.entry,
+                crate::history::HistoryEntry::Message(message)
+                    if message.role == crate::history::Role::Assistant
+                        && message.tool_calls.iter().map(|call| call.id.as_str()).collect::<Vec<_>>()
+                            == ["first-call", "second-call"]
+            )
+    }));
+
+    runner.shutdown().await.unwrap();
+    loop_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn child_approval_ids_bind_to_each_persisted_assistant_batch() {
+    let store = Arc::new(crate::history::History::in_memory().await.unwrap());
+    let provider = Arc::new(ReusedApprovalCallProvider::default());
+    let mut providers: crate::providers::LlmProviderRegistry = crate::registry::Registry::new();
+    providers.add(provider.clone());
+    let tools = crate::tools::build_registry();
+    let (event_tx, event_rx) = mpsc::channel(64);
+    let (input_tx, input_rx) = mpsc::channel(64);
+    let id = crate::identity::SubagentId::generate().unwrap();
+    let actor_operation = OperationId::generate().unwrap();
+    let proposal = Arc::new(std::sync::Mutex::new(None));
+    let mut runner = super::AgentRunner::new(
+        store.clone(),
+        providers,
+        tools,
+        crate::tools::ExecutionContext::with_test_policy(std::env::temp_dir()),
+        event_tx,
+        input_tx,
+        Arc::new(crate::agent::AgentSpec {
+            name: "child".to_string(),
+            provider: "reused-approval-call-probe".to_string(),
+            system_prompt: "test".to_string(),
+            tools: crate::agent::ToolFilter::Subset(vec!["bash".to_string()]),
+            budget: crate::agent::PromptTurnBudget::default(),
+            max_history_bytes: None,
+        }),
+    );
+    runner
+        .configure_one_run(
+            actor_operation,
+            "child task".to_string(),
+            crate::agent::ChildActivitySink::new(|_| {}),
+            None,
+            Arc::clone(&proposal),
+        )
+        .unwrap();
+    let mut actor = crate::agent::OneRunActor::start(
+        id,
+        actor_operation,
+        Arc::new(runner),
+        event_rx,
+        input_rx,
+        proposal,
+        "child-approval-session".to_string(),
+    );
+    let control = actor.control();
+    let mut events = actor.take_events().unwrap();
+
+    let (first_message, first_request, first_call) =
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(AgentEvent::ApprovalRequested {
+                    issuing_message_id,
+                    request_id,
+                    calls,
+                }) = events.recv().await
+                {
+                    break (
+                        issuing_message_id,
+                        request_id,
+                        calls.into_iter().next().expect("one call needs approval"),
+                    );
+                }
+            }
+        })
+        .await
+        .expect("first batch should request approval");
+    assert_eq!(first_call.id, "reused-provider-call-id");
+    assert!(first_call.args.contains("echo first"));
+    assert_eq!(
+        first_request,
+        format!("approval-message-{}", first_message.as_i64())
+    );
+    assert_eq!(
+        control
+            .resolve_approval(
+                ToolCallId::from(first_request.as_str()),
+                vec![(
+                    ToolCallId::from(first_call.id.as_str()),
+                    crate::agent::ApprovalDecision::Deny,
+                )],
+            )
+            .await
+            .unwrap(),
+        crate::tools::subagent::ApprovalRouteOutcome::Applied
+    );
+
+    let (second_message, second_request, second_call) =
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(AgentEvent::ApprovalRequested {
+                    issuing_message_id,
+                    request_id,
+                    calls,
+                }) = events.recv().await
+                {
+                    break (
+                        issuing_message_id,
+                        request_id,
+                        calls.into_iter().next().expect("one call needs approval"),
+                    );
+                }
+            }
+        })
+        .await
+        .expect("second batch should request approval");
+    assert_ne!(first_message, second_message);
+    assert_ne!(first_request, second_request);
+    assert_eq!(
+        second_request,
+        format!("approval-message-{}", second_message.as_i64())
+    );
+    assert_eq!(second_call.id, first_call.id);
+    assert!(second_call.args.contains("echo second"));
+
+    assert_eq!(
+        control
+            .resolve_approval(
+                ToolCallId::from(first_request.as_str()),
+                vec![(
+                    ToolCallId::from(second_call.id.as_str()),
+                    crate::agent::ApprovalDecision::AllowOnce,
+                )],
+            )
+            .await
+            .unwrap(),
+        crate::tools::subagent::ApprovalRouteOutcome::AlreadyResolved
+    );
+    assert!(matches!(
+        store.get_state("child-approval-session").await.unwrap(),
+        AgentState::AwaitingApproval { request_id, .. }
+            if request_id.as_str() == second_request
+    ));
+
+    assert_eq!(
+        control
+            .resolve_approval(
+                ToolCallId::from(second_request.as_str()),
+                vec![(
+                    ToolCallId::from(second_call.id.as_str()),
+                    crate::agent::ApprovalDecision::Deny,
+                )],
+            )
+            .await
+            .unwrap(),
+        crate::tools::subagent::ApprovalRouteOutcome::Applied
+    );
+    let terminal = tokio::time::timeout(Duration::from_secs(5), actor.join())
+        .await
+        .expect("child finishes after the exact second response")
+        .unwrap();
+    control.wait_producers().await;
+    assert_eq!(
+        terminal.cause,
+        crate::agent::child::ChildTerminalCause::Completed
+    );
+    assert_eq!(
+        provider.requests.load(std::sync::atomic::Ordering::Relaxed),
+        3
+    );
+
+    let history = store
+        .load_identified_entries("child-approval-session")
+        .await
+        .unwrap();
+    for (message_id, command) in [
+        (first_message, "echo first"),
+        (second_message, "echo second"),
+    ] {
+        assert!(history.iter().any(|entry| {
+            entry.id == message_id
+                && matches!(
+                    &entry.entry,
+                    crate::history::HistoryEntry::Message(message)
+                        if message.role == crate::history::Role::Assistant
+                            && message.tool_calls.len() == 1
+                            && message.tool_calls[0].id.as_str() == "reused-provider-call-id"
+                            && message.tool_calls[0].args.raw().contains(command)
+                )
+        }));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn child_source_usage_exhausts_shared_cap_while_root_tool_is_active() {
+    let store = Arc::new(crate::history::History::in_memory().await.unwrap());
+    let provider = Arc::new(TokenWakeProvider::default());
+    let mut providers: crate::providers::LlmProviderRegistry = crate::registry::Registry::new();
+    providers.add(provider.clone());
+    let started = Arc::new(tokio::sync::Notify::new());
+    let dropped = Arc::new(tokio::sync::Notify::new());
+    let blocking_tool = Arc::new(BlockingTool {
+        started: Arc::clone(&started),
+        dropped: Arc::clone(&dropped),
+    });
+    let mut tools: crate::tools::ToolRegistry = crate::registry::Registry::new();
+    tools.add(blocking_tool);
+    let (event_tx, mut event_rx) = mpsc::channel(64);
+    let (input_tx, input_rx) = mpsc::channel(64);
+    let control_tx = input_tx.clone();
+    let runtime = Arc::new(TokenWakeRuntime {
+        authority: crate::agent::subagent::ActivityAuthority::default(),
+        runtime_key: crate::identity::RuntimeKey::generate().unwrap(),
+        child_id: crate::identity::SubagentId::generate().unwrap(),
+        child_activity: std::sync::Mutex::new(None),
+        observed_ceiling: std::sync::Mutex::new(None),
+        cleanup: Arc::new(TokenWakeCleanup::default()),
+    });
+    let runner = Arc::new(super::AgentRunner::new(
+        store.clone(),
+        providers,
+        tools,
+        crate::tools::ExecutionContext::with_test_policy(std::env::temp_dir()),
+        event_tx,
+        input_tx,
+        Arc::new(crate::agent::AgentSpec {
+            name: "test".to_string(),
+            provider: "token-wake-probe".to_string(),
+            system_prompt: "test".to_string(),
+            tools: crate::agent::ToolFilter::Subset(vec!["blocking-tool".to_string()]),
+            budget: crate::agent::PromptTurnBudget {
+                max_total_tokens: std::num::NonZeroU64::new(10),
+                ..crate::agent::PromptTurnBudget::default()
+            },
+            max_history_bytes: None,
+        }),
+    ));
+    runner.install_subagent_runtime(runtime.clone()).unwrap();
+    let running = Arc::clone(&runner);
+    let loop_task =
+        tokio::spawn(async move { running.run_loop("token-wake-root", input_rx).await });
+    runner.prompt("start".to_string()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .expect("root tool should enter its active execution");
+
+    runtime.report_child_usage(crate::agent::BudgetUsage {
+        reported_input_tokens: 9,
+        ..crate::agent::BudgetUsage::default()
+    });
+    control_tx
+        .send(AgentInput::Steer(SteerRequest::new(
+            "while-child-budget-crosses",
+            "continue with the current task",
+        )))
+        .await
+        .expect("root runner remains active");
+
+    let usage = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(AgentEvent::BudgetExhausted { kind, usage, .. }) = event_rx.recv().await {
+                assert_eq!(kind, crate::agent::BudgetKind::TotalTokens);
+                break usage;
+            }
+        }
+    })
+    .await
+    .expect("a child source wake should stop the active root operation");
+    assert_eq!(usage.reported_input_tokens, 11);
+    assert_eq!(
+        provider.requests.load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    assert_eq!(
+        runtime
+            .cleanup
+            .closes
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "budget cleanup must close the operation before halting active work"
+    );
+    tokio::time::timeout(Duration::from_secs(5), dropped.notified())
+        .await
+        .expect("the active root tool must be stopped");
+    assert_eq!(
+        store.get_state("token-wake-root").await.unwrap(),
+        AgentState::Idle
+    );
+
+    runner.shutdown().await.unwrap();
+    loop_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn budget_report_includes_root_usage_completed_during_cleanup_publication() {
+    let store = Arc::new(crate::history::History::in_memory().await.unwrap());
+    let done_waiting = Arc::new(tokio::sync::Notify::new());
+    let release_done = Arc::new(tokio::sync::Notify::new());
+    let provider = Arc::new(BudgetSnapshotProvider {
+        done_waiting: Arc::clone(&done_waiting),
+        release_done: Arc::clone(&release_done),
+    });
+    let mut providers: crate::providers::LlmProviderRegistry = crate::registry::Registry::new();
+    providers.add(provider.clone());
+    let (event_tx, mut event_rx) = mpsc::channel(1);
+    let (input_tx, input_rx) = mpsc::channel(32);
+    let first_id = crate::identity::SubagentId::generate().unwrap();
+    let second_id = crate::identity::SubagentId::generate().unwrap();
+    let cleanup = Arc::new(TokenWakeCleanup::default());
+    *cleanup.report.lock().unwrap() = crate::tools::subagent::CleanupReport {
+        children: vec![
+            crate::tools::subagent::ChildCleanup {
+                id: first_id,
+                outcome: crate::tools::subagent::ChildCleanupOutcome::Aborted,
+            },
+            crate::tools::subagent::ChildCleanup {
+                id: second_id,
+                outcome: crate::tools::subagent::ChildCleanupOutcome::Aborted,
+            },
+        ],
+    };
+    let runtime = Arc::new(TokenWakeRuntime {
+        authority: crate::agent::subagent::ActivityAuthority::default(),
+        runtime_key: crate::identity::RuntimeKey::generate().unwrap(),
+        child_id: crate::identity::SubagentId::generate().unwrap(),
+        child_activity: std::sync::Mutex::new(None),
+        observed_ceiling: std::sync::Mutex::new(None),
+        cleanup: Arc::clone(&cleanup),
+    });
+    let runner = Arc::new(super::AgentRunner::new(
+        store,
+        providers,
+        crate::tools::ToolRegistry::new(),
+        crate::tools::ExecutionContext::with_test_policy(std::env::temp_dir()),
+        event_tx,
+        input_tx,
+        Arc::new(crate::agent::AgentSpec {
+            name: "test".to_string(),
+            provider: "budget-snapshot-probe".to_string(),
+            system_prompt: "test".to_string(),
+            tools: crate::agent::ToolFilter::None,
+            budget: crate::agent::PromptTurnBudget {
+                max_active_secs: std::num::NonZeroU64::new(30).unwrap(),
+                max_total_tokens: std::num::NonZeroU64::new(7),
+                ..crate::agent::PromptTurnBudget::default()
+            },
+            max_history_bytes: None,
+        }),
+    ));
+    runner.install_subagent_runtime(runtime.clone()).unwrap();
+    let running = Arc::clone(&runner);
+    let loop_task =
+        tokio::spawn(async move { running.run_loop("budget-snapshot-root", input_rx).await });
+    runner.prompt("start".to_string()).await.unwrap();
+
+    let text_seen = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if matches!(event_rx.recv().await, Some(AgentEvent::TextChunk(_))) {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(
+        text_seen.is_ok(),
+        "the root response should start streaming"
+    );
+    tokio::time::timeout(Duration::from_secs(5), done_waiting.notified())
+        .await
+        .expect("provider should wait after its initial text chunk");
+    assert!(event_rx.is_empty(), "cleanup has not started yet");
+
+    runtime.report_child_usage(crate::agent::BudgetUsage {
+        model_requests: 2,
+        tool_calls: 3,
+        reported_input_tokens: 2,
+        ..crate::agent::BudgetUsage::default()
+    });
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+
+    loop {
+        if cleanup.closes.load(std::sync::atomic::Ordering::Relaxed) == 1 && !event_rx.is_empty() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+
+    release_done.notify_one();
+    let ceiling = runtime
+        .observed_ceiling
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the operation should expose its shared token ceiling");
+    while !ceiling.is_exhausted() {
+        tokio::task::yield_now().await;
+    }
+
+    let usage = loop {
+        if let Some(AgentEvent::BudgetExhausted { kind, usage, .. }) = event_rx.recv().await {
+            assert_eq!(kind, crate::agent::BudgetKind::ActiveTime);
+            break usage;
+        }
+    };
+    assert_eq!(usage.reported_input_tokens, 5);
+    assert_eq!(usage.reported_output_tokens, 2);
+    assert_eq!(usage.tool_calls, 3);
+    assert_eq!(usage.model_requests, 1);
+    assert_eq!(cleanup.closes.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+    tokio::time::resume();
+    runner.shutdown().await.unwrap();
+    loop_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn child_usage_is_published_before_blocked_render_and_survives_cancel() {
+    let store = Arc::new(crate::history::History::in_memory().await.unwrap());
+    let provider = Arc::new(BlockingUsageProvider::default());
+    let mut providers: crate::providers::LlmProviderRegistry = crate::registry::Registry::new();
+    providers.add(provider.clone());
+    let (event_tx, event_rx) = mpsc::channel(1);
+    let blocker_tx = event_tx.clone();
+    let (input_tx, input_rx) = mpsc::channel(32);
+    let late_prompt_tx = input_tx.clone();
+    let (usage_tx, mut usage_rx) = mpsc::unbounded_channel();
+    let activity = crate::agent::ChildActivitySink::new(|_| {}).with_usage_reporter(move |usage| {
+        assert!(usage_tx.send(usage).is_ok());
+    });
+    let ceiling = crate::agent::budget::SharedTokenCeiling::new(
+        std::num::NonZeroU64::new(10).expect("ten tokens is nonzero"),
+    );
+    let id = crate::identity::SubagentId::generate().unwrap();
+    let actor_operation = OperationId::generate().unwrap();
+    let proposal = Arc::new(std::sync::Mutex::new(None));
+    let mut runner = super::AgentRunner::new(
+        store.clone(),
+        providers,
+        crate::tools::ToolRegistry::new(),
+        crate::tools::ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
+        event_tx,
+        input_tx,
+        Arc::new(crate::agent::AgentSpec {
+            name: "child".to_string(),
+            provider: "blocking-usage-probe".to_string(),
+            system_prompt: "test".to_string(),
+            tools: crate::agent::ToolFilter::None,
+            budget: crate::agent::PromptTurnBudget::default(),
+            max_history_bytes: None,
+        }),
+    );
+    runner
+        .configure_one_run(
+            actor_operation,
+            "child task".to_string(),
+            activity,
+            Some(ceiling.clone()),
+            Arc::clone(&proposal),
+        )
+        .unwrap();
+    let mut actor = crate::agent::OneRunActor::start(
+        id,
+        actor_operation,
+        Arc::new(runner),
+        event_rx,
+        input_rx,
+        proposal,
+        "child-usage-session".to_string(),
+    );
+    let control = actor.control();
+    let mut events = actor.take_events().unwrap();
+    let text = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(AgentEvent::TextChunk(text)) = events.recv().await {
+                break text;
+            }
+        }
+    })
+    .await
+    .expect("child should render its partial response");
+    assert_eq!(text, "partial child answer");
+
+    blocker_tx
+        .try_send(AgentEvent::Progress("hold rendering".to_string()))
+        .expect("the event receiver should have room after the text chunk was consumed");
+    provider.release_done.notify_one();
+    let reported = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(usage) = usage_rx.recv().await
+                && usage.reported_input_tokens == 8
+            {
+                break usage;
+            }
+        }
+    })
+    .await
+    .expect("source usage is committed before StreamUsage waits on the renderer");
+    assert_eq!(reported.reported_output_tokens, 4);
+    assert_eq!(reported.cached_input_tokens, 3);
+    assert_eq!(reported.cache_write_tokens, 1);
+    assert!(ceiling.is_exhausted());
+    assert_eq!(events.capacity(), 0);
+    late_prompt_tx
+        .try_send(AgentInput::Prompt("forged restart".to_string()))
+        .expect("child input queue should accept the ignored prompt for the race check");
+
+    control.cancel().await.unwrap();
+    let terminal = tokio::time::timeout(Duration::from_secs(5), actor.join())
+        .await
+        .expect("cancellation should join the actor")
+        .unwrap();
+    control.wait_producers().await;
+    assert_eq!(
+        terminal.cause,
+        crate::agent::child::ChildTerminalCause::Cancelled
+    );
+    assert_eq!(terminal.assistant_text, "partial child answer");
+    assert_eq!(terminal.usage.model_requests, 1);
+    assert_eq!(terminal.usage.reported_input_tokens, 8);
+    assert_eq!(terminal.usage.reported_output_tokens, 4);
+
+    let history = store
+        .load_identified_entries("child-usage-session")
+        .await
+        .unwrap();
+    assert!(history.iter().any(|entry| {
+        matches!(
+            &entry.entry,
+            crate::history::HistoryEntry::Message(message)
+                if message.role == crate::history::Role::Assistant
+                    && message.content == "partial child answer"
+        )
+    }));
+    assert!(!history.iter().any(|entry| {
+        matches!(
+            &entry.entry,
+            crate::history::HistoryEntry::Message(message)
+                if message.role == crate::history::Role::User
+                    && message.content == "forged restart"
+        )
+    }));
+}
+
+#[tokio::test]
+async fn child_join_can_be_cancelled_then_observe_forced_abort_and_producer_quiescence() {
+    let store = Arc::new(crate::history::History::in_memory().await.unwrap());
+    let provider = Arc::new(NeverRespondProvider::default());
+    let mut providers: crate::providers::LlmProviderRegistry = crate::registry::Registry::new();
+    providers.add(provider.clone());
+    let (event_tx, event_rx) = mpsc::channel(16);
+    let (input_tx, input_rx) = mpsc::channel(16);
+    let id = crate::identity::SubagentId::generate().unwrap();
+    let actor_operation = OperationId::generate().unwrap();
+    let proposal = Arc::new(std::sync::Mutex::new(None));
+    let mut runner = super::AgentRunner::new(
+        store,
+        providers,
+        crate::tools::ToolRegistry::new(),
+        crate::tools::ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
+        event_tx,
+        input_tx,
+        Arc::new(crate::agent::AgentSpec {
+            name: "child".to_string(),
+            provider: "never-respond-probe".to_string(),
+            system_prompt: "test".to_string(),
+            tools: crate::agent::ToolFilter::None,
+            budget: crate::agent::PromptTurnBudget::default(),
+            max_history_bytes: None,
+        }),
+    );
+    runner
+        .configure_one_run(
+            actor_operation,
+            "child task".to_string(),
+            crate::agent::ChildActivitySink::new(|_| {}),
+            None,
+            Arc::clone(&proposal),
+        )
+        .unwrap();
+    let mut actor = crate::agent::OneRunActor::start(
+        id,
+        actor_operation,
+        Arc::new(runner),
+        event_rx,
+        input_rx,
+        proposal,
+        "child-abort-session".to_string(),
+    );
+    let control = actor.control();
+    let _events = actor.take_events().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), provider.started.notified())
+        .await
+        .expect("provider producer should start");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), actor.join())
+            .await
+            .is_err(),
+        "dropping a join wait must retain the actor JoinHandle"
+    );
+    control.close_admission();
+    control.abort();
+    let error = tokio::time::timeout(Duration::from_secs(5), actor.join())
+        .await
+        .expect("forced abort should be observable by a later join")
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        crate::agent::child::ChildActorError::Aborted
+    ));
+    tokio::time::timeout(Duration::from_secs(5), control.wait_producers())
+        .await
+        .expect("all tracked background producers should quiesce after abort");
+}
+
+#[tokio::test]
+async fn admission_closed_during_factory_startup_prevents_seed_provider_request() {
+    let store = Arc::new(crate::history::History::in_memory().await.unwrap());
+    let provider = Arc::new(NeverRespondProvider::default());
+    let mut providers: crate::providers::LlmProviderRegistry = crate::registry::Registry::new();
+    providers.add(provider.clone());
+    let (event_tx, event_rx) = mpsc::channel(16);
+    let (input_tx, input_rx) = mpsc::channel(16);
+    let id = crate::identity::SubagentId::generate().unwrap();
+    let actor_operation = OperationId::generate().unwrap();
+    let proposal = Arc::new(std::sync::Mutex::new(None));
+    let activity = crate::agent::ChildActivitySink::new(|_| {});
+    activity.close_admission();
+    let mut runner = super::AgentRunner::new(
+        store,
+        providers,
+        crate::tools::ToolRegistry::new(),
+        crate::tools::ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
+        event_tx,
+        input_tx,
+        Arc::new(crate::agent::AgentSpec {
+            name: "child".to_string(),
+            provider: "never-respond-probe".to_string(),
+            system_prompt: "test".to_string(),
+            tools: crate::agent::ToolFilter::None,
+            budget: crate::agent::PromptTurnBudget::default(),
+            max_history_bytes: None,
+        }),
+    );
+    runner
+        .configure_one_run(
+            actor_operation,
+            "cancel before startup".to_string(),
+            activity,
+            None,
+            Arc::clone(&proposal),
+        )
+        .unwrap();
+    let mut actor = crate::agent::OneRunActor::start(
+        id,
+        actor_operation,
+        Arc::new(runner),
+        event_rx,
+        input_rx,
+        proposal,
+        "child-startup-cancel-session".to_string(),
+    );
+    let control = actor.control();
+    let _events = actor.take_events().unwrap();
+    let terminal = tokio::time::timeout(Duration::from_secs(5), actor.join())
+        .await
+        .expect("closed startup should terminate immediately")
+        .unwrap();
+    control.wait_producers().await;
+    assert_eq!(
+        terminal.cause,
+        crate::agent::child::ChildTerminalCause::Cancelled
+    );
+    assert_eq!(provider.calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn child_terminal_proposal_uses_the_final_response_not_prior_narration() {
+    let store = Arc::new(crate::history::History::in_memory().await.unwrap());
+    let provider = Arc::new(ChildFinalResponseProvider::default());
+    let mut providers: crate::providers::LlmProviderRegistry = crate::registry::Registry::new();
+    providers.add(provider);
+    let (observed_tx, _observed_rx) = mpsc::unbounded_channel();
+    let mut tools: crate::tools::ToolRegistry = crate::registry::Registry::new();
+    tools.add(Arc::new(InvocationProbeTool {
+        observed: observed_tx,
+    }));
+    let (event_tx, event_rx) = mpsc::channel(32);
+    let (input_tx, input_rx) = mpsc::channel(32);
+    let id = crate::identity::SubagentId::generate().unwrap();
+    let actor_operation = OperationId::generate().unwrap();
+    let proposal = Arc::new(std::sync::Mutex::new(None));
+    let mut runner = super::AgentRunner::new(
+        store.clone(),
+        providers,
+        tools,
+        crate::tools::ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
+        event_tx,
+        input_tx,
+        Arc::new(crate::agent::AgentSpec {
+            name: "child".to_string(),
+            provider: "child-final-response-probe".to_string(),
+            system_prompt: "test".to_string(),
+            tools: crate::agent::ToolFilter::Subset(vec!["invocation_probe".to_string()]),
+            budget: crate::agent::PromptTurnBudget::default(),
+            max_history_bytes: None,
+        }),
+    );
+    runner
+        .configure_one_run(
+            actor_operation,
+            "child task".to_string(),
+            crate::agent::ChildActivitySink::new(|_| {}),
+            None,
+            Arc::clone(&proposal),
+        )
+        .unwrap();
+    let mut actor = crate::agent::OneRunActor::start(
+        id,
+        actor_operation,
+        Arc::new(runner),
+        event_rx,
+        input_rx,
+        proposal,
+        "child-final-response-session".to_string(),
+    );
+    let control = actor.control();
+    let _events = actor.take_events().unwrap();
+    let proposal = tokio::time::timeout(Duration::from_secs(5), actor.join())
+        .await
+        .expect("child should complete")
+        .unwrap();
+    control.wait_producers().await;
+    assert_eq!(
+        proposal.cause,
+        crate::agent::child::ChildTerminalCause::Completed
+    );
+    assert_eq!(proposal.assistant_text, "final child answer");
+}
+
+#[tokio::test]
+async fn run_loop_rejects_messages_racing_cancellation_without_admitting_them() {
+    let store = Arc::new(crate::history::History::in_memory().await.unwrap());
+    let provider = Arc::new(BlockingSteerProvider::default());
+    let (observed_tx, mut observed_rx) = mpsc::unbounded_channel();
+    let mut providers: crate::providers::LlmProviderRegistry = crate::registry::Registry::new();
+    providers.add(provider.clone());
+    let mut tools: crate::tools::ToolRegistry = crate::registry::Registry::new();
+    tools.add(Arc::new(InvocationProbeTool {
+        observed: observed_tx,
+    }));
+    let (event_tx, mut event_rx) = mpsc::channel(32);
+    let (input_tx, input_rx) = mpsc::channel(32);
+    let runner = Arc::new(super::AgentRunner::new(
+        store.clone(),
+        providers,
+        tools,
+        crate::tools::ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
+        event_tx,
+        input_tx.clone(),
+        Arc::new(crate::agent::AgentSpec {
+            name: "test".to_string(),
+            provider: "blocking-steer-probe".to_string(),
+            system_prompt: "test".to_string(),
+            tools: crate::agent::ToolFilter::All,
+            budget: crate::agent::PromptTurnBudget::default(),
+            max_history_bytes: None,
+        }),
+    ));
+    let running = runner.clone();
+    let loop_task =
+        tokio::spawn(async move { running.run_loop("blocking-steer-session", input_rx).await });
+    runner.prompt("start".to_string()).await.unwrap();
+
+    let (operation_id, occurrence) =
+        tokio::time::timeout(Duration::from_secs(5), observed_rx.recv())
+            .await
+            .expect("tool invocation should be observed")
+            .expect("tool invocation channel should remain open");
+    let operation_id = operation_id.expect("accepted prompt has an operation id");
+    assert!(occurrence.is_some());
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        provider.second_request_started.notified(),
+    )
+    .await
+    .expect("the provider should be blocked on its second request");
+
+    assert_eq!(
+        runner
+            .route_subagent_steer(
+                operation_id,
+                SteerRequest::new("accepted-before-cancel", "queued message"),
+            )
+            .await
+            .unwrap(),
+        SubagentSteerAck::Queued
+    );
+    let (racing_ack, racing_ack_rx) = tokio::sync::oneshot::channel();
+    input_tx
+        .try_send(AgentInput::CancelRequested)
+        .expect("cancel should be queued");
+    input_tx
+        .try_send(AgentInput::SubagentSteer {
+            operation: operation_id,
+            request: SteerRequest::new("racing-cancel", "must not enter history"),
+            ack: racing_ack,
+        })
+        .expect("racing message should be queued behind cancellation");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), racing_ack_rx)
+            .await
+            .expect("cleanup should resolve the racing message")
+            .expect("actor should send a typed rejection"),
+        SubagentSteerAck::Rejected(SteerRejection::PromptTurnCancelled)
+    );
+
+    let mut rejected_pending_message = false;
+    let mut cancelled = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(event) = event_rx.recv().await {
+            match event {
+                AgentEvent::SteerRejected {
+                    id,
+                    reason: SteerRejection::PromptTurnCancelled,
+                } if id.as_str() == "accepted-before-cancel" => {
+                    rejected_pending_message = true;
+                }
+                AgentEvent::PromptTurnCancelled => {
+                    cancelled = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("cancellation should finish");
+    assert!(rejected_pending_message);
+    assert!(cancelled);
+    assert_eq!(
+        provider.requests.load(std::sync::atomic::Ordering::Relaxed),
+        2
+    );
+
+    let history = store
+        .load_identified_entries("blocking-steer-session")
+        .await
+        .unwrap();
+    assert!(!history.iter().any(|entry| {
+        matches!(
+            &entry.entry,
+            crate::history::HistoryEntry::Message(message)
+                if message.role == crate::history::Role::User
+                    && (message.content == "queued message"
+                        || message.content == "must not enter history")
+        )
+    }));
+
+    runner.shutdown().await.unwrap();
+    loop_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn run_loop_routes_steer_before_expired_deadline_then_rejects_it() {
+    let store = Arc::new(crate::history::History::in_memory().await.unwrap());
+    let provider = Arc::new(BlockingSteerProvider::default());
+    let (observed_tx, mut observed_rx) = mpsc::unbounded_channel();
+    let mut providers: crate::providers::LlmProviderRegistry = crate::registry::Registry::new();
+    providers.add(provider.clone());
+    let mut tools: crate::tools::ToolRegistry = crate::registry::Registry::new();
+    tools.add(Arc::new(InvocationProbeTool {
+        observed: observed_tx,
+    }));
+    let (event_tx, mut event_rx) = mpsc::channel(32);
+    let (input_tx, input_rx) = mpsc::channel(32);
+    let budget = crate::agent::PromptTurnBudget {
+        max_active_secs: std::num::NonZeroU64::new(30).expect("thirty seconds is nonzero"),
+        ..crate::agent::PromptTurnBudget::default()
+    };
+    let runner = Arc::new(super::AgentRunner::new(
+        store.clone(),
+        providers,
+        tools,
+        crate::tools::ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
+        event_tx,
+        input_tx.clone(),
+        Arc::new(crate::agent::AgentSpec {
+            name: "test".to_string(),
+            provider: "blocking-steer-probe".to_string(),
+            system_prompt: "test".to_string(),
+            tools: crate::agent::ToolFilter::All,
+            budget,
+            max_history_bytes: None,
+        }),
+    ));
+    let running = runner.clone();
+    let loop_task =
+        tokio::spawn(async move { running.run_loop("expired-steer-session", input_rx).await });
+    runner.prompt("start".to_string()).await.unwrap();
+
+    let (operation_id, occurrence) =
+        tokio::time::timeout(Duration::from_secs(5), observed_rx.recv())
+            .await
+            .expect("tool invocation should be observed")
+            .expect("tool invocation channel should remain open");
+    let operation_id = operation_id.expect("accepted prompt has an operation id");
+    assert!(occurrence.is_some());
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        provider.second_request_started.notified(),
+    )
+    .await
+    .expect("the provider should be blocked on its second request");
+
+    tokio::time::pause();
+    let (steer_ack, steer_ack_rx) = tokio::sync::oneshot::channel();
+    input_tx
+        .try_send(AgentInput::SubagentSteer {
+            operation: operation_id,
+            request: SteerRequest::new("deadline-race", "must not enter history"),
+            ack: steer_ack,
+        })
+        .unwrap();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::time::resume();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), steer_ack_rx)
+            .await
+            .expect("the actor should acknowledge the queued steer")
+            .expect("the actor should send a typed acknowledgement"),
+        SubagentSteerAck::Queued
+    );
+
+    let mut rejected = false;
+    let mut exhausted = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(event) = event_rx.recv().await {
+            match event {
+                AgentEvent::SteerRejected {
+                    id,
+                    reason: SteerRejection::PromptTurnTerminated,
+                } if id.as_str() == "deadline-race" => rejected = true,
+                AgentEvent::BudgetExhausted {
+                    kind: crate::agent::BudgetKind::ActiveTime,
+                    ..
+                } => {
+                    exhausted = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the expired prompt should terminate");
+    assert!(rejected);
+    assert!(exhausted);
+    assert_eq!(
+        provider.requests.load(std::sync::atomic::Ordering::Relaxed),
+        2
+    );
+    let history = store
+        .load_identified_entries("expired-steer-session")
+        .await
+        .unwrap();
+    assert!(!history.iter().any(|entry| {
+        matches!(
+            &entry.entry,
+            crate::history::HistoryEntry::Message(message)
+                if message.role == crate::history::Role::User
+                    && message.content == "must not enter history"
+        )
+    }));
+
+    runner.shutdown().await.unwrap();
+    loop_task.await.unwrap().unwrap();
+}
+
+fn compaction_warnings_for_session<'a>(log: &'a str, session_id: &str) -> Vec<&'a str> {
+    let session_field = format!("session_id=\"{session_id}\"");
+    log.lines()
+        .filter(|line| {
+            line.contains("context summarization did not produce an effective request")
+                && line.contains(&session_field)
+        })
+        .collect()
+}
+
+#[test]
+fn cleanup_keeps_only_inputs_that_outlive_the_current_operation() {
+    assert!(survives_cleanup(&AgentInput::CancelRequested));
+    assert!(survives_cleanup(&AgentInput::ShutdownRequested));
+    assert!(survives_cleanup(&AgentInput::AgentSwitchRequested {
+        agent: "plan".to_string(),
+    }));
+    assert!(!survives_cleanup(&AgentInput::Steer(SteerRequest::new(
+        "root-message",
+        "later",
+    ))));
+    let (ack, _ack_rx) = tokio::sync::oneshot::channel();
+    assert!(!survives_cleanup(&AgentInput::SubagentSteer {
+        operation: OperationId::generate().expect("operation identity is available"),
+        request: SteerRequest::new("child-message", "later"),
+        ack,
+    }));
+    assert!(!survives_cleanup(&AgentInput::ToolCompleted {
+        id: ToolCallId::from("call"),
+        result: "output".to_string(),
+    }));
+}
+
+#[tokio::test(start_paused = true)]
+async fn completion_input_survives_a_deadline_paused_by_the_source_clock() {
+    let operation = OperationId::generate().expect("operation identity is available");
+    let authority = crate::agent::subagent::ActivityAuthority::default();
+    authority.bind_root_session("deadline-root");
+    let (input_tx, mut input_rx) = mpsc::channel(8);
+    let activity = authority.open_operation(operation, None, input_tx.clone());
+    activity.set_root_activity(crate::agent::subagent::RootActivityState::Working);
+    assert!(matches!(
+        input_rx.try_recv(),
+        Ok(AgentInput::SubagentActivityChanged { .. })
+    ));
+
+    let state = AgentState::ExecutingTools {
+        pending: std::collections::HashSet::from([ToolCallId::from("held-tool")]),
+    };
+    let mut turn = super::TurnState::new(state);
+    turn.tracker = Some(super::PromptTurnBudgetTracker::new(
+        crate::agent::PromptTurnBudget {
+            max_active_secs: std::num::NonZeroU64::new(1).expect("positive active limit"),
+            ..crate::agent::PromptTurnBudget::default()
+        },
+    ));
+    turn.tracker
+        .as_mut()
+        .expect("tracker initialized")
+        .set_active(true, tokio::time::Instant::now());
+    turn.activity = Some(activity.clone());
+
+    let waiting = tokio::spawn(async move {
+        let wake = turn.next_wake(&mut input_rx).await;
+        (turn, wake)
+    });
+    tokio::task::yield_now().await;
+
+    tokio::time::advance(Duration::from_millis(500)).await;
+    input_tx
+        .send(AgentInput::ToolCompleted {
+            id: ToolCallId::from("held-tool"),
+            result: "completed while source work was paused".to_string(),
+        })
+        .await
+        .expect("runner receiver remains open");
+    activity.set_root_activity(crate::agent::subagent::RootActivityState::Inactive);
+    tokio::time::advance(Duration::from_millis(500)).await;
+
+    let (turn, wake) = waiting.await.expect("next_wake task completes");
+    assert!(!turn.active_time_exhausted());
+    assert!(matches!(
+        wake,
+        super::Wake::Input(input) if matches!(*input, AgentInput::ToolCompleted { .. })
+    ));
+}
+
+#[tokio::test]
+async fn actor_queues_only_messages_for_its_current_operation() {
+    let (event_tx, _event_rx) = mpsc::channel(8);
+    let (input_tx, mut input_rx) = mpsc::channel(8);
+    let runner = super::AgentRunner::new(
+        Arc::new(crate::history::History::in_memory().await.unwrap()),
+        crate::registry::Registry::new(),
+        crate::registry::Registry::new(),
+        crate::tools::ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
+        event_tx,
+        input_tx,
+        Arc::new(crate::agent::AgentSpec {
+            name: "test".to_string(),
+            provider: "unused".to_string(),
+            system_prompt: "test".to_string(),
+            tools: crate::agent::ToolFilter::All,
+            budget: crate::agent::PromptTurnBudget::default(),
+            max_history_bytes: None,
+        }),
+    );
+    let state = AgentState::AwaitingLlm {
+        phase: LlmPhase::Connecting,
+    };
+    let mut turn = super::TurnState::new(state.clone());
+    let operation = OperationId::generate().expect("operation identity is available");
+    turn.operation_id = Some(operation);
+    turn.tracker = Some(super::PromptTurnBudgetTracker::new(
+        crate::agent::PromptTurnBudget::default(),
+    ));
+
+    let other_operation = OperationId::generate().expect("operation identity is available");
+    let (wrong_ack, wrong_ack_rx) = tokio::sync::oneshot::channel();
+    let disposition = runner
+        .handle_control(
+            "actor-routing",
+            &mut turn,
+            &state,
+            AgentInput::SubagentSteer {
+                operation: other_operation,
+                request: SteerRequest::new("wrong-operation", "ignored"),
+                ack: wrong_ack,
+            },
+            &mut input_rx,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(disposition, ControlDisposition::Handled));
+    assert_eq!(
+        wrong_ack_rx.await.unwrap(),
+        SubagentSteerAck::Rejected(SteerRejection::OperationMismatch)
+    );
+    assert!(!turn.has_pending_steers());
+
+    for index in 0..super::MAX_PENDING_STEERS {
+        let (ack, ack_rx) = tokio::sync::oneshot::channel();
+        let disposition = runner
+            .handle_control(
+                "actor-routing",
+                &mut turn,
+                &state,
+                AgentInput::SubagentSteer {
+                    operation,
+                    request: SteerRequest::new(format!("message-{index}"), "x"),
+                    ack,
+                },
+                &mut input_rx,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(disposition, ControlDisposition::Handled));
+        assert_eq!(ack_rx.await.unwrap(), SubagentSteerAck::Queued);
+    }
+
+    let (overflow_ack, overflow_ack_rx) = tokio::sync::oneshot::channel();
+    let disposition = runner
+        .handle_control(
+            "actor-routing",
+            &mut turn,
+            &state,
+            AgentInput::SubagentSteer {
+                operation,
+                request: SteerRequest::new("overflow", "x"),
+                ack: overflow_ack,
+            },
+            &mut input_rx,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(disposition, ControlDisposition::Handled));
+    assert_eq!(
+        overflow_ack_rx.await.unwrap(),
+        SubagentSteerAck::Rejected(SteerRejection::QueueLimit)
+    );
+    assert_eq!(turn.pending_steers().count(), super::MAX_PENDING_STEERS);
+}
+
+impl crate::registry::Named for CompletionNoticeProbe {
+    fn name(&self) -> &'static str {
+        "completion-notice-probe"
+    }
+}
+
+#[async_trait]
+impl crate::providers::LlmProvider for CompletionNoticeProbe {
+    async fn stream(
+        &self,
+        history: &[crate::history::Message],
+        _tools: &[serde_json::Value],
+        _options: crate::providers::LlmRequestOptions,
+    ) -> std::result::Result<crate::providers::TokenStream, crate::providers::ProviderError> {
+        self.requests.lock().unwrap().push(history.to_vec());
+        Ok(Box::pin(stream! {
+            yield Ok(crate::providers::StreamEvent::TextChunk("handled notices".to_string()));
+            yield Ok(crate::providers::StreamEvent::Done {
+                stop_reason: crate::providers::StopReason::EndTurn,
+                usage: None,
+            });
+        }))
+    }
+}
+
+impl crate::registry::Named for CompletionNoticeToolProbe {
+    fn name(&self) -> &'static str {
+        "completion-notice-tool-probe"
+    }
+}
+
+#[async_trait]
+impl crate::providers::LlmProvider for CompletionNoticeToolProbe {
+    async fn stream(
+        &self,
+        history: &[crate::history::Message],
+        _tools: &[serde_json::Value],
+        _options: crate::providers::LlmRequestOptions,
+    ) -> std::result::Result<crate::providers::TokenStream, crate::providers::ProviderError> {
+        let request = {
+            let mut requests = self.requests.lock().unwrap();
+            requests.push(history.to_vec());
+            requests.len() - 1
+        };
+        if request == 0 {
+            let call = crate::providers::ToolCall {
+                id: ToolCallId::from("notice-trigger-call"),
+                name: "invocation_probe".to_string(),
+                args: "{}".to_string().into(),
+            };
+            Ok(Box::pin(stream! {
+                yield Ok(crate::providers::StreamEvent::ToolCalls(vec![call]));
+                yield Ok(crate::providers::StreamEvent::Done {
+                    stop_reason: crate::providers::StopReason::ToolCalls,
+                    usage: None,
+                });
+            }))
+        } else {
+            Ok(Box::pin(stream! {
+                yield Ok(crate::providers::StreamEvent::TextChunk("continued".to_string()));
+                yield Ok(crate::providers::StreamEvent::Done {
+                    stop_reason: crate::providers::StopReason::EndTurn,
+                    usage: None,
+                });
+            }))
+        }
+    }
+}
+
+impl crate::registry::Named for InvocationProbeTool {
+    fn name(&self) -> &'static str {
+        "invocation_probe"
+    }
+}
+
+#[async_trait]
+impl crate::tools::Tool for InvocationProbeTool {
+    fn description(&self) -> &'static str {
+        "Returns the immutable metadata supplied for this invocation."
+    }
+
+    fn schema(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false,
+        })
+    }
+
+    async fn execute(
+        &self,
+        _raw_args: &str,
+        _ctx: &crate::tools::ExecutionContext,
+        _grant: crate::tools::ExecutionGrant,
+    ) -> crate::tools::Result<crate::tools::ToolOutput> {
+        Ok("captured".to_string().into())
+    }
+
+    async fn execute_invocation(
+        &self,
+        _raw_args: &str,
+        _ctx: &crate::tools::ExecutionContext,
+        _grant: crate::tools::ExecutionGrant,
+        invocation: &crate::tools::ToolInvocation,
+    ) -> crate::tools::Result<crate::tools::ToolOutput> {
+        self.observed
+            .send((invocation.operation_id, invocation.occurrence.clone()))
+            .map_err(|_| crate::tools::ToolError::Execution {
+                message: "invocation observer ended".to_string(),
+            })?;
+        Ok("captured".to_string().into())
+    }
+}
+
+impl crate::registry::Named for OccurrenceProbeProvider {
+    fn name(&self) -> &'static str {
+        "occurrence-probe"
+    }
+}
+
+#[async_trait]
+impl crate::providers::LlmProvider for OccurrenceProbeProvider {
+    async fn stream(
+        &self,
+        _history: &[crate::history::Message],
+        _tools: &[serde_json::Value],
+        _options: crate::providers::LlmRequestOptions,
+    ) -> std::result::Result<crate::providers::TokenStream, crate::providers::ProviderError> {
+        let request = self
+            .requests
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if request == 0 {
+            let first = crate::providers::ToolCall {
+                id: ToolCallId::from("first-call"),
+                name: "invocation_probe".to_string(),
+                args: "{}".to_string().into(),
+            };
+            let second = crate::providers::ToolCall {
+                id: ToolCallId::from("second-call"),
+                name: "invocation_probe".to_string(),
+                args: "{}".to_string().into(),
+            };
+            Ok(Box::pin(stream! {
+                yield Ok(crate::providers::StreamEvent::ToolCalls(vec![first, second]));
+                yield Ok(crate::providers::StreamEvent::Done {
+                    stop_reason: crate::providers::StopReason::ToolCalls,
+                    usage: None,
+                });
+            }))
+        } else {
+            Ok(Box::pin(stream! {
+                yield Ok(crate::providers::StreamEvent::TextChunk("finished".to_string()));
+                yield Ok(crate::providers::StreamEvent::Done {
+                    stop_reason: crate::providers::StopReason::EndTurn,
+                    usage: None,
+                });
+            }))
+        }
+    }
+}
+
+impl crate::registry::Named for ReusedApprovalCallProvider {
+    fn name(&self) -> &'static str {
+        "reused-approval-call-probe"
+    }
+}
+
+#[async_trait]
+impl crate::providers::LlmProvider for ReusedApprovalCallProvider {
+    async fn stream(
+        &self,
+        _history: &[crate::history::Message],
+        _tools: &[serde_json::Value],
+        _options: crate::providers::LlmRequestOptions,
+    ) -> std::result::Result<crate::providers::TokenStream, crate::providers::ProviderError> {
+        let request = self
+            .requests
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        match request {
+            0 | 1 => {
+                let command = if request == 0 {
+                    "echo first"
+                } else {
+                    "echo second"
+                };
+                let call = crate::providers::ToolCall {
+                    id: ToolCallId::from("reused-provider-call-id"),
+                    name: "bash".to_string(),
+                    args: serde_json::json!({ "command": command }).to_string().into(),
+                };
+                Ok(Box::pin(stream! {
+                    yield Ok(crate::providers::StreamEvent::ToolCalls(vec![call]));
+                    yield Ok(crate::providers::StreamEvent::Done {
+                        stop_reason: crate::providers::StopReason::ToolCalls,
+                        usage: None,
+                    });
+                }))
+            }
+            _ => Ok(Box::pin(stream! {
+                yield Ok(crate::providers::StreamEvent::TextChunk("finished".to_string()));
+                yield Ok(crate::providers::StreamEvent::Done {
+                    stop_reason: crate::providers::StopReason::EndTurn,
+                    usage: None,
+                });
+            })),
+        }
+    }
+}
+
+impl crate::registry::Named for TokenWakeProvider {
+    fn name(&self) -> &'static str {
+        "token-wake-probe"
+    }
+}
+
+#[async_trait]
+impl crate::providers::LlmProvider for TokenWakeProvider {
+    async fn stream(
+        &self,
+        _history: &[crate::history::Message],
+        _tools: &[serde_json::Value],
+        _options: crate::providers::LlmRequestOptions,
+    ) -> std::result::Result<crate::providers::TokenStream, crate::providers::ProviderError> {
+        self.requests
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let call = crate::providers::ToolCall {
+            id: ToolCallId::from("held-root-tool"),
+            name: "blocking-tool".to_string(),
+            args: "{}".to_string().into(),
+        };
+        Ok(Box::pin(stream! {
+            yield Ok(crate::providers::StreamEvent::ToolCalls(vec![call]));
+            yield Ok(crate::providers::StreamEvent::Done {
+                stop_reason: crate::providers::StopReason::ToolCalls,
+                usage: Some(crate::providers::TokenUsage {
+                    input_tokens: 2,
+                    ..crate::providers::TokenUsage::default()
+                }),
+            });
+        }))
+    }
+}
+
+impl crate::registry::Named for BudgetSnapshotProvider {
+    fn name(&self) -> &'static str {
+        "budget-snapshot-probe"
+    }
+}
+
+#[async_trait]
+impl crate::providers::LlmProvider for BudgetSnapshotProvider {
+    async fn stream(
+        &self,
+        _history: &[crate::history::Message],
+        _tools: &[serde_json::Value],
+        _options: crate::providers::LlmRequestOptions,
+    ) -> std::result::Result<crate::providers::TokenStream, crate::providers::ProviderError> {
+        let done_waiting = Arc::clone(&self.done_waiting);
+        let release_done = Arc::clone(&self.release_done);
+        Ok(Box::pin(stream! {
+            yield Ok(crate::providers::StreamEvent::TextChunk("partial root response".into()));
+            done_waiting.notify_one();
+            release_done.notified().await;
+            yield Ok(crate::providers::StreamEvent::Done {
+                stop_reason: crate::providers::StopReason::EndTurn,
+                usage: Some(crate::providers::TokenUsage {
+                    input_tokens: 3,
+                    output_tokens: 2,
+                    ..crate::providers::TokenUsage::default()
+                }),
+            });
+        }))
+    }
+}
+
+impl TokenWakeRuntime {
+    fn report_child_usage(&self, usage: crate::agent::BudgetUsage) {
+        self.child_activity
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("operation opened before child usage")
+            .report_usage(usage);
+    }
+}
+
+#[async_trait]
+impl crate::tools::subagent::SubagentCleanup for TokenWakeCleanup {
+    async fn close_and_cancel(
+        &self,
+        _operation: OperationId,
+    ) -> crate::tools::subagent::CleanupReport {
+        self.closes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.report.lock().unwrap().clone()
+    }
+}
+
+impl crate::agent::child::SubagentRuntimeBridge for TokenWakeRuntime {
+    fn cleanup(&self) -> Arc<dyn crate::tools::subagent::SubagentCleanup> {
+        self.cleanup.clone()
+    }
+
+    fn bind_root_session(
+        &self,
+        session_id: &str,
+    ) -> std::result::Result<(), crate::agent::child::ChildRunnerError> {
+        self.authority.bind_root_session(session_id);
+        Ok(())
+    }
+
+    fn finish_operation(&self, _operation: OperationId) {}
+
+    fn subscribe_operation_children(
+        &self,
+        _operation: OperationId,
+    ) -> std::result::Result<
+        crate::agent::child::OperationChildrenSubscription,
+        crate::agent::child::ChildRunnerError,
+    > {
+        let (changed_tx, changed) = tokio::sync::watch::channel(0);
+        drop(changed_tx);
+        Ok(crate::agent::child::OperationChildrenSubscription {
+            snapshot: crate::agent::child::OperationChildrenSnapshot {
+                runtime_key: self.runtime_key.clone(),
+                waiting: Vec::new(),
+                persistence_failures: Vec::new(),
+            },
+            changed,
+        })
+    }
+
+    fn operation_children(
+        &self,
+        _operation: OperationId,
+    ) -> std::result::Result<
+        crate::agent::child::OperationChildrenSnapshot,
+        crate::agent::child::ChildRunnerError,
+    > {
+        Ok(crate::agent::child::OperationChildrenSnapshot {
+            runtime_key: self.runtime_key.clone(),
+            waiting: Vec::new(),
+            persistence_failures: Vec::new(),
+        })
+    }
+
+    fn open_operation(
+        &self,
+        operation: OperationId,
+        ceiling: Option<crate::agent::budget::SharedTokenCeiling>,
+        wake_tx: mpsc::Sender<AgentInput>,
+        _event_tx: mpsc::Sender<AgentEvent>,
+    ) -> std::result::Result<
+        crate::agent::child::OperationActivityHandle,
+        crate::agent::child::ChildRunnerError,
+    > {
+        *self.observed_ceiling.lock().unwrap() = ceiling.clone();
+        let activity = self
+            .authority
+            .open_operation(operation, ceiling.clone(), wake_tx);
+        let child_activity = self
+            .authority
+            .register_child(self.child_id.clone(), Some(operation))
+            .with_usage_reporter({
+                let activity = activity.clone();
+                let child_id = self.child_id.clone();
+                move |usage| {
+                    if let Some(ceiling) = &ceiling {
+                        ceiling.charge(Some(&crate::providers::TokenUsage {
+                            input_tokens: usage.reported_input_tokens,
+                            output_tokens: usage.reported_output_tokens,
+                            cached_input_tokens: usage.cached_input_tokens,
+                            cache_write_tokens: usage.cache_write_tokens,
+                        }));
+                    }
+                    activity.update_child_usage(&child_id, usage);
+                }
+            });
+        *self.child_activity.lock().unwrap() = Some(child_activity);
+        Ok(activity)
+    }
+}
+
+impl crate::registry::Named for BlockingTool {
+    fn name(&self) -> &'static str {
+        "blocking-tool"
+    }
+}
+
+#[async_trait]
+impl crate::tools::Tool for BlockingTool {
+    fn description(&self) -> &'static str {
+        "waits until its root prompt turn is cancelled"
+    }
+
+    fn schema(&self) -> serde_json::Value {
+        serde_json::json!({"type":"object","properties":{}})
+    }
+
+    async fn execute(
+        &self,
+        _raw_args: &str,
+        _ctx: &crate::tools::ExecutionContext,
+        _grant: crate::tools::ExecutionGrant,
+    ) -> crate::tools::Result<crate::tools::ToolOutput> {
+        struct SignalOnDrop(Arc<tokio::sync::Notify>);
+        impl Drop for SignalOnDrop {
+            fn drop(&mut self) {
+                self.0.notify_one();
+            }
+        }
+
+        self.started.notify_one();
+        let _drop_signal = SignalOnDrop(Arc::clone(&self.dropped));
+        std::future::pending::<crate::tools::Result<crate::tools::ToolOutput>>().await
+    }
+}
+
+impl crate::registry::Named for BlockingSteerProvider {
+    fn name(&self) -> &'static str {
+        "blocking-steer-probe"
+    }
+}
+
+#[async_trait]
+impl crate::providers::LlmProvider for BlockingSteerProvider {
+    async fn stream(
+        &self,
+        _history: &[crate::history::Message],
+        _tools: &[serde_json::Value],
+        _options: crate::providers::LlmRequestOptions,
+    ) -> std::result::Result<crate::providers::TokenStream, crate::providers::ProviderError> {
+        let request = self
+            .requests
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if request == 0 {
+            let call = crate::providers::ToolCall {
+                id: ToolCallId::from("capture-operation"),
+                name: "invocation_probe".to_string(),
+                args: "{}".to_string().into(),
+            };
+            Ok(Box::pin(stream! {
+                yield Ok(crate::providers::StreamEvent::ToolCalls(vec![call]));
+                yield Ok(crate::providers::StreamEvent::Done {
+                    stop_reason: crate::providers::StopReason::ToolCalls,
+                    usage: None,
+                });
+            }))
+        } else {
+            self.second_request_started.notify_one();
+            Ok(Box::pin(stream! {
+                std::future::pending::<()>().await;
+                if false {
+                    yield Ok(crate::providers::StreamEvent::Done {
+                        stop_reason: crate::providers::StopReason::EndTurn,
+                        usage: None,
+                    });
+                }
+            }))
+        }
+    }
+}
+
+impl Default for BlockingUsageProvider {
+    fn default() -> Self {
+        Self {
+            release_done: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+}
+
+impl crate::registry::Named for BlockingUsageProvider {
+    fn name(&self) -> &'static str {
+        "blocking-usage-probe"
+    }
+}
+
+#[async_trait]
+impl crate::providers::LlmProvider for BlockingUsageProvider {
+    async fn stream(
+        &self,
+        _history: &[crate::history::Message],
+        _tools: &[serde_json::Value],
+        _options: crate::providers::LlmRequestOptions,
+    ) -> std::result::Result<crate::providers::TokenStream, crate::providers::ProviderError> {
+        let release_done = Arc::clone(&self.release_done);
+        Ok(Box::pin(stream! {
+            yield Ok(crate::providers::StreamEvent::TextChunk("partial child answer".to_string()));
+            release_done.notified().await;
+            yield Ok(crate::providers::StreamEvent::Done {
+                stop_reason: crate::providers::StopReason::EndTurn,
+                usage: Some(crate::providers::TokenUsage {
+                    input_tokens: 8,
+                    output_tokens: 4,
+                    cached_input_tokens: 3,
+                    cache_write_tokens: 1,
+                }),
+            });
+        }))
+    }
+}
+
+impl crate::registry::Named for ChildFinalResponseProvider {
+    fn name(&self) -> &'static str {
+        "child-final-response-probe"
+    }
+}
+
+#[async_trait]
+impl crate::providers::LlmProvider for ChildFinalResponseProvider {
+    async fn stream(
+        &self,
+        _history: &[crate::history::Message],
+        _tools: &[serde_json::Value],
+        _options: crate::providers::LlmRequestOptions,
+    ) -> std::result::Result<crate::providers::TokenStream, crate::providers::ProviderError> {
+        let request = self
+            .requests
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if request == 0 {
+            let call = crate::providers::ToolCall {
+                id: ToolCallId::from("child-narration-tool"),
+                name: "invocation_probe".to_string(),
+                args: "{}".to_string().into(),
+            };
+            Ok(Box::pin(stream! {
+                yield Ok(crate::providers::StreamEvent::TextChunk("intermediate narration".to_string()));
+                yield Ok(crate::providers::StreamEvent::ToolCalls(vec![call]));
+                yield Ok(crate::providers::StreamEvent::Done {
+                    stop_reason: crate::providers::StopReason::ToolCalls,
+                    usage: None,
+                });
+            }))
+        } else {
+            Ok(Box::pin(stream! {
+                yield Ok(crate::providers::StreamEvent::TextChunk("final child answer".to_string()));
+                yield Ok(crate::providers::StreamEvent::Done {
+                    stop_reason: crate::providers::StopReason::EndTurn,
+                    usage: None,
+                });
+            }))
+        }
+    }
+}
+
+impl Default for NeverRespondProvider {
+    fn default() -> Self {
+        Self {
+            started: Arc::new(tokio::sync::Notify::new()),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+impl crate::registry::Named for NeverRespondProvider {
+    fn name(&self) -> &'static str {
+        "never-respond-probe"
+    }
+}
+
+#[async_trait]
+impl crate::providers::LlmProvider for NeverRespondProvider {
+    async fn stream(
+        &self,
+        _history: &[crate::history::Message],
+        _tools: &[serde_json::Value],
+        _options: crate::providers::LlmRequestOptions,
+    ) -> std::result::Result<crate::providers::TokenStream, crate::providers::ProviderError> {
+        self.calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let started = Arc::clone(&self.started);
+        Ok(Box::pin(stream! {
+            started.notify_one();
+            std::future::pending::<()>().await;
+            if false {
+                yield Ok(crate::providers::StreamEvent::Done {
+                    stop_reason: crate::providers::StopReason::EndTurn,
+                    usage: None,
+                });
+            }
+        }))
+    }
+}
+
+impl crate::registry::Named for ContinuationProviderProbe {
+    fn name(&self) -> &'static str {
+        "continuation-probe"
+    }
+}
+
+#[async_trait]
+impl crate::providers::LlmProvider for ContinuationProviderProbe {
+    async fn stream(
+        &self,
+        _history: &[crate::history::Message],
+        _tools: &[serde_json::Value],
+        _options: crate::providers::LlmRequestOptions,
+    ) -> std::result::Result<crate::providers::TokenStream, crate::providers::ProviderError> {
+        if !self
+            .tool_finished
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(crate::providers::ProviderError::Protocol {
+                provider: "continuation-probe".to_string(),
+                message: "delegate continuation must execute before the provider request"
+                    .to_string(),
+            });
+        }
+        self.calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(Box::pin(stream! {
+            yield Ok(crate::providers::StreamEvent::TextChunk(
+                "continued child answer".to_string(),
+            ));
+            yield Ok(crate::providers::StreamEvent::Done {
+                stop_reason: crate::providers::StopReason::EndTurn,
+                usage: None,
+            });
+        }))
+    }
+}
+
+impl crate::registry::Named for ContinuationToolProbe {
+    fn name(&self) -> &'static str {
+        "delegate"
+    }
+}
+
+#[async_trait]
+impl crate::tools::Tool for ContinuationToolProbe {
+    fn description(&self) -> &'static str {
+        "Test-only delegate continuation probe."
+    }
+
+    fn schema(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "continue_from": { "type": "string" },
+                "prompt": { "type": "string" }
+            },
+            "required": ["continue_from", "prompt"],
+            "additionalProperties": false
+        })
+    }
+
+    async fn execute(
+        &self,
+        _raw_args: &str,
+        _ctx: &crate::tools::ExecutionContext,
+        _grant: crate::tools::ExecutionGrant,
+    ) -> crate::tools::Result<crate::tools::ToolOutput> {
+        Ok("continued child".to_string().into())
+    }
+
+    async fn execute_invocation(
+        &self,
+        raw_args: &str,
+        _ctx: &crate::tools::ExecutionContext,
+        _grant: crate::tools::ExecutionGrant,
+        invocation: &crate::tools::ToolInvocation,
+    ) -> crate::tools::Result<crate::tools::ToolOutput> {
+        self.observed
+            .send((
+                raw_args.to_string(),
+                invocation.operation_id,
+                invocation.occurrence.clone(),
+            ))
+            .map_err(|_| crate::tools::ToolError::Execution {
+                message: "continuation observer ended".to_string(),
+            })?;
+        self.tool_finished
+            .store(true, std::sync::atomic::Ordering::Release);
+        Ok("continued child".to_string().into())
+    }
+}
+
+#[tokio::test]
+async fn direct_subagent_continuation_persists_and_dispatches_delegate_before_model() {
+    use crate::history::{HistoryEntry, Role};
+
+    let store = Arc::new(crate::history::History::in_memory().await.unwrap());
+    let tool_finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let provider = Arc::new(ContinuationProviderProbe {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        tool_finished: Arc::clone(&tool_finished),
+    });
+    let mut providers: crate::providers::LlmProviderRegistry = crate::registry::Registry::new();
+    providers.add(provider.clone());
+    let (observed_tx, mut observed_rx) = mpsc::unbounded_channel();
+    let mut tools: crate::tools::ToolRegistry = crate::registry::Registry::new();
+    tools.add(Arc::new(ContinuationToolProbe {
+        observed: observed_tx,
+        tool_finished,
+    }));
+    let (event_tx, mut event_rx) = mpsc::channel(64);
+    let (input_tx, input_rx) = mpsc::channel(1);
+    let runner = Arc::new(AgentRunner::new(
+        Arc::clone(&store),
+        providers,
+        tools,
+        crate::tools::ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
+        event_tx,
+        input_tx,
+        Arc::new(crate::agent::AgentSpec {
+            name: "test".to_string(),
+            provider: "continuation-probe".to_string(),
+            system_prompt: "test".to_string(),
+            tools: crate::agent::ToolFilter::All,
+            budget: crate::agent::PromptTurnBudget::default(),
+            max_history_bytes: None,
+        }),
+    ));
+    let running = Arc::clone(&runner);
+    let loop_task =
+        tokio::spawn(async move { running.run_loop("continuation-root", input_rx).await });
+    let id = crate::identity::SubagentId::try_from("sa_00000000000000000000000000000041")
+        .expect("fixture child id is canonical");
+    let prompt = "inspect the previous patch";
+    runner
+        .continue_subagent(id.clone(), prompt.to_string())
+        .await
+        .unwrap();
+
+    let (raw_args, operation, occurrence) =
+        tokio::time::timeout(Duration::from_secs(5), observed_rx.recv())
+            .await
+            .expect("delegate continuation should execute")
+            .expect("delegate observer should remain open");
+    let operation = operation.expect("accepted continuation owns a prompt operation");
+    let occurrence = occurrence.expect("delegate call has a durable occurrence");
+    assert_eq!(occurrence.parent_session_id, "continuation-root");
+    assert!(operation.get() > 0);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&raw_args).unwrap(),
+        serde_json::json!({ "continue_from": id.as_str(), "prompt": prompt })
+    );
+
+    let mut saw_tool_batch = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(event) = event_rx.recv().await {
+            match event {
+                AgentEvent::ToolBatch { calls, .. } => {
+                    saw_tool_batch = calls.iter().any(|call| call.name == "delegate");
+                }
+                AgentEvent::PromptTurnComplete { response } => {
+                    assert_eq!(response, "continued child answer");
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("continued prompt turn should complete");
+    assert!(saw_tool_batch);
+    assert_eq!(
+        provider.calls.load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "the provider runs after the direct delegate action returns"
+    );
+
+    let entries = store
+        .load_identified_entries("continuation-root")
+        .await
+        .unwrap();
+    let messages: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            HistoryEntry::Message(message) => Some((entry.id, message)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(messages[0].1.role, Role::User);
+    assert_eq!(messages[0].1.content, prompt);
+    let assistant_call = messages
+        .iter()
+        .find(|(message_id, message)| {
+            *message_id == occurrence.issuing_message_id
+                && message.role == Role::Assistant
+                && message.tool_calls.len() == 1
+        })
+        .expect("continuation is represented by one assistant tool occurrence");
+    assert_eq!(assistant_call.1.tool_calls[0].name, "delegate");
+    assert_eq!(assistant_call.1.tool_calls[0].id, occurrence.call_id);
+    assert!(messages.iter().any(|(_, message)| {
+        message.role == Role::Tool
+            && message.tool_call_id.as_deref() == Some(occurrence.call_id.as_str())
+    }));
+
+    runner.shutdown().await.unwrap();
+    loop_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn direct_subagent_continuation_returns_busy_error_while_parent_is_active() {
+    let store = Arc::new(crate::history::History::in_memory().await.unwrap());
+    let provider = Arc::new(NeverRespondProvider::default());
+    let mut providers: crate::providers::LlmProviderRegistry = crate::registry::Registry::new();
+    providers.add(provider.clone());
+    let tool_finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (observed_tx, _observed_rx) = mpsc::unbounded_channel();
+    let mut tools: crate::tools::ToolRegistry = crate::registry::Registry::new();
+    tools.add(Arc::new(ContinuationToolProbe {
+        observed: observed_tx,
+        tool_finished,
+    }));
+    let (event_tx, mut event_rx) = mpsc::channel(32);
+    let (input_tx, input_rx) = mpsc::channel(1);
+    let runner = Arc::new(AgentRunner::new(
+        store,
+        providers,
+        tools,
+        crate::tools::ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
+        event_tx,
+        input_tx,
+        Arc::new(crate::agent::AgentSpec {
+            name: "test".to_string(),
+            provider: "never-respond-probe".to_string(),
+            system_prompt: "test".to_string(),
+            tools: crate::agent::ToolFilter::All,
+            budget: crate::agent::PromptTurnBudget::default(),
+            max_history_bytes: None,
+        }),
+    ));
+    let running = Arc::clone(&runner);
+    let loop_task =
+        tokio::spawn(async move { running.run_loop("busy-continuation-root", input_rx).await });
+    runner.prompt("hold this turn".to_string()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), provider.started.notified())
+        .await
+        .expect("the parent model request should be active");
+
+    let id = crate::identity::SubagentId::try_from("sa_00000000000000000000000000000042")
+        .expect("fixture child id is canonical");
+    let error = runner
+        .continue_subagent(id, "continue it".to_string())
+        .await
+        .expect_err("a busy parent must reject direct continuation");
+    assert!(error.to_string().contains("parent turn is active"));
+
+    runner.cancel().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(event) = event_rx.recv().await {
+            if matches!(event, AgentEvent::PromptTurnCancelled) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the active prompt turn should be cancellable");
+    runner.shutdown().await.unwrap();
+    loop_task.await.unwrap().unwrap();
+}
+
+#[test]
+fn subagent_continuation_debug_omits_prompt_text() {
+    let request = crate::agent::SubagentContinuationRequest::new(
+        crate::identity::SubagentId::try_from("sa_00000000000000000000000000000043")
+            .expect("fixture child id is canonical"),
+        "sensitive continuation prompt",
+    );
+    let debug = format!("{request:?}");
+    assert!(debug.contains("prompt_bytes"));
+    assert!(!debug.contains("sensitive continuation prompt"));
+}
+
+#[tokio::test]
+async fn owner_protocol_precedes_queued_cancel_even_at_active_time_deadline() {
+    let (input_tx, mut input_rx) = mpsc::channel(1);
+    input_tx
+        .send(AgentInput::CancelRequested)
+        .await
+        .expect("bounded input channel has room for the cancel");
+    let operation = OperationId::generate().expect("operation identity is available");
+    let mut turn = super::TurnState::new(AgentState::AwaitingLlm {
+        phase: LlmPhase::Connecting,
+    });
+    turn.operation_id = Some(operation);
+    let mut budget = super::PromptTurnBudgetTracker::new(crate::agent::PromptTurnBudget {
+        max_active_secs: std::num::NonZeroU64::new(1).expect("one is nonzero"),
+        ..crate::agent::PromptTurnBudget::default()
+    });
+    budget.set_active(true, tokio::time::Instant::now() - Duration::from_secs(2));
+    turn.tracker = Some(budget);
+    turn.owner_protocol = Some(AgentInput::LlmCompleted {
+        calls: vec![crate::providers::ToolCall {
+            id: ToolCallId::from("direct-continuation-call"),
+            name: "delegate".to_string(),
+            args: "{\"continue_from\":\"sa_00000000000000000000000000000043\",\"prompt\":\"continue\"}"
+                .into(),
+        }],
+        issuing_message_id: Some(crate::history::MessageId::from(9)),
+        response: String::new(),
+        stop_reason: Some(crate::providers::StopReason::ToolCalls),
+        produced_text: false,
+        usage: None,
+    });
+
+    let first = turn.next_wake(&mut input_rx).await;
+    assert!(matches!(
+        first,
+        super::Wake::Input(input) if matches!(*input, AgentInput::LlmCompleted { .. })
+    ));
+    let second = turn.next_wake(&mut input_rx).await;
+    assert!(matches!(
+        second,
+        super::Wake::Input(input) if matches!(*input, AgentInput::CancelRequested)
+    ));
 }

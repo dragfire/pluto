@@ -1,0 +1,13 @@
+---
+source: pluto-cli/src/ui/view/tests.rs
+expression: joined
+---
+❯ summarize
+
+bold and code table
+
+∴ reasoning text
+
+✓ Collected  0 of 2 outcomes — 2 unreadable
+  #5 InvalidRow: stored id not canonical
+  #6 InvalidRow: stored id not canonical
