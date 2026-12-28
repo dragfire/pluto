@@ -1294,6 +1294,7 @@ pub(crate) fn reduce_ui_message(
                 | UiCommand::ProviderSetupFinished(_)
                 | UiCommand::ResumePicker(_)
                 | UiCommand::PermissionsPicker(_)
+                | UiCommand::BackgroundJobsSnapshot { .. }
                 | UiCommand::GrantRevoked(_)
                 | UiCommand::DiffScanned(_)
                 | UiCommand::SubagentTranscriptLoaded { .. }
@@ -1309,7 +1310,11 @@ pub(crate) fn reduce_ui_message(
         UiMessage::Tick => {
             let needs_draw = state.tick_needs_draw();
             reduce_without_effects(state, UiEvent::Tick);
-            (Vec::new(), PromptDispatch::SubmitToRunner, needs_draw)
+            (
+                state.background_tick_refresh_effects(),
+                PromptDispatch::SubmitToRunner,
+                needs_draw,
+            )
         }
     };
 

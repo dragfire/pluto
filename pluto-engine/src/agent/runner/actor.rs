@@ -38,7 +38,8 @@ use crate::history::{InterruptionCause, Message, Role};
 use crate::identity::OperationId;
 use crate::providers::{StopReason, ToolCall, ToolCallId};
 use crate::store::HistoryStore as _;
-use crate::tools::{GrantResolution, GrantScope, PermissionRule};
+use crate::tools::background::MAX_NOTICE_BATCH as MAX_BACKGROUND_NOTICE_BATCH;
+use crate::tools::{BackgroundCommandManager, GrantResolution, GrantScope, PermissionRule};
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -46,6 +47,18 @@ pub(super) enum ControlDisposition {
     Handled,
     Shutdown,
     Protocol(AgentInput),
+}
+
+/// Root-only admission guard: dropping the actor future (including early error
+/// returns and task abort) closes background admission and starts termination.
+struct RootBackgroundGuard(Option<BackgroundCommandManager>);
+
+impl Drop for RootBackgroundGuard {
+    fn drop(&mut self) {
+        if let Some(manager) = self.0.take() {
+            manager.close_admission();
+        }
+    }
 }
 
 struct TransitionPlan {
@@ -81,6 +94,11 @@ impl AgentRunner {
         session_id: &str,
         mut input_rx: mpsc::Receiver<AgentInput>,
     ) -> Result<()> {
+        let _background_guard = RootBackgroundGuard(if self.one_run.is_none() {
+            Some(self.execution_context.background_commands().clone())
+        } else {
+            None
+        });
         tracing::info!(
             "--- BOOTING THE AGENT ACTOR LOOP ({}) ---",
             self.spec().name()
@@ -225,8 +243,46 @@ impl AgentRunner {
         }
 
         turn.abort_all();
+        if self.one_run.is_none() {
+            let _ = self
+                .execution_context
+                .background_commands()
+                .drain_within(std::time::Duration::from_secs(5))
+                .await;
+        }
         tracing::info!("--- AGENT ACTOR LOOP SHUT DOWN ---");
         Ok(())
+    }
+
+    async fn deliver_background_command_notices(&self, session_id: &str) {
+        if self.one_run.is_some() {
+            return;
+        }
+        let manager = self.execution_context.background_commands();
+        let batch = manager.prepare_notice_batch(MAX_BACKGROUND_NOTICE_BATCH);
+        if batch.is_empty() {
+            return;
+        }
+        let ids: Vec<_> = batch
+            .iter()
+            .map(|(id, seq, _)| (id.clone(), *seq))
+            .collect();
+        let messages: Vec<Message> = batch.into_iter().map(|(_, _, message)| message).collect();
+        match self
+            .history_store
+            .save_messages(session_id, &messages)
+            .await
+        {
+            Ok(()) => manager.complete_notice_batch(&ids, true),
+            Err(error) => {
+                manager.complete_notice_batch(&ids, false);
+                tracing::warn!(
+                    %error,
+                    count = ids.len(),
+                    "failed to persist background command notices; will retry at a later boundary"
+                );
+            }
+        }
     }
 
     async fn process_protocol(
@@ -313,6 +369,7 @@ impl AgentRunner {
                     Some(usize::from(MAX_COMPLETION_NOTICE_PAGE_SIZE));
                 self.deliver_pending_completion_notices(session_id, turn)
                     .await;
+                self.deliver_background_command_notices(session_id).await;
             }
             self.record_prompt(session_id, text).await?;
             if one_run.is_none()
@@ -1171,6 +1228,9 @@ impl AgentRunner {
             if self.one_run.is_some() {
                 self.close_child_admission();
             } else {
+                self.execution_context
+                    .background_commands()
+                    .close_admission();
                 self.finalize_owned_operation(turn).await?;
             }
             self.reject_pending_steers(turn, SteerRejection::PromptTurnTerminated)
@@ -1514,6 +1574,7 @@ impl AgentRunner {
                     }
                     self.deliver_pending_completion_notices(session_id, turn)
                         .await;
+                    self.deliver_background_command_notices(session_id).await;
                 }
                 let token = CancellationToken::new();
                 let model_silence_timeout = turn.model_silence_timeout().ok_or_else(|| {

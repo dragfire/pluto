@@ -4,6 +4,7 @@ use crate::ui::child_session::ChildSessionBody;
 use crate::ui::command::CommandRegistry;
 use crate::ui::components::agent_picker::AgentPickerView;
 use crate::ui::components::approval::ApprovalView;
+use crate::ui::components::background_jobs::{BackgroundJobsBar, BackgroundJobsView};
 use crate::ui::components::child_session::ChildSessionView;
 use crate::ui::components::exit_confirmation::ExitConfirmationView;
 use crate::ui::components::input::InputView;
@@ -334,11 +335,32 @@ fn compose_live_tail(
     let band_budget =
         (term_height.max(1) as usize).saturating_sub(occupied_live.saturating_add(band_gap_rows));
     let mut band = ViewContext::new(ViewEnv { screen, registry }, width, theme);
-    let (band_rendered, visible_subagents) = if band_budget > 0 && band_can_render {
+    let (state_band_rendered, visible_subagents) = if band_budget > 0 && band_can_render {
         StateBandView::render_limited(&mut band, band_budget)
     } else {
         (false, Vec::new())
     };
+    let bar_budget = if state_band_rendered {
+        // Reserve one separator row between the state band and docked bar.
+        band_budget.saturating_sub(band.lines.len() + 1)
+    } else {
+        band_budget
+    };
+    let active_background_count = if band_can_render {
+        screen.background_active_count()
+    } else {
+        0
+    };
+    let bar_rendered = if active_background_count > 0 && bar_budget > 0 && width > 0 {
+        if state_band_rendered {
+            band.push_plain(Region::StateBand, "", None);
+        }
+        BackgroundJobsBar::render_into_band(&mut band, active_background_count, bar_budget)
+    } else {
+        false
+    };
+    band.lines.truncate(band_budget);
+    let band_rendered = state_band_rendered || bar_rendered;
 
     if band_rendered {
         if band_gap_rows > 0 {
@@ -436,6 +458,9 @@ fn render_overlay(
         }
         OverlayState::SubagentPicker(_) => {
             SubagentPickerView.render_limited(ctx, rows);
+        }
+        OverlayState::BackgroundJobs(state) => {
+            BackgroundJobsView::render_limited(ctx, state, rows);
         }
     }
     None

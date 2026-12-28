@@ -84,6 +84,15 @@ fn render_approval(approval: &ApprovalState, ctx: &mut ViewContext, cement_befor
                 ],
             );
         }
+        if details.background {
+            push_wrapped(
+                ctx,
+                vec![styled(
+                    "Runs in background: survives turn completion and Esc; stopped when this Pluto session closes.",
+                    ctx.theme.status,
+                )],
+            );
+        }
         push_wrapped(
             ctx,
             vec![
@@ -172,6 +181,7 @@ fn rule(width: u16, color: crossterm::style::Color) -> RenderLine {
 struct CommandDetails {
     command: String,
     cwd: Option<String>,
+    background: bool,
 }
 
 fn command_details(name: &str, args: &str) -> CommandDetails {
@@ -193,7 +203,16 @@ fn command_details(name: &str, args: &str) -> CommandDetails {
     } else {
         command
     };
-    CommandDetails { command, cwd }
+    let background = parsed
+        .as_ref()
+        .and_then(|value| value.get("run_in_background"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    CommandDetails {
+        command,
+        cwd,
+        background,
+    }
 }
 
 #[cfg(test)]
@@ -260,6 +279,70 @@ mod tests {
         assert_eq!(
             command_details("bash", r#"{"command":"ls","cwd":7}"#).cwd,
             None
+        );
+    }
+
+    #[test]
+    fn command_details_reads_only_boolean_true_run_in_background() {
+        for (args, expected) in [
+            (r#"{"command":"cargo run","run_in_background":true}"#, true),
+            (
+                r#"{"command":"cargo run","run_in_background":false}"#,
+                false,
+            ),
+            (r#"{"command":"cargo run"}"#, false),
+            (
+                r#"{"command":"cargo run","run_in_background":"true"}"#,
+                false,
+            ),
+            (r#"{"command":"cargo run","run_in_background":1}"#, false),
+            ("cargo run", false),
+        ] {
+            assert_eq!(
+                command_details("bash", args).background,
+                expected,
+                "{args} parsed run_in_background wrong"
+            );
+        }
+    }
+
+    #[test]
+    fn background_warning_wraps_within_a_narrow_approval_width() {
+        use crate::ui::contract::Reducer;
+        let mut state = crate::ui::state::UiState::new(crate::ui::command::test_registry());
+        let background_notice = "Runs in background: survives turn completion and Esc; stopped when this Pluto session closes.";
+        state.reduce(crate::ui::contract::UiEvent::App(
+            crate::ui::contract::PlutoEvent::Agent(
+                pluto_engine::agent::AgentEvent::ApprovalRequested {
+                    issuing_message_id: pluto_engine::history::MessageId::from(1),
+                    request_id: "req-bg".to_string(),
+                    calls: vec![pluto_engine::agent::ApprovalCall {
+                        id: "call-bg".to_string(),
+                        name: "bash".to_string(),
+                        args: r#"{"command":"cargo run --server","run_in_background":true}"#
+                            .to_string(),
+                        reason: pluto_engine::tools::ApprovalReason::ExplicitHostRequest,
+                    }],
+                },
+            ),
+        ));
+        let frame =
+            crate::ui::view::layout(state.screen(), 32, 40, &pluto_tui::theme::Theme::dark());
+        let rows: Vec<String> = frame.lines.iter().map(|line| line.plain_text()).collect();
+        for line in &frame.lines {
+            if line.region == pluto_tui::render::Region::Palette {
+                assert!(
+                    line.plain_text().chars().count() <= 32,
+                    "overflowing row: {:?}",
+                    line.plain_text()
+                );
+            }
+        }
+        let joined = rows.join("\n").replace('\n', " ");
+        let compact = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            compact(&joined).contains(background_notice),
+            "background warning missing or broken in narrow render:\n{joined}"
         );
     }
 }

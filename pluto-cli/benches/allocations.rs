@@ -49,6 +49,7 @@ fn main() {
         (Workload::PlanHandoff, "plan-handoff"),
         (Workload::Approval, "approval"),
         (Workload::LongCommand, "long-command"),
+        (Workload::BackgroundJobDetail, "background-job-detail"),
         (Workload::WrappedComposer, "wrapped-composer"),
     ] {
         let new_label = format!("new/{name}/standard");

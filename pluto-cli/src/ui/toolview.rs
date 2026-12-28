@@ -79,6 +79,8 @@ pub(crate) enum KnownTool {
     EditFile,
     WriteFile,
     Bash,
+    BashOutput,
+    BashKill,
     UpdatePlan,
     /// Delegation and the four tools that inspect, steer or stop the children
     /// it produced. Registered by `tools::subagent::register_tools` rather than
@@ -234,6 +236,17 @@ pub(crate) fn call_class(name: &str) -> CallClass {
             past: "Ran",
             completed: "Bash",
         },
+        // Background-task control calls are not shell commands: `Shell` would
+        // label them `Ran` and misread `bash_output`'s `task_id` target, and
+        // `Opaque` never folds into an aggregate row (`can_join_activity_calls`).
+        KnownTool::BashOutput => CallClass::Opaque {
+            present: "Checking background task",
+            past: "Checked background task",
+        },
+        KnownTool::BashKill => CallClass::Opaque {
+            present: "Stopping background task",
+            past: "Stopped background task",
+        },
         KnownTool::Delegate => CallClass::Subagent {
             present: "Delegating",
             past: "Delegated",
@@ -315,6 +328,8 @@ pub(crate) fn preparation_label(name: &str) -> &'static str {
         | KnownTool::SearchFiles
         | KnownTool::ListDirectory
         | KnownTool::Bash
+        | KnownTool::BashOutput
+        | KnownTool::BashKill
         | KnownTool::Diff
         | KnownTool::UpdatePlan
         | KnownTool::Delegate
@@ -386,6 +401,20 @@ pub(crate) fn running_activity_summary(name: &str, count: usize) -> String {
                 format!("running {count} commands")
             } else {
                 "running a command".to_string()
+            }
+        }
+        KnownTool::BashOutput => {
+            if plural {
+                format!("checking {count} background tasks")
+            } else {
+                "checking a background task".to_string()
+            }
+        }
+        KnownTool::BashKill => {
+            if plural {
+                format!("stopping {count} background tasks")
+            } else {
+                "stopping a background task".to_string()
             }
         }
         KnownTool::UpdatePlan => {
@@ -1241,7 +1270,10 @@ pub(crate) fn tool_view(
                             target,
                         };
                     }
-                    None => (output.lines().map(str::to_owned).collect(), None),
+                    None => (
+                        output.lines().map(str::to_owned).collect(),
+                        background_detail(name, output),
+                    ),
                 },
             };
             let target = call_target(name, args, children);
@@ -1564,20 +1596,15 @@ pub(crate) fn compact_call_target(
     args: &str,
     children: &subagent::ChildIndex,
 ) -> CallTarget {
-    if KnownTool::parse(name) == Some(KnownTool::Bash) {
-        #[derive(Deserialize)]
-        struct BashArgs {
-            command: Option<String>,
-        }
-        if let Ok(parsed) = serde_json::from_str::<BashArgs>(args)
-            && let Some(command) = parsed.command.as_deref()
-        {
-            return CallTarget {
-                directory: String::new(),
-                name: shell_summary(command),
-                scope: String::new(),
-            };
-        }
+    if KnownTool::parse(name) == Some(KnownTool::Bash)
+        && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(args)
+        && let Some(command) = parsed.get("command").and_then(serde_json::Value::as_str)
+    {
+        return CallTarget {
+            directory: String::new(),
+            name: shell_summary(command),
+            scope: background_scope(&parsed),
+        };
     }
     call_target(name, args, children)
 }
@@ -1805,6 +1832,11 @@ fn call_identity(name: &str) -> Option<Identity> {
             is_path: false,
             default: None,
         },
+        KnownTool::BashOutput | KnownTool::BashKill => Identity {
+            keys: &["task_id"],
+            is_path: false,
+            default: Some("background jobs"),
+        },
         // No identifying argument at all: the call's payload *is* the list, and
         // the list is what the body renders. An empty key set renders the verb
         // alone, which is the whole headline a plan update needs.
@@ -1893,11 +1925,46 @@ pub(crate) fn call_target(name: &str, args: &str, children: &subagent::ChildInde
     CallTarget {
         directory,
         name: value,
-        scope: parsed
-            .get("glob")
-            .and_then(serde_json::Value::as_str)
-            .map_or_else(String::new, |glob| format!(" in {glob}")),
+        scope: if KnownTool::parse(name) == Some(KnownTool::Bash) {
+            background_scope(&parsed)
+        } else {
+            parsed
+                .get("glob")
+                .and_then(serde_json::Value::as_str)
+                .map_or_else(String::new, |glob| format!(" in {glob}"))
+        },
     }
+}
+
+fn background_scope(parsed: &serde_json::Value) -> String {
+    if parsed
+        .get("run_in_background")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        " · background".to_owned()
+    } else {
+        String::new()
+    }
+}
+
+/// A short status summary beside a background control call's target. Only
+/// well-formed JSON with a string `status` qualifies; anything else keeps the
+/// raw output body and no detail rather than inventing a state.
+fn background_detail(name: &str, output: &str) -> Option<String> {
+    if !matches!(
+        KnownTool::parse(name),
+        Some(KnownTool::BashOutput | KnownTool::BashKill)
+    ) {
+        return None;
+    }
+    let parsed = serde_json::from_str::<serde_json::Value>(output).ok()?;
+    let status = parsed.get("status")?.as_str()?;
+    let mut detail = status.to_owned();
+    if let Some(code) = parsed.get("exit_code").and_then(serde_json::Value::as_i64) {
+        detail.push_str(&format!(" · exit {code}"));
+    }
+    Some(detail)
 }
 
 /// Split a path into its directories (trailing `/` kept, so the two halves
@@ -2435,6 +2502,111 @@ mod tests {
         assert_eq!(call_verb("edit_file"), Some("Edited"));
         assert_eq!(call_verb("write_file"), Some("Wrote"));
         assert_eq!(call_verb("unknown_tool"), None);
+    }
+
+    #[test]
+    fn background_control_tools_parse_and_name_task_id_without_grouping() {
+        for (wire, variant) in [
+            ("bash_output", KnownTool::BashOutput),
+            ("bash_kill", KnownTool::BashKill),
+        ] {
+            assert_eq!(KnownTool::parse(wire), Some(variant));
+            let round_trip: &'static str = variant.into();
+            assert_eq!(round_trip, wire);
+            assert_eq!(
+                call_identity(wire).map(|id| id.keys),
+                Some(&["task_id"][..])
+            );
+            assert_eq!(
+                call_target(wire, r#"{"task_id":"bg_0123"}"#).text(),
+                "bg_0123"
+            );
+            assert_eq!(call_target(wire, "{}").text(), "background jobs");
+            assert!(!call_target(wire, "{}").is_empty());
+            assert!(matches!(call_class(wire), CallClass::Opaque { .. }));
+            assert!(group_verb(wire).is_none(), "{wire} must not group");
+            assert!(
+                call_verb(wire).is_none(),
+                "{wire} labels by name in tool_view"
+            );
+        }
+        assert_eq!(
+            call_class("bash_output"),
+            CallClass::Opaque {
+                present: "Checking background task",
+                past: "Checked background task",
+            }
+        );
+        assert_eq!(
+            call_class("bash_kill"),
+            CallClass::Opaque {
+                present: "Stopping background task",
+                past: "Stopped background task",
+            }
+        );
+    }
+
+    #[test]
+    fn background_bash_marks_scope_and_keeps_shell_command() {
+        let args = r#"{"command":"cargo run --server","run_in_background":true}"#;
+        let target = call_target("bash", args);
+        assert_eq!(target.scope, " · background");
+        assert_eq!(target.text(), "cargo run --server · background");
+        let compact = compact_call_target("bash", args, &subagent::ChildIndex::default());
+        assert_eq!(compact.scope, target.scope);
+        assert_eq!(compact.activity_text(), "cargo run --server · background");
+        let with_output = compact_call_target_with_output(
+            "bash",
+            args,
+            r#"{"task_id":"bg_1","status":"running","mode":"background"}"#,
+            &subagent::ChildIndex::default(),
+        );
+        assert_eq!(with_output, compact);
+        assert_eq!(
+            shell_command("bash", args).as_deref(),
+            Some("cargo run --server")
+        );
+
+        for foreground in [
+            r#"{"command":"cargo run --server"}"#,
+            r#"{"command":"cargo run --server","run_in_background":false}"#,
+            r#"{"command":"cargo run --server","run_in_background":"true"}"#,
+        ] {
+            assert_eq!(call_target("bash", foreground).scope, "");
+            assert_eq!(
+                compact_call_target("bash", foreground, &subagent::ChildIndex::default()).scope,
+                ""
+            );
+        }
+    }
+
+    #[test]
+    fn bash_output_view_summarizes_json_and_survives_malformed_output() {
+        let json = r#"{"task_id":"bg_abc","status":"exited","exit_code":0,"stdout":"hello\nworld","stderr":""}"#;
+        let view = tool_view("bash_output", r#"{"task_id":"bg_abc"}"#, json);
+        assert_eq!(view.target.text(), "bg_abc");
+        assert_eq!(view.detail.as_deref(), Some("exited · exit 0"));
+        assert_eq!(view.budget, Some(MAX_TOOL_BODY_LINES));
+        let Body::Opaque(lines) = view.body else {
+            panic!("expected opaque body for bash_output JSON");
+        };
+        assert_eq!(lines, vec![json.to_string()]);
+
+        let missing_id = tool_view("bash_output", "{}", "not json at all");
+        assert_eq!(missing_id.target.text(), "background jobs");
+        assert_eq!(missing_id.detail, None);
+        let Body::Opaque(lines) = missing_id.body else {
+            panic!("expected opaque body for non-JSON output");
+        };
+        assert_eq!(lines, vec!["not json at all".to_string()]);
+
+        let killed = tool_view(
+            "bash_kill",
+            r#"{"task_id":"bg_abc"}"#,
+            r#"{"task_id":"bg_abc","status":"killed","already_terminal":false,"exit_code":null}"#,
+        );
+        assert_eq!(killed.target.text(), "bg_abc");
+        assert_eq!(killed.detail.as_deref(), Some("killed"));
     }
 
     #[test]

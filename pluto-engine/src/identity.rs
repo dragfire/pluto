@@ -19,6 +19,12 @@ const SUBAGENT_ID_RANDOM_BYTES: usize = 16;
 const NOTICE_ID_PREFIX: &str = "notice_";
 const RUNTIME_KEY_PREFIX: &str = "rk_";
 const RUNTIME_KEY_RANDOM_BYTES: usize = 16;
+const BACKGROUND_TASK_ID_PREFIX: &str = "bg_";
+const BACKGROUND_TASK_ID_RANDOM_BYTES: usize = 16;
+
+/// Canonical byte length of a [`BackgroundTaskId`] (`bg_` + 32 lowercase hex digits).
+pub const MAX_BACKGROUND_TASK_ID_BYTES: usize =
+    BACKGROUND_TASK_ID_PREFIX.len() + BACKGROUND_TASK_ID_RANDOM_BYTES * 2;
 
 /// Maximum canonical encoded length accepted for a completion-notice ID.
 pub const MAX_NOTICE_ID_BYTES: usize = NOTICE_ID_PREFIX.len() + SUBAGENT_ID_PREFIX.len() + 32;
@@ -195,6 +201,106 @@ pub enum RuntimeKeyGenerationError {
     /// The operating system random source was unavailable.
     #[error("unable to generate a runtime key from operating system randomness")]
     Entropy(#[source] rand::rngs::SysError),
+}
+
+/// A canonical opaque identity for one session-local background shell job.
+///
+/// IDs are generated as `bg_` followed by 32 lowercase hexadecimal digits. They
+/// identify a live runtime's process record only and never an OS process ID.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BackgroundTaskId(String);
+
+impl BackgroundTaskId {
+    /// Generate a 128-bit random identity using the operating system source.
+    pub fn generate() -> Result<Self, BackgroundTaskIdGenerationError> {
+        random_hex_identity(BACKGROUND_TASK_ID_PREFIX, BACKGROUND_TASK_ID_RANDOM_BYTES)
+            .map(Self)
+            .map_err(BackgroundTaskIdGenerationError::Entropy)
+    }
+
+    /// The canonical encoded identity.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// A failure to generate a background task identity.
+#[derive(Debug, Error)]
+pub enum BackgroundTaskIdGenerationError {
+    /// The operating system random source was unavailable.
+    #[error("unable to generate a background task id from operating system randomness")]
+    Entropy(#[source] rand::rngs::SysError),
+}
+
+/// An invalid or noncanonical background task identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("invalid background task id")]
+pub struct InvalidBackgroundTaskId;
+
+impl FromStr for BackgroundTaskId {
+    type Err = InvalidBackgroundTaskId;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let suffix = value
+            .strip_prefix(BACKGROUND_TASK_ID_PREFIX)
+            .ok_or(InvalidBackgroundTaskId)?;
+        if value.len() != MAX_BACKGROUND_TASK_ID_BYTES
+            || suffix.len() != BACKGROUND_TASK_ID_RANDOM_BYTES * 2
+            || !suffix
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(InvalidBackgroundTaskId);
+        }
+        Ok(Self(value.to_string()))
+    }
+}
+
+impl TryFrom<String> for BackgroundTaskId {
+    type Error = InvalidBackgroundTaskId;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        value.parse()
+    }
+}
+
+impl TryFrom<&str> for BackgroundTaskId {
+    type Error = InvalidBackgroundTaskId;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        value.parse()
+    }
+}
+
+impl AsRef<str> for BackgroundTaskId {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for BackgroundTaskId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl Serialize for BackgroundTaskId {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for BackgroundTaskId {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        Self::try_from(value).map_err(serde::de::Error::custom)
+    }
 }
 
 /// An invalid or noncanonical subagent identifier.

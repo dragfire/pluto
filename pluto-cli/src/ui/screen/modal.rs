@@ -1,6 +1,7 @@
 //! Modal opening, precedence, and effects that cross owner boundaries.
 
 use crate::ui::agent_picker::AgentPickerState;
+use crate::ui::background_jobs::BackgroundJobsState;
 use crate::ui::child_session::{ChildSessionBody, ChildSessionState};
 use crate::ui::contract::{
     Key, PlanHandoffChoice, SessionLaunch, SubagentAction, SubagentActionKind,
@@ -13,6 +14,7 @@ use crate::ui::provider_setup::ProviderSetupState;
 use crate::ui::session_picker::{SessionChoice, SessionPickerState};
 use crate::ui::subagent_picker::{PendingSubagentAction, SubagentDraft, SubagentPickerState};
 use crate::ui::transcript::LiveContent;
+use pluto_engine::tools::BackgroundUiSnapshot;
 
 use super::selection::{AgentSwitchIntent, ModelSwitchIntent};
 use super::{IMPLEMENTATION_HANDOFF_INSTRUCTION, Screen};
@@ -373,6 +375,33 @@ impl Screen {
         self.modals.set_overlay(OverlayState::permissions_picker(
             PermissionsPickerState::new(grants),
         ));
+    }
+
+    pub fn open_background_jobs(&mut self, snapshot: BackgroundUiSnapshot) {
+        self.background_active_count = snapshot.jobs.iter().filter(|job| job.is_active).count();
+        self.composer.close_palette();
+        self.composer.clear_command_error();
+        self.modals.set_overlay(OverlayState::background_jobs(
+            BackgroundJobsState::new_list(snapshot),
+        ));
+    }
+
+    pub fn update_background_jobs_snapshot(&mut self, snapshot: BackgroundUiSnapshot) {
+        self.background_active_count = snapshot.jobs.iter().filter(|job| job.is_active).count();
+        if let Some(OverlayState::BackgroundJobs(state)) = self.modals.overlay_mut() {
+            state.apply_snapshot(snapshot);
+        }
+    }
+
+    pub(crate) fn background_active_count(&self) -> usize {
+        self.background_active_count
+    }
+
+    pub(crate) fn background_detail_active(&self) -> bool {
+        matches!(
+            self.modals.overlay(),
+            Some(OverlayState::BackgroundJobs(state)) if state.is_detail_active()
+        )
     }
 
     pub(crate) fn open_plan_handoff(&mut self, artifact: crate::ui::contract::PlanArtifact) {

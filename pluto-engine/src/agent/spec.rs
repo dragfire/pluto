@@ -28,11 +28,22 @@ pub enum ToolFilter {
 
 impl ToolFilter {
     /// Returns true if the named tool is permitted by this filter.
+    ///
+    /// A subset containing `"bash"` also permits the two bash background-job
+    /// companion tools (`bash_output` and `bash_kill`): arbitrary shell access
+    /// already subsumes reading or stopping the caller's processes, and one
+    /// predicate keeps schemas, model-call validation, and child filters aligned.
     pub fn is_allowed(&self, tool_name: &str) -> bool {
         match self {
             ToolFilter::All => true,
             ToolFilter::None => false,
-            ToolFilter::Subset(names) => names.iter().any(|n| n == tool_name),
+            ToolFilter::Subset(names) => {
+                names.iter().any(|n| n == tool_name)
+                    || (names
+                        .iter()
+                        .any(|n| n == crate::tools::bash::BASH_TOOL_NAME)
+                        && crate::tools::background::is_bash_companion_tool(tool_name))
+            }
         }
     }
 }

@@ -622,6 +622,26 @@ impl HeadlessOptions {
     }
 }
 
+fn install_background_observer(
+    execution_context: &ExecutionContext,
+    event_tx: mpsc::Sender<AgentEvent>,
+) {
+    execution_context
+        .background_commands()
+        .set_event_observer(move |event| {
+            if let Err(error) = event_tx.try_send(event) {
+                match error {
+                    mpsc::error::TrySendError::Full(_) => tracing::warn!(
+                        "background command progress event dropped because event channel is full"
+                    ),
+                    mpsc::error::TrySendError::Closed(_) => {
+                        tracing::debug!("background command progress event channel closed")
+                    }
+                }
+            }
+        });
+}
+
 pub fn build_headless(options: HeadlessOptions) -> Result<RuntimeParts> {
     let catalog = options
         .catalog
@@ -705,12 +725,14 @@ pub fn build_headless(options: HeadlessOptions) -> Result<RuntimeParts> {
         Some(context_tokens),
         context_tokens,
     );
+    let execution_context = ExecutionContext::with_policy(options.workspace, policy);
+    install_background_observer(&execution_context, event_tx.clone());
     let runner = Arc::new(
         AgentRunner::new(
             Arc::clone(&options.history),
             providers,
             tools,
-            ExecutionContext::with_policy(options.workspace, policy),
+            execution_context,
             event_tx,
             input_tx,
             spec,
@@ -828,12 +850,15 @@ pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<Run
     ));
     let supervisor = SubagentSupervisor::new(Arc::clone(&history), factory.clone())?;
     tools::subagent::register_tools(&mut tools, supervisor.host(), delegation_capability);
+    let execution_context =
+        ExecutionContext::new(workspace, policy).map_err(RuntimeError::Workspace)?;
+    install_background_observer(&execution_context, event_tx.clone());
     let runner = Arc::new(
         AgentRunner::new(
             Arc::clone(&history),
             providers,
             tools,
-            ExecutionContext::new(workspace, policy).map_err(RuntimeError::Workspace)?,
+            execution_context,
             event_tx,
             input_tx,
             spec,

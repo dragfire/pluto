@@ -276,12 +276,26 @@ Limits and guardrails for the agent's tool calls:
 |---|---|---|
 | `max_output_bytes` | captured output per tool call | `65536` (64 KiB) |
 | `max_file_bytes` | largest file a tool reads | `16777216` (16 MiB) |
-| `command_timeout_secs` | per command | `120` |
+| `command_timeout_secs` | per foreground command (and background runner stdin handshake) | `120` |
 | `sandbox` | `auto`, `off` | `auto` (sandbox when the platform offers one) |
 | `approval` | `ask`, `auto_approve` | `ask` |
 
+`command_timeout_secs` bounds foreground `bash` commands and, for background
+jobs started with `bash` `run_in_background: true`, only the external-runner
+stdin JSON handshake (a runner that never reads stdin fails as `failed` after
+that deadline). Background jobs themselves have no default wall-clock timeout;
+an optional per-call `timeout_secs` (`1..=2592000` seconds, valid only with
+`run_in_background: true`) ends an individual job with status `timed_out`.
+Background jobs survive turn completion and `Esc` cancellation and stop on
+`bash_kill`, their own `timeout_secs`, or session/runtime shutdown (TUI quit,
+`/new` or `/resume`, ACP session shutdown, or `pluto run` exit). They never
+reattach after a Pluto process restart or crash. Each session runtime allows at
+most 8 active jobs (`running` plus `cancelling`) and retains 32 unpinned
+terminal jobs, with a 256 KiB byte ring per output stream.
+
 `[tools.sandbox_runner]` overrides the sandbox backend with an `executable` and
-`args`.
+`args`. With `sandbox = "off"` confinement is disabled and a sandboxed `bash`
+call requires host approval.
 
 ### `[tools.web_search]`
 
@@ -298,6 +312,11 @@ The endpoint and limits for headless runs. Every key is optional, including
 `provider_id = "openai-compatible"`,
 `base_url = "https://api.openai.com/v1/chat/completions"`,
 `api_key_env = "OPENAI_API_KEY"`, plus the same tool limits as `[tools]`.
+In particular, `[runtime]`'s `command_timeout_secs` has the same scope: it
+bounds foreground `bash` commands and the background runner stdin handshake,
+not background job lifetime. Headless shutdown closes background admission and
+kills remaining jobs before `pluto run` exits, so a model that needs their
+output must read or wait for it with `bash_output` before finishing.
 
 `[runtime.retry]` below is the exception to "headless only": the interactive
 session reads it too, so a `[runtime]` table may exist for that alone.

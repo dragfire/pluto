@@ -348,19 +348,15 @@ impl Screen {
         self.cement_terminal(LiveContent::Notice(message));
     }
 
-    /// Deliberately not `cement_terminal`: a progress message belongs to a turn
-    /// that is still running, so clearing the live region here would report the
-    /// turn as over and hand the composer back mid-stream.
+    /// Deliberately not `cement_terminal`: a progress message (including a
+    /// background task finishing mid-turn or while idle) never ends a turn,
+    /// never closes an open reasoning window, and never settles an unresolved
+    /// rail or an unsplittable Markdown stream into permanent scrollback.
     pub fn on_progress(&mut self, message: String) {
         let Some(message) = visible_progress_message(&message) else {
             return;
         };
-        let waiting_for_children = matches!(self.transcript.live(), LiveContent::WaitingChildren);
-        self.settle_live_region();
-        if waiting_for_children && self.turn.is_busy() && !self.turn.is_cancelling() {
-            self.transcript.replace_live(LiveContent::WaitingChildren);
-        }
-        self.transcript.cement(LiveContent::Notice(message));
+        self.transcript.cement_progress_notice(message);
     }
 
     /// The one path every terminal turn-status event takes. Extracted so a

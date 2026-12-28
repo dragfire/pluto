@@ -168,6 +168,8 @@ pub(crate) fn named_children(tool: KnownTool, args: &str, output: &str) -> Vec<S
         | KnownTool::EditFile
         | KnownTool::WriteFile
         | KnownTool::Bash
+        | KnownTool::BashOutput
+        | KnownTool::BashKill
         | KnownTool::UpdatePlan
         | KnownTool::Diff => {}
     }
@@ -290,6 +292,8 @@ pub(crate) fn row(tool: KnownTool, args: &str, output: &str, children: &ChildInd
         | KnownTool::EditFile
         | KnownTool::WriteFile
         | KnownTool::Bash
+        | KnownTool::BashOutput
+        | KnownTool::BashKill
         | KnownTool::UpdatePlan
         | KnownTool::Diff => SubagentRow::default(),
     }

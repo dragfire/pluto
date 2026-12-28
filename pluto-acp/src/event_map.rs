@@ -368,7 +368,7 @@ impl EventForwarder {
                 .await;
                 Ok(())
             }
-            AgentEvent::Progress(progress) => self.send_notice(progress).await,
+            AgentEvent::Progress(progress) => self.send_fresh_progress_notice(progress).await,
             // ACP has no pending-operation vocabulary short of a tool call, so
             // compaction travels as notices. Each is nonterminal and must leave
             // the prompt slot live, exactly like `Progress`.
@@ -936,6 +936,15 @@ impl EventForwarder {
     async fn send_notice(&self, text: String) -> Result<(), AcpError> {
         self.send_update(SessionUpdate::AgentMessageChunk(
             self.chunk(format!("[pluto] {text}"), self.assistant_message_id.clone()),
+        ))
+        .await
+    }
+
+    /// Background job completion can arrive between turns or mid-stream; give
+    /// it its own ACP message so clients never merge it with model output.
+    async fn send_fresh_progress_notice(&self, progress: String) -> Result<(), AcpError> {
+        self.send_update(SessionUpdate::AgentMessageChunk(
+            self.chunk(format!("[pluto] {progress}"), fresh_message_id()),
         ))
         .await
     }
@@ -1753,8 +1762,22 @@ fn is_turn_terminal(event: &AgentEvent) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pluto_engine::history::{HistoryError, SubagentPageEntry};
+    use std::collections::BTreeMap;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    use agent_client_protocol::schema::ProtocolVersion;
+    use agent_client_protocol::schema::v1::{
+        ErrorCode, InitializeRequest, NewSessionRequest, PromptRequest,
+    };
+    use agent_client_protocol::{Channel, Client, ConnectTo, ConnectionTo, Result as AcpResult};
+    use pluto_engine::agent::AgentCatalog;
+    use pluto_engine::config::EngineConfig;
+    use pluto_engine::credentials::Credentials;
+    use pluto_engine::history::{History, HistoryError, SubagentPageEntry};
     use pluto_engine::tools::subagent::ChangedFiles;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[test]
     fn child_wait_events_do_not_reset_the_nonterminal_forwarding_state() {
@@ -1974,5 +1997,299 @@ mod tests {
 
     fn scope_field(meta: &Meta, key: &str) -> Option<i64> {
         scope_value(meta, key)?.as_i64()
+    }
+
+    struct ProgressFixture {
+        state: Arc<crate::AcpState>,
+        client_transport: Channel,
+        server_task: tokio::task::JoinHandle<AcpResult<()>>,
+        provider_called: Arc<AtomicBool>,
+        _mock_server: MockServer,
+        workspace: tempfile::TempDir,
+    }
+
+    impl ProgressFixture {
+        async fn start() -> Self {
+            let mock_server = MockServer::start().await;
+            let provider_called = Arc::new(AtomicBool::new(false));
+            let called = Arc::clone(&provider_called);
+            Mock::given(method("POST"))
+                .and(path("/chat/completions"))
+                .respond_with(move |_request: &wiremock::Request| {
+                    called.store(true, Ordering::Relaxed);
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "text/event-stream")
+                        .set_body_string(concat!(
+                            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"model reply\"},\"finish_reason\":null}]}\n\n",
+                            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                            "data: [DONE]\n\n"
+                        ))
+                        .set_delay(Duration::from_secs(30))
+                })
+                .mount(&mock_server)
+                .await;
+
+            let workspace = tempfile::tempdir().expect("workspace");
+            let config_path = tempfile::NamedTempFile::new().expect("config file");
+            std::fs::write(
+                config_path.path(),
+                format!(
+                    "[agent]\nactive = \"build\"\nactive_provider = \"lmstudio\"\n\n[providers.lmstudio]\nmodel = \"fixture\"\nbase_url = \"{}\"\n\n[tools]\nsandbox = \"off\"\n",
+                    mock_server.uri()
+                ),
+            )
+            .expect("write provider config");
+            let config = EngineConfig::load(config_path.path()).expect("load provider config");
+            let options = crate::AcpServeOptions {
+                config,
+                catalog: Arc::new(AgentCatalog::builder().with_builtins().build()),
+                history: Arc::new(History::in_memory().await.expect("in-memory history")),
+                active_agent: "build".to_string(),
+                active_model: "lmstudio".to_string(),
+                context_limit: Some(32_000),
+                auto_approve: false,
+                models: BTreeMap::new(),
+                credentials: Credentials::default(),
+            };
+            let state = Arc::new(crate::AcpState::new(options));
+            let (server_transport, client_transport) = Channel::duplex();
+            let server_state = Arc::clone(&state);
+            let server_task = tokio::spawn(async move {
+                crate::build_agent(server_state)
+                    .connect_to(server_transport)
+                    .await
+            });
+
+            Self {
+                state,
+                client_transport,
+                server_task,
+                provider_called,
+                _mock_server: mock_server,
+                workspace,
+            }
+        }
+
+        async fn run<F, Fut>(self, body: F)
+        where
+            F: FnOnce(
+                Arc<SessionRuntime>,
+                EventForwarder,
+                mpsc::UnboundedReceiver<SessionNotification>,
+                ConnectionTo<agent_client_protocol::Agent>,
+                SessionId,
+                Arc<AtomicBool>,
+            ) -> Fut,
+            Fut: std::future::Future<Output = AcpResult<()>>,
+        {
+            let Self {
+                state,
+                client_transport,
+                server_task,
+                provider_called,
+                _mock_server,
+                workspace,
+            } = self;
+            let workspace_path = workspace.path().to_path_buf();
+            let (updates_tx, updates_rx) = mpsc::unbounded_channel();
+            let client = Client
+                .builder()
+                .on_receive_notification(
+                    async move |notification: SessionNotification, _connection| {
+                        updates_tx
+                            .send(notification)
+                            .map_err(|_| agent_client_protocol::Error::internal_error())
+                    },
+                    agent_client_protocol::on_receive_notification!(),
+                )
+                .connect_with(client_transport, async move |connection| {
+                    connection
+                        .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                        .block_task()
+                        .await?;
+                    let created = connection
+                        .send_request(NewSessionRequest::new(workspace_path))
+                        .block_task()
+                        .await?;
+                    let session_id = created.session_id;
+                    let forwarder_session = state
+                        .get_session(&session_id.to_string())
+                        .await
+                        .expect("created session is published");
+                    let forwarder = EventForwarder::new(Arc::clone(&forwarder_session));
+                    body(
+                        forwarder_session,
+                        forwarder,
+                        updates_rx,
+                        connection,
+                        session_id,
+                        provider_called,
+                    )
+                    .await
+                })
+                .await;
+            assert!(client.is_ok(), "client scenario failed: {client:?}");
+            let server = tokio::time::timeout(Duration::from_secs(15), server_task)
+                .await
+                .expect("server shut down after client closed")
+                .expect("server task did not panic");
+            assert!(server.is_ok(), "server protocol run failed: {server:?}");
+        }
+    }
+
+    async fn next_agent_message(
+        updates_rx: &mut mpsc::UnboundedReceiver<SessionNotification>,
+    ) -> (String, MessageId) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let notification = updates_rx
+                    .recv()
+                    .await
+                    .expect("notification channel stays open");
+                if let SessionUpdate::AgentMessageChunk(chunk) = notification.update {
+                    let ContentBlock::Text(text) = chunk.content else {
+                        panic!("agent message chunk should be text");
+                    };
+                    return (
+                        text.text,
+                        chunk
+                            .message_id
+                            .expect("agent message chunk has message id"),
+                    );
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for agent message chunk")
+    }
+
+    #[tokio::test]
+    async fn idle_progress_uses_fresh_message_id_and_does_not_end_prompt() {
+        ProgressFixture::start()
+            .await
+            .run(
+                |_session,
+                 mut forwarder,
+                 mut updates_rx,
+                 connection,
+                 session_id,
+                 provider_called| async move {
+                    let idle_assistant_id = forwarder.assistant_message_id.clone();
+                    assert!(!is_turn_terminal(&AgentEvent::Progress(
+                        "idle job finished".to_string()
+                    )));
+                    forwarder
+                        .handle_event(AgentEvent::Progress("idle job finished".to_string()))
+                        .await?;
+                    let (notice_text, notice_id) = next_agent_message(&mut updates_rx).await;
+                    assert_eq!(notice_text, "[pluto] idle job finished");
+                    assert_ne!(notice_id, idle_assistant_id);
+                    assert_eq!(forwarder.assistant_message_id, idle_assistant_id);
+
+                    forwarder
+                        .handle_event(AgentEvent::TextChunk("next turn model answer".to_string()))
+                        .await?;
+                    let (next_text, next_id) = next_agent_message(&mut updates_rx).await;
+                    assert_eq!(next_text, "next turn model answer");
+                    assert_eq!(next_id, idle_assistant_id);
+                    assert_ne!(next_id, notice_id);
+
+                    let mut prompt = Box::pin(
+                        connection
+                            .send_request(PromptRequest::new(
+                                session_id.clone(),
+                                vec![ContentBlock::Text(TextContent::new("wait on provider"))],
+                            ))
+                            .block_task(),
+                    );
+                    tokio::time::timeout(Duration::from_secs(10), async {
+                        while !provider_called.load(Ordering::Relaxed) {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await
+                    .map_err(|_| {
+                        agent_client_protocol::Error::internal_error()
+                            .data("provider never received the active prompt")
+                    })?;
+
+                    forwarder
+                        .handle_event(AgentEvent::Progress("active job finished".to_string()))
+                        .await?;
+                    let (active_notice_text, active_notice_id) =
+                        next_agent_message(&mut updates_rx).await;
+                    assert_eq!(active_notice_text, "[pluto] active job finished");
+                    assert_ne!(active_notice_id, idle_assistant_id);
+                    assert_ne!(active_notice_id, notice_id);
+
+                    assert!(
+                        tokio::time::timeout(Duration::from_millis(100), &mut prompt)
+                            .await
+                            .is_err(),
+                        "Progress must not emit a PromptResponse or complete the turn"
+                    );
+                    let second_prompt = connection
+                        .send_request(PromptRequest::new(
+                            session_id,
+                            vec![ContentBlock::Text(TextContent::new("must be rejected"))],
+                        ))
+                        .block_task()
+                        .await;
+                    assert_eq!(
+                        second_prompt
+                            .expect_err("active prompt slot must remain reserved")
+                            .code,
+                        ErrorCode::InvalidParams
+                    );
+                    drop(prompt);
+                    Ok(())
+                },
+            )
+            .await;
+    }
+
+    #[tokio::test]
+    async fn mid_turn_progress_does_not_merge_into_streaming_assistant_message() {
+        ProgressFixture::start()
+            .await
+            .run(
+                |_session,
+                 mut forwarder,
+                 mut updates_rx,
+                 _connection,
+                 _session_id,
+                 _provider_called| async move {
+                    let thought_id = forwarder.thought_message_id.clone();
+                    forwarder
+                        .handle_event(AgentEvent::TextChunk("first half ".to_string()))
+                        .await?;
+                    let (first_text, first_id) = next_agent_message(&mut updates_rx).await;
+                    let model_message_id = forwarder.assistant_message_id.clone();
+                    assert_eq!(first_text, "first half ");
+                    assert_eq!(first_id, model_message_id);
+
+                    forwarder
+                        .handle_event(AgentEvent::Progress(
+                            "background shell exited 0".to_string(),
+                        ))
+                        .await?;
+                    let (notice_text, notice_id) = next_agent_message(&mut updates_rx).await;
+                    assert_eq!(notice_text, "[pluto] background shell exited 0");
+                    assert_ne!(notice_id, model_message_id);
+                    assert_eq!(forwarder.assistant_message_id, model_message_id);
+                    assert_eq!(forwarder.thought_message_id, thought_id);
+
+                    forwarder
+                        .handle_event(AgentEvent::TextChunk("second half".to_string()))
+                        .await?;
+                    let (second_text, second_id) = next_agent_message(&mut updates_rx).await;
+                    assert_eq!(second_text, "second half");
+                    assert_eq!(second_id, model_message_id);
+                    assert_ne!(second_id, notice_id);
+                    assert_eq!(forwarder.assistant_message_id, model_message_id);
+                    Ok(())
+                },
+            )
+            .await;
     }
 }

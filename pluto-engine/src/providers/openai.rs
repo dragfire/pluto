@@ -298,12 +298,17 @@ impl OpenAiParser {
     }
 
     fn reasoning_text(&self, delta: &ChunkDelta) -> Option<String> {
-        let value = delta.reasoning.as_ref().or_else(|| {
-            self.reasoning_key
-                .as_ref()
-                .and_then(|key| delta.extra.get(key))
-        })?;
-        value_to_text(value)
+        let configured = self
+            .reasoning_key
+            .as_ref()
+            .and_then(|key| delta.extra.get(key));
+        delta
+            .reasoning
+            .as_ref()
+            .into_iter()
+            .chain(delta.reasoning_content.as_ref())
+            .chain(configured)
+            .find_map(|value| value_to_text(value).filter(|text| !text.is_empty()))
     }
 }
 
@@ -1730,6 +1735,54 @@ mod tests {
             events.as_slice(),
             [StreamEvent::ReasoningChunk(text)] if text == "pondering"
         ));
+    }
+
+    #[test]
+    fn reasoning_spellings_coexist_and_fall_back_to_nonempty_text() {
+        let cases = [
+            (
+                r#"{"choices":[{"index":0,"delta":{"reasoning":"preferred","reasoning_content":"compatibility"}}]}"#,
+                "preferred",
+            ),
+            (
+                r#"{"choices":[{"index":0,"delta":{"reasoning_content":"compatibility","reasoning":"preferred"}}]}"#,
+                "preferred",
+            ),
+            (
+                r#"{"choices":[{"index":0,"delta":{"reasoning":{"text":"structured"},"reasoning_content":"compatibility"}}]}"#,
+                "structured",
+            ),
+            (
+                r#"{"choices":[{"index":0,"delta":{"reasoning":false,"reasoning_content":"compatibility"}}]}"#,
+                "compatibility",
+            ),
+            (
+                r#"{"choices":[{"index":0,"delta":{"reasoning":null,"reasoning_content":"compatibility"}}]}"#,
+                "compatibility",
+            ),
+            (
+                r#"{"choices":[{"index":0,"delta":{"reasoning":"","reasoning_content":"compatibility"}}]}"#,
+                "compatibility",
+            ),
+            (
+                r#"{"choices":[{"index":0,"delta":{"reasoning":"","reasoning_content":"","reasoning_details":"configured"}}]}"#,
+                "configured",
+            ),
+            (
+                r#"{"choices":[{"index":0,"delta":{"reasoning_content":"compatibility"}}]}"#,
+                "compatibility",
+            ),
+        ];
+
+        for (data, expected) in cases {
+            let mut parser =
+                OpenAiParser::new().with_reasoning_key(Some("reasoning_details".to_string()));
+            let events = parser.parse_event(event(data)).unwrap();
+            assert!(
+                matches!(events.as_slice(), [StreamEvent::ReasoningChunk(text)] if text == expected),
+                "unexpected events for {data}: {events:?}"
+            );
+        }
     }
 
     fn reasoning_payload(

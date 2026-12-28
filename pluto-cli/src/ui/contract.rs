@@ -163,6 +163,12 @@ pub enum UiCommand {
     /// The runtime reported this workspace's persisted grants, to populate the
     /// `/permissions` picker. Same handoff as `ResumePicker`.
     PermissionsPicker(Vec<GrantChoice>),
+    /// Runtime snapshot of background jobs, tagged with the session it came from.
+    BackgroundJobsSnapshot {
+        session_id: String,
+        snapshot: pluto_engine::tools::BackgroundUiSnapshot,
+        open: bool,
+    },
     /// A grant was revoked in the store; the overlay may now drop its row.
     /// Carries the id so a selection that moved while the delete was in flight
     /// cannot remove the wrong one.
@@ -318,6 +324,18 @@ pub enum UiEffect {
     /// for the same reason `OpenResumePicker` is: the reducer cannot read the
     /// store.
     OpenPermissionsPicker,
+    /// `/bg`: read a fresh background job snapshot and open the overlay.
+    OpenBackgroundJobs,
+    /// Poll background jobs, optionally including one job's detail tail.
+    RefreshBackgroundJobs {
+        detail_task_id: Option<String>,
+    },
+    /// Request worker-owned termination of a background job and refresh the view.
+    StopBackgroundJob {
+        task_id: String,
+        force: bool,
+        detail_task_id: Option<String>,
+    },
     /// Revoke one persisted grant. The overlay stays open and drops the row
     /// only once the store confirms, so a failed revocation cannot be mistaken
     /// for a successful one.

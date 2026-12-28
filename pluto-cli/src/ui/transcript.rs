@@ -337,6 +337,22 @@ impl Transcript {
         self.cement_railed(content, None);
     }
 
+    /// Append a nonterminal progress notice beside `live`, never settling the
+    /// whole live region. When live Markdown has a safe paragraph boundary,
+    /// that completed prefix is cemented first so the notice follows it; an
+    /// open fence, table, or unbroken paragraph stays whole in `live` and only
+    /// the notice itself enters scrollback. `cement` only appends to the
+    /// cemented stream, so `live`, open rails, and reasoning clocks are
+    /// untouched in every branch.
+    pub(crate) fn cement_progress_notice(&mut self, message: String) {
+        if let LiveContent::Markdown(markdown) = &self.live
+            && paragraph_boundary(markdown).is_some()
+        {
+            self.cement_live_prefix();
+        }
+        self.cement(LiveContent::Notice(message));
+    }
+
     pub(super) fn cement_activity_segment(&mut self) {
         let activity = match std::mem::replace(&mut self.live, LiveContent::Empty) {
             LiveContent::Activity(activity) => activity,

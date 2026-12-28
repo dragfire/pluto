@@ -49,8 +49,10 @@ labeled explicitly as such — nothing here is aspirational unless marked.
 │  tools/                                                                │
 │    mod.rs      — Tool trait, ToolRegistry (schemas + execute_call)     │
 │    context.rs  — ExecutionContext: workspace_root, ExecutionPolicy,    │
-│                   read ledger; path confinement lives here             │
-│    bash.rs     — BashTool: external runner or approved host shell      │
+│                   read ledger, shared background command manager       │
+│    bash.rs     — BashTool: foreground shell or background job spawn    │
+│    background.rs — BackgroundCommandManager, BashOutputTool,           │
+│                   BashKillTool (bash_output / bash_kill)               │
 │    fs/         — ReadFile, WriteFile, EditFile, ListDirectory          │
 │    search.rs   — SearchFilesTool                                      │
 │    diff.rs     — diff rendering helper for edit_file output            │
@@ -70,6 +72,16 @@ labeled explicitly as such — nothing here is aspirational unless marked.
 │ SSE format or Gemini's own generateContent SSE format                 │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
+
+`ExecutionContext` owns the session's `BackgroundCommandManager`
+(`tools/background.rs`) and exposes it through `background_commands()`. A
+child context built by `ExecutionContext::child` clones that manager handle
+while replacing `writer_id` with `WriterId::Subagent`, so background jobs are
+shared across one runtime rather than scoped to one prompt turn or child.
+`build_registry` registers `BashOutputTool` and `BashKillTool` by default next
+to `BashTool`; `ToolFilter::is_allowed` implicitly allows both companions in
+any `ToolFilter::Subset` containing `"bash"`, and also permits naming either
+companion alone.
 
 `pluto-cli` additionally depends on `pluto-tui`, which sits beside the flow
 above rather than inside it: it is the terminal framework, not a stage in the
@@ -114,8 +126,9 @@ Verified against: `pluto-cli/src/runtime/bootstrap.rs`, `runtime/acp.rs`,
 `session.rs`, `event_loop.rs`, `headless.rs`; `pluto-cli/src/ui/mod.rs`;
 `pluto-acp/src/lib.rs`, `state.rs`, `session.rs`, `event_map.rs`;
 `pluto-engine/src/agent/`;
-`providers/mod.rs`; `tools/mod.rs`, `tools/context.rs`, `tools/bash.rs`;
-`runtime.rs`, `history.rs`; `config.rs`; `pluto-tui/src/lib.rs`;
+`providers/mod.rs`; `tools/mod.rs`, `tools/context.rs`, `tools/bash.rs`,
+`tools/background.rs`; `runtime.rs`, `history.rs`; `config.rs`;
+`pluto-tui/src/lib.rs`;
 `pluto-tui/Cargo.toml` (optional `markdown` feature); `pluto-cli/Cargo.toml`
 (crossterm 0.29 via pluto-tui, no rustyline).
 
@@ -212,10 +225,200 @@ Provider reloads publish one immutable registry/resolver snapshot under one lock
 
 ## Tool dispatch: concurrent `tokio::spawn`, not `futures::join_all`
 
-When `LlmCompleted` carries a non-empty `calls` list, dispatch emits one `AgentEvent::ToolBatch` before spawning each call independently. `ExecutingTools.pending` owns the `HashMap<ToolCallId, AbortOnDropHandle<Result<()>>>`; cancellation aborts and joins those tasks for descendant-process cleanup. Dropping the actor also aborts its owned tasks.
+When `LlmCompleted` carries a non-empty `calls` list, dispatch emits one
+`AgentEvent::ToolBatch` before spawning each call independently.
+`ExecutingTools.pending` owns the
+`HashMap<ToolCallId, AbortOnDropHandle<Result<()>>>`; cancellation aborts and
+joins those tasks for descendant-process cleanup. Dropping the actor also
+aborts its owned tasks. Those handles belong to prompt-turn tool calls; a
+background shell job spawned by one of those calls is owned by the session's
+`BackgroundCommandManager` instead of `TurnState` (see below).
 
 
 Each `spawn_tool_task` emits `ToolStarted`, calls `ToolRegistry::execute_call` with an unforgeable-in-downstream-crates `ExecutionGrant`, persists the result as a `Role::Tool` message, emits `ToolResult`, and reports `ToolCompleted`/`ToolFailed` back on the input channel. Persistence precedes the result event so cancellation cannot misclassify a completed call. `run_loop` first applies the static `ToolFilter`, then asks each tool for its execution requirement. A batch containing host-bound calls is retained in `AwaitingApproval`; the TUI can resolve it with `ApprovalResolved`, while ACP uses `ApprovalCallResolved` so each exact retained call gets its own grant.
+
+### Background shell jobs: session-runtime ownership
+
+`bash` with `run_in_background: true` spawns through the session's
+`BackgroundCommandManager` and returns `ToolStatus::Ok` JSON containing
+`task_id`, `status: "running"`, and `mode: "background"`. It builds the child
+command with the same `prepare_shell_command` helper, sandbox/host selection,
+`execution` modes, command-keyed `grant_key`, and approval policy as foreground
+`bash`. `execution_requirement` validates `run_in_background` and
+`timeout_secs` (`1..=2_592_000`, optional and only valid with
+`run_in_background: true`) before any host approval prompt. External-runner
+background jobs receive the unchanged `pluto.external-runner/v1` JSON on
+stdin, followed by stdin close; `command_timeout` bounds only that stdin
+handshake, and a handshake timeout or write failure ends the job as `failed`.
+
+Ownership and process supervision are split along these boundaries:
+
+- **Runtime ownership, not `TurnState`.** Jobs live in the manager's map,
+  never in `TurnState`'s task map or `ExecutingTools.pending`. `turn.halt` on
+  `CancelRequested` (`Esc`), normal turn completion to `Idle`, turn faults,
+  and budget stops therefore neither kill background jobs nor wait on them.
+  A spawning subagent finishing or being cancelled also leaves its jobs
+  running: `ExecutionContext::child` shares the root manager, and each job
+  records its creator's `WriterId` as `owner` (`"root"` for root jobs or the
+  subagent ID for child jobs). Jobs are visible session-wide within that
+  runtime and never reattach after a process restart or crash. They stop only
+  on `bash_kill`, per-call `timeout_secs` (`timed_out`), session/runtime
+  shutdown, or an infrastructure failure (`failed`).
+- **Admission and capacity.** `spawn` rejects jobs once admission is closed
+  and refuses a 9th active (`running` or `cancelling`) job with the active
+  count and active task IDs; it never evicts an active job. Unpinned terminal
+  retention targets 32 jobs, each stream keeps a 256 KiB byte ring, and the
+  process is spawned with `kill_on_drop(true)` and `process_group(0)` on Unix.
+  Steady state is about 40 job records (~20 MiB of ring buffers); pinned
+  completion batches can transiently raise that to 72 records (~36 MiB worst
+  case).
+- **One signalling authority per job.** `GroupController` is the sole owner
+  of Unix process-group signals (`-pgid`) and serializes them on a mutex with
+  phase `Running`, `Terminating`, `FinalKilled`, or `Disarmed`. A first graceful
+  kill moves `Running` to `Terminating` and sends one `SIGTERM`; later graceful
+  calls neither signal again nor extend the fixed 3-second grace timer held in
+  the worker's select loop. `kill_final` transitions once to `FinalKilled` and
+  sends at most one group `SIGKILL` (for `force: true`, timeout, failure,
+  shutdown, or grace expiry). Clean leader exit disarms cleanly when readers
+  reach pipe EOF (`disarm_clean`), preventing any signal to an empty or reused
+  PGID; if readers do not drain within the post-exit drain window, descendants
+  still hold pipes open and `kill_final` runs. `WorkerGroupToken::drop`
+  SIGKILLs a group still `Running` or `Terminating` when a worker is dropped,
+  and the worker owns `Child` with `kill_on_drop`. On non-Unix platforms group
+  signalling is compiled out and termination uses child `start_kill`, giving
+  weaker descendant-tree cleanup.
+- **Worker-independent escalation.** Grace and kill escalation timers live in
+  the session manager's job worker future (`tracker.spawn`), not in the
+  `bash_kill` tool future. `bash_kill` only sends a kill-mode `watch` update
+  and then waits on job state for up to 10 seconds. Cancelling the `bash_kill`
+  call or pressing `Esc` during it therefore never cancels SIGTERM-to-SIGKILL
+  escalation. `bash_kill` and `bash_output` declare
+  `ExecutionRequirement::Sandboxed` and `WriteCapability::ReadOnly`, never
+  spawn a process themselves, and accept only `bg_...` IDs, never OS PIDs.
+- **Pre-first-poll `JobExitGuard`.** `spawn` inserts the `JobShared` record and
+  constructs `JobExitGuard` synchronously before `tracker.spawn(future)`, then
+  moves the guard into the future (held as `_exit_guard`). If the worker task
+  is aborted or dropped before its first poll, Rust still drops the guard. Its
+  `Drop` records a nonterminal job as `failed` when admission is open (or
+  `killed` once closed), sets bounded detail, marks a notice pending when
+  admission is open, and bumps the `watch` revision. Because `is_active`
+  derives from status, this frees an active-job slot immediately and wakes
+  waiters even though the worker body never ran.
+- **Byte rings, raw cursors, and `watch` waits.** Each `ByteRing` tracks an
+  absolute `start` offset (advanced on overwrite) and `end` offset. Slices
+  compute `next_*_offset = *_start_offset + raw_bytes_returned` before lossy
+  UTF-8 conversion, and `build_output_json` binary-searches the raw slice size
+  so the serialized flat JSON envelope fits `max_output_bytes`. Stream fields
+  (`stdout`, `stderr`, `*_start_offset`, `next_*_offset`, etc.) are flat
+  top-level fields, never nested stream objects. `bash_output` subscribes to
+  the job's `watch` revision channel while holding the state lock and marks
+  the current revision seen before taking its `(stdout.end(), stderr.end())`
+  baseline, so output arriving between baseline and subscribe cannot be
+  missed. It wakes on terminal status or stream ends exceeding the baseline;
+  terminal jobs and explicit offsets with unread bytes skip the wait. A wait
+  deadline produces `wait_timed_out: true` with a normal snapshot.
+
+#### Model completion notices and user progress
+
+Terminal transitions set `notice_pending` (with a monotonic `finished_seq`)
+only while admission is open. Completion handling separates the user-facing
+event from durable model context:
+
+- **Non-blocking user `Progress`.** `after_job_terminal` emits
+  `AgentEvent::Progress` for the user — never `Notice` or `ToolResult`. The
+  manager calls one observer installed on the root runtime's event sender
+  (`install_background_observer` in `runtime.rs`), using non-blocking
+  `try_send`: `Full` logs a warning and drops that progress event (never
+  blocking the job worker or delaying cleanup), and `Closed` logs at debug.
+  Child contexts clone the manager and do not install a second observer.
+- **Root-only durable `Role::System` notices.** Only the root actor
+  (`one_run.is_none()`) calls `deliver_background_command_notices` and
+  persists notices, before `record_prompt` on a fresh prompt accepted from
+  `Idle`/`Faulted` and at `starting_llm` boundaries for `!input_is_prompt`
+  (between tool batches before the next model request). `prepare_notice_batch`
+  selects pending jobs in finish order, pins them with `notice_pinned`, and
+  caps a batch at `MAX_NOTICE_BATCH` (32). Both `notice_pinned` and
+  `notice_pending` jobs are exempt from `evict_terminal_locked`, which evicts
+  oldest-finished unpinned non-pending terminal jobs beyond the retention target
+  of 32. Spawn admission caps unpinned `notice_pending` terminal jobs at 64 so a
+  child agent cannot grow an undelivered backlog without bound while root waits
+  on it (at most 8 already-active jobs can still finish concurrently). Together
+  with the 32-job pinned batch and 8 active slots, record count and ring memory
+  stay bounded, and a notice never names an ID evicted before persistence. Model notice text contains the `task_id`, engine
+  status/exit code, and a `bash_output` retrieval instruction — never command
+  text (the user `Progress` string separately includes a bounded preview).
+- **Transactional batch and retry.** All selected notices persist in one
+  `save_messages` transaction. On success `complete_notice_batch(..., true)`
+  clears `notice_pending` (when `finished_seq` still matches), clears
+  `notice_pinned`, and applies retention eviction. On store error
+  `complete_notice_batch(..., false)` unpins the jobs and logs a warning while
+  leaving `notice_pending` set for a later model boundary; persistence
+  failure does not fault the turn. Delivery never auto-starts a model turn
+  while `Idle`: notices wait for an already-started prompt or a live turn
+  boundary. Single-task `bash_output` or `bash_kill` observing terminal state
+  clears `notice_pending`; list-mode `bash_output` does not.
+
+- **TUI background process view.** `BackgroundCommandManager::ui_snapshot` is
+  read-only (`map -> state` lock order, never `get_job` or `clear_notice_for`):
+  viewing jobs never consumes `notice_pending` or triggers eviction. Each job
+  keeps a bounded `LineTail` (200 completed lines of <=512 bytes plus two 1024-byte
+  partial buffers, with fixed start-of-line timestamps so unchanged snapshots
+  compare equal) and a control-stripped command string up to 8 KiB. Stopping from
+  the UI calls `request_kill_for_ui`, which only sends `KillMode` on the worker's
+  `kill_tx` watch channel—never direct `GroupController` signals. The overlay
+  (`OverlayState::BackgroundJobs`, one modal with internal List/Detail mode)
+  renders into volatile `Region::Palette` rows bounded by `render_limited`; the
+  docked indicator row lives inside the budgeted `band` so it yields before the
+  composer. Effects read snapshots and send `UiCommand::BackgroundJobsSnapshot`
+  tagged with `session_id` back over `control`. Periodic refreshes compute and
+  send inline on the effect task (so concurrent tasks cannot reorder snapshots)
+  and drop on `Full`, since each snapshot is complete state and the next tick
+  fetches a fresh one.
+
+#### Host shutdown ordering and frontend progress rendering
+
+Closing admission (`close_admission`) marks `admission_closed`, clears the
+atomic `admission_open` flag, closes the manager's `TaskTracker`, cancels its
+`shutdown_token`, clears pending notices, and sends force-kill on every job's
+`kill_tx`. `drain_within` closes admission and waits on the tracker up to a
+deadline, then aborts remaining worker handles and waits one further bounded
+interval, returning `BackgroundDrain::Settled` or `StillRunning`. The root
+`AgentRunner::run_loop` also installs a `RootBackgroundGuard` RAII value (for
+`one_run.is_none()`) whose `Drop` closes admission if the actor future returns
+early, errors, or is aborted, and `ShutdownRequested` closes admission
+explicitly before finalizing the operation and calling `turn.halt`. Hosts do
+not rely on the actor alone:
+
+| Host shutdown path | Background command ordering |
+|---|---|
+| `RuntimeSession::shutdown` (`runtime/session.rs`) | Calls `close_admission()` first, before child and actor shutdown and task joins; later drains workers into `ShutdownReport.background`. `all_clean()` requires `background == BackgroundDrain::Settled` alongside the other clean checks |
+| Headless `shutdown_actor` (`runtime/headless.rs`) | Closes admission before subagent shutdown and actor shutdown/join, then calls `drain_within` before `pluto run` exits, logging if still running |
+| ACP `Session::shutdown` (`pluto-acp/src/session.rs`, `SessionRuntime::shutdown`) | Closes admission before cancelling its shutdown token, cancelling permissions, and failing active turns, then calls `drain_within` after joining the engine task |
+| `ManagerInner::drop` | Last-resort close: closes admission/tracker, cancels token, kills process groups with `kill_final`, and aborts worker handles |
+
+Because headless exit kills remaining jobs, a headless model that needs
+background output MUST read or wait for it before finishing. Neither Pluto
+restart nor crash recovery reattaches to old jobs; persisted session history
+only retains any completion notices already saved.
+
+Frontends treat `AgentEvent::Progress` as non-terminal:
+
+- **TUI.** `on_progress` in `pluto-cli/src/ui/screen/agent.rs` calls
+  `transcript.cement_progress_notice(message)` rather than `cement_terminal`.
+  That method appends a nonterminal notice beside `live` without settling the
+  live region, touching `live` itself, open rails, or reasoning clocks. If
+  `live` is Markdown with a safe paragraph boundary it cements only that safe
+  prefix first so the notice lands below preceding paragraphs; if there is no
+  safe boundary (an open fence, table, or unbroken paragraph) it inserts no
+  notice rather than splitting the block or reordering text. Neither
+  `on_progress` nor `cement_progress_notice` calls `end_turn_dispatch` or
+  `turn.finish_turn`, so a completion `Progress` event while Idle or mid-turn
+  never ends the turn or hands the composer back mid-stream.
+- **ACP.** `send_fresh_progress_notice` maps `Progress` to a nonterminal
+  `AgentMessageChunk` with a fresh `fresh_message_id()` (distinct from
+  `assistant_message_id` and without mutating it), so clients never merge the
+  notice into model output, and it never calls `end_turn`, leaving the active
+  prompt slot open.
 
 ## Delegated child agents
 
@@ -295,10 +498,35 @@ There is no broad `SecurityManager`, permission-profile hierarchy, or workspace-
 
 1. **`ToolFilter`** (`agent/spec.rs`, `pub enum ToolFilter { All, Subset(Vec<String>), None }`) — a static, per-`AgentSpec` allowlist checked once, when the model's tool calls arrive. It answers "may this agent type call this tool at all," not "should this specific invocation be allowed to touch this path/run this command." Calls outside the filter fault the whole turn (`run_loop`'s `LlmCompleted` handling, which turns a disallowed call into `LlmFailed`).
 2. **`ExecutionContext` path confinement** (`tools/context.rs`) — real and enforced for every filesystem tool. `resolve_existing` and `resolve_write_target` both canonicalize the target (`std::fs::canonicalize`), reject paths containing `..` components before that, and then require the canonical result to `starts_with(&self.workspace_root)` (`ensure_in_workspace`). All four fs tools route through this: `read.rs:87`, `edit.rs:54`, `list.rs:74` call `resolve_existing`; `write.rs:69` calls `resolve_write_target`. This is genuine sandboxing for filesystem access — it is the one place the old document's confidence was earned.
-3. **External sandbox runner** (`tools/bash.rs`, `tools/context.rs`) — `bash` defaults to `execution = "sandboxed"` and sends a versioned JSON request to the configured `[tools.sandbox_runner]` executable. The runner is the isolation boundary and may wrap a container, VM, or platform-native sandbox. Pluto supplies no permissive fallback: a missing runner is an error.
-4. **One-call host approval** — `execution = "host"` enters `AwaitingApproval`. The TUI shows the exact arguments and accepts allow-once or deny; ACP presents one exact-call permission request and also supports an explicitly session-scoped grant. Denial becomes a tool error so the model can recover, and sibling calls continue. Headless mode has no trusted human channel and always denies. Host execution still strips provider credentials and enforces timeout/output limits, but otherwise has the user's OS authority.
+3. **Shell sandbox selection** (`tools/bash.rs`, `tools/sandbox.rs`,
+   `tools/context.rs`) — `bash` defaults to `execution = "sandboxed"`. A
+   configured `[tools.sandbox_runner]` external runner wins and receives a
+   versioned JSON request; otherwise Pluto uses a probed platform sandbox
+   (Seatbelt `sandbox-exec` on macOS, Bubblewrap `bwrap` on Linux) when
+   available. With no available backend or `sandbox = "off"`, `sandboxed`
+   becomes `HostApproval(SandboxUnavailable)`: it never silently falls back
+   to unapproved host execution. Background `bash` uses the same policy and
+   grant key.
+4. **Host approval and non-approving companions** — `execution = "host"` (and
+   unavailable-sandbox calls) enters `AwaitingApproval`. The TUI shows the
+   exact arguments and accepts allow-once or deny; ACP presents one exact-call
+   permission request and also supports an explicitly session-scoped grant.
+   Denial becomes a tool error so the model can recover, and sibling calls
+   continue. Headless mode has no trusted human channel and always denies
+   host-bound calls. Host execution still strips provider credentials and,
+   for foreground calls, enforces command timeout/output limits, but
+   otherwise has the user's OS authority. `bash_output` and `bash_kill`
+   declare `ExecutionRequirement::Sandboxed`, never spawn processes, and
+   never request host approval.
 
-Net posture: filesystem tools are confined to the workspace; ordinary shell calls cross an externally configured isolation boundary; host shell authority is possible only after an interactive, request-scoped approval. The external runner remains responsible for the strength of its own isolation and cleanup of descendants.
+Net posture: filesystem tools are confined to the workspace; shell calls use
+a configured external runner or a probed platform sandbox when one is
+available; unapproved unconfined execution never runs silently; host shell
+authority requires an approval grant (interactive approval in the TUI/ACP,
+and never in headless `pluto run`). The external runner remains responsible
+for the strength of its own isolation and cleanup of descendants inside its
+boundary. Background jobs remain attached to a live session runtime and are
+terminated at session/runtime shutdown, not resumed after process restart.
 
 Existing-file writes have an additional revision gate: `write_file` requires
 matching `read_file` revision evidence from the current root or child session,
@@ -496,4 +724,10 @@ onboarding. Closing the picker leaves refresh running; quitting aborts its tasks
 
 ## What this document does not claim
 
-Anything not stated above as verified should not be assumed. In particular: there are no remembered approvals, argument-pattern policies, workspace trust levels, bundled container backend, or cross-process resume of an in-flight operation. Approval is allow-once for an exact retained batch, and isolation is only as strong as the configured external runner.
+Anything not stated above as verified should not be assumed. In particular:
+there are no remembered approvals, argument-pattern policies, workspace trust
+levels, bundled container backend, or cross-process resume of an in-flight
+operation or background shell job. TUI host approval is allow-once for an
+exact retained batch (ACP also offers per-call and session-scoped choices),
+and isolation is only as strong as the sandbox backend that actually runs
+the command.

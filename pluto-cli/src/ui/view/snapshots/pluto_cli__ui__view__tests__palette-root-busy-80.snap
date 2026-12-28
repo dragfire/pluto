@@ -1,5 +1,6 @@
 ---
 source: pluto-cli/src/ui/view/tests.rs
+assertion_line: 3514
 expression: "text.join(\"\\n\")"
 ---
 ❯ work in progress
@@ -10,6 +11,7 @@ Command palette (type to search)
 
 SESSION
 › context      show the latest request sizing and compaction pressure
+  bg           list and inspect background shell jobs
   resume       unavailable while a turn is running  ✕
   subagents    list and open subagent conversations  ▸
   diff         show this session's workspace changes

@@ -919,7 +919,7 @@ fn cancelling_file_argument_assembly_clears_the_preparation_receipt() {
 fn palette_group_headers_do_not_shift_reducer_selection() {
     let mut state = UiState::new(test_registry());
     state.screen_mut().set_input("/");
-    for _ in 0..15 {
+    for _ in 0..16 {
         state.reduce(UiEvent::Key(Key::Down));
     }
 
@@ -5709,4 +5709,243 @@ fn child_session_view_rows_never_exceed_the_terminal_width() {
             }
         }
     }
+}
+
+/// A background command's terminal `AgentEvent::Progress` can arrive while a
+/// compact rail still has unresolved `•` rows. Settling that rail into an
+/// `ActivityReceipt` cements rows no later result can revise and drops their
+/// `ToolResult`s; the reducer must keep the rail live so each result lands on
+/// its own row once.
+#[test]
+fn progress_beside_unresolved_compact_rail_renders_each_tool_result_once() {
+    let mut state = UiState::new(test_registry());
+    state
+        .screen_mut()
+        .set_activity_detail(ActivityDetail::Compact);
+    state.screen_mut().set_input("run background checks");
+    assert_eq!(
+        state.reduce(UiEvent::Key(Key::Enter)),
+        vec![UiEffect::SubmitPrompt("run background checks".to_string())]
+    );
+
+    for (id, command) in [("bg-check-a", "sleep 101"), ("bg-check-b", "sleep 102")] {
+        reduce_agent(
+            &mut state,
+            AgentEvent::ToolStarted {
+                id: id.to_string(),
+                name: "bash".to_string(),
+                args: format!(r#"{{"command":"{command}","run_in_background":true}}"#),
+            },
+        );
+    }
+    assert!(state.screen().transcript().has_unresolved_rail());
+
+    reduce_agent(
+        &mut state,
+        AgentEvent::Progress("Background command finished (exit 0)".to_string()),
+    );
+
+    assert!(state.screen().turn().is_busy());
+    assert!(!state.screen().turn().is_cancelling());
+    assert!(matches!(
+        state.screen().transcript().live(),
+        LiveContent::Activity(activity) if activity.calls.iter().all(|call| call.status.is_none())
+    ));
+    assert!(
+        state
+            .screen()
+            .transcript()
+            .cemented()
+            .iter()
+            .all(|item| !matches!(item.content, LiveContent::ActivityReceipt(_)))
+    );
+
+    for (id, output) in [("bg-check-a", "alpha done"), ("bg-check-b", "beta done")] {
+        reduce_agent(
+            &mut state,
+            AgentEvent::ToolResult {
+                id: id.to_string(),
+                name: "bash".to_string(),
+                output: output.to_string(),
+                status: ToolStatus::Ok,
+            },
+        );
+    }
+    reduce_agent(
+        &mut state,
+        AgentEvent::PromptTurnComplete {
+            response: "Background jobs running.".to_string(),
+        },
+    );
+
+    assert!(!state.screen().turn().is_busy());
+    let mut rendered_calls = Vec::new();
+    for item in state.screen().transcript().cemented() {
+        match &item.content {
+            LiveContent::ActivityReceipt(activity) | LiveContent::Activity(activity) => {
+                rendered_calls.extend(activity.calls.iter());
+            }
+            _ => {}
+        }
+    }
+    for (id, output) in [("bg-check-a", "alpha done"), ("bg-check-b", "beta done")] {
+        let matching: Vec<_> = rendered_calls.iter().filter(|call| call.id == id).collect();
+        assert_eq!(matching.len(), 1, "{id} appeared {matching:?}");
+        assert_eq!(matching[0].status, Some(ToolStatus::Ok));
+        assert_eq!(matching[0].output, output);
+    }
+
+    let frame = ui_state_frame(&state, 100, 32);
+    for command in ["sleep 101", "sleep 102"] {
+        assert_eq!(
+            frame.matches(command).count(),
+            1,
+            "{command} rendered wrong number of times:\n{frame}"
+        );
+    }
+}
+
+/// Opening, refreshing, and closing the `/bg` background job view while a compact
+/// tool rail has unresolved calls must never settle or cement that live rail,
+/// and a late snapshot after `Esc` must never reopen the overlay.
+#[test]
+fn background_job_view_refresh_never_cements_live_rail_or_reopens_after_esc() {
+    use std::time::{Duration, Instant};
+
+    use pluto_engine::tools::{
+        BackgroundJobDetail, BackgroundJobSummary, BackgroundOutputLine, BackgroundTaskStatus,
+        BackgroundUiSnapshot,
+    };
+
+    fn snap(tag: usize) -> BackgroundUiSnapshot {
+        let summary = BackgroundJobSummary {
+            task_id: "bg_00000000000000000000000000000009".to_string(),
+            status: BackgroundTaskStatus::Running,
+            owner: "root".to_string(),
+            command_preview: "cargo run --watch".to_string(),
+            started_at: Instant::now() - Duration::from_secs(20),
+            ended_at: None,
+            exit_code: None,
+            signal: None,
+            is_active: true,
+        };
+        BackgroundUiSnapshot {
+            jobs: vec![summary.clone()],
+            detail: Some(BackgroundJobDetail {
+                summary,
+                command: "cargo run --watch".to_string(),
+                command_truncated: false,
+                lines: vec![BackgroundOutputLine {
+                    elapsed_secs: tag as u64,
+                    text: format!("line {tag}"),
+                }],
+                has_more_lines: false,
+                detail: None,
+            }),
+        }
+    }
+
+    let registry = test_registry();
+    let mut state = UiState::new(registry.clone());
+    state.screen_mut().start_session("bg-view-seed");
+    state
+        .screen_mut()
+        .set_activity_detail(ActivityDetail::Compact);
+    state.screen_mut().set_input("run background jobs");
+    assert_eq!(
+        state.reduce(UiEvent::Key(Key::Enter)),
+        vec![UiEffect::SubmitPrompt("run background jobs".to_string())]
+    );
+    for (id, command) in [("seed-a", "sleep 50"), ("seed-b", "sleep 60")] {
+        reduce_agent(
+            &mut state,
+            AgentEvent::ToolStarted {
+                id: id.to_string(),
+                name: "bash".to_string(),
+                args: format!(r#"{{"command":"{command}"}}"#),
+            },
+        );
+    }
+    assert!(state.screen().transcript().has_unresolved_rail());
+    let cemented_before = state.screen().transcript().cemented().len();
+
+    state.reduce(UiEvent::App(PlutoEvent::Command(
+        crate::ui::contract::UiCommand::BackgroundJobsSnapshot {
+            session_id: "bg-view-seed".to_string(),
+            snapshot: snap(1),
+            open: true,
+        },
+    )));
+    assert!(
+        state
+            .screen()
+            .modals()
+            .overlay()
+            .and_then(crate::ui::overlay::OverlayState::background_jobs_ref)
+            .is_some(),
+        "background jobs overlay must open from UiCommand"
+    );
+    assert_eq!(
+        state.screen().transcript().cemented().len(),
+        cemented_before
+    );
+
+    for i in 2..5 {
+        state.reduce(UiEvent::App(PlutoEvent::Command(
+            crate::ui::contract::UiCommand::BackgroundJobsSnapshot {
+                session_id: "bg-view-seed".to_string(),
+                snapshot: snap(i),
+                open: false,
+            },
+        )));
+    }
+    assert_eq!(
+        state.screen().transcript().cemented().len(),
+        cemented_before
+    );
+    assert!(state.screen().transcript().has_unresolved_rail());
+    assert!(state.screen().turn().is_busy());
+
+    // Pure render with the overlay open must also leave cemented rows untouched.
+    let theme = pluto_tui::theme::Theme::dark();
+    let _frame = view::layout_with_registry(state.screen(), 100, 40, &theme, &registry);
+    assert_eq!(
+        state.screen().transcript().cemented().len(),
+        cemented_before
+    );
+
+    state.reduce(UiEvent::Key(Key::Esc));
+    assert!(
+        state
+            .screen()
+            .modals()
+            .overlay()
+            .and_then(crate::ui::overlay::OverlayState::background_jobs_ref)
+            .is_none(),
+        "Esc must close the background jobs overlay"
+    );
+    assert!(state.screen().turn().is_busy());
+    assert!(!state.screen().turn().is_cancelling());
+
+    // A late refresh after close must update only dock state, never reopen.
+    state.reduce(UiEvent::App(PlutoEvent::Command(
+        crate::ui::contract::UiCommand::BackgroundJobsSnapshot {
+            session_id: "bg-view-seed".to_string(),
+            snapshot: snap(9),
+            open: false,
+        },
+    )));
+    assert!(
+        state
+            .screen()
+            .modals()
+            .overlay()
+            .and_then(crate::ui::overlay::OverlayState::background_jobs_ref)
+            .is_none()
+    );
+    assert_eq!(
+        state.screen().transcript().cemented().len(),
+        cemented_before
+    );
+    assert!(state.screen().transcript().has_unresolved_rail());
 }

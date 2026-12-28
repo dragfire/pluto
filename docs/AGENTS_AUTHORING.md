@@ -44,13 +44,56 @@ replaces it on the next request without adding synthetic conversation messages.
 | `name` | file stem | A value that disagrees with the stem wins, and is warned about. |
 | `provider` | unpinned | Unpinned agents follow whatever model is active, which keeps "which agent" and "which model" independent choices. A value pins the agent to one model regardless of `/model`. |
 | `description` | none | Shown beside the name in `/agent` and the picker. |
-| `tools` | `"all"` | `"all"`, `"none"`, or a list of tool names. Registered tools include `read_file`, `list_directory`, `write_file`, `edit_file`, `search_files`, `bash`, and the root-only delegation tools listed below. See [filesystem write and revision guarantees](#filesystem-writes-and-revision-evidence). |
+| `tools` | `"all"` | `"all"`, `"none"`, or a list of tool names. Registered tools include `read_file`, `list_directory`, `write_file`, `edit_file`, `search_files`, `bash`, `bash_output`, `bash_kill`, and the root-only delegation tools listed below. Naming `"bash"` in a list also allows `bash_output` and `bash_kill`. See [shell and background tool access](#shell-and-background-tool-access) and [filesystem write and revision guarantees](#filesystem-writes-and-revision-evidence). |
 | `budget` | see below | Per-prompt-turn resource limits. A TOML table, so it must come after every scalar key in the block. |
 | `max_history_bytes` | derived | Omit it: the budget is then sized from the serving model's context window, and re-sized on every model switch. |
 
 An unknown key is an error, not a silently ignored setting — a `max_tokens` typo
 for `max_history_bytes` would otherwise run the agent under a limit nobody chose.
 The same rule is what rejects the removed `max_turns` key.
+
+### Shell and background tool access
+
+`ToolFilter::is_allowed` treats shell access and its background companions as
+a unit when filtering a `Subset`, while still letting you allow a companion
+alone:
+
+| `tools` setting | `bash` | `bash_output` | `bash_kill` |
+|---|---|---|---|
+| `"all"` | yes | yes | yes |
+| `"none"` | no | no | no |
+| `["bash"]` | yes | yes (implied by `"bash"`) | yes (implied by `"bash"`) |
+| `["bash_output"]` | no | yes | no |
+| `["bash_output", "bash_kill"]` | no | yes | yes |
+| Built-in `plan` (`["read_file", "list_directory", "search_files"]`) | no | no | no |
+
+Both companions are registered by default and are read-only with respect to
+workspace files (`WriteCapability::ReadOnly`). They declare
+`ExecutionRequirement::Sandboxed`, so they never ask for host approval, never
+spawn a process themselves, and accept only a `bg_...` `task_id`, never an OS
+PID. Allowing `bash_output` without `bash` therefore lets an agent inspect
+jobs in its session runtime but not start new shell commands.
+
+Custom agents that allow `bash` can pass `run_in_background: true` with the
+same sandbox and host-approval policy as foreground commands, plus an
+optional per-call `timeout_secs` from 1 to 2,592,000 seconds. Omitting
+`timeout_secs` gives the job no wall-clock timeout. These jobs follow session
+lifetime rules, not prompt-turn lifetime rules: they survive turn completion
+(`Idle`), `Esc` cancellation, turn faults or budget stops, and the spawning
+subagent finishing or being cancelled. They stop on `bash_kill`, their
+`timeout_secs`, or session/runtime shutdown (TUI quit, `/new` or `/resume`,
+ACP `Session::shutdown`, or `pluto run` exit), and never reattach after a Pluto
+restart or process crash. Each runtime permits at most 8 active jobs and
+retains 32 unpinned terminal jobs with 256 KiB rings per output stream.
+
+Subagent `child_tools` applies the same `ToolFilter` predicate to build the
+child registry, so a child whose authored filter includes `"bash"` also gets
+both companions. Root and child contexts in one runtime share the same
+`BackgroundCommandManager`: a child's jobs record its subagent ID in `owner`
+and count toward the same 8-active-job limit, and any agent with access to
+`bash_output` in that runtime can read them by `task_id`. For argument and
+JSON response details, see [`bash`](TOOLS.md#bash), [`bash_output`](TOOLS.md#bash_output),
+and [`bash_kill`](TOOLS.md#bash_kill).
 
 ### Filesystem writes and revision evidence
 

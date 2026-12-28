@@ -41,6 +41,7 @@
 
 pub mod agent_picker;
 pub mod approval;
+pub(crate) mod background_jobs;
 pub(crate) mod child_session;
 pub mod exit_confirmation;
 pub mod input;

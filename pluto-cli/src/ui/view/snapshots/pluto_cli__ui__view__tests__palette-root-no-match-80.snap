@@ -1,5 +1,6 @@
 ---
 source: pluto-cli/src/ui/view/tests.rs
+assertion_line: 3514
 expression: "text.join(\"\\n\")"
 ---
 ────────────────────────────────────────────────────────────────────────────────
@@ -8,7 +9,7 @@ Command palette /retry
 
   no matching command
   ↵ sends "/retry" to the model as text
-  near misses: resume · clear · diff
+  near misses: resume · clear · bg
 ────────────────────────────────────────────────────────────────────────────────
 ╭──────────────────────────────────────────────────────────────────────────────╮
 │ ❯ /retry                                                                     │
