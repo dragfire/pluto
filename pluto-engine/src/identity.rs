@@ -63,6 +63,10 @@ impl fmt::Display for OperationId {
 #[error("operation identity space is exhausted")]
 pub struct OperationIdGenerationError;
 
+#[allow(
+    deprecated,
+    reason = "AtomicU64::try_update is unstable at Pluto's Rust 1.94 minimum"
+)]
 fn allocate_operation_id(counter: &AtomicU64) -> Result<OperationId, OperationIdGenerationError> {
     let value = counter
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {

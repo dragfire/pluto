@@ -53,6 +53,10 @@ impl SharedTokenCeiling {
     /// Charge one provider response and return whether the shared cap is now
     /// exhausted. `None` usage is intentionally not charged; the owning
     /// per-turn tracker emits the existing unenforceable-usage warning.
+    #[allow(
+        deprecated,
+        reason = "AtomicU64::try_update is unstable at Pluto's Rust 1.94 minimum"
+    )]
     pub(crate) fn charge(&self, usage: Option<&TokenUsage>) -> bool {
         if let Some(usage) = usage {
             let amount = usage.input_tokens.saturating_add(usage.output_tokens);

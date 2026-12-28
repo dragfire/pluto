@@ -37,6 +37,9 @@ Install with Rust 1.94 or newer:
 cargo install --locked --git https://github.com/dragfire/pluto --bin pluto pluto-cli
 ```
 
+Development uses the stable toolchain selected in `rust-toolchain.toml`. Run
+`rustup update stable` to update it.
+
 ## Quick start
 
 Try the scripted UI demo without credentials or network access:

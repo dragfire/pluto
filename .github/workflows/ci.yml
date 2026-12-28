@@ -60,4 +60,4 @@ jobs:
         with:
           toolchain: ${{ steps.msrv.outputs.version }}
       - name: Build and test on the declared minimum
-        run: cargo test --workspace --locked
+        run: cargo +${{ steps.msrv.outputs.version }} test --workspace --locked

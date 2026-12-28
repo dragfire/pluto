@@ -794,16 +794,24 @@ impl ProviderKind {
     }
 }
 
-impl TryFrom<&str> for ProviderKind {
-    type Error = UnknownProviderKind;
+impl std::str::FromStr for ProviderKind {
+    type Err = UnknownProviderKind;
 
-    fn try_from(value: &str) -> std::result::Result<Self, Self::Error> {
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
         PROVIDER_KINDS
             .into_iter()
             .find(|kind| kind.as_str() == value)
             .ok_or_else(|| UnknownProviderKind {
                 found: value.to_string(),
             })
+    }
+}
+
+impl TryFrom<&str> for ProviderKind {
+    type Error = UnknownProviderKind;
+
+    fn try_from(value: &str) -> std::result::Result<Self, Self::Error> {
+        <Self as std::str::FromStr>::from_str(value)
     }
 }
 
@@ -1833,11 +1841,12 @@ mod catalog_tests {
 
     /// Every closed `ProviderKind` variant has to survive the round trip
     /// through its config spelling: `as_str()` is exactly what a person
-    /// writes as `provider = "..."`, and `TryFrom` is what parses it back.
+    /// writes as `provider = "..."`, and both parsing APIs recover it.
     #[test]
     fn every_provider_kind_round_trips_through_its_config_spelling() {
         for kind in PROVIDER_KINDS {
             assert_eq!(ProviderKind::try_from(kind.as_str()).unwrap(), kind);
+            assert_eq!(kind.as_str().parse::<ProviderKind>().unwrap(), kind);
         }
     }
 
