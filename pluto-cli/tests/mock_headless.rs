@@ -1499,7 +1499,7 @@ fn require_seatbelt(test_name: &str) -> bool {
     let can_run = *PROBE.get_or_init(|| {
         matches!(
             Command::new("/usr/bin/sandbox-exec")
-                .args(["-p", "(version 1)", "/usr/bin/true"])
+                .args(["-p", "(version 1) (allow default)", "/usr/bin/true"])
                 .output(),
             Ok(output) if output.status.success()
         )
@@ -1516,6 +1516,47 @@ fn require_seatbelt(test_name: &str) -> bool {
          (nested sandbox or missing entitlement)"
     );
     false
+}
+
+// Exercise the CLI guard only after an independent permissive profile proves
+// Seatbelt can run here; the guard must not decide whether its own test runs.
+#[cfg(target_os = "macos")]
+#[test]
+fn cli_seatbelt_guard_accepts_a_permissive_control_profile() {
+    use std::process::Command;
+
+    let control = Command::new("/usr/bin/sandbox-exec")
+        .args(["-p", "(version 1) (allow default)", "/usr/bin/true"])
+        .output();
+    match control {
+        Ok(output) if output.status.success() => {}
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "the permissive Seatbelt control profile could not run in CI: {stderr}"
+            );
+            eprintln!(
+                "skipping CLI Seatbelt guard regression: the permissive control profile could not run: {stderr}"
+            );
+            return;
+        }
+        Err(error) => {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "could not start the permissive Seatbelt control profile in CI: {error}"
+            );
+            eprintln!(
+                "skipping CLI Seatbelt guard regression: could not start the permissive control profile: {error}"
+            );
+            return;
+        }
+    };
+
+    assert!(
+        require_seatbelt("CLI Seatbelt availability guard regression"),
+        "the CLI test guard rejected Seatbelt after the permissive control profile ran"
+    );
 }
 
 /// The gap credential-variable stripping cannot close.

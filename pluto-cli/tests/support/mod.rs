@@ -137,6 +137,16 @@ type = "openai"
         )
     }
 
+    pub fn mock_playback_without_sandbox() -> Self {
+        let home = Self::mock_playback();
+        let config_path = home.path().join(".pluto/config.toml");
+        let mut config =
+            std::fs::read_to_string(&config_path).expect("read isolated mock playback config");
+        config.push_str("\n[tools]\nsandbox = \"off\"\n");
+        std::fs::write(config_path, config).expect("disable sandbox in isolated mock config");
+        home
+    }
+
     pub fn openai(base_url: &str) -> Self {
         Self::with_config(&format!(
             r#"default_model = "test/test-model"

@@ -459,7 +459,7 @@ fn resize_a_to_b_to_a_below_the_replay_cap_restores_native_history() {
     const A: (u16, u16) = (80, 12);
     const B: (u16, u16) = (56, 10);
     const FULL_TAIL_ROWS: usize = 11; // prompt, its separator, and nine answer rows
-    const REPLAY_CAP: usize = 12;
+    const REPLAY_CAP: usize = 32; // room for the startup notice at both tested widths
     const { assert!(FULL_TAIL_ROWS < REPLAY_CAP) };
 
     let package = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -473,6 +473,8 @@ fn resize_a_to_b_to_a_below_the_replay_cap_restores_native_history() {
     let initial = submit_phase4_prompt(&server, &expected, A, "below-cap initial A capture");
     assert_eq!(initial.geometry, A);
     assert_reflow_composer_placement(&initial, "below-cap initial A placement");
+    assert_sandbox_notice(&initial, "below-cap initial A");
+    assert_native_capture_below_replay_cap(&initial, REPLAY_CAP, "below-cap initial A");
 
     server
         .resize(B.0, B.1)
@@ -485,6 +487,8 @@ fn resize_a_to_b_to_a_below_the_replay_cap_restores_native_history() {
     let expected_at_b = phase4_expected_markers_at_width(&expected, B.0);
     assert_full_reflow_content(&at_b, &expected_at_b, "PLUTO", "below-cap B content");
     assert_reflow_composer_placement(&at_b, "below-cap B placement");
+    assert_sandbox_notice(&at_b, "below-cap B");
+    assert_native_capture_below_replay_cap(&at_b, REPLAY_CAP, "below-cap B");
 
     server
         .resize(A.0, A.1)
@@ -494,6 +498,8 @@ fn resize_a_to_b_to_a_below_the_replay_cap_restores_native_history() {
             reflow_composer_is_settled(state, A.0, A.1)
         })
         .unwrap_or_else(|error| panic!("below-cap return to A did not settle: {error}"));
+    assert_sandbox_notice(&returned, "below-cap returned A");
+    assert_native_capture_below_replay_cap(&returned, REPLAY_CAP, "below-cap returned A");
     assert_eq!(
         returned, initial,
         "below-cap A→B→A changed native history, visible placement, or cursor"
@@ -523,7 +529,7 @@ fn start_phase3_fixture(
     height: u16,
 ) -> TmuxSession {
     TmuxSession::start(
-        IsolatedHome::mock_playback(),
+        IsolatedHome::mock_playback_without_sandbox(),
         LaunchSpec {
             binary,
             args: vec!["--mock-fixture".into(), fixture.display().to_string()],
@@ -575,7 +581,7 @@ fn start_phase4_fixture(
     height: u16,
     max_rows: usize,
 ) -> TmuxSession {
-    let home = IsolatedHome::mock_playback();
+    let home = IsolatedHome::mock_playback_without_sandbox();
     let config_path = home.path().join(".pluto/config.toml");
     let config = std::fs::read_to_string(&config_path).expect("read isolated mock config");
     std::fs::write(
@@ -715,6 +721,14 @@ fn assert_bounded_replay_block(
     );
 }
 
+fn assert_native_capture_below_replay_cap(state: &TmuxAppState, replay_cap: usize, context: &str) {
+    let captured_rows = state.history.len() + state.screen.len();
+    assert!(
+        captured_rows < replay_cap,
+        "{context}: {captured_rows} captured rows do not fit below the {replay_cap}-row replay cap"
+    );
+}
+
 fn assert_reflow_composer_placement(state: &TmuxAppState, context: &str) {
     let height = state.geometry.1 as usize;
     assert!(height >= 4, "{context}: pane is too short for the composer");
@@ -847,14 +861,34 @@ fn submit_phase3_prompt(server: &TmuxSession, expected: &[String], context: &str
 }
 
 fn assert_phase3_startup(state: &TmuxAppState, context: &str) {
+    let transcript = state.transcript_text();
+    for marker in ["╭────╮  ╷", "│    │  │", "├────╯  │", "╵       ╰─────"]
+    {
+        assert_eq!(
+            occurrences(&transcript, marker),
+            1,
+            "{context}: startup header row {marker:?} is missing or duplicated:\n{transcript}"
+        );
+    }
     assert_eq!(
-        state.history_size, 0,
-        "{context}: startup header entered history"
-    );
-    assert_eq!(
-        occurrences(&state.transcript_text(), ">_ │"),
+        occurrences(&transcript, ">_ │"),
         1,
         "{context}: startup header is missing or duplicated"
+    );
+    assert_sandbox_notice(state, context);
+}
+
+fn assert_sandbox_notice(state: &TmuxAppState, context: &str) {
+    let normalized = state
+        .transcript_text()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    const NOTICE: &str = "No sandbox runner is configured, so bash commands run directly on this machine. Each one will ask for approval.";
+    assert_eq!(
+        occurrences(&normalized, NOTICE),
+        1,
+        "{context}: the no-sandbox startup notice is missing or duplicated:\n{normalized}"
     );
 }
 

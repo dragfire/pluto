@@ -338,7 +338,7 @@ pub(crate) fn seatbelt_can_run() -> bool {
     *PROBE.get_or_init(|| {
         matches!(
             Command::new(SEATBELT_EXECUTABLE)
-                .args(["-p", "(version 1)", "/usr/bin/true"])
+                .args(["-p", "(version 1) (allow default)", "/usr/bin/true"])
                 .output(),
             Ok(output) if output.status.success()
         )
@@ -857,6 +857,47 @@ mod tests {
         assert_eq!(
             detect(crate::config::SandboxMode::Auto, None, workspace.path()),
             SandboxBackend::Seatbelt
+        );
+    }
+
+    // The availability check must distinguish a blocked child from Seatbelt
+    // failing to apply a profile at all.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn seatbelt_availability_probe_accepts_a_permissive_control_profile() {
+        use std::process::Command;
+
+        let control = Command::new(SEATBELT_EXECUTABLE)
+            .args(["-p", "(version 1) (allow default)", "/usr/bin/true"])
+            .output();
+        match control {
+            Ok(output) if output.status.success() => {}
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(
+                    std::env::var_os("CI").is_none(),
+                    "the permissive Seatbelt control profile could not run in CI: {stderr}"
+                );
+                eprintln!(
+                    "skipping seatbelt availability probe regression: the permissive control profile could not run: {stderr}"
+                );
+                return;
+            }
+            Err(error) => {
+                assert!(
+                    std::env::var_os("CI").is_none(),
+                    "could not start the permissive Seatbelt control profile in CI: {error}"
+                );
+                eprintln!(
+                    "skipping seatbelt availability probe regression: could not start the permissive control profile: {error}"
+                );
+                return;
+            }
+        };
+
+        assert!(
+            seatbelt_can_run(),
+            "the permissive control profile ran, but the availability probe rejected Seatbelt"
         );
     }
 
