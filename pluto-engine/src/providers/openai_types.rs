@@ -28,8 +28,8 @@ pub struct ChunkChoice {
 pub struct ChunkDelta {
     pub role: Option<String>,
     pub content: Option<String>,
-    #[serde(alias = "reasoning_content")]
     pub reasoning: Option<serde_json::Value>,
+    pub reasoning_content: Option<serde_json::Value>,
     pub tool_calls: Option<Vec<ChunkToolCall>>,
     #[serde(flatten)]
     pub extra: std::collections::BTreeMap<String, serde_json::Value>,
