@@ -263,6 +263,8 @@ fn edit_batch(
     // filesystem still untouched.
     let mut staged = Vec::with_capacity(plans.len());
     for plan in &plans {
+        #[cfg(test)]
+        super::tests::mutation_test_checkpoint(plan.target.as_path())?;
         staged.push(stage(
             plan.target.as_path(),
             plan.output.as_bytes(),
@@ -2117,71 +2119,49 @@ impl Runner {
         );
     }
 
-    /// The lost-update window. `mutation_lock` is process-local, so an external
-    /// writer — an editor saving, a formatter, another Pluto process — can land
-    /// a write between this tool reading the file and renaming its result over
-    /// it. The digest re-checked while staging is what turns that from a silent
-    /// clobber into a refusal.
-    ///
-    /// Narrowed, not closed. The check runs in `stage` and the rename runs in
-    /// `commit`, so a writer landing inside *that* interval is still lost, and
-    /// a multi-file batch makes the interval longer because every file stages
-    /// before any file commits. Closing it needs locking the rename-based
-    /// commit cannot provide; what this test guards is that the window shrank
-    /// to the stage-to-commit gap rather than spanning the whole read-to-write.
-    ///
-    /// A race, deliberately: the bug is only observable across two writers, so
-    /// a unit test asserting the predicate would be documentation rather than a
-    /// guard. Written as an invariant over many rounds — *never silently lose
-    /// the other write* — rather than as an assertion about which of the two
-    /// outcomes happens, because both are correct.
+    // A stale external revision still present at the stage-time digest check
+    // must be refused and left intact. Writers after that check are outside
+    // the guarantee documented in `tools::fs`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_concurrent_external_write_is_never_silently_discarded() {
-        for round in 0..24 {
-            let (root, ctx) = context(1 << 20, 1 << 20);
-            let path = root.path().join("file");
-            // Large enough that the read, splice, and stage take long enough
-            // for the writer to interleave.
-            let body: String = (0..4000).map(|n| format!("line {n}\n")).collect();
-            fs::write(&path, format!("ANCHOR\n{body}")).unwrap();
-            read_whole(&ctx, &path).await;
-
-            let intruder = path.clone();
-            let writer = std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_micros(round * 40));
-                fs::write(&intruder, "WRITTEN BY SOMEONE ELSE\n").unwrap();
-            });
-
-            let outcome = execute(
+    async fn a_stale_external_write_before_the_stage_check_is_preserved() {
+        let (root, ctx) = context(1024, 1024);
+        let path = root.path().join("file");
+        fs::write(&path, "ANCHOR\noriginal body\n").unwrap();
+        read_whole(&ctx, &path).await;
+        let mut checkpoint = crate::tools::fs::tests::MutationTestCheckpoint::install(&path);
+        let call_context = std::sync::Arc::new(ctx);
+        let task_context = std::sync::Arc::clone(&call_context);
+        let task_path = path.clone();
+        let task = tokio::spawn(async move {
+            execute(
                 &EditFileTool,
                 serde_json::json!({
-                    "absolute_path": path,
+                    "absolute_path": task_path,
                     "edits": [{ "old_text": "ANCHOR", "new_text": "EDITED" }]
                 }),
-                &ctx,
+                &task_context,
             )
-            .await;
-            writer.join().unwrap();
+            .await
+        });
 
-            let after = fs::read_to_string(&path).unwrap();
-            // The intruder always writes, and it writes last or is refused, so
-            // the surviving content is its own in every correct interleaving:
-            //
-            //   intruder before the read   → the edit is refused (stale/absent)
-            //   intruder before the rename → the edit is refused (digest)
-            //   intruder after the rename  → the edit succeeded, then was
-            //                                overwritten by a writer that came
-            //                                after it and is entitled to
-            //
-            // Which is why `Ok` *and* the edit's own content surviving is the
-            // one combination that cannot be produced honestly: it means the
-            // rename went through over bytes this call never read.
-            assert!(
-                !(outcome.is_ok() && after.starts_with("EDITED\n")),
-                "round {round}: the edit reported success and the concurrent \
-                 write is gone — it was silently discarded"
-            );
-        }
+        checkpoint.wait_until_entered();
+        fs::write(&path, "WRITTEN BY SOMEONE ELSE\n").unwrap();
+        checkpoint.release();
+
+        let error = task.await.unwrap().unwrap_err().to_string();
+        assert!(error.contains("SHA-256 conflict"), "{error}");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "WRITTEN BY SOMEONE ELSE\n"
+        );
+        assert_eq!(
+            call_context
+                .previous_read(call_context.resolve_lookup("file").unwrap().as_path())
+                .unwrap()
+                .digest,
+            sha256_bytes(b"ANCHOR\noriginal body\n"),
+            "a failed stage-time digest check must not refresh revision evidence"
+        );
     }
 
     /// The point of the batch: a bad anchor in the *last* file must leave the

@@ -3574,6 +3574,10 @@ mod tests {
     #[test]
     fn a_skipped_provider_still_says_which_credential_is_missing() {
         const MISSING: &str = "PLUTO_TEST_MISSING_SEARCH_KEY_LOGTEST";
+        let unrelated = format!(
+            "PLUTO_TEST_UNRELATED_SEARCH_KEY_LOGTEST_{}",
+            std::process::id()
+        );
         let config = crate::config::WebSearchConfig {
             enabled: true,
             provider: "tavily".to_string(),
@@ -3587,15 +3591,34 @@ mod tests {
             let captured = crate::log_capture::capture(|| {
                 let _forced = crate::providers::forced_payload_logging::force(payload_logging);
                 configured_backend(
+                    &crate::config::WebSearchConfig {
+                        api_key_env: Some(unrelated.clone()),
+                        ..config.clone()
+                    },
+                    &crate::credentials::Credentials::default(),
+                    reqwest::Client::new(),
+                )
+                .expect("the keyless fallback remains usable after the first skip");
+                configured_backend(
                     &config,
                     &crate::credentials::Credentials::default(),
                     reqwest::Client::new(),
                 )
                 .expect("the keyless fallback is usable");
             });
+            assert!(
+                captured.lines().any(|line| {
+                    line.contains("skipped because its credential is unavailable")
+                        && line.contains(&unrelated)
+                }),
+                "the unrelated warning did not reach the capture: {captured}"
+            );
             let line = captured
                 .lines()
-                .find(|line| line.contains("skipped because its credential is unavailable"))
+                .find(|line| {
+                    line.contains("skipped because its credential is unavailable")
+                        && line.contains(MISSING)
+                })
                 .unwrap_or_else(|| panic!("no skip warning: {captured}"));
             assert!(line.contains(" WARN "), "{line}");
             assert!(line.contains("kind=missing_credential"), "{line}");
