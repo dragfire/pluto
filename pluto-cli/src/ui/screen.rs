@@ -93,6 +93,7 @@ pub struct Screen {
     subagent_occupancy: SubagentOccupancySnapshot,
     /// Direct child action IDs stay unique across picker close/reopen cycles.
     subagent_action_request: crate::ui::contract::SubagentActionRequestId,
+    background_active_count: usize,
 }
 
 pub(crate) const IMPLEMENTATION_HANDOFF_INSTRUCTION: &str = "Implement the approved plan from the preceding plan response. Use the available build tools, make the changes, and carry the work through verification.";
@@ -223,6 +224,7 @@ impl Screen {
             subagents: subagents::SubagentUiState::default(),
             subagent_occupancy: SubagentOccupancySnapshot::default(),
             subagent_action_request: crate::ui::contract::SubagentActionRequestId::default(),
+            background_active_count: 0,
         }
     }
 }

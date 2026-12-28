@@ -24,12 +24,13 @@ mod terminal_compare;
 /// the production encoder into a bare pane, to measure the terminal behaviours
 /// `VirtualTerminal` claims. It belongs here because it needs tmux, not because
 /// it is slow.
-const CLI_TERMINAL_TESTS: [&str; 5] = [
+const CLI_TERMINAL_TESTS: [&str; 6] = [
     "tmux_interrupts",
     "tmux_resize_reflow",
     "tmux_task_panel",
     "tmux_plan_handoff",
     "tmux_terminal_conformance",
+    "tmux_background",
 ];
 
 /// One command in a stage, with the reason it is in the gate.
@@ -104,6 +105,8 @@ const FAST: &[Step] = &[
             "acp_process",
             "--test",
             "resume_workspace_scope",
+            "--test",
+            "background_headless",
         ],
     ),
     cargo(

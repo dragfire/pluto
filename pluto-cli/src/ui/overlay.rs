@@ -5,6 +5,7 @@
 //! and palette handling without introducing a dynamic component registry.
 
 use crate::ui::agent_picker::AgentPickerState;
+use crate::ui::background_jobs::BackgroundJobsState;
 use crate::ui::child_session::ChildSessionState;
 use crate::ui::contract::{Key, SubagentActionKind, UiEffect};
 use crate::ui::model_picker::ModelPickerState;
@@ -33,6 +34,8 @@ pub enum OverlayState {
     /// `/permissions`. Lists this workspace's persisted grants, with Enter
     /// revoking the selection. See `ui::permissions_picker`.
     PermissionsPicker(PermissionsPickerState),
+    /// `/bg`. Lists background shell jobs and shows one job's live detail.
+    BackgroundJobs(BackgroundJobsState),
     PlanHandoff(PlanHandoffState),
     /// `Alt+o`. The full session of the selected child.
     ChildSession(ChildSessionState),
@@ -192,6 +195,7 @@ overlay_accessors! {
     PlanHandoff       => PlanHandoffState       { plan_handoff_ref },
     ChildSession      => ChildSessionState      { child_session_ref, mut child_session_mut },
     SubagentPicker    => SubagentPickerState    { subagent_picker_ref, mut subagent_picker_mut },
+    BackgroundJobs    => BackgroundJobsState    { background_jobs_ref, mut background_jobs_mut },
 }
 
 impl OverlayState {
@@ -225,6 +229,10 @@ impl OverlayState {
 
     pub fn subagent_picker(state: SubagentPickerState) -> Self {
         Self::SubagentPicker(state)
+    }
+
+    pub fn background_jobs(state: BackgroundJobsState) -> Self {
+        Self::BackgroundJobs(state)
     }
 
     /// Handle a key without knowing anything about the surrounding screen.
@@ -500,6 +508,7 @@ impl OverlayState {
                 | Key::ShiftRight
                 | Key::Char(_) => OverlayAction::Noop,
             },
+            Self::BackgroundJobs(state) => state.handle_key(key),
             Self::SubagentPicker(picker) => {
                 if picker.pending().is_some() {
                     return match key {

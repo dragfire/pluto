@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use crate::identity::{SubagentId, WriterId};
 
+use super::background::BackgroundCommandManager;
 use super::plan::{PlanLedger, PlanLedgerHandle};
 use super::sandbox::{ExternalRunnerConfig, SandboxBackend};
 use super::session_changes::{ChangeLedger, ChangeLedgerHandle};
@@ -332,6 +333,7 @@ pub struct ExecutionContext {
     changes: ChangeLedger,
     plan: PlanLedger,
     mutations: MutationSupervisor,
+    background: BackgroundCommandManager,
     writer_id: WriterId,
     mutation_progress: Option<MutationProgressObserver>,
 }
@@ -718,6 +720,7 @@ impl ExecutionContext {
             changes: ChangeLedger::default(),
             plan: PlanLedger::default(),
             mutations: MutationSupervisor::default(),
+            background: BackgroundCommandManager::new(),
             writer_id: WriterId::Root,
             mutation_progress: None,
         }
@@ -737,6 +740,7 @@ impl ExecutionContext {
             changes: Arc::clone(&self.changes),
             plan: PlanLedger::default(),
             mutations: MutationSupervisor::default(),
+            background: self.background.clone(),
             writer_id: WriterId::Subagent(id),
             mutation_progress: None,
         }
@@ -761,6 +765,11 @@ impl ExecutionContext {
     /// The supervisor owning this context's file-mutation workers.
     pub fn mutations(&self) -> &MutationSupervisor {
         &self.mutations
+    }
+
+    /// Session-runtime background command supervisor, shared with child contexts.
+    pub fn background_commands(&self) -> &BackgroundCommandManager {
+        &self.background
     }
 
     /// The writer represented by this execution context.

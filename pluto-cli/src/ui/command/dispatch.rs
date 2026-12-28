@@ -3,11 +3,12 @@
 use std::fmt;
 
 use super::{
-    ACTIVITY_COMMAND, AGENT_SELECT_COMMAND, CLEAR_COMMAND, COMPACT_COMMAND, CONTEXT_COMMAND,
-    CommandId, CommandInvocation, CommandOrigin, CommandRegistry, CompletionItem, DIFF_COMMAND,
-    EXPAND_COMMAND, LAYOUT_COMMAND, MODEL_REFRESH_COMMAND, MODEL_SAVE_COMMAND,
-    MODEL_SELECT_COMMAND, PERMISSIONS_COMMAND, PROVIDER_ADD_COMMAND, ParsedArgument, QUIT_COMMAND,
-    RESUME_COMMAND, SUBAGENTS_COMMAND, THEME_SELECT_COMMAND, YOLO_COMMAND,
+    ACTIVITY_COMMAND, AGENT_SELECT_COMMAND, BACKGROUND_JOBS_COMMAND, CLEAR_COMMAND,
+    COMPACT_COMMAND, CONTEXT_COMMAND, CommandId, CommandInvocation, CommandOrigin, CommandRegistry,
+    CompletionItem, DIFF_COMMAND, EXPAND_COMMAND, LAYOUT_COMMAND, MODEL_REFRESH_COMMAND,
+    MODEL_SAVE_COMMAND, MODEL_SELECT_COMMAND, PERMISSIONS_COMMAND, PROVIDER_ADD_COMMAND,
+    ParsedArgument, QUIT_COMMAND, RESUME_COMMAND, SUBAGENTS_COMMAND, THEME_SELECT_COMMAND,
+    YOLO_COMMAND,
 };
 use crate::ui::command::availability::AvailabilityFacts;
 use crate::ui::contract::UiEffect;
@@ -146,6 +147,7 @@ enum DispatchPlan {
     Resume,
     Subagents,
     Permissions,
+    BackgroundJobs,
     Diff(Option<String>),
     Clear,
     Yolo,
@@ -307,6 +309,10 @@ pub(crate) fn dispatch(
             no_arguments(&invocation, "permissions accepts no arguments")?;
             DispatchPlan::Permissions
         }
+        BACKGROUND_JOBS_COMMAND => {
+            no_arguments(&invocation, "bg accepts no arguments")?;
+            DispatchPlan::BackgroundJobs
+        }
         DIFF_COMMAND => match invocation.arguments() {
             [] => DispatchPlan::Diff(None),
             [ParsedArgument::Text(path)] => DispatchPlan::Diff(Some(path.clone())),
@@ -449,6 +455,10 @@ pub(crate) fn dispatch(
             // so the overlay opens on the runtime's answer.
             screen.composer_mut().clear_input_and_dismiss();
             vec![UiEffect::OpenPermissionsPicker]
+        }
+        DispatchPlan::BackgroundJobs => {
+            screen.composer_mut().clear_input_and_dismiss();
+            vec![UiEffect::OpenBackgroundJobs]
         }
         DispatchPlan::Clear => {
             screen.composer_mut().clear_input_and_dismiss();

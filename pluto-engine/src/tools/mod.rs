@@ -1,3 +1,4 @@
+pub mod background;
 pub mod bash;
 pub mod context;
 pub mod diff;
@@ -27,6 +28,10 @@ pub enum ToolConfigError {
     WebSearch(#[from] web_search::WebSearchError),
 }
 
+pub use background::{
+    BACKGROUND_DETAIL_OUTPUT_LINES, BackgroundCommandManager, BackgroundDrain, BackgroundJobDetail,
+    BackgroundJobSummary, BackgroundOutputLine, BackgroundTaskStatus, BackgroundUiSnapshot,
+};
 pub use context::{
     ApprovalPolicy, ExecutionContext, ExecutionPolicy, MutationAdmissionError, MutationDrain,
     MutationSupervisor, WorkspacePath,
@@ -640,6 +645,8 @@ fn build_base_registry() -> ToolRegistry {
         Arc::new(fs::EditFileTool),
         Arc::new(search::SearchFilesTool),
         Arc::new(bash::BashTool),
+        Arc::new(background::BashOutputTool),
+        Arc::new(background::BashKillTool),
         Arc::new(plan::UpdatePlanTool),
     ];
 

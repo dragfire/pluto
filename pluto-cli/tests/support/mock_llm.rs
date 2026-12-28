@@ -502,6 +502,13 @@ pub struct Headless {
 
 impl Headless {
     pub fn new(mock: &MockLlm) -> Self {
+        Self::from_base_url(&mock.base_url())
+    }
+
+    /// Like [`Headless::new`], but against any OpenAI-compatible chat endpoint
+    /// (for example an in-process test server that scripts replies from the
+    /// live tool results in each request).
+    pub fn from_base_url(base_url: &str) -> Self {
         let home = tempfile::tempdir().expect("home");
         // A `.pluto` directory with a credential file, so a test can assert the
         // sandbox denies exactly what it is meant to. Contents are fake.
@@ -513,7 +520,7 @@ impl Headless {
         .expect("write sentinel credentials");
 
         Self {
-            base_url: mock.base_url(),
+            base_url: base_url.to_owned(),
             home,
             workspace: tempfile::tempdir().expect("workspace"),
             output: tempfile::tempdir().expect("output"),

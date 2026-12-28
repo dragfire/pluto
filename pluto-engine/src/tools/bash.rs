@@ -6,11 +6,16 @@ use std::process::Stdio;
 use tokio::io::AsyncWriteExt;
 
 use crate::registry::Named;
+use crate::tools::background;
 use crate::tools::sandbox::{self, SEATBELT_EXECUTABLE, SandboxBackend};
 use crate::tools::{
     ApprovalReason, ExecutionContext, ExecutionGrant, ExecutionRequirement, GrantKey, Tool,
-    ToolOutput, schema_json,
+    ToolError, ToolOutput, schema_json,
 };
+
+pub(crate) const BASH_TOOL_NAME: &str = "bash";
+pub(crate) const MIN_BACKGROUND_TIMEOUT_SECS: u64 = 1;
+pub(crate) const MAX_BACKGROUND_TIMEOUT_SECS: u64 = 2_592_000;
 
 /// The command line a sandbox wrapper should run.
 ///
@@ -44,6 +49,32 @@ struct BashArgs {
     /// Where the command runs. Defaults to `sandboxed`.
     #[serde(default)]
     execution: BashExecution,
+    /// Run in the background and return task_id immediately. Background jobs have no default wall-clock timeout, survive turn completion and Esc turn cancellation, and stop on bash_kill or session shutdown. Prefer this over shell `&` so the process group stays tracked.
+    #[serde(default)]
+    run_in_background: bool,
+    /// Optional maximum lifetime in seconds (1..=2592000) for a background job, ending it with status timed_out. Only valid together with run_in_background=true; omit for servers/watchers with no deadline.
+    #[serde(default)]
+    timeout_secs: Option<u64>,
+}
+
+fn validate_background_args(args: &BashArgs) -> crate::tools::Result<()> {
+    if let Some(secs) = args.timeout_secs {
+        if !args.run_in_background {
+            return Err(ToolError::InvalidArguments(
+                "`timeout_secs` is only valid together with `run_in_background: true`".to_string(),
+            ));
+        }
+        if !(MIN_BACKGROUND_TIMEOUT_SECS..=MAX_BACKGROUND_TIMEOUT_SECS).contains(&secs)
+            || std::time::Instant::now()
+                .checked_add(std::time::Duration::from_secs(secs))
+                .is_none()
+        {
+            return Err(ToolError::InvalidArguments(format!(
+                "`timeout_secs` must be between {MIN_BACKGROUND_TIMEOUT_SECS} and {MAX_BACKGROUND_TIMEOUT_SECS} seconds"
+            )));
+        }
+    }
+    Ok(())
 }
 
 // NOTE: `///` on this type and its variants is not a code comment — `schemars`
@@ -53,7 +84,7 @@ struct BashArgs {
 // their names, and "sandboxed" reads as a guarantee it does not provide.
 #[derive(Clone, Copy, Default, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-enum BashExecution {
+pub(crate) enum BashExecution {
     /// Prefer this. Runs in the external sandbox runner when the user has
     /// configured one. When they have not — the default — Pluto asks the user
     /// to approve running the command directly on their machine, and it then
@@ -88,12 +119,106 @@ fn host_command(command: &str) -> tokio::process::Command {
     }
 }
 
+pub(crate) struct PreparedShellCommand {
+    pub(crate) command: tokio::process::Command,
+    pub(crate) request_payload: Option<Vec<u8>>,
+}
+
+/// Build the exact process command shared by foreground and background `bash`.
+///
+/// Never falls back from sandbox to host here: an unavailable sandbox or host
+/// request without a host grant fails closed unless the caller was granted host
+/// execution earlier.
+pub(crate) fn prepare_shell_command(
+    command_text: &str,
+    execution: BashExecution,
+    ctx: &ExecutionContext,
+    grant: &ExecutionGrant,
+) -> anyhow::Result<PreparedShellCommand> {
+    let (mut command, through_runner) = match execution {
+        BashExecution::Sandboxed => match ctx.policy().sandbox() {
+            SandboxBackend::External(runner) => {
+                let mut command = tokio::process::Command::new(runner.executable());
+                command.args(runner.args()).stdin(Stdio::piped());
+                (command, true)
+            }
+            SandboxBackend::Seatbelt => {
+                let mut command = tokio::process::Command::new(SEATBELT_EXECUTABLE);
+                command
+                    .arg("-p")
+                    .arg(sandbox::seatbelt_profile(
+                        ctx.workspace_root(),
+                        &home_directory(),
+                        &protected_state_roots(),
+                    ))
+                    .args(shell_argv(command_text));
+                (command, false)
+            }
+            SandboxBackend::Bubblewrap { executable } => {
+                let mut command = tokio::process::Command::new(executable);
+                command
+                    .args(sandbox::bubblewrap_args(
+                        ctx.workspace_root(),
+                        &home_directory(),
+                        &protected_state_roots(),
+                    ))
+                    .arg("--")
+                    .args(shell_argv(command_text));
+                (command, false)
+            }
+            SandboxBackend::Unavailable => {
+                if !grant.is_host_approved() {
+                    return Err(anyhow!(
+                        "sandbox execution is unavailable: configure [tools.sandbox_runner] or approve host execution"
+                    ));
+                }
+                (host_command(command_text), false)
+            }
+        },
+        BashExecution::Host => {
+            if !grant.is_host_approved() {
+                return Err(anyhow!("host execution requires explicit user approval"));
+            }
+            (host_command(command_text), false)
+        }
+    };
+    command
+        .current_dir(ctx.workspace_root())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if !through_runner {
+        command.stdin(Stdio::null());
+    }
+    for name in ctx.policy().excluded_environment() {
+        command.env_remove(name);
+    }
+    #[cfg(unix)]
+    command.process_group(0);
+
+    let request_payload = through_runner
+        .then(|| {
+            serde_json::to_vec(&RunnerRequest {
+                protocol: "pluto.external-runner/v1",
+                workspace: ctx.workspace_root(),
+                command: command_text,
+            })
+        })
+        .transpose()
+        .context("serialize sandbox request")?;
+
+    Ok(PreparedShellCommand {
+        command,
+        request_payload,
+    })
+}
+
 #[derive(Debug)]
 pub struct BashTool;
 
 impl Named for BashTool {
     fn name(&self) -> &'static str {
-        "bash"
+        BASH_TOOL_NAME
     }
 }
 
@@ -127,8 +252,14 @@ impl Tool for BashTool {
          fallback. Use `read_file` for workspace file contents and `search_files` for \
          workspace searches instead of cat, sed, head, tail, or grep: shell reads do not \
          establish the filesystem revision evidence those tools maintain. A configured set \
-         of environment variables is stripped, execution is \
-         time-bounded, and output is bounded with its head and tail preserved."
+         of environment variables is stripped. Foreground execution is time-bounded and \
+         output is bounded with its head and tail preserved. Set run_in_background=true \
+         for servers, watchers, and long jobs: it returns task_id immediately, has no \
+         default wall-clock timeout (optional timeout_secs 1..=2592000), survives turn \
+         completion and Esc, and stops on bash_kill or session shutdown. Use bash_output \
+         to list, read, or wait on background jobs and bash_kill to stop one. Prefer \
+         run_in_background over shell `&`: the job tracks the spawned shell's process \
+         group (setsid daemons escape it)."
     }
 
     fn schema(&self) -> serde_json::Value {
@@ -141,6 +272,7 @@ impl Tool for BashTool {
         ctx: &ExecutionContext,
     ) -> crate::tools::Result<ExecutionRequirement> {
         let args: BashArgs = serde_json::from_str(raw_args)?;
+        validate_background_args(&args)?;
         Ok(match args.execution {
             BashExecution::Sandboxed if ctx.policy().sandbox().is_available() => {
                 ExecutionRequirement::Sandboxed
@@ -180,96 +312,38 @@ impl Tool for BashTool {
         grant: ExecutionGrant,
     ) -> crate::tools::Result<ToolOutput> {
         let args: BashArgs = serde_json::from_str(raw_args)?;
-        // Exhaustive over the backend, and deliberately never falls back to
-        // the host from a sandboxed branch: an unavailable sandbox becomes an
-        // approval requirement earlier, in `execution_requirement`, so by the
-        // time a command reaches here the user has already been asked. Adding
-        // a host fallback in this match is how "sandboxed" would silently stop
-        // meaning anything.
-        let (mut command, through_runner) = match args.execution {
-            BashExecution::Sandboxed => match ctx.policy().sandbox() {
-                SandboxBackend::External(runner) => {
-                    let mut command = tokio::process::Command::new(runner.executable());
-                    command.args(runner.args()).stdin(Stdio::piped());
-                    (command, true)
-                }
-                SandboxBackend::Seatbelt => {
-                    // `-p` rather than a profile file: nothing to install, and
-                    // nothing on disk for an earlier command to rewrite before
-                    // the next call reads it.
-                    let mut command = tokio::process::Command::new(SEATBELT_EXECUTABLE);
-                    command
-                        .arg("-p")
-                        .arg(sandbox::seatbelt_profile(
-                            ctx.workspace_root(),
-                            &home_directory(),
-                            &protected_state_roots(),
-                        ))
-                        .args(shell_argv(&args.command));
-                    (command, false)
-                }
-                SandboxBackend::Bubblewrap { executable } => {
-                    let mut command = tokio::process::Command::new(executable);
-                    command
-                        .args(sandbox::bubblewrap_args(
-                            ctx.workspace_root(),
-                            &home_directory(),
-                            &protected_state_roots(),
-                        ))
-                        .arg("--")
-                        .args(shell_argv(&args.command));
-                    (command, false)
-                }
-                SandboxBackend::Unavailable => {
-                    if !grant.is_host_approved() {
-                        return Err(anyhow!(
-                            "sandbox execution is unavailable: configure [tools.sandbox_runner] or approve host execution"
-                        )
-                        .into());
-                    }
-                    (host_command(&args.command), false)
-                }
-            },
-            BashExecution::Host => {
-                if !grant.is_host_approved() {
-                    return Err(anyhow!("host execution requires explicit user approval").into());
-                }
-                (host_command(&args.command), false)
-            }
-        };
-        command
-            .current_dir(ctx.workspace_root())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        if !through_runner {
-            // Nothing writes to a plain command's stdin, and leaving it
-            // inherited hands the child the terminal the user is typing into.
-            command.stdin(Stdio::null());
-        }
-        for name in ctx.policy().excluded_environment() {
-            command.env_remove(name);
-        }
-        #[cfg(unix)]
-        command.process_group(0);
+        validate_background_args(&args)?;
+        let PreparedShellCommand {
+            mut command,
+            request_payload,
+        } = prepare_shell_command(&args.command, args.execution, ctx, &grant)
+            .map_err(|error| -> ToolError { error.into() })?;
 
-        // Serialized before the spawn so the only fallible step left between
-        // the spawn and the guard below is the spawn itself.
-        let request_payload = through_runner
-            .then(|| {
-                serde_json::to_vec(&RunnerRequest {
-                    protocol: "pluto.external-runner/v1",
-                    workspace: ctx.workspace_root(),
-                    command: &args.command,
+        if args.run_in_background {
+            let timeout = args.timeout_secs.map(std::time::Duration::from_secs);
+            let id = ctx
+                .background_commands()
+                .spawn(background::BackgroundSpawnRequest {
+                    command,
+                    request_payload,
+                    command_label: args.command,
+                    handshake_timeout: ctx.policy().command_timeout(),
+                    timeout,
+                    owner: ctx.writer_id().clone(),
                 })
+                .map_err(|error| ToolError::Execution {
+                    message: error.to_string(),
+                })?;
+            return Ok(serde_json::json!({
+                "task_id": id.as_str(),
+                "status": "running",
+                "mode": "background",
             })
-            .transpose()
-            .context("serialize sandbox request")?;
+            .to_string()
+            .into());
+        }
 
         let mut child = command.spawn().context("Failed to spawn bash process")?;
-        // Immediately after the spawn, before anything that can block. With the
-        // request write first, a runner that never reads its stdin hangs with no
-        // deadline and no cleanup ownership over its descendants.
         #[cfg(unix)]
         let process_group = ProcessGroupGuard(child.id());
         let request_stdin = child.stdin.take();

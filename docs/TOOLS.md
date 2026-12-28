@@ -2,8 +2,11 @@
 
 All built-in tools are registered by `pluto_engine::tools::build_registry`.
 Built-in agents have code-defined access: `build` receives every tool, while
-`plan` receives the read-only inspection tools. Custom agents select tools with
-their `tools = "all" | "none" | [...]` setting.
+`plan` receives `read_file`, `list_directory`, and `search_files` (and none of
+the shell tools). Custom agents select tools with their
+`tools = "all" | "none" | [...]` setting. In a tool-name list, naming `"bash"`
+also allows its companions `bash_output` and `bash_kill`; each companion can
+also be named alone without `"bash"`.
 
 ## `read_file`
 
@@ -101,17 +104,27 @@ freshness gate has already proven it has not. Prefer the smallest unique
 
 ## `bash`
 
-Runs a command through the configured external sandbox runner by default.
-`execution = "host"` requests host execution and pauses the interactive agent
-until the user allows that exact tool-call batch once or denies it. There is no
-automatic sandbox-to-host fallback. Headless mode has no trusted approval
-channel and therefore denies every host request.
+Runs a shell command. `execution` defaults to `"sandboxed"`: a configured
+`[tools.sandbox_runner]` wins; otherwise Pluto probes a platform sandbox at
+startup (`sandbox-exec` Seatbelt on macOS, `bwrap` on Linux) by running a no-op
+through it and uses it when the probe succeeds. If neither backend is
+available — an unsupported platform, a failed probe, or `sandbox = "off"` — a
+sandboxed call asks the user to approve running on the host and then runs with
+the user's full privileges. `execution = "host"` always requests that host
+approval path directly.
 
-Pluto confines sandboxed calls itself where it can. With no
-`[tools.sandbox_runner]` configured it probes a platform sandbox at startup —
-`sandbox-exec` on macOS, `bwrap` on Linux — by running a no-op through it, and
-uses it when that succeeds. A configured runner always wins; `sandbox = "off"`
-disables confinement entirely.
+Host approval pauses the interactive agent until the user allows that exact
+tool-call batch once or denies it. There is no silent sandbox-to-host fallback:
+without a host grant the command does not run, and headless mode has no trusted
+approval channel so it denies every host request (`--no-sandbox` forces the
+unavailable-backend path). `sandbox = "off"` disables confinement entirely and
+therefore always requires this approval path.
+
+```toml
+[tools]
+# "auto" (default) confines when a backend is available; "off" forces ask-then-host.
+sandbox = "auto"
+```
 
 The built-in policy is **filesystem confinement, not a jail**. Writes are
 limited to the workspace, `/tmp`, and package-manager caches; reads of
@@ -121,42 +134,357 @@ credential paths (`~/.pluto`, `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/gh`,
 containing directory is writable. **Network is allowed**, so dependency fetches
 work and a command can still reach the internet with anything it can read.
 
-When no backend is available — an unsupported platform, a failed probe, or
-`sandbox = "off"` — `execution = "sandboxed"` asks the user to approve the
-command and then runs it on the host with their full privileges, exactly as
-`host` does. The two differ only in the reason shown on the prompt.
-
-```toml
-[tools]
-# "auto" (default) confines when it can; "off" restores ask-then-host.
-sandbox = "auto"
-```
-
-The runner is an argv-configured executable, not a shell template. Pluto starts
-it in the workspace, removes configured provider credentials from its process
-environment, and writes one JSON object to stdin:
+The external runner is an argv-configured executable, not a shell template.
+Pluto starts it in the workspace, removes configured provider credentials from
+its process environment, and writes one JSON object to stdin before closing
+stdin:
 
 ```json
 {"protocol":"pluto.external-runner/v1","workspace":"/absolute/workspace","command":"cargo test"}
 ```
 
 The runner must execute the command inside its container or sandbox. Its
-stdout, stderr, and exit status become the tool result. Pluto independently
-enforces its output and wall-clock limits and kills the runner on timeout. The
-runner remains responsible for terminating descendants inside its boundary. A
-runner may wrap Docker, Podman, a VM, or a platform-native sandbox;
+stdout, stderr, and exit status become the foreground tool result. For a
+foreground call Pluto bounds output and enforces `command_timeout_secs`,
+killing the runner on timeout. For a background call `command_timeout_secs`
+bounds only that stdin handshake (writing the JSON and closing stdin); a
+runner that never reads stdin fails the job with status `failed` after that
+deadline. The wire format is identical for foreground and background calls.
+The runner remains responsible for terminating descendants inside its
+boundary. A runner may wrap Docker, Podman, a VM, or a platform-native sandbox;
 the protocol deliberately does not make the engine depend on one backend.
-
-With no backend at all — no configured runner, no usable platform sandbox, or
-`sandbox = "off"` — a sandboxed call fails closed only in the sense that it will
-not run *unapproved*: the engine refuses it without a host grant, and headless
-mode has no approval channel and so rejects it outright (`--no-sandbox` forces
-this path). Interactively the user is prompted, and approving runs the command
-on the host. "Fails closed" describes the unapproved path, not the common one.
 
 A sandbox denial reaches the model as an ordinary tool failure carrying the
 operating system's message, which is what lets it retry with
 `execution = "host"` and have the user decide.
+
+### Arguments and foreground result
+
+| Argument | Type | Default | Meaning |
+|---|---|---|---|
+| `command` | string | required | Shell command line to run |
+| `execution` | `"sandboxed"` or `"host"` | `"sandboxed"` | Requested confinement or explicit host execution |
+| `run_in_background` | boolean | `false` | Spawn a tracked background job and return immediately |
+| `timeout_secs` | integer | omitted | Wall-clock limit in `1..=2_592_000` seconds; only valid with `run_in_background: true` |
+
+Foreground `bash` runs under `command_timeout_secs` (`[tools]
+command_timeout_secs`, default 120 seconds). Its success output keeps the
+existing text format:
+
+```text
+exit_status: <status>
+stdout:
+<stdout>
+stderr:
+<stderr>
+```
+
+A nonzero foreground exit status is reported as a tool error carrying that
+same report. Output is bounded with its head and tail preserved.
+
+### Background start and policy
+
+With `run_in_background: true`, `bash` uses the exact same sandbox/host
+selection, `execution` modes, command-keyed grant (`grant_key` is keyed on
+`command`), and host-approval flow as foreground `bash`. Argument validation
+runs in `execution_requirement` before any host approval prompt:
+`timeout_secs` without `run_in_background: true`, `0`, a value above
+2,592,000 (30 days), or an unrepresentable deadline is an invalid-arguments
+error.
+
+When admitted, `bash` returns `ToolStatus::Ok` JSON immediately instead of
+waiting for the command:
+
+```json
+{"task_id":"bg_0123456789abcdef0123456789abcdef","status":"running","mode":"background"}
+```
+
+Real `task_id` values have the form `bg_<32 lowercase hex>`. When
+`timeout_secs` is omitted a background job has **no wall-clock timeout**;
+`command_timeout_secs` still bounds the external-runner stdin handshake.
+Prefer `run_in_background` over shell `&` or background operators: shell `&`
+bypasses job tracking and active-job limits and can hold output pipes open.
+Programs that call `setsid` to detach into a new session intentionally escape
+the spawned process group and are not tracked by Pluto.
+
+### Background lifetime
+
+Background jobs belong to the live session runtime, not to the prompt turn or
+subagent that spawned them. They never block on `Esc` and are not killed by the
+`Esc` cancellation of the turn that started them.
+
+| Event | Effect on background jobs |
+|---|---|
+| Prompt turn finishes and returns to `Idle` | Survive |
+| `Esc` / `CancelRequested` cancels the starting turn | Survive |
+| Turn faults or hits a budget stop | Survive |
+| Spawning subagent finishes or is cancelled | Survive; jobs remain visible session-wide |
+| `bash_kill` targets the job | Stop; status becomes `killed` |
+| Per-call `timeout_secs` expires | Stop; status becomes `timed_out` |
+| TUI quit, `/new`, or `/resume` (runtime rebuilt) | Admission closes and all jobs are killed/drained |
+| ACP `Session::shutdown` | Admission closes and all jobs are killed/drained |
+| `pluto run` exit | Headless shutdown kills and drains all jobs before exiting |
+| Pluto process crash or restart | Never reattached or resumed; task IDs are runtime-local |
+
+In headless `pluto run`, a model that needs background output MUST read or wait
+for it with `bash_output` before finishing its final response, because exit
+kills all remaining jobs.
+
+### Background limits and process cleanup
+
+- At most **8 active** jobs (`running` plus `cancelling`) may exist per session
+  runtime. Starting a 9th fails with an error naming the active count and the
+  running task IDs; Pluto never evicts or kills a running job to make room.
+- Each job keeps a bounded **256 KiB byte ring per stream** (`stdout` and
+  `stderr`). Bytes older than the ring's current start offset are overwritten
+  and reported through `*_dropped_bytes`.
+- At most **32 unpinned terminal jobs with no pending completion notice** are
+  retained, and spawn admission refuses a new background job once **64 unpinned
+  terminal jobs still have an undelivered completion notice** (read one with
+  single-task `bash_output` or `bash_kill`, or let the next model turn deliver
+  its notice, to free capacity). Jobs with pending or pinned notices are never
+  evicted, so those notices are never silently dropped. Jobs already active
+  (at most 8) can still finish concurrently and add at most 8 unpinned pending
+  records. Pinned completion-notice batches are capped at 32 and exempt from
+  eviction, and unpinned non-pending terminal retention adds up to 32 records.
+  Steady state is about 40 records (roughly 20 MiB of ring buffers); the absolute
+  record ceiling across all these buckets is 144 records. Each record also holds
+  a bounded line buffer for the TUI detail view (200 lines of at most 512 bytes
+  plus at most 2 KiB of unterminated line tails, budgeted at about 112 KiB per
+  record). With every ring and line buffer completely full, total buffer memory
+  stays under 90 MiB.
+- On Unix, cancellation and termination signals target the child's process
+  group (`-pgid`, created with `process_group(0)`). On non-Unix platforms Pluto
+  kills the child process (`kill_on_drop` / `start_kill`), so descendant-tree
+  cleanup is weaker. External-runner jobs inside a container still rely on the
+  runner for cleanup inside that container's boundary.
+
+### TUI background process view
+
+While background jobs are active, Pluto shows a single volatile indicator above
+the composer (`• N background jobs active · /bg to view`) when no modal or palette
+is in front. It never enters transcript scrollback.
+
+Run `/bg` (typed or from the command palette) to open the background job list:
+
+- List keys: `↑`/`↓` move selection, `Enter` opens the highlighted job's detail
+  view, `x` requests a graceful stop (`SIGTERM`, escalating to `SIGKILL` after 3s),
+  `X` force-kills immediately, and `Esc` closes the view.
+- Detail view shows `Status`, `Runtime` (frozen once the job exits), the full
+  command, and a rounded `Output` box with the last 10 output lines (up to 10 in a
+  tall window, fewer on short terminals). Each line carries its elapsed-seconds
+  prefix and has terminal escape/control characters stripped.
+- Detail keys: `←` returns to the list, `x` gracefully stops, `X` force-kills,
+  and `Enter`/`Space`/`Esc` closes the view back to the transcript.
+
+Opening or watching `/bg` is read-only: it does not require host approval, does
+not consume pending model completion notices, and never inserts tool results or
+messages into model history. Stopping a job from the view uses the same worker
+kill path as `bash_kill`, so it follows normal terminal-status, `Progress`, and
+completion-notice rules. Closing the view with `Esc` closes only the overlay and
+never cancels a running model turn or background jobs.
+
+### Example: start and wait
+
+Start a long test run (tool arguments to `bash`):
+
+```json
+{
+  "command": "cargo test --workspace",
+  "run_in_background": true,
+  "timeout_secs": 1800
+}
+```
+
+Read `task_id` from the returned JSON, then wait up to 30 seconds for new
+output or completion:
+
+```json
+{
+  "task_id": "bg_0123456789abcdef0123456789abcdef",
+  "wait_secs": 30
+}
+```
+
+If the response is still `running`, pass the returned `next_stdout_offset` and
+`next_stderr_offset` on the next `bash_output` call to continue incrementally.
+
+## `bash_output`
+
+Lists retained background jobs or returns one job's status and output slices.
+`bash_output` is registered by default, has `WriteCapability::ReadOnly` for
+workspace files, and declares `ExecutionRequirement::Sandboxed`: it never
+asks for host approval, never spawns a process, and accepts only a Pluto
+`task_id`, never a raw OS PID. Agents with `bash` in a `ToolFilter::Subset` also
+get `bash_output` and `bash_kill`; either companion can also be allowed on its
+own.
+
+| Argument | Type | Default | Meaning |
+|---|---|---|---|
+| `task_id` | string | omitted | `bg_<32 lowercase hex>`; omit to list retained jobs |
+| `stdout_offset` | integer | omitted | Raw byte offset in `stdout`; omit for the newest fitting tail. Requires `task_id` |
+| `stderr_offset` | integer | omitted | Raw byte offset in `stderr`; omit for the newest fitting tail. Requires `task_id` |
+| `max_bytes` | integer | omitted | Total raw byte budget across `stdout` and `stderr` (default `min(32768, remaining envelope budget)`); `0` is allowed. List mode defaults to the policy output budget |
+| `wait_secs` | integer | `0` | Wait up to `0..=60` seconds for exit or new output. Requires `task_id` |
+
+Passing `stdout_offset`, `stderr_offset`, or `wait_secs` without `task_id` is an
+`InvalidArguments` error. `wait_secs` above 60 is also `InvalidArguments` and is
+never silently clamped.
+
+### List mode (no `task_id`)
+
+List mode returns every retained job considered for the budget, newest spawn
+first, with no cursor parameter:
+
+```json
+{
+  "tasks": [
+    {
+      "task_id": "bg_0123456789abcdef0123456789abcdef",
+      "status": "running",
+      "owner": "root",
+      "command_preview": "cargo test --workspace",
+      "elapsed_ms": 1250
+    }
+  ],
+  "total_count": 1,
+  "returned_count": 1
+}
+```
+
+Each entry has `task_id`, `status`, `owner` (`"root"` or the subagent ID), a
+control-stripped `command_preview` of at most 60 bytes, `elapsed_ms`, and
+optional `exit_code` and `signal` (omitted when absent). `total_count` is the
+number of retained jobs before budget trimming and `returned_count` is the
+number in `tasks`. In list mode `max_bytes` caps the serialized result budget
+subject to the minimum list envelope. If the minimal list envelope exceeds
+`[tools] max_output_bytes`, list mode returns a tool error.
+
+### Single-task mode (`task_id` given)
+
+The response is one **flat** JSON object. Stream fields sit at the top level —
+there are no nested `stdout` or `stderr` objects:
+
+```json
+{
+  "task_id": "bg_0123456789abcdef0123456789abcdef",
+  "status": "running",
+  "owner": "root",
+  "command_preview": "cargo test --workspace",
+  "elapsed_ms": 45210,
+  "wait_timed_out": false,
+  "stdout": "...running tests...",
+  "stderr": "",
+  "stdout_start_offset": 1024,
+  "stderr_start_offset": 0,
+  "next_stdout_offset": 2048,
+  "next_stderr_offset": 0,
+  "stdout_has_more": false,
+  "stderr_has_more": false,
+  "stdout_dropped_bytes": 0,
+  "stderr_dropped_bytes": 0,
+  "stdout_oldest_available_offset": 0,
+  "stderr_oldest_available_offset": 0
+}
+```
+
+Top-level fields are `task_id`, `status`, `owner` (`"root"` or subagent ID),
+control-stripped `command_preview` (at most 120 bytes), `elapsed_ms`,
+`wait_timed_out`, and the stream fields listed below. Optional fields appear
+only when present:
+
+- `finished_elapsed_ms` — milliseconds from spawn to terminal state.
+- `exit_code` — process exit code, when reported.
+- `signal` — terminating Unix signal, when applicable.
+- `detail` — bounded failure detail (at most 512 bytes) for `failed` jobs.
+
+| Stream field suffix (`stdout_*` / `stderr_*`) | Meaning |
+|---|---|
+| `stdout` / `stderr` | Lossy UTF-8 string decoded from the raw byte slice returned |
+| `*_start_offset` | Raw offset where the returned slice began |
+| `next_*_offset` | `*_start_offset` plus the raw byte count returned (before UTF-8 lossy conversion) |
+| `*_has_more` | `true` when `next_*_offset` is less than the stream's current end offset |
+| `*_dropped_bytes` | For an explicit offset older than retained ring start, `ring_start - requested_offset`; `0` for an omitted tail |
+| `*_oldest_available_offset` | Oldest raw byte offset still retained in that stream's ring |
+
+For incremental follow-ups, pass the previous response's `next_stdout_offset`
+and `next_stderr_offset` as `stdout_offset` and `stderr_offset`. Offsets can be
+set independently per stream. When an explicit offset precedes the retained
+ring start, reading starts at `*_oldest_available_offset` and
+`*_dropped_bytes` records how many bytes were missed. An omitted offset returns
+the newest slice that fits the budget; `*_start_offset` shows where that
+returned slice began so earlier retained bytes can still be read explicitly.
+`max_bytes: 0` returns empty strings with valid offsets and metadata.
+
+The serialized JSON envelope is binary-searched to fit
+`[tools] max_output_bytes` even when that limit is as small as 256 bytes (and
+`max_bytes` further caps total raw bytes). If the minimal envelope alone
+exceeds `max_output_bytes`, `bash_output` returns a tool error.
+
+With `wait_secs` greater than 0, the call waits until the job reaches a
+terminal state, new stream bytes arrive after the call's baseline, or the
+wait deadline expires. It returns immediately if the job is already terminal
+or an explicit offset already has unread bytes. Reaching the deadline returns
+the current snapshot with `wait_timed_out: true`; this is a successful result,
+not an error. `wait_secs` defaults to `0`, which never waits.
+
+Status values:
+
+| `status` | Meaning |
+|---|---|
+| `running` | Job is running |
+| `cancelling` | Graceful kill started; job is in its 3-second grace period |
+| `exited` | Process exited normally, with exit code 0 or nonzero |
+| `killed` | Stopped by `bash_kill` or session/runtime shutdown |
+| `timed_out` | Exceeded the per-call `timeout_secs` |
+| `failed` | Runner handshake, stream-read, or other infrastructure failure; see `detail` |
+
+A normal exit with a nonzero code has status `exited` and is data in a
+successful `bash_output` result, not a tool error. Calling single-task
+`bash_output` with an explicit `task_id` and receiving a terminal state clears
+that job's pending model completion notice. List mode does not clear notices.
+
+## `bash_kill`
+
+Stops one background job by its `task_id`. Like `bash_output`, it is registered
+by default, has `WriteCapability::ReadOnly` for workspace files, declares
+`ExecutionRequirement::Sandboxed` (never asks for host approval), spawns no
+process itself, and never accepts a raw OS PID.
+
+| Argument | Type | Default | Meaning |
+|---|---|---|---|
+| `task_id` | string | required | Background job ID (`bg_<32 lowercase hex>`) |
+| `force` | boolean | `false` | Send `SIGKILL` immediately instead of graceful termination first |
+
+On Unix, the default graceful kill sends `SIGTERM` to the job's process group
+and schedules `SIGKILL` after a fixed 3-second grace deadline. Repeating a
+gentle `bash_kill` never extends that deadline. Escalation timers live in the
+session manager's job worker, not in the `bash_kill` tool future, so cancelling
+the `bash_kill` call or pressing `Esc` does not stop escalation. With
+`force: true`, Pluto escalates to `SIGKILL` immediately. On non-Unix platforms
+termination kills the child process, with weaker descendant cleanup.
+
+`bash_kill` waits up to 10 seconds for terminal state. If the job is still
+nonterminal after 10 seconds, it returns the current status with
+`already_terminal: false`; escalation in the job worker continues. Killing a
+job that was already terminal when the call arrived is idempotent and returns
+`already_terminal: true`. A malformed or unknown `task_id` returns a tool error
+suggesting `bash_output` without `task_id` to list retained jobs.
+
+The result is JSON with `task_id`, `status`, `already_terminal`, and optional
+`exit_code` and `signal`:
+
+```json
+{
+  "task_id": "bg_0123456789abcdef0123456789abcdef",
+  "status": "killed",
+  "already_terminal": false,
+  "signal": 9
+}
+```
+
+Once a single-task `bash_kill` observes terminal state it clears that job's
+pending model completion notice.
 
 ## `web_search`
 
@@ -259,6 +587,13 @@ call id. Unknown options, cancelled permission requests, and transport errors
 deny the call. ACP sessions do not inherit grants from other sessions or from
 the TUI.
 
+A background `bash` call (`run_in_background: true`) uses the same permission
+flow as a foreground call with the same `execution` mode. The ACP request's raw
+arguments include `"run_in_background": true` (and `timeout_secs` when
+supplied), and grants remain keyed on `command`. `bash_output` and `bash_kill`
+declare `ExecutionRequirement::Sandboxed`, so they never emit an ACP
+permission request.
+
 ## ACP command
 
 Start the protocol server with:
@@ -307,8 +642,9 @@ Zed's `dev: open acp logs` command and inspect the initialize/session frames.
 
 ## Runtime limits
 
-`ExecutionPolicy` controls command timeout, tool output size, excluded
-environment variables, and the maximum final file size. The file-size limit
+`ExecutionPolicy` controls command timeout (foreground `bash` and the
+background runner stdin handshake), tool output size, excluded environment
+variables, and the maximum final file size. The file-size limit
 defaults to 16 MiB and can be configured with `[runtime].max_file_bytes`,
 `pluto run --max-file-bytes`, or the Harbor agent's `max_file_bytes` kwarg.
 
@@ -319,6 +655,7 @@ mutation targets are revalidated immediately before persistence.
 ```toml
 [tools]
 max_output_bytes = 65536
+# Bounds foreground bash commands and the background runner stdin handshake.
 command_timeout_secs = 120
 
 [tools.sandbox_runner]
@@ -328,6 +665,13 @@ args = ["--profile", "coding-agent"]
 [runtime]
 max_file_bytes = 16777216
 ```
+
+`command_timeout_secs` does not bound the lifetime of a background `bash` job;
+set per-call `timeout_secs` for that. Background job manager defaults are 8
+active jobs, 32 retained unpinned non-pending terminal jobs, a 64-job cap on
+unpinned jobs awaiting completion notice, and 256 KiB per-stream byte rings.
+`max_output_bytes` also bounds each serialized `bash_output` and `bash_kill`
+result.
 
 ## Testing without a provider
 

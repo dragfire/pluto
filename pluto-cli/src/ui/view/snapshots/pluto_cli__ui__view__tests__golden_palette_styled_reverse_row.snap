@@ -1,5 +1,6 @@
 ---
 source: pluto-cli/src/ui/view/tests.rs
+assertion_line: 3866
 expression: "text.join(\"\\n\")"
 ---
 ────────────────────────────────────────────────────────────────────────────────
@@ -8,6 +9,7 @@ expression: "text.join(\"\\n\")"
 
 [38;2;136;135;125mSESSION[39m
 [7m[38;2;220;215;186m› context      [39m[38;2;136;135;125mshow the latest request sizing and compaction pressure[39m[0m
+[38;2;220;215;186m  bg           [39m[38;2;136;135;125mlist and inspect background shell jobs[39m
 [38;2;220;215;186m  resume       [39m[38;2;136;135;125mresume a past session  ▸[39m
 [38;2;220;215;186m  subagents    [39m[38;2;136;135;125mlist and open subagent conversations  ▸[39m
 [38;2;220;215;186m  diff         [39m[38;2;136;135;125mshow this session's workspace changes[39m

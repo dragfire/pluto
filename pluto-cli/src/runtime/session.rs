@@ -5,8 +5,8 @@ use anyhow::{Context, Result};
 use pluto_engine::agent::{AgentEvent, AgentInput, AgentRunner, SubagentRuntimeHandle};
 use pluto_engine::agent::{SUBAGENT_DRAIN_TIMEOUT, SUBAGENT_JOIN_TIMEOUT, SupervisorDrainReport};
 use pluto_engine::runtime::RuntimeParts;
-use pluto_engine::tools::MutationDrain;
 use pluto_engine::tools::subagent::{ChildCleanupOutcome, CleanupReport};
+use pluto_engine::tools::{BackgroundDrain, MutationDrain};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
@@ -69,6 +69,8 @@ pub struct ShutdownReport {
     /// running, and that difference is exactly what a caller about to restore
     /// the terminal and exit needs to know.
     pub mutations: MutationDrain,
+    /// Whether all session background commands finished after shutdown closed admission.
+    pub background: BackgroundDrain,
 }
 
 impl Default for ShutdownReport {
@@ -78,6 +80,7 @@ impl Default for ShutdownReport {
             child_cleanup: None,
             retained_children: None,
             mutations: MutationDrain::Settled,
+            background: BackgroundDrain::Settled,
         }
     }
 }
@@ -88,7 +91,8 @@ impl ShutdownReport {
     /// False whenever an abort, a panic, or a still-running commit was
     /// observed — the interesting case worth logging or asserting on.
     pub fn all_clean(&self) -> bool {
-        self.mutations == MutationDrain::Settled
+        self.background == BackgroundDrain::Settled
+            && self.mutations == MutationDrain::Settled
             && self.child_cleanup.as_ref().is_none_or(|report| {
                 report
                     .children
@@ -257,6 +261,12 @@ impl RuntimeSession {
     /// with ownership that survives both, and it runs last so nothing is left
     /// that could start another mutation.
     pub async fn shutdown(&mut self) -> ShutdownReport {
+        // Close background command admission and signal termination first, so
+        // jobs die even if the actor later needs to be force-aborted below.
+        self.runner
+            .execution_context()
+            .background_commands()
+            .close_admission();
         let mut report = ShutdownReport::default();
         if let Some(subagents) = &self.subagents {
             report.child_cleanup = Some(subagents.shutdown_all(SUBAGENT_JOIN_TIMEOUT).await);
@@ -289,6 +299,15 @@ impl RuntimeSession {
                 timeout_ms = MUTATION_DRAIN_TIMEOUT.as_millis(),
                 "a file mutation was still running when shutdown returned"
             );
+        }
+        report.background = self
+            .runner
+            .execution_context()
+            .background_commands()
+            .drain_within(MUTATION_DRAIN_TIMEOUT)
+            .await;
+        if report.background != BackgroundDrain::Settled {
+            tracing::warn!("background commands did not drain before shutdown returned");
         }
         report
     }

@@ -471,6 +471,10 @@ impl SessionRuntime {
     }
 
     pub async fn shutdown(&self) {
+        self.runner
+            .execution_context()
+            .background_commands()
+            .close_admission();
         self.shutdown.cancel();
         self.cancel_all_child_permissions().await;
         self.fail_active_turn("ACP connection closed before the turn completed")
@@ -512,6 +516,20 @@ impl SessionRuntime {
 
         let engine = self.engine_handle.lock().await.take();
         join_or_abort("acp-engine", engine).await;
+
+        if self
+            .runner
+            .execution_context()
+            .background_commands()
+            .drain_within(SUBAGENT_DRAIN_TIMEOUT)
+            .await
+            != pluto_engine::tools::BackgroundDrain::Settled
+        {
+            tracing::warn!(
+                session_id = %self.session_id,
+                "ACP shutdown background commands did not drain"
+            );
+        }
 
         if let Some(subagents) = self.subagents.as_ref() {
             let report = subagents.drain_retained(SUBAGENT_DRAIN_TIMEOUT).await;

@@ -6,9 +6,11 @@ use pluto_engine::agent::{AgentRunner, SubagentRuntimeHandle};
 use pluto_engine::config::EngineConfig;
 use pluto_engine::credentials;
 use pluto_engine::history::WorkspaceKey;
+use pluto_engine::identity::BackgroundTaskId;
 use pluto_engine::models::{RefreshReason, RefreshScope, RefreshService};
-use pluto_engine::tools::ApprovalPolicy;
 use pluto_engine::tools::subagent::{ApprovalRouteOutcome, SubagentError};
+use pluto_engine::tools::{ApprovalPolicy, BACKGROUND_DETAIL_OUTPUT_LINES, BackgroundUiSnapshot};
+use tokio::sync::mpsc::error::TrySendError;
 
 use super::renderer::ActiveRenderer;
 use super::session::TaskRegistrar;
@@ -407,6 +409,58 @@ impl EffectDeps {
                 self.spawn_grant_listing();
                 ExecutionOutcome::Continue
             }
+            UiEffect::OpenBackgroundJobs => {
+                let runner = Arc::clone(&self.runner);
+                let control = self.control.clone();
+                let session_id = self.session_id.clone();
+                self.spawn("background_jobs_open", async move {
+                    let snapshot = runner
+                        .execution_context()
+                        .background_commands()
+                        .ui_snapshot(None, BACKGROUND_DETAIL_OUTPUT_LINES);
+                    deliver(
+                        &control,
+                        crate::ui::contract::UiCommand::BackgroundJobsSnapshot {
+                            session_id,
+                            snapshot,
+                            open: true,
+                        },
+                        "background jobs open",
+                    )
+                    .await;
+                });
+                ExecutionOutcome::Continue
+            }
+            // Compute and send inline so sequential refreshes cannot be reordered by
+            // concurrent spawned tasks delivering older snapshots after newer ones.
+            UiEffect::RefreshBackgroundJobs { detail_task_id } => {
+                let parsed = detail_task_id
+                    .as_deref()
+                    .and_then(|id| BackgroundTaskId::try_from(id).ok());
+                let snapshot = self
+                    .runner
+                    .execution_context()
+                    .background_commands()
+                    .ui_snapshot(parsed.as_ref(), BACKGROUND_DETAIL_OUTPUT_LINES);
+                self.send_background_snapshot(snapshot);
+                ExecutionOutcome::Continue
+            }
+            UiEffect::StopBackgroundJob {
+                task_id,
+                force,
+                detail_task_id,
+            } => {
+                let manager = self.runner.execution_context().background_commands();
+                if !manager.request_kill_for_ui(&task_id, force) {
+                    tracing::debug!(task_id = %task_id, "background stop named an unknown or invalid job");
+                }
+                let parsed = detail_task_id
+                    .as_deref()
+                    .and_then(|id| BackgroundTaskId::try_from(id).ok());
+                let snapshot = manager.ui_snapshot(parsed.as_ref(), BACKGROUND_DETAIL_OUTPUT_LINES);
+                self.send_background_snapshot(snapshot);
+                ExecutionOutcome::Continue
+            }
             UiEffect::RevokeGrant { id } => {
                 self.spawn_grant_revocation(id);
                 ExecutionOutcome::Continue
@@ -536,6 +590,24 @@ impl EffectDeps {
             )
             .await;
         });
+    }
+
+    fn send_background_snapshot(&self, snapshot: BackgroundUiSnapshot) {
+        match self
+            .control
+            .try_send(crate::ui::contract::UiCommand::BackgroundJobsSnapshot {
+                session_id: self.session_id.clone(),
+                snapshot,
+                open: false,
+            }) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                tracing::debug!("background jobs snapshot channel full; dropping poll result");
+            }
+            Err(TrySendError::Closed(_)) => {
+                tracing::debug!("background jobs snapshot channel closed; dropping poll result");
+            }
+        }
     }
 
     fn spawn_grant_revocation(&self, id: String) {

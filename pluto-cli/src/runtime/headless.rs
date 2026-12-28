@@ -1353,6 +1353,10 @@ async fn shutdown_actor(
     root_session_id: &str,
     subagents: Option<&pluto_engine::agent::SubagentRuntimeHandle>,
 ) {
+    runner
+        .execution_context()
+        .background_commands()
+        .close_admission();
     if let Some(subagents) = subagents {
         let shutdown = subagents.shutdown_all(pluto_engine::agent::SUBAGENT_JOIN_TIMEOUT);
         tokio::pin!(shutdown);
@@ -1417,6 +1421,15 @@ async fn shutdown_actor(
         .is_err()
     {
         handle.abort();
+    }
+    if runner
+        .execution_context()
+        .background_commands()
+        .drain_within(session::MUTATION_DRAIN_TIMEOUT)
+        .await
+        != pluto_engine::tools::BackgroundDrain::Settled
+    {
+        tracing::warn!("background commands did not drain before headless run ended");
     }
     if let Some(subagents) = subagents {
         let report = subagents

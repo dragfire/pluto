@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use pluto_engine::agent::{AgentEvent, SubagentOccupancySnapshot};
+use pluto_engine::agent::{AgentEvent, SubagentOccupancySnapshot, ToolStatus};
 use pluto_engine::config::{ModelDescriptor, ReasoningEffort};
 use pluto_engine::identity::SubagentId;
 
@@ -22,6 +22,7 @@ use crate::ui::components::transcript::TranscriptHistoryState;
 use crate::ui::contract::{Effects, Key, PlutoEvent, Reducer, UiCommand, UiEffect, UiEvent};
 use crate::ui::modal::Modal;
 use crate::ui::modal::approval::ApprovalAction;
+use crate::ui::overlay::OverlayState;
 use crate::ui::screen::statusline::{StatusLineConfig, UiLayout};
 use crate::ui::screen::{Screen, selection::ModelSwitchError};
 use crate::ui::transcript::ActivityDetail;
@@ -45,6 +46,7 @@ pub struct UiState {
     visible_subagents: Vec<SubagentId>,
     /// Last known terminal size (relayed from UI events for the renderer).
     size: (u16, u16),
+    last_background_refresh: Option<Instant>,
 }
 
 impl UiState {
@@ -55,6 +57,7 @@ impl UiState {
             model: Screen::new(),
             visible_subagents: Vec::new(),
             size: (80, 24),
+            last_background_refresh: None,
         }
     }
 
@@ -290,6 +293,27 @@ impl UiState {
         self.model.turn().is_busy()
             || self.model.has_live_subagent()
             || self.model.composer().exit_confirmation_visible()
+            || self.model.background_detail_active()
+    }
+
+    pub(crate) fn background_tick_refresh_effects(&mut self) -> Vec<UiEffect> {
+        let detail_task_id = match self
+            .model
+            .modals()
+            .overlay()
+            .and_then(OverlayState::background_jobs_ref)
+        {
+            Some(state) => state.detail_task_id.clone(),
+            None => return Vec::new(),
+        };
+        let now = Instant::now();
+        if let Some(last) = self.last_background_refresh
+            && now.duration_since(last) < Duration::from_millis(250)
+        {
+            return Vec::new();
+        }
+        self.last_background_refresh = Some(now);
+        vec![UiEffect::RefreshBackgroundJobs { detail_task_id }]
     }
 
     /// Preview layout while terminal geometry is changing. It updates only the
@@ -730,6 +754,22 @@ impl UiState {
                 self.model.open_permissions_picker(grants);
                 Vec::new()
             }
+            UiCommand::BackgroundJobsSnapshot {
+                session_id,
+                snapshot,
+                open,
+            } => {
+                if session_id != self.model.session_id() {
+                    Vec::new()
+                } else {
+                    if open {
+                        self.model.open_background_jobs(snapshot);
+                    } else {
+                        self.model.update_background_jobs_snapshot(snapshot);
+                    }
+                    Vec::new()
+                }
+            }
             UiCommand::GrantRevoked(id) => {
                 // Only now does the row go. Dropping it optimistically on the
                 // keystroke would show a grant as revoked that the store still
@@ -899,15 +939,36 @@ fn reduce_agent(model: &mut Screen, event: AgentEvent) -> Effects {
         | AgentEvent::ContextCompacting
         | AgentEvent::ContextCompacted { .. }
         | AgentEvent::ContextCompactionFailed { .. }) => {
+            // Background job terminal completions emit this exact prefix;
+            // compaction/subagent Progress must not poll the job manager.
+            let refresh_background = matches!(&event, AgentEvent::Progress(text) if text.starts_with("Background command "))
+                || matches!(
+                    &event,
+                    AgentEvent::ToolResult {
+                        name,
+                        status: ToolStatus::Ok,
+                        output,
+                        ..
+                    }
+                        if name == "bash" && output.contains("\"mode\":\"background\"")
+                );
             model.on_event(event);
-            Vec::new()
+            if refresh_background {
+                vec![UiEffect::RefreshBackgroundJobs {
+                    detail_task_id: None,
+                }]
+            } else {
+                Vec::new()
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ConfigDefaults, UiState};
+    use std::time::{Duration, Instant};
+
+    use super::{ConfigDefaults, Modal, OverlayState, UiState};
     use crate::ui::command::{
         AGENT_SELECT_COMMAND, CompletionItem, LAYOUT_COMMAND, THEME_SELECT_COMMAND, test_registry,
     };
@@ -3952,19 +4013,16 @@ mod tests {
         );
     }
 
-    /// A progress message must settle what the turn has already produced before
-    /// cementing itself.
-    ///
-    /// Cementing straight into scrollback leaves the streamed answer live and
-    /// any held tool batch unflushed, so the diagnostic lands above work that
-    /// happened before it and the durable transcript reads out of order.
+    /// A progress message settles only a safe paragraph prefix before itself,
+    /// keeping the remaining live Markdown below it in order without ending
+    /// the turn.
     #[test]
     fn progress_cements_below_the_work_that_preceded_it() {
         let mut state = UiState::new(test_registry());
         state.screen_mut().set_input("read the file");
         state.screen_mut().submit_input();
         state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::TextChunk(
-            "before the trim".to_string(),
+            "before the trim\n\nstill streaming".to_string(),
         ))));
         state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::Progress(
             "elided 2 earlier tool results".to_string(),
@@ -3973,8 +4031,8 @@ mod tests {
         let cemented = state.screen().transcript().cemented();
         let answer = cemented
             .iter()
-            .position(|item| matches!(&item.content, LiveContent::Markdown(text) if text == "before the trim"))
-            .expect("the streamed text must be settled into scrollback");
+            .position(|item| matches!(&item.content, LiveContent::Markdown(text) if text.trim() == "before the trim"))
+            .expect("the completed paragraph must be settled into scrollback");
         let progress = cemented
             .iter()
             .position(|item| matches!(&item.content, LiveContent::Notice(text) if text.contains("elided")))
@@ -3983,6 +4041,202 @@ mod tests {
             answer < progress,
             "the trim notice must follow the text that preceded it: {cemented:#?}"
         );
+        assert!(matches!(
+            state.screen().transcript().live(),
+            LiveContent::Markdown(rest) if rest == "still streaming"
+        ));
+        assert!(state.screen().turn().is_busy());
+    }
+
+    #[test]
+    fn idle_progress_leaves_composer_available_and_not_cancelling() {
+        let mut state = UiState::new(test_registry());
+        state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::Progress(
+            "Background command bg_1 finished (exit 0)".to_string(),
+        ))));
+
+        assert!(!state.screen().turn().is_busy());
+        assert!(!state.screen().turn().is_cancelling());
+        assert!(state.screen().transcript().cemented().iter().any(|item| {
+            matches!(&item.content, LiveContent::Notice(text) if text.contains("bg_1"))
+        }));
+
+        state
+            .screen_mut()
+            .set_input("follow up after background notice");
+        assert_eq!(
+            state.reduce(UiEvent::Key(Key::Enter)),
+            vec![UiEffect::SubmitPrompt(
+                "follow up after background notice".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn progress_does_not_split_open_code_fence_markdown() {
+        let mut state = UiState::new(test_registry());
+        state.screen_mut().set_input("write a script");
+        state.screen_mut().submit_input();
+        let prefix = "```rust\nfn main() {\n\n// still writing\n";
+        state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::TextChunk(
+            prefix.to_string(),
+        ))));
+        let cemented_before = state.screen().transcript().cemented().len();
+
+        state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::Progress(
+            "Context summarized: 2 earlier entries replaced, 4 KB reclaimed".to_string(),
+        ))));
+
+        let new_items = &state.screen().transcript().cemented()[cemented_before..];
+        assert_eq!(new_items.len(), 1);
+        assert!(matches!(new_items[0].content, LiveContent::Notice(_)));
+        assert!(
+            !new_items
+                .iter()
+                .any(|item| matches!(item.content, LiveContent::Markdown(_))),
+            "an unclosed fence prefix must never cement beside a notice"
+        );
+        assert_eq!(
+            state.screen().transcript().live(),
+            &LiveContent::Markdown(prefix.to_string())
+        );
+        assert!(state.screen().turn().is_busy());
+
+        state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::TextChunk(
+            "}\n```\n".to_string(),
+        ))));
+        state.reduce(UiEvent::App(PlutoEvent::Agent(
+            AgentEvent::PromptTurnComplete {
+                response: "done".to_string(),
+            },
+        )));
+
+        let markdowns: Vec<&str> = state
+            .screen()
+            .transcript()
+            .cemented()
+            .iter()
+            .filter_map(|item| match &item.content {
+                LiveContent::Markdown(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            markdowns.concat(),
+            "```rust\nfn main() {\n\n// still writing\n}\n```\n"
+        );
+        assert_eq!(
+            markdowns.len(),
+            1,
+            "the fence was split into pieces: {markdowns:?}"
+        );
+    }
+
+    #[test]
+    fn progress_beside_open_compact_rail_does_not_freeze_unresolved_rows() {
+        let mut state = UiState::new(test_registry());
+        state
+            .screen_mut()
+            .set_activity_detail(ActivityDetail::Compact);
+        state.screen_mut().set_input("run background jobs");
+        state.screen_mut().submit_input();
+        for (id, command) in [("bg-call-1", "sleep 1"), ("bg-call-2", "sleep 2")] {
+            state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::ToolStarted {
+                id: id.to_string(),
+                name: "bash".to_string(),
+                args: format!(r#"{{"command":"{command}","run_in_background":true}}"#),
+            })));
+        }
+        assert!(state.screen().transcript().has_unresolved_rail());
+
+        state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::Progress(
+            "Background command bg_1 finished (exit 0). Call bash_output with task_id=\"bg_1\" to inspect output."
+                .to_string(),
+        ))));
+
+        assert!(state.screen().turn().is_busy());
+        assert!(!state.screen().turn().is_cancelling());
+        match state.screen().transcript().live() {
+            LiveContent::Activity(activity) => {
+                assert_eq!(activity.calls.len(), 2);
+                assert!(activity.calls.iter().all(|call| call.status.is_none()));
+            }
+            other => panic!("open compact rail was replaced by {other:?}"),
+        }
+        assert!(
+            !state
+                .screen()
+                .transcript()
+                .cemented()
+                .iter()
+                .any(|item| matches!(item.content, LiveContent::ActivityReceipt(_))),
+            "progress cemented an unresolved ActivityReceipt"
+        );
+
+        for (id, output) in [
+            ("bg-call-1", "first-output"),
+            ("bg-call-2", "second-output"),
+        ] {
+            state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::ToolResult {
+                id: id.to_string(),
+                name: "bash".to_string(),
+                output: output.to_string(),
+                status: ToolStatus::Ok,
+            })));
+        }
+
+        let mut all_calls = Vec::new();
+        for item in state.screen().transcript().cemented() {
+            if let LiveContent::ActivityReceipt(activity) = &item.content {
+                all_calls.extend(activity.calls.iter());
+            }
+        }
+        if let LiveContent::Activity(activity) = state.screen().transcript().live() {
+            all_calls.extend(activity.calls.iter());
+        }
+        for (id, output) in [
+            ("bg-call-1", "first-output"),
+            ("bg-call-2", "second-output"),
+        ] {
+            let matching: Vec<_> = all_calls.iter().filter(|call| call.id == id).collect();
+            assert_eq!(matching.len(), 1, "{id} rendered {matching:?}");
+            assert_eq!(matching[0].status, Some(ToolStatus::Ok));
+            assert_eq!(matching[0].output, output);
+        }
+    }
+
+    #[test]
+    fn progress_does_not_close_open_compact_reasoning_window() {
+        let mut state = UiState::new(test_registry());
+        state
+            .screen_mut()
+            .set_activity_detail(ActivityDetail::Compact);
+        state.screen_mut().set_input("think then work");
+        state.screen_mut().submit_input();
+        state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::ReasoningChunk(
+            "Considering background command output before the next sentence.".to_string(),
+        ))));
+        let started = state.screen().turn().reasoning_started();
+        assert!(started.is_some());
+
+        state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::Progress(
+            "Background task update while reasoning".to_string(),
+        ))));
+
+        assert_eq!(state.screen().turn().reasoning_started(), started);
+        assert!(state.screen().turn().is_busy());
+        assert!(
+            state
+                .screen()
+                .transcript()
+                .cemented()
+                .iter()
+                .all(|item| { !matches!(item.content, LiveContent::ThoughtReceipt { .. }) })
+        );
+        assert!(matches!(
+            state.screen().transcript().live(),
+            LiveContent::Activity(activity) if activity.has_reasoning()
+        ));
     }
 
     #[test]
@@ -6234,7 +6488,7 @@ mod tests {
     fn palette_root_selection_crosses_a_header_and_dispatches_the_selected_command() {
         let mut state = UiState::new(test_registry());
         state.screen_mut().set_input("/");
-        for _ in 0..15 {
+        for _ in 0..16 {
             state.reduce(UiEvent::Key(Key::Down));
         }
 
@@ -6313,6 +6567,7 @@ mod tests {
         let mut group_state = UiState::new(test_registry());
         group_state.screen_mut().set_input("/");
         group_state.reduce(UiEvent::Key(Key::Up));
+        group_state.reduce(UiEvent::Key(Key::Down));
         group_state.reduce(UiEvent::Key(Key::Down));
         group_state.reduce(UiEvent::Key(Key::Down));
         assert_eq!(
@@ -7142,5 +7397,387 @@ mod tests {
             matches!(&item.content, LiveContent::Notice(message)
                 if message == "No workspace changes this session.")
         }));
+    }
+
+    fn bg_summary(id: &str, active: bool) -> pluto_engine::tools::BackgroundJobSummary {
+        pluto_engine::tools::BackgroundJobSummary {
+            task_id: id.to_string(),
+            status: if active {
+                pluto_engine::tools::BackgroundTaskStatus::Running
+            } else {
+                pluto_engine::tools::BackgroundTaskStatus::Exited
+            },
+            owner: "root".to_string(),
+            command_preview: format!("sleep {id}"),
+            started_at: Instant::now(),
+            ended_at: None,
+            exit_code: None,
+            signal: None,
+            is_active: active,
+        }
+    }
+
+    fn bg_detail(
+        summary: pluto_engine::tools::BackgroundJobSummary,
+    ) -> pluto_engine::tools::BackgroundJobDetail {
+        pluto_engine::tools::BackgroundJobDetail {
+            summary,
+            command: "sleep 30".to_string(),
+            command_truncated: false,
+            lines: Vec::new(),
+            has_more_lines: false,
+            detail: None,
+        }
+    }
+
+    fn bg_snapshot(
+        jobs: Vec<pluto_engine::tools::BackgroundJobSummary>,
+        detail: Option<pluto_engine::tools::BackgroundJobDetail>,
+    ) -> pluto_engine::tools::BackgroundUiSnapshot {
+        pluto_engine::tools::BackgroundUiSnapshot { jobs, detail }
+    }
+
+    fn session_bg_state() -> UiState {
+        let mut state = UiState::new(test_registry());
+        state.start_session("session-a");
+        assert_eq!(state.screen().session_id(), "session-a");
+        state
+    }
+
+    fn bg_command(snapshot: pluto_engine::tools::BackgroundUiSnapshot, open: bool) -> UiEvent {
+        UiEvent::App(PlutoEvent::Command(UiCommand::BackgroundJobsSnapshot {
+            session_id: "session-a".to_string(),
+            snapshot,
+            open,
+        }))
+    }
+
+    fn bg_overlay(state: &UiState) -> Option<&crate::ui::background_jobs::BackgroundJobsState> {
+        state
+            .screen()
+            .modals()
+            .overlay()
+            .and_then(crate::ui::overlay::OverlayState::background_jobs_ref)
+    }
+
+    #[test]
+    fn background_slash_and_palette_open_snapshot_preserves_later_composer_text() {
+        use crate::ui::background_jobs::BackgroundJobsMode;
+
+        let mut state = session_bg_state();
+        state.screen_mut().set_input("/bg");
+        assert_eq!(
+            state.reduce(UiEvent::Key(Key::Enter)),
+            vec![UiEffect::OpenBackgroundJobs]
+        );
+        assert_eq!(state.screen().composer().text(), "");
+
+        state.screen_mut().set_input("draft");
+        assert_eq!(
+            state.reduce(bg_command(
+                bg_snapshot(
+                    vec![bg_summary("bg_a", true), bg_summary("bg_b", true)],
+                    None
+                ),
+                true,
+            )),
+            Vec::<UiEffect>::new()
+        );
+        assert_eq!(state.screen().composer().text(), "draft");
+        assert_eq!(state.screen().background_active_count(), 2);
+        let overlay = bg_overlay(&state).expect("background overlay open");
+        assert_eq!(overlay.mode, BackgroundJobsMode::List);
+
+        let mut palette_state = session_bg_state();
+        palette_state.screen_mut().set_input("/b");
+        assert_eq!(
+            palette_state.reduce(UiEvent::Key(Key::Enter)),
+            vec![UiEffect::OpenBackgroundJobs]
+        );
+    }
+
+    #[test]
+    fn background_list_and_detail_keys_route_effects_and_never_leak_to_composer() {
+        use crate::ui::background_jobs::BackgroundJobsMode;
+
+        let mut state = session_bg_state();
+        state.screen_mut().set_input("draft");
+        state.reduce(bg_command(
+            bg_snapshot(
+                vec![bg_summary("bg_a", true), bg_summary("bg_b", true)],
+                None,
+            ),
+            true,
+        ));
+
+        assert_eq!(state.reduce(UiEvent::Key(Key::Down)), Vec::new());
+        assert_eq!(
+            bg_overlay(&state).unwrap().selected_task_id.as_deref(),
+            Some("bg_b")
+        );
+        assert_eq!(
+            state.reduce(UiEvent::Key(Key::Enter)),
+            vec![UiEffect::RefreshBackgroundJobs {
+                detail_task_id: Some("bg_b".to_string()),
+            }]
+        );
+        assert_eq!(bg_overlay(&state).unwrap().mode, BackgroundJobsMode::Detail);
+        assert!(state.screen().background_detail_active());
+        assert!(state.tick_needs_draw());
+
+        state.reduce(bg_command(
+            bg_snapshot(
+                vec![bg_summary("bg_a", true), bg_summary("bg_b", true)],
+                Some(bg_detail(bg_summary("bg_b", true))),
+            ),
+            false,
+        ));
+        assert_eq!(
+            state.reduce(UiEvent::Key(Key::Char('x'))),
+            vec![UiEffect::StopBackgroundJob {
+                task_id: "bg_b".to_string(),
+                force: false,
+                detail_task_id: Some("bg_b".to_string()),
+            }]
+        );
+        assert_eq!(
+            state.reduce(UiEvent::Key(Key::Char('X'))),
+            vec![UiEffect::StopBackgroundJob {
+                task_id: "bg_b".to_string(),
+                force: true,
+                detail_task_id: Some("bg_b".to_string()),
+            }]
+        );
+        assert_eq!(state.screen().composer().text(), "draft");
+
+        assert_eq!(
+            state.reduce(UiEvent::Key(Key::Left)),
+            vec![UiEffect::RefreshBackgroundJobs {
+                detail_task_id: None
+            }]
+        );
+        assert_eq!(bg_overlay(&state).unwrap().mode, BackgroundJobsMode::List);
+        assert!(state.screen().modals().overlay().is_some());
+        assert!(!state.screen().background_detail_active());
+        assert!(!state.tick_needs_draw());
+
+        for close_key in [Key::Esc, Key::Enter, Key::Char(' ')] {
+            state.reduce(bg_command(
+                bg_snapshot(
+                    vec![bg_summary("bg_a", true), bg_summary("bg_b", true)],
+                    None,
+                ),
+                true,
+            ));
+            assert!(matches!(
+                state.reduce(UiEvent::Key(Key::Enter)).as_slice(),
+                [UiEffect::RefreshBackgroundJobs {
+                    detail_task_id: Some(_)
+                }]
+            ));
+            assert_eq!(state.reduce(UiEvent::Key(close_key)), Vec::new());
+            assert!(state.screen().modals().overlay().is_none());
+            assert!(!state.tick_needs_draw());
+        }
+
+        assert_eq!(state.reduce(UiEvent::Key(Key::Char('x'))), Vec::new());
+        assert_eq!(state.screen().composer().text(), "draftx");
+    }
+
+    #[test]
+    fn background_snapshots_ignore_stale_sessions_and_never_reopen_closed_overlay() {
+        let mut state = session_bg_state();
+        state.reduce(bg_command(
+            bg_snapshot(
+                vec![bg_summary("bg_a", true), bg_summary("bg_b", true)],
+                None,
+            ),
+            true,
+        ));
+
+        let wrong_session = UiEvent::App(PlutoEvent::Command(UiCommand::BackgroundJobsSnapshot {
+            session_id: "session-old".to_string(),
+            snapshot: bg_snapshot(vec![bg_summary("bg_c", true)], None),
+            open: false,
+        }));
+        assert_eq!(state.reduce(wrong_session), Vec::new());
+        assert_eq!(state.screen().background_active_count(), 2);
+        assert_eq!(bg_overlay(&state).unwrap().jobs.len(), 2);
+
+        assert_eq!(state.reduce(UiEvent::Key(Key::Esc)), Vec::new());
+        assert!(state.screen().modals().overlay().is_none());
+        state.reduce(bg_command(
+            bg_snapshot(vec![bg_summary("bg_c", true)], None),
+            false,
+        ));
+        assert_eq!(state.screen().background_active_count(), 1);
+        assert!(
+            state.screen().modals().overlay().is_none(),
+            "late poll must not reopen"
+        );
+
+        let wrong_open = UiEvent::App(PlutoEvent::Command(UiCommand::BackgroundJobsSnapshot {
+            session_id: "session-old".to_string(),
+            snapshot: bg_snapshot(Vec::new(), None),
+            open: true,
+        }));
+        assert_eq!(state.reduce(wrong_open), Vec::new());
+        assert!(state.screen().modals().overlay().is_none());
+        assert_eq!(state.screen().background_active_count(), 1);
+    }
+
+    #[test]
+    fn background_tick_refresh_is_throttled_and_tracks_detail_target() {
+        let mut state = session_bg_state();
+        assert_eq!(state.background_tick_refresh_effects(), Vec::new());
+
+        state.reduce(bg_command(
+            bg_snapshot(vec![bg_summary("bg_a", true)], None),
+            true,
+        ));
+        assert_eq!(
+            state.background_tick_refresh_effects(),
+            vec![UiEffect::RefreshBackgroundJobs {
+                detail_task_id: None
+            }]
+        );
+        assert_eq!(state.background_tick_refresh_effects(), Vec::new());
+
+        state.last_background_refresh = Some(Instant::now() - Duration::from_millis(251));
+        assert_eq!(
+            state.background_tick_refresh_effects(),
+            vec![UiEffect::RefreshBackgroundJobs {
+                detail_task_id: None
+            }]
+        );
+
+        state.reduce(UiEvent::Key(Key::Enter));
+        state.last_background_refresh = Some(Instant::now() - Duration::from_millis(251));
+        assert_eq!(
+            state.background_tick_refresh_effects(),
+            vec![UiEffect::RefreshBackgroundJobs {
+                detail_task_id: Some("bg_a".to_string()),
+            }]
+        );
+
+        state.reduce(UiEvent::Key(Key::Esc));
+        assert_eq!(state.background_tick_refresh_effects(), Vec::new());
+    }
+
+    #[test]
+    fn background_reorder_keeps_selection_and_eviction_returns_to_list() {
+        use crate::ui::background_jobs::BackgroundJobsMode;
+
+        let mut state = session_bg_state();
+        state.reduce(bg_command(
+            bg_snapshot(
+                vec![
+                    bg_summary("bg_a", true),
+                    bg_summary("bg_b", true),
+                    bg_summary("bg_c", true),
+                ],
+                None,
+            ),
+            true,
+        ));
+        state.reduce(UiEvent::Key(Key::Down));
+        state.reduce(bg_command(
+            bg_snapshot(
+                vec![
+                    bg_summary("bg_c", true),
+                    bg_summary("bg_b", true),
+                    bg_summary("bg_a", true),
+                ],
+                None,
+            ),
+            false,
+        ));
+        assert_eq!(
+            bg_overlay(&state).unwrap().selected_task_id.as_deref(),
+            Some("bg_b")
+        );
+
+        state.reduce(UiEvent::Key(Key::Enter));
+        assert!(state.tick_needs_draw());
+        state.reduce(bg_command(
+            bg_snapshot(
+                vec![bg_summary("bg_a", true), bg_summary("bg_c", true)],
+                None,
+            ),
+            false,
+        ));
+        let overlay = bg_overlay(&state).expect("overlay stays open in list mode");
+        assert_eq!(overlay.mode, BackgroundJobsMode::List);
+        assert_eq!(overlay.detail_task_id, None);
+        assert!(overlay.notice.is_some());
+        assert!(!state.tick_needs_draw());
+    }
+
+    #[test]
+    fn background_overlay_stays_beneath_approval_and_survives_its_close() {
+        let mut state = session_bg_state();
+        state.reduce(bg_command(
+            bg_snapshot(vec![bg_summary("bg_a", true)], None),
+            true,
+        ));
+        state.screen_mut().modals_mut().set_approval(
+            crate::ui::modal::approval::ApprovalState::new("req-1".to_string(), Vec::new()),
+        );
+        assert!(matches!(
+            state.screen().modals().top(),
+            Some(Modal::Approval(_))
+        ));
+        assert!(bg_overlay(&state).is_some());
+
+        state.screen_mut().modals_mut().close_approval();
+        assert!(bg_overlay(&state).is_some());
+        assert!(matches!(
+            state.screen().modals().top(),
+            Some(Modal::Overlay(OverlayState::BackgroundJobs(_)))
+        ));
+    }
+
+    #[test]
+    fn background_refresh_effects_follow_progress_and_background_bash_results() {
+        let refresh = UiEffect::RefreshBackgroundJobs {
+            detail_task_id: None,
+        };
+        let mut state = session_bg_state();
+        assert_eq!(
+            state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::Progress(
+                "Background command bg_1 exit code 0 (exited)".to_string(),
+            )))),
+            vec![refresh.clone()]
+        );
+        assert_eq!(
+            state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::Progress(
+                "Context summarized: 2 earlier entries replaced".to_string(),
+            )))),
+            Vec::<UiEffect>::new()
+        );
+        assert_eq!(
+            state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::ToolResult {
+                id: "call-1".to_string(),
+                name: "bash".to_string(),
+                output: r#"{"task_id":"bg_1","mode":"background"}"#.to_string(),
+                status: ToolStatus::Ok,
+            }))),
+            vec![refresh]
+        );
+        for (name, output, status) in [
+            ("bash", "{\"exit_code\":0}", ToolStatus::Ok),
+            ("bash", "{\"mode\":\"background\"}", ToolStatus::Err),
+            ("read", "{\"mode\":\"background\"}", ToolStatus::Ok),
+        ] {
+            assert_eq!(
+                state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::ToolResult {
+                    id: "call-2".to_string(),
+                    name: name.to_string(),
+                    output: output.to_string(),
+                    status,
+                }))),
+                Vec::<UiEffect>::new()
+            );
+        }
     }
 }

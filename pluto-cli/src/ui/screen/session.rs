@@ -185,6 +185,10 @@ impl Screen {
         ));
     }
 
+    pub(crate) fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
     pub(crate) fn cement_session_update(&mut self, message: String) {
         if !self
             .transcript()

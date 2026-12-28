@@ -11,6 +11,7 @@
 pub(crate) const PROMPT_MARKER: &str = "\u{276F}";
 
 pub mod agent_picker;
+pub(crate) mod background_jobs;
 #[cfg(any(test, feature = "bench"))]
 pub mod bench;
 pub mod child_session;

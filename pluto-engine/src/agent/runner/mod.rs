@@ -11,6 +11,8 @@ mod tasks;
 mod turn;
 
 #[cfg(test)]
+mod background_tests;
+#[cfg(test)]
 mod children_wait_tests;
 #[cfg(test)]
 mod tests;

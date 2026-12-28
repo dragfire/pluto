@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use pluto_engine::agent::{
     AgentEvent, ApprovalCall, BudgetKind, BudgetUsage, SubagentOccupancySnapshot, ToolBatchCall,
@@ -328,6 +329,9 @@ pub enum Workload {
     /// (`CallTarget::elided`, per rendered row). `ToolOutput` covers the same
     /// renderer with a short command, so the pair isolates what the cut costs.
     LongCommand,
+    /// An open `/bg` detail overlay on a running shell job, redrawn with fresh
+    /// tail output lines through the normal overlay layout path.
+    BackgroundJobDetail,
 }
 
 fn bench_model_catalog(generation: usize) -> BTreeMap<String, ModelDescriptor> {
@@ -1076,6 +1080,11 @@ impl RenderCase {
                     status: ToolStatus::Ok,
                 });
             }
+            Workload::BackgroundJobDetail => {
+                screen.open_background_jobs(bench_background_snapshot(0));
+                let effects = screen.handle_overlay_key(crate::ui::contract::Key::Enter);
+                debug_assert!(!effects.is_empty());
+            }
         }
         Self {
             screen,
@@ -1084,6 +1093,83 @@ impl RenderCase {
             workload,
         }
     }
+}
+
+fn bench_background_snapshot(seq: u64) -> pluto_engine::tools::BackgroundUiSnapshot {
+    use pluto_engine::tools::{
+        BackgroundJobDetail, BackgroundJobSummary, BackgroundOutputLine, BackgroundTaskStatus,
+        BackgroundUiSnapshot,
+    };
+    let task_id = "bg_00000000000000000000000000000001".to_string();
+    let summary = BackgroundJobSummary {
+        task_id: task_id.clone(),
+        status: BackgroundTaskStatus::Running,
+        owner: "root".to_string(),
+        command_preview: "cd ~/dev/nawa; caffeinate -i python3 nawa.py final".to_string(),
+        started_at: Instant::now() - Duration::from_secs(1924),
+        ended_at: None,
+        exit_code: None,
+        signal: None,
+        is_active: true,
+    };
+    BackgroundUiSnapshot {
+        jobs: vec![summary.clone()],
+        detail: Some(BackgroundJobDetail {
+            summary,
+            command: "cd ~/dev/nawa; N=baa-baa-black-sheep-northern-little-baskets; echo '- 2026-12-27: the person said yes to the final on Runpod.' >> projects/$N/notes.md; caffeinate -i python3 nawa.py final $N --runpod 0.89 2>&1".to_string(),
+            command_truncated: false,
+            lines: (0..10)
+                .map(|i| BackgroundOutputLine {
+                    elapsed_secs: 1390 + (i as u64 * 64),
+                    text: format!("rendering, {} of 2719 are here", 1401 + seq * 10 + i as u64),
+                })
+                .collect(),
+            has_more_lines: true,
+            detail: None,
+        }),
+    }
+}
+
+fn new_background_detail_cycle(mut case: RenderCase) -> usize {
+    debug_assert!(case.screen.background_detail_active());
+    let compiler = FrameCompiler::new(Theme::dark());
+    let mut driver = FrameDriver::new(VirtualTerminal::new(case.size.width, case.size.height));
+    let previous = RenderFrame::default();
+    let content_width = inline_content_width(case.size.width)
+        .expect("benchmark widths have an inline content column");
+    let normalized = view::layout_with_registry(
+        &case.screen,
+        content_width,
+        case.size.height,
+        compiler.theme(),
+        &case.registry,
+    );
+    let first_frame = compiler.compile_layout(normalized, case.size);
+    driver
+        .render(&first_frame, &previous)
+        .expect("initial background detail frame")
+        .expect_drawn();
+    let mut previous_overlay = first_frame;
+    let mut rows = 0usize;
+    for seq in 1..=16u64 {
+        case.screen
+            .update_background_jobs_snapshot(bench_background_snapshot(seq));
+        let layout = view::layout_with_registry(
+            &case.screen,
+            content_width,
+            case.size.height,
+            compiler.theme(),
+            &case.registry,
+        );
+        rows += 1;
+        let next = compiler.compile_layout(layout, case.size);
+        driver
+            .render(&next, &previous_overlay)
+            .expect("virtual background detail redraw")
+            .expect_drawn();
+        previous_overlay = next;
+    }
+    rows
 }
 
 pub fn normalize(case: &mut RenderCase) -> usize {
@@ -1153,6 +1239,9 @@ pub fn new_end_to_end(mut case: RenderCase) -> usize {
     }
     if case.workload == Workload::ChildrenWait {
         return new_children_wait_cycle(case);
+    }
+    if case.workload == Workload::BackgroundJobDetail {
+        return new_background_detail_cycle(case);
     }
     let compiler = FrameCompiler::new(Theme::dark());
     let mut driver = FrameDriver::new(VirtualTerminal::new(case.size.width, case.size.height));
@@ -2074,6 +2163,40 @@ mod tests {
             Arc::clone(&registry),
         ));
         assert!(rows > 0);
+    }
+
+    #[test]
+    fn background_job_detail_workload_redraws_live_overlay_without_touching_scrollback() {
+        let registry = benchmark_registry();
+        let check = RenderCase::new(
+            Workload::BackgroundJobDetail,
+            UiLayout::Transcript,
+            Size::new(120, 40),
+            Arc::clone(&registry),
+        );
+        assert!(check.screen.background_detail_active());
+        let detail_frame = normalized_layout(&check);
+        assert!(
+            detail_frame
+                .lines
+                .iter()
+                .any(|line| line.plain_text().contains("Runtime:")),
+            "benchmark must render detail mode, not the list view"
+        );
+        let rows = new_end_to_end(check);
+        assert!(rows > 0);
+        let mut probe = RenderCase::new(
+            Workload::BackgroundJobDetail,
+            UiLayout::Transcript,
+            Size::new(120, 40),
+            registry,
+        );
+        for seq in 0..4 {
+            probe
+                .screen
+                .update_background_jobs_snapshot(super::bench_background_snapshot(seq));
+        }
+        assert_eq!(probe.screen.transcript().cemented().len(), 0);
     }
 
     #[test]
