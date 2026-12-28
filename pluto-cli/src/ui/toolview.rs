@@ -541,6 +541,13 @@ pub(crate) fn group_verb(name: &str) -> Option<GroupVerb> {
 /// Only a tool with no vocabulary has no verb; those fall back to their own
 /// name.
 pub(crate) fn call_verb(name: &str) -> Option<&'static str> {
+    // Keep CallClass::Opaque so rail grouping never folds these calls, while
+    // transcript rows still read as human verbs rather than `bash_output(...)`.
+    match KnownTool::parse(name) {
+        Some(KnownTool::BashOutput) => return Some("Checked"),
+        Some(KnownTool::BashKill) => return Some("Stopped"),
+        _ => {}
+    }
     match call_class(name) {
         CallClass::Explore { past, .. } => Some(past),
         CallClass::Shell { completed, .. } => Some(completed),
@@ -555,6 +562,11 @@ pub(crate) fn call_verb(name: &str) -> Option<&'static str> {
 /// finished result `Searched` asserts beside a still-turning spinner; `Bash`
 /// and `Read` already read cleanly while running.
 pub(crate) fn running_call_verb(name: &str) -> Option<&'static str> {
+    match KnownTool::parse(name) {
+        Some(KnownTool::BashOutput) => return Some("Checking"),
+        Some(KnownTool::BashKill) => return Some("Stopping"),
+        _ => {}
+    }
     if KnownTool::parse(name) == Some(KnownTool::SearchFiles) {
         return Some(call_class(name).present());
     }
@@ -1224,6 +1236,12 @@ pub(crate) fn tool_view(
     if let Some(tool) = KnownTool::parse(name).filter(|tool| tool.is_subagent()) {
         return subagent_view(tool, name, args, output, children);
     }
+    if matches!(
+        KnownTool::parse(name),
+        Some(KnownTool::BashOutput | KnownTool::BashKill)
+    ) {
+        return background_task_view(name, args, output, children);
+    }
     match mutation_report(name, output) {
         Some(report) => {
             let stat = DiffStat {
@@ -1390,6 +1408,12 @@ pub(crate) fn is_truncated(
     // agree with instead: these calls are rare, and a wrong answer here
     // renumbers `/expand`.
     if KnownTool::parse(name).is_some_and(KnownTool::is_subagent) {
+        return tool_view(name, args, output, children).is_truncated();
+    }
+    if matches!(
+        KnownTool::parse(name),
+        Some(KnownTool::BashOutput | KnownTool::BashKill)
+    ) {
         return tool_view(name, args, output, children).is_truncated();
     }
     // The synthetic `/diff` report's truncation survives in the report (an
@@ -1917,6 +1941,14 @@ pub(crate) fn call_target(name: &str, args: &str, children: &subagent::ChildInde
     let Some(value) = value.filter(|value| !value.trim().is_empty()) else {
         return empty;
     };
+    let value = if matches!(
+        KnownTool::parse(name),
+        Some(KnownTool::BashOutput | KnownTool::BashKill)
+    ) {
+        short_task_id(&value)
+    } else {
+        value
+    };
     let (directory, value) = if identity.is_path {
         split_path(value)
     } else {
@@ -1951,6 +1983,25 @@ fn background_scope(parsed: &serde_json::Value) -> String {
 /// A short status summary beside a background control call's target. Only
 /// well-formed JSON with a string `status` qualifies; anything else keeps the
 /// raw output body and no detail rather than inventing a state.
+fn short_task_id(raw: &str) -> String {
+    if let Some(hex) = raw.strip_prefix("bg_")
+        && hex.len() == 32
+        && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        format!("bg_{}", &hex[..8])
+    } else {
+        raw.to_owned()
+    }
+}
+
+fn clean_output_line(line: &str) -> String {
+    pluto_tui::render::strip_ansi(line)
+        .chars()
+        .map(|ch| if ch == '\t' { ' ' } else { ch })
+        .filter(|ch| !ch.is_control())
+        .collect()
+}
+
 fn background_detail(name: &str, output: &str) -> Option<String> {
     if !matches!(
         KnownTool::parse(name),
@@ -1963,13 +2014,117 @@ fn background_detail(name: &str, output: &str) -> Option<String> {
     let mut detail = status.to_owned();
     if let Some(code) = parsed.get("exit_code").and_then(serde_json::Value::as_i64) {
         detail.push_str(&format!(" · exit {code}"));
+    } else if let Some(signal) = parsed.get("signal").and_then(serde_json::Value::as_i64) {
+        detail.push_str(&format!(" · signal {signal}"));
     }
     Some(detail)
 }
 
-/// Split a path into its directories (trailing `/` kept, so the two halves
-/// concatenate back to the original) and its basename. A path that ends in `/`
-/// names no file, so it stays whole rather than lighting an empty basename.
+/// Presentation-only view for background companion results. The model receives
+/// the full cursor JSON, but the reader wants the command's lines or the job
+/// status — never pagination offsets, and never raw JSON for `bash_kill`.
+fn background_task_view(
+    name: &str,
+    args: &str,
+    output: &str,
+    children: &subagent::ChildIndex,
+) -> ToolView {
+    let target = call_target(name, args, children);
+    let verb = call_verb(name).unwrap_or(name);
+    let named = target.text();
+    let headline = if target.is_empty() {
+        verb.to_owned()
+    } else {
+        format!("{verb} {named}")
+    };
+
+    let recognized = serde_json::from_str::<serde_json::Value>(output)
+        .ok()
+        .and_then(|parsed| {
+            if let Some(tasks) = parsed.get("tasks").and_then(serde_json::Value::as_array) {
+                let total = parsed
+                    .get("total_count")
+                    .and_then(serde_json::Value::as_u64)
+                    .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
+                    .unwrap_or(tasks.len());
+                let active = tasks
+                    .iter()
+                    .filter(|task| {
+                        matches!(
+                            task.get("status").and_then(serde_json::Value::as_str),
+                            Some("running" | "cancelling")
+                        )
+                    })
+                    .count();
+                let detail = if total == 0 {
+                    "0 jobs".to_string()
+                } else if tasks.len() < total {
+                    // Byte-budget trimming hid rows from `tasks`, so the active
+                    // count of those unseen jobs is unknown here.
+                    format!("{total} total · {} shown", tasks.len())
+                } else {
+                    format!("{total} total · {active} active")
+                };
+                let lines = tasks
+                    .iter()
+                    .map(|task| {
+                        let id = task
+                            .get("task_id")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("");
+                        let status = task
+                            .get("status")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("unknown");
+                        let preview = task
+                            .get("command_preview")
+                            .and_then(serde_json::Value::as_str)
+                            .map(clean_output_line)
+                            .unwrap_or_default();
+                        if id.is_empty() {
+                            status.to_owned()
+                        } else if preview.is_empty() {
+                            format!("{} · {status}", short_task_id(id))
+                        } else {
+                            format!("{} · {status} · {preview}", short_task_id(id))
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                return Some((Some(detail), lines));
+            }
+            parsed.get("status").and_then(serde_json::Value::as_str)?;
+            let lines = if KnownTool::parse(name) == Some(KnownTool::BashOutput) {
+                let mut lines = Vec::new();
+                for key in ["stdout", "stderr"] {
+                    if let Some(text) = parsed.get(key).and_then(serde_json::Value::as_str) {
+                        lines.extend(text.lines().map(clean_output_line));
+                    }
+                }
+                lines
+            } else {
+                // bash_kill is a status summary in the headline/detail alone.
+                Vec::new()
+            };
+            Some((background_detail(name, output), lines))
+        });
+
+    // Unrecognized payload (e.g. a tool error) still uses the verb+target
+    // headline so collapsed rows and `/expand` headers name the same thing.
+    let (detail, body_lines) =
+        recognized.unwrap_or_else(|| (None, output.lines().map(str::to_owned).collect()));
+    let target_elided = target.is_elided();
+    ToolView {
+        headline,
+        target,
+        stat: None,
+        detail,
+        body: Body::Opaque(body_lines),
+        budget: Some(MAX_TOOL_BODY_LINES),
+        target_elided,
+        line_columns: None,
+    }
+}
+
 fn split_path(path: String) -> (String, String) {
     match path.rfind('/') {
         Some(at) if at + 1 < path.len() => (path[..=at].to_owned(), path[at + 1..].to_owned()),
@@ -2526,8 +2681,8 @@ mod tests {
             assert!(matches!(call_class(wire), CallClass::Opaque { .. }));
             assert!(group_verb(wire).is_none(), "{wire} must not group");
             assert!(
-                call_verb(wire).is_none(),
-                "{wire} labels by name in tool_view"
+                call_verb(wire).is_some(),
+                "{wire} uses a human verb in transcript rows"
             );
         }
         assert_eq!(
@@ -2543,6 +2698,19 @@ mod tests {
                 present: "Stopping background task",
                 past: "Stopped background task",
             }
+        );
+        assert_eq!(call_verb("bash_output"), Some("Checked"));
+        assert_eq!(call_verb("bash_kill"), Some("Stopped"));
+        assert_eq!(running_call_verb("bash_output"), Some("Checking"));
+        assert_eq!(running_call_verb("bash_kill"), Some("Stopping"));
+        assert_eq!(
+            call_target(
+                "bash_output",
+                r#"{"task_id":"bg_0123456789abcdef0123456789abcdef"}"#
+            )
+            .text(),
+            "bg_01234567",
+            "canonical task IDs shorten to 8 hex chars"
         );
     }
 
@@ -2581,17 +2749,95 @@ mod tests {
     }
 
     #[test]
-    fn bash_output_view_summarizes_json_and_survives_malformed_output() {
-        let json = r#"{"task_id":"bg_abc","status":"exited","exit_code":0,"stdout":"hello\nworld","stderr":""}"#;
-        let view = tool_view("bash_output", r#"{"task_id":"bg_abc"}"#, json);
-        assert_eq!(view.target.text(), "bg_abc");
+    fn bash_output_view_renders_decoded_lines_short_id_and_no_json_envelope() {
+        use pluto_tui::theme::Theme;
+
+        let full_id = "bg_0123456789abcdef0123456789abcdef";
+        let args = format!(r#"{{"task_id":"{full_id}"}}"#);
+        let out = serde_json::json!({
+            "task_id": full_id,
+            "status": "exited",
+            "exit_code": 0,
+            "stdout": "hello\nworld\nline3\nline4\nline5\nline6\n",
+            "stderr": "",
+            "next_stdout_offset": 999,
+            "stdout_oldest_available_offset": 123,
+            "owner": "root",
+        })
+        .to_string();
+        let view = tool_view("bash_output", &args, &out);
+        assert_eq!(view.headline, "Checked bg_01234567");
+        assert_eq!(view.target.text(), "bg_01234567");
         assert_eq!(view.detail.as_deref(), Some("exited · exit 0"));
         assert_eq!(view.budget, Some(MAX_TOOL_BODY_LINES));
-        let Body::Opaque(lines) = view.body else {
-            panic!("expected opaque body for bash_output JSON");
-        };
-        assert_eq!(lines, vec![json.to_string()]);
+        assert_eq!(view.len(), 6);
+        assert_eq!(view.shown_lines(), MAX_TOOL_BODY_LINES);
+        assert!(view.is_truncated());
+        assert!(is_truncated("bash_output", &args, &out));
 
+        let rows: String = view
+            .collapsed_rows(80, &Theme::dark())
+            .iter()
+            .map(|row| row.iter().map(|span| span.text()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rows.contains("hello") && rows.contains("world"), "{rows}");
+        for bad in ["task_id", "stdout", "offset", "dropped", "{", full_id] {
+            assert!(!rows.contains(bad), "raw envelope leaked `{bad}` in {rows}");
+        }
+
+        // Running with empty output renders no body rows and stays non-truncated.
+        let running_out = serde_json::json!({
+            "task_id": full_id,
+            "status": "running",
+            "stdout": "",
+            "stderr": "",
+        })
+        .to_string();
+        let running = tool_view("bash_output", &args, &running_out);
+        assert_eq!(running.detail.as_deref(), Some("running"));
+        assert_eq!(running.len(), 0);
+        assert!(!running.is_truncated());
+        assert!(!is_truncated("bash_output", &args, &running_out));
+
+        // Stderr-only failure still surfaces its message lines.
+        let err_out = serde_json::json!({
+            "task_id": full_id,
+            "status": "exited",
+            "exit_code": 2,
+            "stdout": "",
+            "stderr": "fatal: missing file\n",
+        })
+        .to_string();
+        let err_view = tool_view("bash_output", &args, &err_out);
+        assert_eq!(err_view.detail.as_deref(), Some("exited · exit 2"));
+        let Body::Opaque(lines) = &err_view.body else {
+            panic!("opaque body")
+        };
+        assert_eq!(lines, &vec!["fatal: missing file".to_string()]);
+
+        // Escape/control sequences in job output never reach rendered spans.
+        let esc_out = serde_json::json!({
+            "task_id": full_id,
+            "status": "exited",
+            "exit_code": 0,
+            "stdout": "ok \u{1b}[31mred\u{1b}[0m\n",
+        })
+        .to_string();
+        let esc_view = tool_view("bash_output", &args, &esc_out);
+        let esc_text = esc_view
+            .collapsed_rows(80, &Theme::dark())
+            .iter()
+            .map(|row| row.iter().map(|span| span.text()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(esc_text.contains("ok red"), "{esc_text}");
+        assert!(
+            !esc_text.contains("[31m") && !esc_text.contains('\x1b'),
+            "{esc_text}"
+        );
+
+        // Tool error (non-envelope) still shows its text so failures are never hidden.
         let missing_id = tool_view("bash_output", "{}", "not json at all");
         assert_eq!(missing_id.target.text(), "background jobs");
         assert_eq!(missing_id.detail, None);
@@ -2599,14 +2845,115 @@ mod tests {
             panic!("expected opaque body for non-JSON output");
         };
         assert_eq!(lines, vec!["not json at all".to_string()]);
+        assert_eq!(missing_id.headline, "Checked background jobs");
 
-        let killed = tool_view(
-            "bash_kill",
-            r#"{"task_id":"bg_abc"}"#,
-            r#"{"task_id":"bg_abc","status":"killed","already_terminal":false,"exit_code":null}"#,
+        let multi_err = (0..6)
+            .map(|i| format!("err line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let multi_view = tool_view("bash_kill", "{}", &multi_err);
+        assert_eq!(multi_view.headline, "Stopped background jobs");
+        assert!(
+            multi_view
+                .headline_with_detail()
+                .starts_with("Stopped background jobs")
         );
-        assert_eq!(killed.target.text(), "bg_abc");
+        assert!(!multi_view.headline.contains("bash_kill("));
+        assert_eq!(multi_view.len(), 6);
+        assert!(multi_view.is_truncated());
+        assert!(is_truncated("bash_kill", "{}", &multi_err));
+    }
+
+    #[test]
+    fn bash_kill_view_renders_no_body_rows_and_killed_summary() {
+        use pluto_tui::theme::Theme;
+
+        let full_id = "bg_0123456789abcdef0123456789abcdef";
+        let args = format!(r#"{{"task_id":"{full_id}"}}"#);
+        let killed_out = r#"{"task_id":"bg_0123456789abcdef0123456789abcdef","status":"killed","already_terminal":false}"#;
+        let killed = tool_view("bash_kill", &args, killed_out);
+        assert_eq!(killed.headline, "Stopped bg_01234567");
         assert_eq!(killed.detail.as_deref(), Some("killed"));
+        assert_eq!(killed.len(), 0);
+        assert!(killed.collapsed_rows(80, &Theme::dark()).is_empty());
+        assert!(killed.rows(10, 80, &Theme::dark()).is_empty());
+        assert!(!killed.is_truncated());
+        assert!(!is_truncated("bash_kill", &args, killed_out));
+
+        let signal_out =
+            r#"{"task_id":"bg_0123456789abcdef0123456789abcdef","status":"killed","signal":15}"#;
+        let sig_view = tool_view("bash_kill", &args, signal_out);
+        assert_eq!(sig_view.detail.as_deref(), Some("killed · signal 15"));
+
+        // Tool error (non-JSON) keeps its message body.
+        let failed = tool_view("bash_kill", &args, "invalid task_id");
+        assert_eq!(failed.len(), 1);
+    }
+
+    #[test]
+    fn bash_output_list_view_renders_short_lines_and_counts() {
+        use pluto_tui::theme::Theme;
+
+        let ids = [
+            "bg_aaaa1111aaaa1111aaaa1111aaaa1111",
+            "bg_bbbb2222bbbb2222bbbb2222bbbb2222",
+            "bg_cccc3333cccc3333cccc3333cccc3333",
+            "bg_dddd4444dddd4444dddd4444dddd4444",
+            "bg_eeee5555eeee5555eeee5555eeee5555",
+        ];
+        let tasks: Vec<_> = (0..5)
+            .map(|i| {
+                let id = ids[i];
+                serde_json::json!({
+                    "task_id": id,
+                    "status": if i % 2 == 0 { "running" } else { "exited" },
+                    "command_preview": format!("cargo run -- {i}"),
+                })
+            })
+            .collect();
+        let out = serde_json::json!({
+            "tasks": tasks,
+            "total_count": 5,
+            "returned_count": 5,
+        })
+        .to_string();
+        let view = tool_view("bash_output", "{}", &out);
+        assert_eq!(view.target.text(), "background jobs");
+        assert_eq!(view.detail.as_deref(), Some("5 total · 3 active"));
+        assert_eq!(view.len(), 5);
+        assert_eq!(view.shown_lines(), MAX_TOOL_BODY_LINES);
+        assert!(view.is_truncated());
+        assert!(is_truncated("bash_output", "{}", &out));
+        let rows = view
+            .collapsed_rows(80, &Theme::dark())
+            .iter()
+            .map(|row| row.iter().map(|span| span.text()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rows.contains("bg_aaaa1111 · running · cargo run -- 0"),
+            "{rows}"
+        );
+        assert!(!rows.contains("command_preview") && !rows.contains('{'));
+
+        let empty_out = r#"{"tasks":[],"total_count":0,"returned_count":0}"#;
+        let empty = tool_view("bash_output", "{}", empty_out);
+        assert_eq!(empty.detail.as_deref(), Some("0 jobs"));
+        assert_eq!(empty.len(), 0);
+        assert!(!is_truncated("bash_output", "{}", empty_out));
+
+        // Byte-trimmed list: do not claim the shown subset is the total active count.
+        let subset_out = serde_json::json!({
+            "tasks": [
+                {"task_id": "bg_aaaa1111aaaa1111aaaa1111aaaa1111", "status": "running", "command_preview": "a"},
+                {"task_id": "bg_bbbb2222bbbb2222bbbb2222bbbb2222", "status": "exited", "command_preview": "b"},
+            ],
+            "total_count": 10,
+            "returned_count": 2,
+        })
+        .to_string();
+        let subset = tool_view("bash_output", "{}", &subset_out);
+        assert_eq!(subset.detail.as_deref(), Some("10 total · 2 shown"));
     }
 
     #[test]
@@ -2910,6 +3257,30 @@ mod tests {
                 r#"{"ids":["sa_000102030405060708090a0b0c0d0e0f"]}"#,
                 r#"{"cancelled":[],"failed":[]}"#.to_string(),
             ),
+            (
+                "bash_output",
+                r#"{"task_id":"bg_0123456789abcdef0123456789abcdef"}"#,
+                r#"{"task_id":"bg_0123456789abcdef0123456789abcdef","status":"exited","exit_code":0,"stdout":"a
+b
+c
+d
+e
+f
+","stderr":""}"#.to_string(),
+            ),
+            (
+                "bash_output",
+                r#"{"task_id":"bg_0123456789abcdef0123456789abcdef"}"#,
+                r#"{"task_id":"bg_0123456789abcdef0123456789abcdef","status":"exited","exit_code":0,"stdout":"a
+b
+","stderr":""}"#.to_string(),
+            ),
+            (
+                "bash_kill",
+                r#"{"task_id":"bg_0123456789abcdef0123456789abcdef"}"#,
+                r#"{"task_id":"bg_0123456789abcdef0123456789abcdef","status":"killed"}"#.to_string(),
+            ),
+            ("bash_output", "{}", "error text".to_string()),
         ];
         for (name, args, output) in cases {
             assert_eq!(
