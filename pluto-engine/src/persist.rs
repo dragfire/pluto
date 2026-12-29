@@ -136,12 +136,9 @@ pub fn write_atomic(path: &Path, contents: &[u8], mode: Option<u32>) -> io::Resu
 /// The directory a file lives in, with the two shapes of "no parent"
 /// normalized to `.`.
 ///
-/// `Path::new("credentials.toml").parent()` is `Some("")`, not `None` — so an
-/// `unwrap_or(".")` looks like it handles a bare relative filename and does
-/// not. The empty path then reaches `fs::metadata`, which fails `NotFound`
-/// however valid and writable the working directory is, and a bare filename
-/// became an error in every persistence entry point. One helper, so the two
-/// cases cannot drift apart again.
+/// `Path::new("credentials.toml").parent()` is `Some("")`, not `None` — so
+/// `unwrap_or(".")` does not handle a bare relative filename, and
+/// `fs::metadata("")` fails `NotFound`.
 pub fn parent_directory(path: &Path) -> &Path {
     match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
@@ -238,8 +235,8 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), "created = true\n");
     }
 
-    /// A failed edit must leave the original in place — the truncate-first
-    /// write could not offer that.
+    /// A failed edit must leave the original in place, which rules out
+    /// truncate-first writes.
     #[test]
     fn a_failed_edit_leaves_the_original() {
         let directory = tempfile::tempdir().expect("temp dir");
@@ -252,7 +249,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), "keep = true\n");
     }
 
-    /// R16. An atomic replacement gives the file the *temporary* file's mode
+    /// An atomic replacement gives the file the *temporary* file's mode
     /// unless it is told otherwise, which silently widens a config the user
     /// restricted.
     #[cfg(unix)]
@@ -271,10 +268,9 @@ mod tests {
         assert_eq!(mode, OWNER_ONLY, "mode was {mode:o}");
     }
 
-    /// F04. Writing one private file is not authority over the directory it
-    /// lands in. Routing every atomic write through `create_private_dir`
-    /// narrowed an existing, caller-owned `0755` directory to `0700` and
-    /// revoked access to every unrelated file beside the one being written.
+    /// Writing one private file is not authority over its directory: narrowing
+    /// a caller-owned `0755` directory to `0700` would revoke access to every
+    /// file beside it, so atomic writes must not use `create_private_dir`.
     #[cfg(unix)]
     #[test]
     fn writing_into_a_shared_directory_leaves_its_mode_alone() {
@@ -302,8 +298,8 @@ mod tests {
         assert_eq!(fs::read_to_string(&sibling).unwrap(), "not ours\n");
     }
 
-    /// The same through `lock`, which took the same shortcut on the sidecar's
-    /// parent — so merely *contending* for a file narrowed its directory.
+    /// The same through `lock`, which handles the sidecar's parent: merely
+    /// *contending* for a file must not narrow its directory.
     #[cfg(unix)]
     #[test]
     fn locking_in_a_shared_directory_leaves_its_mode_alone() {
@@ -358,11 +354,8 @@ mod tests {
         assert_eq!(mode, 0o700, "mode was {mode:o}");
     }
 
-    /// F05. `Path::new("bare.toml").parent()` is `Some("")`, not `None`, so
-    /// the `unwrap_or(".")` never fired and the empty path reached
-    /// `fs::metadata`, which fails `NotFound` however writable the working
-    /// directory is. Every persistence entry point rejected a bare relative
-    /// filename; absolute-path fixtures could not see it.
+    /// Keep the fixture path bare: `Path::new("bare.toml").parent()` is
+    /// `Some("")`, a case absolute-path fixtures never produce.
     #[test]
     fn bare_and_dotted_relative_names_are_writable() {
         let directory = tempfile::tempdir().expect("temp dir");
@@ -388,8 +381,7 @@ mod tests {
     }
 
     /// Normalizing the empty parent must not turn into a chmod of the working
-    /// directory — the two halves of F05's fix, checked together because
-    /// fixing one alone is what would introduce the other.
+    /// directory.
     #[cfg(unix)]
     #[test]
     fn a_bare_relative_name_does_not_narrow_the_working_directory() {

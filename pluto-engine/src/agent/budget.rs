@@ -5,12 +5,6 @@
 //! up to the point the FSM returns to `Idle`. The budget bounds that unit of
 //! work — not the session, and not a single request.
 //!
-//! This replaces the old `max_turns` fuse, which conflated three different
-//! questions ("how many provider calls", "how long", "how much spend") into
-//! one integer and answered all of them badly: a run that batched its tool
-//! calls well and one that serialized them hit the same limit after wildly
-//! different amounts of real work.
-//!
 //! Exhaustion is deliberately *not* a fault. The prompt turn stops, its partial
 //! work is persisted coherently, and the session returns to `Idle` ready for a
 //! follow-up prompt — which starts a completely fresh budget.
@@ -495,11 +489,8 @@ fn fingerprint(name: &str, args: &str) -> u64 {
 /// Cargo unifies features across the build. The map is an `IndexMap` in the
 /// shipped binary and preserves insertion order.
 ///
-/// This is worth stating because the first version did rely on it, and
-/// `cargo test -p pluto-engine` agreed: built alone, the engine gets a
-/// `BTreeMap` and re-serializing really does sort. Only `--workspace` — and the
-/// real binary — sees the other map. A per-crate test run cannot be trusted to
-/// settle a question about a dependency's features.
+/// Do not drop the sort: `cargo test -p pluto-engine` builds a `BTreeMap` and
+/// would pass without it.
 ///
 /// Each variant is tagged with a discriminant byte so `1` and `"1"` cannot
 /// collide, and lengths are hashed so `["a","b"]` cannot collide with
@@ -631,9 +622,8 @@ impl PromptTurnBudgetTracker {
     /// Note a dispatched batch, remembering what each call asked for so its
     /// outcome can be judged when it comes back.
     ///
-    /// Takes the calls rather than a count because the count alone cannot
-    /// answer the only question that matters here — whether this call has been
-    /// made before.
+    /// Takes the calls rather than a count: repetition detection needs each
+    /// call's identity.
     pub(super) fn record_dispatched_calls(&mut self, calls: &[ToolCall]) {
         self.tool_calls = self.tool_calls.saturating_add(calls.len());
         for call in calls {
@@ -1007,11 +997,8 @@ mod tests {
     /// The dimension is on by default and must be switchable off *in the
     /// format users actually write*.
     ///
-    /// This was a documentation-only promise once: `Option<NonZeroUsize>` gives
-    /// TOML no way to say `None`, so a default-on limit could not be disabled
-    /// while its doc comment said it could. Asserting through `toml::from_str`
-    /// rather than through a constructed struct is the point — a Rust-level
-    /// test would have passed the whole time.
+    /// TOML cannot spell `None`, so assert through `toml::from_str`; a
+    /// constructed struct would not prove a user can disable the limit.
     #[test]
     fn the_no_progress_limit_is_configurable_and_disableable_from_toml() {
         let parse = |src: &str| toml::from_str::<PromptTurnBudget>(src);
@@ -1098,9 +1085,8 @@ mod tests {
     }
 
     /// A budget large enough to overflow the monotonic clock is unreachable,
-    /// not imminent. Clamping the overflow to *now* used to turn the largest
-    /// expressible `max_active_secs` into immediate exhaustion — the exact
-    /// opposite of what the number asks for.
+    /// not imminent. Clamping the overflow to *now* would exhaust the largest
+    /// expressible `max_active_secs` immediately.
     #[tokio::test]
     async fn an_unrepresentable_active_limit_arms_no_deadline() {
         let mut tracker = PromptTurnBudgetTracker::new(PromptTurnBudget {

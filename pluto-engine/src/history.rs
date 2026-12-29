@@ -41,10 +41,9 @@ pub struct ToolCallOccurrence {
 pub enum SessionSelector {
     /// The most recent session recorded in this workspace.
     ///
-    /// The workspace is required rather than optional because "latest" without
-    /// one is what let a session started in a main checkout be resumed, with no
-    /// warning, from a git worktree beside it: the store is global to the
-    /// machine, so an unscoped "latest" reaches across every project on it.
+    /// The workspace is required rather than optional: the store is global to
+    /// the machine, so an unscoped "latest" reaches across every project on it,
+    /// including a git worktree beside this checkout.
     LatestIn(WorkspaceKey),
     /// One named session, wherever it ran. Cross-workspace resume stays
     /// possible on purpose — it is reported by [`ResumedSession::workspace`],

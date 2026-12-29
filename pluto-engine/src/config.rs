@@ -14,9 +14,9 @@ use std::time::Duration;
 #[derive(Debug, Error)]
 pub enum ConfigError {
     // The messages name the path but not the source: `#[source]` already puts
-    // the underlying error in the chain, and interpolating it here as well made
-    // every caller that walks the chain (the CLI's `{error:#}`) print the whole
-    // TOML parse diagnostic twice.
+    // the underlying error in the chain, and interpolating it here as well would
+    // make every caller that walks the chain (the CLI's `{error:#}`) print the
+    // whole TOML parse diagnostic twice.
     #[error("unable to read configuration {path}")]
     Read {
         path: PathBuf,
@@ -196,10 +196,6 @@ fn default_true() -> bool {
 }
 
 /// How a session keeps its request inside the model's context window.
-///
-/// Three behaviors that were previously two: `Auto` named "apply the
-/// window-derived byte budget", which is trimming, and nothing summarized
-/// anything. `Summarize` is the behavior the name `Auto` implied.
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, Default, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum CompactionMode {
@@ -835,9 +831,8 @@ pub struct AgentConfig {
     pub active_provider: String,
 }
 
-/// Hand-written so the derive could not drift from the serde field defaults:
-/// `derive(Default)` sets `active` to `""`, while an `[agent]` table that
-/// omits `active` deserializes to `"build"` — one missing key, two outcomes.
+/// Hand-written to match the serde field defaults: `derive(Default)` would set
+/// `active` to `""`, while an `[agent]` table that omits it gets `"build"`.
 impl Default for AgentConfig {
     fn default() -> Self {
         Self {
@@ -853,14 +848,12 @@ fn default_active_agent() -> String {
 
 /// The `[providers.*]` table: every declared endpoint, keyed by section name.
 ///
-/// One map, not a field per built-in provider. The typed fields were a second
-/// list of provider names living beside the closed [`ProviderKind`] that
-/// actually owns them, and the two could not be kept in agreement by the
-/// compiler: adding a provider meant editing the struct, `has_endpoint`,
-/// `selectable_bare_models` and `endpoint_config`, and forgetting one of them
-/// compiled. Section *names* now come from the config, which is the only thing
-/// that knows them; per-provider *defaults* (base URL, credential variable,
-/// anonymous fallback) come from `ProviderKind`, which is the only thing that
+/// One map, not a field per built-in provider. Typed fields would be a second
+/// list of provider names beside the closed [`ProviderKind`] that owns them,
+/// which the compiler cannot keep in agreement. Section *names* come from the
+/// config, which is the only thing that knows them; per-provider *defaults*
+/// (base URL, credential variable, anonymous fallback) come from
+/// `ProviderKind`, which is the only thing that
 /// can know those. Each fact is stated once.
 ///
 /// A section naming a provider that is not implemented — `google` — parses
@@ -874,15 +867,6 @@ pub struct ProvidersConfig(BTreeMap<String, EndpointConfig>);
 
 /// One `[providers.<name>]` section: where to reach an OpenAI-compatible
 /// endpoint, and the model to ask for when no catalog entry names one.
-///
-/// Named for what it is, not for the first vendor that used it. As
-/// `OpenRouterConfig` it was already the type behind *every* provider —
-/// opencode, lmstudio and every custom endpoint deserialized into it — so the
-/// name claimed a vendor relationship the type does not have, and reading
-/// `providers.lmstudio: OpenRouterConfig` invited the conclusion that lmstudio
-/// went through OpenRouter. The genuinely OpenRouter-specific code is the
-/// catalog sync in `runtime::models` and the `providers::openrouter` adapter,
-/// which keep the name because they earn it.
 #[derive(Debug, Deserialize)]
 pub struct EndpointConfig {
     #[serde(default)]
@@ -1129,7 +1113,7 @@ impl EngineConfig {
     ///
     /// The single merge point. Nothing else may re-derive descriptors — two
     /// places deciding what a model supports is how the picker and the request
-    /// builder end up disagreeing, which is the shape of the original bug.
+    /// builder end up disagreeing.
     ///
     /// Precedence is config-over-cache, per field: a synced entry supplies
     /// what the API knows, and any value the user wrote by hand wins over it.
@@ -1391,8 +1375,8 @@ mod tests {
         rendered
     }
 
-    /// R01. An inline `api_key` next to a syntax mistake put the key in the
-    /// startup error, which the CLI prints and users paste into issues.
+    /// An inline `api_key` next to a syntax mistake must not reach the startup
+    /// error, which the CLI prints and users paste into issues.
     #[test]
     fn a_malformed_config_keeps_an_inline_key_out_of_the_error() {
         let directory = tempfile::tempdir().expect("temp dir");
@@ -1629,10 +1613,9 @@ mod tests {
         }
     }
 
-    /// `max_turns` was removed, not renamed. The engine tolerates unknown keys
-    /// on purpose (a newer Pluto may write config an older binary reads), so
-    /// without this check a stale `max_turns` would be silently ignored and the
-    /// agent would run under a budget the user never chose.
+    /// The engine tolerates unknown keys (a newer Pluto may write config an
+    /// older binary reads), so `max_turns` needs an explicit rejection or the
+    /// agent silently runs under a budget the user never chose.
     #[test]
     fn the_removed_max_turns_key_is_rejected_with_its_replacement() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1761,8 +1744,7 @@ mod tests {
         assert_eq!(OpenAiRuntimeConfig::default().retry, defaults);
     }
 
-    /// `model` was required, so a `[runtime]` that existed only to tune retries
-    /// failed the whole config with "missing field `model`".
+    /// A `[runtime]` table that only tunes retries must not require `model`.
     #[test]
     fn a_runtime_section_may_exist_only_to_carry_retry() {
         let retry = load_retry("[runtime.retry]\nmax_attempts = 5\n").unwrap();

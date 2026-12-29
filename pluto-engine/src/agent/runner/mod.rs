@@ -435,8 +435,8 @@ impl AgentRunner {
     /// ~96% of all events, and their payload is the model's output — spraying
     /// it into a file on disk is exactly what a debug log should not do. But a
     /// `Notice` recorded as a bare `event_kind="notice"` cannot be told apart
-    /// from any other notice afterwards, which left "the model request ended
-    /// without a reply" uncountable across a 199 MB log; and `usage` is what
+    /// from any other notice afterwards, which would leave "the model request
+    /// ended without a reply" uncountable; and `usage` is what
     /// distinguishes a provider that returned nothing from a model that spent
     /// its whole output budget in the reasoning channel and had the truncation
     /// reported as `stop`.

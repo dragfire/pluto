@@ -4249,9 +4249,9 @@ mod tests {
     /// The session database must be owner-only from the moment it exists.
     ///
     /// `restrict_database_files` runs only after the pool has connected and
-    /// migrated, so before it a fresh database sat at the process umask. A
-    /// transcript quotes workspace source; another local user reading it for
-    /// even the length of a migration is the bug this closes.
+    /// migrated, so it cannot cover a fresh database until then. A transcript
+    /// quotes workspace source; another local user MUST NOT be able to read it
+    /// even for the length of a migration.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_new_database_is_owner_only_from_the_moment_it_exists() {
@@ -5326,9 +5326,7 @@ mod tests {
 
     /// Every role a conversation uses must survive the round trip it will
     /// actually make. `Role` carries two independent encodings — serde's and
-    /// sqlx's — and they had drifted apart: rows written as `"User"` could not
-    /// be decoded as `user`, so a whole session failed to load with
-    /// `invalid value "\"User\"" for enum Role`.
+    /// sqlx's — and if they disagree a whole session fails to load.
     #[tokio::test]
     async fn every_role_survives_a_save_and_load() {
         use crate::providers::{ToolCall, ToolCallId};

@@ -65,8 +65,7 @@ pub enum Baseline {
 }
 
 /// One tracked path's session: how the session changed it, and the digest the
-/// session's last mutation left behind.
-/// One tracked path's session. Fields stay private; only the type name is
+/// session's last mutation left behind. Fields stay private; only the type name is
 /// reachable within `crate::tools` so `ExecutionContext` can hold the ledger
 /// it sits in without exposing any of a path's tracking state.
 #[derive(Debug, Clone)]

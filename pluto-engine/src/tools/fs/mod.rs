@@ -101,7 +101,7 @@ fn mutation_report(
 /// What a blocking mutation worker needs besides the request itself.
 ///
 /// Bundled because every one of these travels to every mutation worker, and
-/// `cancel` was the argument that pushed the parameter lists past readable.
+/// passed separately they make the parameter lists unreadable.
 pub(crate) struct MutationEnv {
     pub(crate) limit: usize,
     pub(crate) lock_timeout: Duration,
@@ -458,9 +458,9 @@ fn check_expected_digest(path: &Path, expected: Option<&str>) -> Result<()> {
 /// the bare conflict message names only the rarer one. When the session's own
 /// ledger holds exactly what the file hashes to right now, the file demonstrably
 /// has *not* changed since Pluto scanned it, so the disagreement is in the
-/// caller's copy of the digest. Two incident failures were single adjacent
-/// transpositions of a correct digest; both were reported as concurrent edits,
-/// and both sent the agent looking for a writer that did not exist.
+/// caller's copy of the digest — a transposed pair of characters is enough.
+/// Reporting that as a concurrent edit sends the agent looking for a writer that
+/// does not exist.
 ///
 /// `known` is the ledger's digest for the path, read under the same mutation
 /// lock as `path` itself, so "unchanged" is a claim about one instant.
@@ -794,7 +794,7 @@ impl MutationLocks {
         // holds a second, so `> 1` keeps exactly the locks still in use. Both
         // the counts and the map are read under this one guard, and a caller
         // never drops its handle mid-section, so a lock cannot be swept out
-        // from under one. Without this the map only ever grew, retaining an
+        // from under one. Without this the map would only grow, retaining an
         // entry for every path ever mutated for the life of the process.
         // O(n) per acquisition, where n is bounded by the mutations in flight
         // plus those since the last sweep — a handful.
@@ -1127,7 +1127,7 @@ pub(crate) mod tests {
         assert!(fs::symlink_metadata(&target).unwrap().is_symlink());
     }
 
-    /// R08. A cancelled turn must not leave a rename behind it.
+    /// A cancelled turn must not leave a rename behind it.
     ///
     /// The token is cancelled before the call, so the tools reach their
     /// pre-commit check with the same state a cancellation mid-turn leaves,
@@ -2037,8 +2037,8 @@ pub(crate) mod tests {
     /// it from `commit_all`'s list of what landed.
     ///
     /// Driven through the real `stage`/`commit_all` pair rather than by
-    /// constructing a `CommitFailure`: the defect was that the caller ignored
-    /// the distinction, so supplying the variant would assume the answer. The
+    /// constructing a `CommitFailure`: what is under test is that the caller
+    /// honours the distinction, so supplying the variant would assume it. The
     /// parent is left writable and executable but unreadable, which is exactly
     /// the split that lets `rename` succeed and `File::open` fail.
     #[cfg(unix)]

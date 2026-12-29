@@ -388,8 +388,8 @@ mod tests {
         std::fs::write(dir.join(name), body).expect("write agent file");
     }
 
-    /// R20. Discovery propagated the first per-file error, so editing one
-    /// unused agent file made every other agent — the built-ins included —
+    /// Discovery must not propagate the first per-file error: one bad unused
+    /// agent file would make every other agent — the built-ins included —
     /// unavailable, and the session would not start.
     #[test]
     fn one_unloadable_file_does_not_discard_the_agents_beside_it() {
@@ -498,7 +498,7 @@ mod tests {
             .expect("a rejected file is reported, not fatal");
 
         // Refused and reported, rather than refused and fatal: it is one file
-        // in a discovered directory (R20). The built-in it tried to take the
+        // in a discovered directory. The built-in it tried to take the
         // name of is the thing that must survive.
         let failure = builder.failures().first().expect("the file is reported");
         assert!(failure.reason.contains("reserved"), "{failure:?}");

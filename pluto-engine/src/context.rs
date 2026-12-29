@@ -1288,10 +1288,9 @@ mod tests {
         }
 
         /// Prompt caches key on a shared prefix. Selecting the newest messages that
-        /// fit would advance the window's start on every append, so the prefix would
-        /// differ every call and the server would reprocess the whole prompt each
-        /// time — observed as a cache evicting gigabytes while one tool call
-        /// generated. The boundary must hold still between trims.
+        /// fit would advance the window's start on every append, so the server
+        /// would reprocess the whole prompt each call. The boundary must hold
+        /// still between trims.
         #[test]
         fn the_window_start_holds_still_while_messages_are_appended() {
             let budget = 8 * 1024;
@@ -1354,7 +1353,7 @@ mod tests {
             assert_eq!(prompts, ["add a /clear built-in command", "hey"]);
         }
 
-        /// The same regression against the drop path. A history of assistant
+        /// The drop path. A history of assistant
         /// reasoning has no tool results to elide, so stage 2 runs and the pinning
         /// logic is what has to keep the brief alive.
         #[test]
@@ -1721,11 +1720,8 @@ mod tests {
             assert_eq!(explicit_context_limit_tokens(usize::MAX, usize::MAX), None);
         }
 
-        /// Several OpenRouter catalog entries publish a maximum output equal to
-        /// the context window — `z-ai/glm-5.2:free` reports 256000 for both.
-        /// Reserving that leaves nothing, and the model was rejected at the
-        /// first prompt with "model context window is too small after output
-        /// and request overhead" immediately after being selected.
+        /// Some catalog entries publish a maximum output equal to the context
+        /// window. Reserving all of it would leave no room for the request.
         #[test]
         fn an_advertised_output_as_large_as_the_window_falls_to_the_structural_cap() {
             let budget =
@@ -1749,11 +1745,8 @@ mod tests {
             );
         }
 
-        /// `deepseek/deepseek-v4.1-flash` publishes `max_output_size = 943718`
-        /// against `max_context_size = 1048576` — 90% of the window. Subtracted
-        /// at face value it left a 265 KB history budget on a megabyte window,
-        /// and a session using 5% of its real context compacted on every turn
-        /// while the status line reported ample room.
+        /// A catalog maximum output can be 90% of the window; reserving it at
+        /// face value starves the history budget.
         ///
         /// The assertion is a floor on the share of the window that survives,
         /// not the exact budget: pinning the arithmetic would make this a second

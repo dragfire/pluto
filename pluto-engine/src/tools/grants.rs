@@ -1,9 +1,8 @@
 //! What a host-approval grant is *about*, and the rules that reuse one.
 //!
 //! A grant has to answer "does this new call fall under something the user
-//! already approved?". Answering it from the tool name alone — which is what
-//! the session-grant set did before this module existed — means approving one
-//! `bash` call authorizes every later `bash` call, including ones the user
+//! already approved?". Answering it from the tool name alone means approving
+//! one `bash` call authorizes every later `bash` call, including ones the user
 //! would have refused. Answering it from the raw argument string is worse: it
 //! looks precise and is not, because a shell expands what it is given.
 //!

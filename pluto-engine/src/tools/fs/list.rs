@@ -1,7 +1,7 @@
 //! `list_directory`: a sorted, depth-bounded view of a directory.
 //!
-//! The tool whose absence was most expensive. Without it "what is in here" has
-//! to go through `bash("ls -la")`, which costs a turn per directory, never
+//! Without it "what is in here" has to go through `bash("ls -la")`, which
+//! costs a turn per directory, never
 //! collapses in the transcript (a shell command's *command* is the thing worth
 //! reading, so `bash` calls deliberately do not group), and returns a listing
 //! padded with permissions and timestamps nobody asked for.
@@ -270,8 +270,7 @@ mod tests {
 
     fn summary(output: &str) -> serde_json::Value {
         let mut value = parsed(output);
-        // `entries` is the list itself; its length is the count the old
-        // `--- summary ---` tail carried as a field.
+        // `entries` is the list itself; its length is the count.
         let count = value["entries"].as_array().unwrap().len();
         value["entries"] = serde_json::json!(count);
         value

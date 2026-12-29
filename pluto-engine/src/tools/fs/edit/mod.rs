@@ -72,23 +72,13 @@ impl Tool for EditFileTool {
          authoring a unique anchor per call site. Returns one unified diff."
     }
 
-    /// Plain derived schema. A `oneOf` over the two request shapes was tried
-    /// here and reverted; do not re-add it without new evidence.
+    /// Plain derived schema. Do not add a `oneOf` over the two request shapes
+    /// without measurements: although `required` cannot say "exactly one of two
+    /// groups", a paired sweep showed `oneOf` *increases* null-filled calls.
     ///
-    /// The reasoning was sound and the measurement disagreed. `files` forced
-    /// `absolute_path` and `edits` to become optional, and three
-    /// independently-optional properties invite a model to emit all of them
-    /// with nulls; `required` cannot say "exactly one of two groups" and
-    /// `oneOf` can. In a paired 10-trial sweep against the same fixture it made
-    /// the metric it targeted worse — null-filled calls went 11 to 20, and the
-    /// `{"files": null}` shape specifically went 2 to 7. The likely reading is
-    /// that naming `files` as a co-equal branch made a model likelier to reach
-    /// for it and then null it.
-    ///
-    /// What carried the improvement instead was the refusal text in
-    /// `normalize_shape`, which hands back a literal call to copy. Schema hints
-    /// are a guess about what a model attends to; the error message is read by
-    /// definition.
+    /// The refusal text in `normalize_shape` hands back a literal call to copy.
+    /// Schema hints are a guess about what a model attends to; the error message
+    /// is read by definition.
     fn schema(&self) -> serde_json::Value {
         schema_json::<EditFileArgs>()
     }
@@ -419,10 +409,9 @@ fn plan_file(
         }
         let old_text = canonicalize_line_endings(&edit.old_text, ending);
         let new_text = canonicalize_line_endings(&edit.new_text, ending);
-        // Compared *after* canonicalization. Raw-comparing let a hunk whose two
-        // sides differ only in line endings through on a CRLF file: both sides
-        // canonicalized to the same bytes, so it reported a replacement and an
-        // empty diff while changing nothing.
+        // Compare *after* canonicalization. Comparing raw would let a hunk
+        // whose sides differ only in line endings through on a CRLF file: it
+        // would report a replacement and an empty diff while changing nothing.
         if old_text == new_text {
             diagnostics.push(Rejection::NoOpHunk { index });
             continue;
@@ -491,12 +480,10 @@ fn plan_file(
             if other.start >= span.end {
                 break;
             }
-            // No same-hunk guard is needed, and one was removed from here:
-            // `match_indices` yields non-overlapping matches, so a
-            // `replace_all` hunk's spans are disjoint by construction and a
-            // later one always starts at or after the previous one ends —
-            // caught by the `break` above. A guard against equal indices was
-            // unreachable, and no mutation of it could fail a test.
+            // No same-hunk guard is needed: `match_indices` yields
+            // non-overlapping matches, so a `replace_all` hunk's spans are
+            // disjoint by construction and a later one always starts at or
+            // after the previous one ends — caught by the `break` above.
             //
             // Both sides matched the file, but neither is re-sendable as it
             // stands, so they are excluded from the resolved list below.
@@ -520,11 +507,9 @@ fn plan_file(
         }
     }
     if !diagnostics.is_empty() {
-        // Counted by variant, not logged as prose. Six changes shipped to this
-        // tool to reduce model friction and nothing measured which of them
-        // fired: this is how the next such change gets evidence instead of an
-        // argument, and how a regression in a rejection path shows up without
-        // waiting for a test to be written for it.
+        // Counted by variant, not logged as prose, so a change to reduce model
+        // friction can be measured and a regression in a rejection path shows
+        // up without a test written for it.
         for rejection in &diagnostics {
             tracing::info!(
                 target: "pluto::tools::edit",
@@ -1225,7 +1210,7 @@ impl Runner {
     /// The other half: interior whitespace is not indentation, and an anchor
     /// that disagrees with the file *inside* a line is text the model got
     /// wrong rather than text it re-indented. That still refuses, with the
-    /// near-miss echo it always had.
+    /// near-miss echo.
     #[tokio::test]
     async fn interior_whitespace_drift_is_still_refused_with_the_actual_line() {
         let (root, ctx) = context(1024, 1024);
@@ -1919,9 +1904,8 @@ impl Runner {
         assert_eq!(fs::read_to_string(&path).unwrap(), "bb");
     }
 
-    /// A replace-all hunk contributes many spans, so a colliding neighbour used
-    /// to be named once per span. The batch is still refused; the point is that
-    /// the message stays readable.
+    /// A replace-all hunk contributes many spans; a colliding neighbour must be
+    /// named once, not once per span, so the refusal stays readable.
     #[tokio::test]
     async fn a_replace_all_collision_is_reported_once_not_once_per_span() {
         let (root, ctx) = context(4096, 4096);
@@ -2101,11 +2085,9 @@ impl Runner {
         );
     }
 
-    /// Found by `edit_invariants`, minimal input `" <0>é"`. The drift branch
-    /// reported its end line by probing `line_of(text, to - 1)`, and `to - 1`
-    /// is an arbitrary byte: here it landed inside `é` and panicked the worker
-    /// instead of returning a near-miss message. One multi-byte character in a
-    /// one-line file was enough.
+    /// The drift branch must not probe `to - 1` for its end line: that is an
+    /// arbitrary byte, here inside `é`, and it would panic the worker instead of
+    /// returning a near-miss message.
     #[tokio::test]
     async fn a_near_miss_ending_inside_a_multibyte_char_does_not_panic() {
         let (root, ctx) = context(1024, 4096);
@@ -2457,19 +2439,14 @@ impl Runner {
         assert_eq!(fs::read(&path).unwrap(), before);
     }
 
-    /// The direction that actually occurs, and the one the first version of
-    /// this probe could not see: the *file* carries the non-breaking space and
-    /// the model types clean ASCII. Models emit ASCII; files acquire look-alikes
-    /// from editors, rendered docs, and paste.
-    ///
-    /// Observed live — a free-tier model spent six turns and three failed edits
-    /// on exactly this, never identified the character, and recovered only by
-    /// blindly shortening its anchor.
+    /// The direction that actually occurs: the *file* carries the non-breaking
+    /// space and the model types clean ASCII. Models emit ASCII; files acquire
+    /// look-alikes from editors, rendered docs, and paste.
     #[tokio::test]
     async fn a_confusable_in_the_file_is_named_when_the_anchor_is_clean() {
         let (root, ctx) = context(1024, 1024);
         let path = root.path().join("main.rs");
-        // The file has the NBSP, exactly as the live fixture did.
+        // The file has the NBSP; the anchor does not.
         fs::write(
             &path,
             "fn main() {\n    let total\u{00A0}= compute();\n    println!(\"{}\", total);\n}\n",
@@ -2583,10 +2560,8 @@ impl Runner {
     }
 
     /// `files` is the field a model reaches for on precisely the multi-file
-    /// renames most likely to be double-encoded, and it was left rejecting the
-    /// shape `edits` accepts. Observed live: the model reasoned its way to the
-    /// multi-file API unprompted and had the call thrown out with `invalid
-    /// type: string ..., expected a sequence`.
+    /// renames most likely to be double-encoded, so it must accept the shape
+    /// `edits` accepts.
     #[tokio::test]
     async fn a_stringified_files_batch_is_accepted() {
         let (root, ctx) = context(4096, 4096);
@@ -2642,8 +2617,7 @@ impl Runner {
 
     /// An explicit `null` means the field was not supplied. Left to serde it
     /// becomes `invalid type: null, expected struct TextEdit`, which describes
-    /// the encoding rather than the mistake — three calls in one session got
-    /// exactly that and learned nothing from it.
+    /// the encoding rather than the mistake.
     #[tokio::test]
     async fn a_null_edits_field_reports_the_missing_field_not_the_json_type() {
         let (root, ctx) = context(1024, 1024);
@@ -2722,9 +2696,6 @@ impl Runner {
         assert!(error.contains("at lines 1, 3"), "{error}");
     }
 
-    /// A model that sends `edits` as a JSON *string* meant the array it wrote.
-    /// Observed live: three turns lost to `invalid type: string`, after which
-    /// the model gave up on batching for the rest of the session.
     #[tokio::test]
     async fn a_stringified_edits_array_is_accepted() {
         let (root, ctx) = context(1024, 1024);
@@ -2831,8 +2802,8 @@ impl Runner {
     }
 
     /// The leniency that accepts a bare edit object must not cost every genuine
-    /// typo its message. `#[serde(untagged)]` did exactly that: both variants'
-    /// errors were discarded for "data did not match any variant".
+    /// typo its message, which rules out `#[serde(untagged)]`: it discards both
+    /// variants' errors for "data did not match any variant".
     #[tokio::test]
     async fn a_mistyped_edit_field_still_names_the_field() {
         let (root, ctx) = context(1024, 1024);
@@ -2892,13 +2863,10 @@ impl Runner {
         }
     }
 
-    /// The exact payloads a 20-trial sweep produced. Making `absolute_path`
-    /// and `edits` optional so `files` could exist turned the schema into three
-    /// independently-optional properties, and models fill those in with `null`
-    /// — 11 rejections across 20 trials, the most common shape failure of the
-    /// run. The call carries no request, so it must still fail; what it must
-    /// not do is answer with a restatement of the signature the model already
-    /// has.
+    /// `absolute_path`, `edits` and `files` are independently optional, and
+    /// models fill them in with `null`. Such a call carries no request, so it
+    /// must still fail; what it must not do is answer with a restatement of the
+    /// signature the model already has.
     #[tokio::test]
     async fn an_all_null_call_is_told_what_to_send_instead() {
         let (root, ctx) = context(1024, 1024);
@@ -2955,9 +2923,6 @@ impl Runner {
         );
     }
 
-    /// A model that spells a boolean as a string meant the boolean. This was
-    /// the most common argument-shape rejection left after the stringified
-    /// array was fixed, and it appeared in both models tested.
     #[tokio::test]
     async fn a_boolean_spelled_as_a_string_is_accepted() {
         let (root, ctx) = context(1024, 1024);
@@ -3120,11 +3085,9 @@ impl Runner {
         assert!(error.contains("maximum size of 8 bytes"), "{error}");
         assert_eq!(fs::read(&path).unwrap(), before);
     }
-    /// Found by `edit_invariants`. Overlap reporting scanned only adjacent
-    /// pairs of the sorted spans, so an outer hunk swallowing two hunks that do
-    /// not touch each other named one of them and stayed silent about the
-    /// other — against a documented promise that every invalid entry is
-    /// reported so one retry can fix them all.
+    /// Scanning only adjacent pairs of the sorted spans is not enough: an outer
+    /// hunk can swallow two hunks that do not touch each other, and every
+    /// invalid entry is reported so one retry can fix them all.
     #[tokio::test]
     async fn an_outer_hunk_names_every_span_it_swallows() {
         let (root, ctx) = context(4096, 8192);
@@ -3156,9 +3119,8 @@ impl Runner {
         assert_eq!(fs::read(&path).unwrap(), before);
     }
     /// Line-ending canonicalization must not smuggle a no-op past validation.
-    /// The raw sides differ, so a check made before canonicalization let this
-    /// through; both sides then canonicalized to the same bytes and the call
-    /// reported a replacement with an empty diff, having changed nothing.
+    /// The raw sides differ and canonicalize to the same bytes, so the check
+    /// must run after canonicalization.
     #[tokio::test]
     async fn a_hunk_differing_only_in_line_endings_is_a_no_op() {
         let (root, ctx) = context(4096, 4096);
@@ -3398,16 +3360,13 @@ impl Runner {
 
     /// Trimming a multi-file batch must revoke *every* file it authorized.
     ///
-    /// The batch refreshes the read ledger once per file, so a result that
-    /// carried only the first path left files two and three vouched for after
-    /// the trim removed the very output that showed their new contents — the
-    /// gate then authorizes an edit against bytes the model cannot see.
+    /// The batch refreshes the read ledger once per file, so a result carrying
+    /// only some paths leaves the others vouched for after the trim removes the
+    /// output that showed their new contents.
     ///
-    /// Driven through the real tool and the real `forget_call` rather than by
-    /// asserting on the metadata: the defect was that the recorded set was
-    /// too small, and checking the set the tool reports would just restate
-    /// whatever it happens to report. What matters is that the *next* edit is
-    /// refused.
+    /// Driven through the real tool and the real `forget_call`: asserting on
+    /// the metadata would just restate whatever set the tool reports. What
+    /// matters is that the *next* edit is refused.
     #[tokio::test]
     async fn trimming_a_multi_file_batch_revokes_every_file_it_authorized() {
         let (root, ctx) = context(8192, 8192);
@@ -3443,9 +3402,8 @@ impl Runner {
         // shows any of the three files' post-images any more.
         ctx.forget_call("the-batch");
 
-        // The last file is the one a single-path ledger would have kept
-        // authorized; every file is checked so the assertion does not depend on
-        // which path a regression happens to retain.
+        // Every file is checked so the assertion does not depend on which path
+        // a regression happens to retain.
         for path in [&first, &second, &third] {
             let error = execute(
                 &EditFileTool,

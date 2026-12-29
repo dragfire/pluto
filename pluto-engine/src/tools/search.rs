@@ -565,8 +565,7 @@ mod tests {
 
     fn summary(output: &str) -> serde_json::Value {
         let mut value = parsed(output);
-        // `matches` is the list itself; its length is the count the old
-        // `--- summary ---` tail carried as a field.
+        // `matches` is the list itself; its length is the count.
         let count = value["matches"].as_array().unwrap().len();
         value["matches"] = serde_json::json!(count);
         value

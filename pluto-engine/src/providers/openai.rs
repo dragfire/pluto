@@ -100,9 +100,7 @@ impl ExtraBody {
 pub struct OpenAiCompatibleProvider {
     client: reqwest::Client,
     /// The chat-completions URL, not the API root. Constructors normalize a
-    /// configured base URL into one (`providers::chat_completions_url`); this
-    /// field was called `base_url`, and the openrouter constructor read that
-    /// name literally and posted to the API root.
+    /// configured base URL into one (`providers::chat_completions_url`).
     endpoint: String,
     model: String,
     api_key: SecretString,
@@ -348,8 +346,8 @@ impl SseStreamParser for OpenAiParser {
     ///
     /// Some endpoints legitimately omit `[DONE]`; none omit `finish_reason`
     /// as well. Without either, the stream was interrupted, and reporting it
-    /// as a finished turn made a dropped connection indistinguishable from a
-    /// short answer.
+    /// as a finished turn would make a dropped connection indistinguishable from
+    /// a short answer.
     fn on_eof(&mut self) -> Result<Vec<StreamEvent>> {
         let Some(stop_reason) = self.pending_stop.take() else {
             return Err(ProviderError::TransportMessage {
@@ -412,7 +410,7 @@ impl SseStreamParser for OpenAiParser {
         };
 
         // `error` is a reason the turn did *not* finish, but the reason mapping
-        // in step 5 has a catch-all that turned it into `EndTurn` — which
+        // in step 5 has a catch-all that would turn it into `EndTurn` — which
         // `on_eof` then accepts as proof the model was done. OpenRouter sets it
         // on a committed stream that failed, and not always beside a top-level
         // error envelope for the check above to have caught.
@@ -535,8 +533,8 @@ impl SseStreamParser for OpenAiParser {
 /// Encode history into the `messages` array of a chat-completions request.
 ///
 /// A free function rather than a closure inside `stream` so it can be tested
-/// without a live endpoint. This is the shape a provider rejects the whole
-/// request over, and the reasoning replay it does was learned exactly that way.
+/// without a live endpoint. A provider rejects the whole request over this
+/// shape, including a wrong reasoning replay.
 fn encode_messages(history: &[Message]) -> Vec<serde_json::Value> {
     let thinking_session = history.iter().any(|msg| msg.reasoning.is_some());
     history
@@ -1470,10 +1468,9 @@ mod tests {
         assert!(encoded[0].get("reasoning_content").is_none());
     }
 
-    /// A thinking model does not think on every turn — 9 of 51 assistant rows
-    /// in the session that first hit this were tool-call-only with no reasoning.
-    /// DeepSeek still wants the key on them, and one bare row anywhere in the
-    /// window 400s every later request in the session.
+    /// A thinking model does not think on every turn, yet DeepSeek wants the
+    /// key on every assistant row: one bare row anywhere in the window 400s
+    /// every later request in the session.
     #[test]
     fn an_established_thinking_session_sends_empty_reasoning_on_the_turns_without_any() {
         let encoded = encode_messages(&[
@@ -1955,9 +1952,9 @@ mod tests {
         payload
     }
 
-    /// The full matrix, because every cell of it shipped as a 400 at some
-    /// point: the wire spelling is the model's, and the absence of a choice is
-    /// an absent key rather than a level called "none".
+    /// The full matrix, because a wrong cell is a 400: the wire spelling is the
+    /// model's, and the absence of a choice is an absent key rather than a level
+    /// called "none".
     #[test]
     fn the_reasoning_parameter_matches_the_models_spelling() {
         assert_eq!(
@@ -1970,9 +1967,8 @@ mod tests {
         );
     }
 
-    /// This is the regression. `"none"` is not a reasoning level; endpoints
-    /// that accept only `low|medium|high` answered 400 to it, and Pluto sent
-    /// it on every request where the user had expressed no preference.
+    /// `"none"` is not a reasoning level: endpoints that accept only
+    /// `low|medium|high` answer 400 to it, so no preference must send no key.
     #[test]
     fn no_selected_effort_omits_the_key_rather_than_sending_none() {
         for style in [ReasoningStyle::Nested, ReasoningStyle::Flat] {

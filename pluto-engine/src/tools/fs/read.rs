@@ -209,9 +209,9 @@ impl Tool for ReadFileTool {
 
 /// A read's output plus what it establishes about the file.
 ///
-/// The two are not the same question, and were one field until a ranged
-/// `include_metadata` read — which walks to EOF and therefore *does* know the
-/// revision — was refused a subsequent edit as though it had never looked.
+/// The two are not the same question: a ranged `include_metadata` read walks to
+/// EOF and therefore *does* know the revision, so one field would refuse a
+/// subsequent edit as though it had never looked.
 /// `whole_file` is set only when the complete contents were returned;
 /// `revision` is set whenever the scan reached EOF, so `whole_file.is_some()`
 /// implies `revision.is_some()`.
@@ -343,7 +343,7 @@ fn read_file(
         let line_number = total_lines;
         if line_number >= start && line_number <= requested_end && !budget_exhausted {
             // Only returned lines are decoded. A stray byte deep in an
-            // otherwise-readable file no longer fails a read that never reaches
+            // otherwise-readable file does not fail a read that never reaches
             // it, and the offending line is named when one does.
             let line = std::str::from_utf8(&raw).with_context(|| {
                 format!("line {line_number} is not valid UTF-8; read_file supports UTF-8 text files only")
@@ -494,9 +494,9 @@ fn footer_reserve(max_lines: usize, start: usize) -> Result<usize> {
 /// the session's revision ledger, so a later `edit_file` refuses the path as
 /// never read. The refusal text cannot explain *why* — it sees only an empty
 /// ledger entry — so the explanation has to be attached here, at the call that
-/// caused it. The observed failure was twelve ranged reads of one 3,000-line
-/// file followed by a refused edit; "call read_file on it before editing" is a
-/// loop for that caller, because another ranged read records nothing either.
+/// caused it. "Call read_file on it before editing" alone is a loop for a
+/// caller doing ranged reads, because another ranged read records nothing
+/// either.
 const PARTIAL_READ_ADVISORY: &str = "\n[read_file] This read stopped before the end of the \
 file (a range was requested, or the output budget was reached), so this session cannot \
 vouch for the rest of it and edit_file will refuse this path as not read in this session. \
@@ -967,7 +967,7 @@ mod tests {
         assert_eq!(metadata["sha256"], sha256_file(&path).unwrap());
     }
 
-    /// R07. A line that ends exactly on the limit is readable; one byte more
+    /// A line that ends exactly on the limit is readable; one byte more
     /// is refused as an over-long line, not as a window past the limit.
     #[tokio::test]
     async fn a_line_ending_exactly_on_the_scan_limit_still_reads() {

@@ -927,11 +927,8 @@ mod run_loop_integration {
 
     /// A provider configured mid-session becomes usable without restarting.
     ///
-    /// The registry used to be built once at launch, so the first run of a
-    /// fresh install ended with "restart pluto to use it" — the first thing a
-    /// new user had to do was quit. `reload_providers` swaps the registry and
-    /// the resolver together, and the selection that failed before the reload
-    /// succeeds after it.
+    /// `reload_providers` swaps the registry and the resolver together, and the
+    /// selection that fails before the reload succeeds after it.
     #[tokio::test]
     async fn reloading_providers_makes_a_previously_unknown_provider_selectable() {
         let store = Arc::new(History::in_memory().await.unwrap());
@@ -2131,11 +2128,10 @@ tools = "maybe"
             .collect()
     }
 
-    /// Regression: a large generated file used to be invisible until its
-    /// complete tool-call JSON reached the runner. Drive the production runner
-    /// boundary rather than asserting the parser's struct directly: the UI
-    /// only receives this liveness event if the runner forwards it ahead of
-    /// the real `ToolStarted` lifecycle.
+    /// A large generated file must be visible before its complete tool-call
+    /// JSON arrives. Drive the production runner boundary rather than asserting
+    /// the parser's struct: the UI only receives this liveness event if the
+    /// runner forwards it ahead of the real `ToolStarted` lifecycle.
     #[tokio::test]
     async fn file_tool_draft_is_forwarded_before_execution_starts() {
         let (_runner, events) = run_scripted_turn(
@@ -2243,8 +2239,8 @@ tools = "maybe"
         );
     }
 
-    /// Regression: a turn that dispatched tools and then closed on reasoning
-    /// alone. Tool activity is not evidence of a reply — the cemented tool
+    /// A turn that dispatches tools and then closes on reasoning alone. Tool
+    /// activity is not evidence of a reply — the cemented tool
     /// rails sit above a turn that silently ended, which reads as one still
     /// thinking, so the empty final response gets the same notice a
     /// first-call empty reply gets.
@@ -2553,7 +2549,7 @@ tools = "maybe"
             .expect("actor loop failed");
     }
 
-    /// The lost-prompt defect, at the actor-loop level: a `Prompt` sent while
+    /// At the actor-loop level: a `Prompt` sent while
     /// `CancelRequested` is still in flight (the engine has not yet reached
     /// `Idle`/emitted `PromptTurnCancelled`) must be dropped, not silently start a
     /// second turn interleaved with the first's teardown. This is the engine
@@ -2586,9 +2582,9 @@ tools = "maybe"
         })
         .await;
 
-        // Back-to-back on the same channel, no gap: exactly the sequence the
-        // review called out — CancelRequested, then a new Prompt, before the
-        // engine has reported LlmCancelled/PromptTurnCancelled.
+        // Back-to-back on the same channel, no gap: CancelRequested, then a
+        // new Prompt, before the engine has reported
+        // LlmCancelled/PromptTurnCancelled.
         input_tx.send(AgentInput::CancelRequested).await.unwrap();
         input_tx
             .send(AgentInput::Prompt("new request".into()))
@@ -2795,9 +2791,9 @@ tools = "maybe"
                     AgentEvent::BudgetExhausted { kind, limit, usage } => {
                         break (kind, limit, usage);
                     }
-                    // The whole point of the redesign: exhaustion is not an
-                    // error, so one arriving here is a regression rather than
-                    // an alternative spelling of the same outcome.
+                    // Exhaustion is not an error, so one arriving here is a
+                    // regression rather than an alternative spelling of the
+                    // same outcome.
                     AgentEvent::Error(message) => {
                         panic!("budget exhaustion must not surface as an error: {message}")
                     }
@@ -3275,11 +3271,8 @@ tools = "maybe"
     }
 
     /// The budget is per-prompt-turn, not session-lifetime: several sequential
-    /// prompts, each far under the limit, must all succeed. Before the
-    /// original fix, the counter was declared once outside the input loop and
-    /// only ever incremented, so this session died partway through even
-    /// though no single prompt came close to the limit. The tracker keeps that
-    /// property by construction — it is rebuilt on every accepted prompt.
+    /// prompts, each far under the limit, must all succeed. The tracker has
+    /// this property by construction — it is rebuilt on every accepted prompt.
     #[tokio::test]
     async fn multi_prompt_budget_is_per_prompt_turn_not_session_lifetime() {
         let store = Arc::new(History::in_memory().await.unwrap());
@@ -4099,9 +4092,9 @@ tools = "maybe"
     /// which asserts a two-message history. These cover the *loop-less* half:
     /// the mock drivers replace `run_loop` on the channel boundary, so nothing
     /// consumes `AgentInput::Prompt` and no accept path records it — the
-    /// frontend calls `record_prompt` itself. A frontend that also wrote the
-    /// message directly to the store (as `pluto-cli` once did) would duplicate
-    /// it, which is what these tests exist to catch.
+    /// frontend calls `record_prompt` itself. A frontend that also writes the
+    /// message directly to the store would duplicate it, which is what these
+    /// tests exist to catch.
     mod prompt_recording {
         use super::*;
 
@@ -4460,8 +4453,7 @@ tools = "maybe"
                 &queued,
                 AgentEvent::AgentSwitchQueued { agent } if agent == "reader"
             ));
-            // Still the old agent: a queued switch that had already taken
-            // effect would be the bug this design exists to prevent.
+            // Still the old agent: a queued switch must not take effect yet.
             assert_eq!(runner.selection().agent, "test");
 
             input_tx.send(AgentInput::CancelRequested).await.unwrap();
@@ -4527,9 +4519,9 @@ tools = "maybe"
             handle.await.unwrap().unwrap();
         }
 
-        /// The turn limit used to be read once at boot, so a swapped-in agent
-        /// ran under the previous agent's budget. The tracker snapshots the
-        /// spec at the accepted prompt, which must be the *current* agent's.
+        /// A swapped-in agent must run under its own budget, not the previous
+        /// agent's: the tracker snapshots the spec at the accepted prompt,
+        /// which must be the *current* agent's.
         #[tokio::test]
         async fn a_swapped_in_agent_brings_its_own_budget() {
             let provider = LoopingProvider {
@@ -4924,18 +4916,15 @@ tools = "maybe"
         /// actor, staggered across the timer so no single interleaving is
         /// assumed.
         ///
-        /// This is a liveness check, not the regression guard for the
-        /// input-drain bug it was written alongside. The window in which
-        /// cleanup can swallow a queued control input is the sub-millisecond
-        /// span of `halt_background_work` plus the drain itself, and this test
-        /// verifiably does *not* hit it: reintroducing the bug leaves it
-        /// green, because a shutdown arriving even slightly later is received
-        /// normally on the next pass of the loop. The guard for that bug is
+        /// This is a liveness check, not a guard against cleanup swallowing a
+        /// queued control input. That window is the sub-millisecond span of
+        /// `halt_background_work` plus the drain, and this test does *not* hit
+        /// it: a shutdown arriving even slightly later is received on the next
+        /// pass of the loop. The guard is
         /// `runner::tests::cleanup_drops_prompt_turn_traffic_and_keeps_control_inputs`,
-        /// which drives the drain directly and does fail when it regresses.
-        /// What this test still earns: it exercises the real actor across the
-        /// deadline and would catch a shutdown path that deadlocks or never
-        /// terminates.
+        /// which drives the drain directly. This test exercises the real actor
+        /// across the deadline and catches a shutdown path that deadlocks or
+        /// never terminates.
         #[tokio::test]
         async fn a_shutdown_racing_the_deadline_still_stops_the_actor() {
             for offset_millis in [0, 500, 1_000, 1_050, 1_500] {
@@ -5176,10 +5165,8 @@ tools = "maybe"
     /// A real history trim must revoke the evidence a mutation established.
     ///
     /// Driven through the runner's own trim handling, not a hand-placed
-    /// `forget_call`. An earlier version of this guard performed a real write
-    /// and then called `forget_call` itself, which proved the runner *records*
-    /// artifacts but never that anything invalidates them: deleting the trim
-    /// loop entirely left it green.
+    /// `forget_call`: calling it from the test would prove that the runner
+    /// *records* artifacts but never that anything invalidates them.
     ///
     /// Here the write result is large, the history budget is small, and the
     /// second request's assembly elides that result. The runner turns the
@@ -5898,8 +5885,7 @@ mod provider_retry {
         }
     }
 
-    /// The failure that took down the live sessions: an upstream's own 500,
-    /// reported inside a 200 stream.
+    /// An upstream's own 500, reported inside a 200 stream.
     fn upstream_500() -> ProviderError {
         ProviderError::Protocol {
             provider: "flaky".to_string(),

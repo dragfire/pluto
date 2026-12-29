@@ -289,10 +289,9 @@ impl ReadLedgerHandle {
 /// Free function rather than a method on either ledger type because both the
 /// handle and the context write records and neither owns the rule.
 ///
-/// `digest` is the revision being recorded, which `RevisionOnly` needs: the
-/// first version of this took only the evidence kind, and a ranged
-/// `include_metadata` read of a file the session had just written whole
-/// therefore erased its own visibility. The stateful sweep caught it.
+/// `digest` is the revision being recorded, which `RevisionOnly` needs: without
+/// it, a ranged `include_metadata` read of a file the session had just written
+/// whole would erase its own visibility.
 fn resolve_visibility(previous: Option<&ReadRecord>, digest: &str, evidence: ReadEvidence) -> bool {
     // Both non-`Whole` arms ask the same question — "is the content that was
     // visible the content this call is speaking about?" — and differ only in
@@ -381,10 +380,9 @@ impl std::fmt::Debug for MutationProgressObserver {
 /// Ownership of the blocking workers that change files.
 ///
 /// `spawn_blocking` closures cannot be aborted — the pinned Tokio source says
-/// so — so cancelling a tool call aborted the async wrapper and left the
-/// worker running: the turn reported cancelled and the composer came back
-/// while a rename was still to come. This gives those workers a token to stop
-/// at and a place to be waited on.
+/// so — so aborting a tool call's async wrapper leaves the worker running: a
+/// turn could report cancelled while a rename is still to come. This gives those
+/// workers a token to stop at and a place to be waited on.
 #[derive(Debug, Clone)]
 pub struct MutationSupervisor {
     state: Arc<Mutex<MutationSupervisorState>>,
@@ -743,9 +741,7 @@ impl ExecutionContext {
     /// for tests: a 4 KiB output budget truncates ordinary source files
     /// mid-read, and an empty exclusion list leaves provider credentials
     /// readable by `bash`. Named for its audience so production paths reach
-    /// for [`Self::with_policy`] and a configured policy instead — the
-    /// interactive TUI once took these defaults by calling a plausible-looking
-    /// `new`, and paginated every read for it.
+    /// for [`Self::with_policy`] and a configured policy instead.
     pub fn with_test_policy(workspace_root: PathBuf) -> Self {
         Self::with_policy(workspace_root, ExecutionPolicy::default())
     }
@@ -1510,7 +1506,7 @@ mod tests {
         assert!(ctx.resolve_write_target("escape/file").is_err());
     }
 
-    /// R10. A root that cannot be canonicalized is not a root: every path
+    /// A root that cannot be canonicalized is not a root: every path
     /// check compares against it, so keeping the unresolved path silently
     /// weakens all of them.
     #[test]
@@ -1524,7 +1520,7 @@ mod tests {
             error.to_string().contains("could not be resolved"),
             "{error}"
         );
-        // The lenient constructor is test-only and keeps the old behavior.
+        // The lenient constructor is test-only and keeps the unresolved root.
         assert_eq!(
             ExecutionContext::with_policy(missing.clone(), ExecutionPolicy::default())
                 .workspace_root(),
@@ -1532,8 +1528,8 @@ mod tests {
         );
     }
 
-    /// R08. `settle` must not return while a blocking worker is still able to
-    /// touch the filesystem. Aborting the async wrapper never stopped one.
+    /// `settle` must not return while a blocking worker is still able to touch
+    /// the filesystem. Aborting the async wrapper does not stop one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn settle_waits_for_a_worker_that_has_already_started() {
         let context = ExecutionContext::with_test_policy(std::env::temp_dir());

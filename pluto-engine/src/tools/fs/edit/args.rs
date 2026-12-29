@@ -1,6 +1,6 @@
 //! The shapes `edit_file` accepts, and the leniencies that widen them.
 //!
-//! Every coercion here exists because a model sent that shape and was refused.
+//! Every coercion here exists because models send that shape.
 //! Kept apart from the planner so a change to what is *accepted* cannot quietly
 //! become a change to what is *done*.
 
@@ -92,7 +92,7 @@ pub(super) struct TextEdit {
 
 /// Dispatched on the JSON type rather than with `#[serde(untagged)]`.
 ///
-/// `untagged` looked like the obvious encoding and is the wrong one here: it
+/// `untagged` looks like the obvious encoding and is the wrong one here: it
 /// tries every variant and, on failure, discards both variants' errors for
 /// `data did not match any variant of untagged enum OneOrMany`. That message
 /// replaces `unknown field 'new_txt', expected 'old_text', 'new_text',
@@ -128,10 +128,8 @@ pub(super) fn from_edit_value(value: serde_json::Value) -> serde_json::Result<Ve
 
 /// A boolean that a model may have spelled as a string.
 ///
-/// `"replace_all": "true"` was the single most common argument-shape rejection
-/// left in a 20-trial sweep, appearing in both models tested. It is the same
-/// double-encoding that produces a stringified `edits` array, and the same
-/// trade applies: the intent is not in doubt, and refusing costs a round trip.
+/// `"replace_all": "true"` is a common double-encoding, like a stringified
+/// `edits` array: the intent is not in doubt, and refusing costs a round trip.
 /// An explicit `null` means the field was not supplied, so it takes the default
 /// rather than becoming `invalid type: null, expected a boolean`.
 ///
@@ -159,15 +157,12 @@ where
 /// Unwrap a container that arrived as a JSON *string*.
 ///
 /// Small models double-encode nested arguments routinely — not occasionally.
-/// One observed session sent all three files of a batch this way and had every
-/// call rejected; another lost three turns to it and then stopped batching for
-/// the rest of its run. The meaning is never in doubt, so accepting it is the
-/// same trade the bare-object and camelCase leniencies already make.
+/// The meaning is never in doubt, so accepting it is the same trade the
+/// bare-object and camelCase leniencies already make.
 ///
-/// Shared by `edits` and `files` rather than written twice: the first version
-/// of this lived inline in `edits` only, and `files` — the newer field, and the
-/// one a model reaches for on exactly the multi-file renames most likely to be
-/// double-encoded — was left rejecting the shape its sibling accepted.
+/// Shared by `edits` and `files` so both accept the same shapes; `files` is the
+/// field a model reaches for on the multi-file renames most likely to be
+/// double-encoded.
 ///
 /// Only unwrapped when the string actually parses to a container. A string that
 /// is merely malformed is returned untouched, so its error still names the
@@ -197,7 +192,7 @@ where
     // so here is what lets `normalize_shape` answer with "edits is required
     // alongside absolute_path". Left to serde it becomes `invalid type: null,
     // expected struct TextEdit`, which describes the encoding rather than the
-    // mistake — three calls in one session got exactly that.
+    // mistake.
     let value = serde_json::Value::deserialize(deserializer)?;
     if value.is_null() {
         return Ok(None);
@@ -288,10 +283,8 @@ pub(super) fn normalize_shape(
         }
         // Every field null or absent. Overwhelmingly this is a model filling in
         // the schema's optional properties with `null` rather than omitting
-        // them — `{\"absolute_path\": null, \"edits\": null}` was the most
-        // common shape rejection in a 20-trial sweep. The old message restated
-        // the signature, which the model already had; what it needs is a
-        // literal call to copy.
+        // them. It already has the signature; what it needs is a literal call
+        // to copy.
         (None, None, None) => {
             return Err(anyhow::anyhow!(
                 "no edit was requested: absolute_path, edits and files were all null or absent. \

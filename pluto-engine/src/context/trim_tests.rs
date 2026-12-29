@@ -1,5 +1,5 @@
-//! The stepped trim against its promises, and against the whole-history
-//! recomputation it replaced.
+//! The stepped trim against its promises, and against a whole-history
+//! recomputation as the reference.
 
 use std::collections::{HashMap, HashSet};
 

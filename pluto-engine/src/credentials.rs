@@ -151,9 +151,8 @@ fn decode(content: &str) -> Result<Credentials, RedactedTomlError> {
 /// Why stored credentials could not be read.
 ///
 /// Exists because [`load`]'s tolerance is right for starting a session and
-/// wrong for changing the file: "absent" and "unreadable" are the same value
-/// to a caller that is about to write, and adding one key to an empty
-/// `Credentials` replaced a damaged file that still held recoverable ones.
+/// wrong for changing the file: it reads a damaged file as empty, and saving
+/// one key over that loses the recoverable ones.
 #[derive(Debug, thiserror::Error)]
 pub enum CredentialReadError {
     #[error("unable to read credentials {path}")]
@@ -313,8 +312,8 @@ mod tests {
         captured
     }
 
-    /// R01. A stray token next to a key made `toml`'s `Display` quote the
-    /// line, and the warning carried the credential into the log file.
+    /// A stray token next to a key makes `toml`'s `Display` quote the line, so
+    /// a warning built from it would carry the credential into the log file.
     #[test]
     fn a_malformed_file_does_not_log_the_credential() {
         let log = log_of_loading("[providers]\nopenrouter = \"sk-or-v1-REVIEWSECRET\" trailing\n");
@@ -337,9 +336,6 @@ mod tests {
         assert!(log.contains("wrong type"), "{log}");
     }
 
-    /// R14. `load` answers a damaged file with an empty store, which is right
-    /// for starting a session and destructive when the caller is about to
-    /// write: adding one key replaced every recoverable key beside it.
     #[test]
     fn adding_a_credential_to_a_damaged_store_fails_and_changes_nothing() {
         let directory = tempfile::tempdir().expect("temp dir");

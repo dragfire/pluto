@@ -262,10 +262,8 @@ impl AgentRunner {
                     && prepared.touched()
                         > this.trim_reported.swap(prepared.touched(), Ordering::Relaxed)
                 {
-                    // Silent trimming is what made a runaway session look like a
-                    // model problem: the agent kept re-reading files it had
-                    // already read, because the evidence had been dropped out
-                    // from under it and nothing said so.
+                    // Announce trimming: a silent trim looks like the model
+                    // re-reading files for no reason.
                     this.event_tx
                         .send(AgentEvent::Progress(prepared.notice(budget)))
                         .await?;

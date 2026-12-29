@@ -321,12 +321,10 @@ pub type Result<T> = std::result::Result<T, ToolError>;
 ///
 /// The two are a pair: a tool that touches the ledger without attaching this
 /// leaves evidence a trim can never revoke, so the freshness gate keeps
-/// vouching for bytes the model can no longer see. `edit_file` and
-/// `write_file` shipped exactly that way before they carried it.
+/// vouching for bytes the model can no longer see.
 /// Several paths, not one: `edit_file`'s multi-file batch refreshes the read
 /// ledger for every file it wrote, so a result that could name only one of them
-/// left the rest authorized after a trim — the exact failure this type exists
-/// to prevent, surviving in the case it was hardest to notice.
+/// would leave the rest authorized after a trim.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolResultMetadata {
     pub artifact_paths: Vec<String>,
@@ -387,8 +385,8 @@ pub struct TouchedFile {
 /// `schemars::schema_for!` walks the derived `JsonSchema` impl and cannot fail,
 /// and serializing the `RootSchema` it returns cannot fail either: every map in
 /// it is keyed by `String` and every value is a JSON-representable `Schema`
-/// node. One helper states that once, instead of seven `schema()` impls each
-/// carrying their own `unwrap` on a production path.
+/// node. One helper states that once, instead of every `schema()` impl
+/// carrying its own `unwrap` on a production path.
 ///
 /// The fallback is deliberate rather than an `unwrap` in disguise: if a future
 /// `JsonSchema` impl did produce something unserializable, the model loses a
@@ -733,8 +731,8 @@ mod tests {
             .collect();
         assert!(names.iter().any(|name| name == "edit_file"));
         assert!(names.iter().any(|name| name == "list_directory"));
-        // The tool the removed `list_dir` was replaced by is spelled in full;
-        // the old name stays unknown rather than quietly aliasing to it.
+        // `list_dir` stays unknown rather than quietly aliasing to
+        // `list_directory`.
         assert!(!names.iter().any(|name| name == "list_dir"));
     }
 

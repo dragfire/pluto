@@ -1,9 +1,8 @@
 //! Property sweep for `edit_file`, over (file text × edit batch × ordering).
 //!
 //! The unit tests in [`super::edit`] each pin one *known* failure. This module
-//! covers the space between them, because the defects that actually shipped
-//! here were not exotic: they were an ordinary batch on an ordinary file where
-//! one hunk interacted with another. Five properties:
+//! covers the space between them: an ordinary batch on an ordinary file where
+//! one hunk interacts with another. Five properties:
 //!
 //! 1. a valid batch produces exactly what an independent oracle produces;
 //! 2. the caller's array order does not affect the result;
@@ -142,9 +141,7 @@ proptest! {
         mask in proptest::collection::vec(any::<bool>(), 12),
         order in proptest::collection::vec(any::<u16>(), 12),
     ) {
-        // A *subset*, because the first version of this property always edited
-        // every token: it never covered a batch that leaves parts of the file
-        // alone, which is what every real edit does.
+        // A *subset*: a real batch leaves parts of the file alone.
         let mut chosen: Vec<usize> = ids
             .iter()
             .copied()
@@ -195,9 +192,8 @@ proptest! {
     /// one defect per round trip costs one model turn per defect, which is the
     /// cost this tool's aggregated diagnostics exist to avoid.
     ///
-    /// Absent anchors only. Overlaps are covered separately below, because this
-    /// property as originally written used absent anchors alone and was
-    /// therefore blind to overlap reporting being non-exhaustive.
+    /// Absent anchors only, so this says nothing about whether overlap
+    /// reporting is exhaustive; overlaps are covered separately below.
     #[test]
     fn every_invalid_hunk_is_named_in_one_error(
         (text, ids) in file_with_tokens(),
@@ -252,8 +248,8 @@ proptest! {
 
     /// The one above is not enough on its own, and the difference matters: a
     /// freely generated anchor almost never matches *uniquely* under whitespace
-    /// normalization, so it never reaches the drift branch, and the property
-    /// passed unchanged against a deliberately desynced origin map.
+    /// normalization, so it never reaches the drift branch and cannot catch a
+    /// desynced origin map.
     ///
     /// This drives that branch on purpose. Perturbing the file's own whitespace
     /// produces an anchor whose exact match fails and whose normalized match is
@@ -310,10 +306,10 @@ proptest! {
         prop_assert_eq!(fs::read(&path).unwrap(), before);
     }
     /// Overlap reporting is exhaustive: every hunk caught in an overlap is
-    /// named. `windows(2)` over the sorted spans detected that *an* overlap
-    /// existed but reported only adjacent pairs, so a long hunk swallowing two
-    /// spans that do not touch each other named one victim and left the caller
-    /// to rediscover the other a retry later.
+    /// named. `windows(2)` over the sorted spans would detect that *an* overlap
+    /// exists but report only adjacent pairs, so a long hunk swallowing two
+    /// spans that do not touch each other would name one victim and leave the
+    /// caller to rediscover the other a retry later.
     ///
     /// The geometry is the whole point and is built, not generated. One outer
     /// span with two *disjoint* inner spans:
@@ -326,9 +322,9 @@ proptest! {
     ///
     /// Sorted by start, the adjacent pairs are outer/inner1 (overlapping, so
     /// reported) and inner1/inner2 (disjoint, so silent) — leaving inner2
-    /// unnamed even though `outer` swallows it. Overlapping the inner spans
-    /// with each other, as the first version of this test did, makes every pair
-    /// adjacent and lets the bug through.
+    /// unnamed even though `outer` swallows it. The inner spans must stay
+    /// disjoint: overlapping them makes every pair adjacent and lets an
+    /// adjacent-only scan pass.
     #[test]
     fn every_hunk_caught_in_an_overlap_is_named((text, _ids) in file_with_tokens()) {
         // Uppercase cannot occur in generated text, so each of these is unique.
@@ -357,11 +353,10 @@ proptest! {
     }
 
     /// A near miss longer than the echo limit truncates on a character
-    /// boundary. This is the same panic class already found once in this
-    /// module, so the padding is chosen to put a multi-byte character *across*
-    /// byte 400 rather than near it: the first version of this test padded with
-    /// a 10-byte unit, so the 400-byte limit always landed on a boundary and
-    /// the property passed with the boundary walk deleted.
+    /// boundary. The padding is chosen to put a multi-byte character *across*
+    /// byte 400 rather than near it: padding with a 10-byte unit would always
+    /// land the 400-byte limit on a boundary, and the property would pass with
+    /// the boundary walk deleted.
     #[test]
     fn an_oversized_near_miss_truncates_on_a_character_boundary(pad in 380usize..412) {
         // `pad` ASCII bytes, one space, then two-byte characters: byte 400 sits
@@ -384,7 +379,7 @@ proptest! {
             "an oversized echo must be elided: {error}"
         );
         // The echoed span is presented as text to re-anchor on, so the fact
-        // that it was cut has to be unmistakable. A bare ellipsis was not: it
+        // that it was cut has to be unmistakable. A bare ellipsis is not: it
         // reads as file content, and an anchor carrying it can never match.
         // This subject is one enormous line, so the mid-line form is the one
         // that must appear.

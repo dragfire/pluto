@@ -2,10 +2,9 @@
 //! against a reference model.
 //!
 //! `edit_invariants` generates one batch against one file, which structurally
-//! cannot reach the defects this feature actually shipped — every one of them
-//! came from *interaction across operations*: a write that taught the ledger
-//! the wrong digest, an edit whose refresh the next edit depended on, a trim
-//! that left evidence behind. Those need a sequence.
+//! cannot reach *interaction across operations*: a write that teaches the
+//! ledger the wrong digest, an edit whose refresh the next edit depends on, a
+//! trim that leaves evidence behind. Those need a sequence.
 //!
 //! Two rules make this a real test rather than a restatement of the code.
 //!
@@ -212,8 +211,7 @@ struct ToolRun {
 /// A worker panic is *not* an ordinary rejection: `spawn_blocking` turns it
 /// into a join failure that looks exactly like one, so discarding errors here
 /// would let every invalid operation in the sweep "agree with the model" while
-/// the worker panicked underneath. The panic property in `edit_invariants` was
-/// vacuous for precisely this reason; the same trap is one `.ok()` away here.
+/// the worker panicked underneath. That trap is one `.ok()` away.
 async fn run_tool(
     tool: &dyn Tool,
     args: serde_json::Value,

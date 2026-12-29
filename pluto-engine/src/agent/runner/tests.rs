@@ -859,9 +859,8 @@ async fn compaction_acknowledgement_distinguishes_stop_from_user_cancellation() 
     ));
 }
 
-/// R02. Adding a provider mid-session republishes the registry; the
-/// credential policy was computed once at launch and never moved, so the
-/// new provider authenticated with a variable `bash` could still read.
+/// Adding a provider mid-session must also refresh the credential-hiding
+/// list, or `bash` can read the new provider's key variable.
 ///
 /// Driven through `reload_providers` and a real child process, because
 /// that is the crossing: asserting on the policy's own accessor would
@@ -972,10 +971,8 @@ impl crate::providers::LlmProvider for AlwaysUpstream500 {
         })
     }
 }
-/// The fault that left no trace: `emit` logs `Error` at debug and the
-/// default filter is `pluto=info`, so a session that faulted repeatedly
-/// had nothing in its logs. Driven through the real runner and read from
-/// what a subscriber actually received.
+/// `emit` logs `Error` at debug, below the default `pluto=info` filter.
+/// Driven through the real runner and read from what a subscriber receives.
 #[test]
 fn a_model_request_fault_and_its_retries_reach_the_default_log_without_the_conversation() {
     const PROMPT: &str = "PROMPT_SENTINEL_f81c0e";
@@ -1840,8 +1837,6 @@ fn a_session_grant_does_not_cross_approval_reasons() {
     );
 }
 
-/// The defect this rewrite exists to fix: approving one `bash` call used to
-/// authorize every later `bash` call, whatever it ran.
 #[test]
 fn a_session_grant_does_not_cover_an_unrelated_command() {
     let policy = ExecutionPolicy::default();

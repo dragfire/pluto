@@ -302,11 +302,10 @@ impl RuntimeOptions {
 
 /// How far a built runtime is from being able to answer a prompt.
 ///
-/// One value rather than the pair of booleans this replaced: "nothing is
-/// registered" and "the active selection resolves" are not independent, and
-/// the pair could encode a state that cannot exist (no providers, yet an
-/// active one resolving). The host maps this onto what it shows; the engine
-/// only reports what it found.
+/// One value rather than two booleans: "nothing is registered" and "the active
+/// selection resolves" are not independent, and a pair could encode a state
+/// that cannot exist. The host maps this onto what it shows; the engine only
+/// reports what it found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderReadiness {
     /// The active selection resolves to a registered provider.
@@ -330,8 +329,8 @@ impl ProviderReadiness {
     ) -> Self {
         // `offline` is the mock driver: it replaces the actor loop and answers
         // prompts without a registry, so an empty registry there means
-        // "mocked", not "unusable" — reporting it as unusable sent every mock
-        // session into the model picker.
+        // "mocked", not "unusable" — reporting it as unusable would send every
+        // mock session into the model picker.
         if offline || providers.get(active_provider).is_some() {
             return Self::Ready;
         }
@@ -937,8 +936,8 @@ pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<Run
     // A declared provider that cannot be built does not stop the runtime being
     // constructed: the failures travel to the host on `RuntimeParts`, which is
     // what lets the TUI start, say which provider is unusable, and offer the
-    // form that fixes it. Aborting here printed one line to a terminal that had
-    // not been set up yet.
+    // form that fixes it. An abort here would print to a terminal that is not
+    // set up yet.
     let (providers, provider_failures) = if offline {
         (providers::LlmProviderRegistry::new(), Vec::new())
     } else {
@@ -1146,8 +1145,8 @@ fn sized_agent(
 /// credentials, including `api_key_env` overrides, and the web-search key.
 ///
 /// One derivation, used by [`build`] and by [`reload_providers`], because two
-/// independent ones are exactly how a provider configured mid-session became
-/// live with its credential still visible to `bash`. Web-search names are
+/// independent ones could leave a provider configured mid-session live with
+/// its credential still visible to `bash`. Web-search names are
 /// included regardless of the driver: hiding a variable the process is not
 /// currently reading costs nothing, and the alternative is a second condition
 /// that can disagree with the first.
@@ -1197,10 +1196,9 @@ impl fmt::Debug for ProviderReload {
 
 /// Rebuild the provider half of the runtime from a re-read config.
 ///
-/// The provider registry is otherwise built once at launch, which made a
-/// provider configured mid-session unusable until the process was restarted —
-/// on a fresh install, that meant the first thing a new user had to do was
-/// quit. This is the same construction `build` performs, exposed on its own so
+/// The provider registry is otherwise built once at launch, so without this a
+/// provider configured mid-session needs a restart, including on a fresh
+/// install. This is the same construction `build` performs, exposed on its own so
 /// a host can hand the result to [`AgentRunner::reload_providers`] instead of
 /// rebuilding the runner, its channels, and the tasks reading them.
 ///
@@ -1939,8 +1937,8 @@ mod tests {
 
     /// The mock driver replaces the actor loop and answers prompts without a
     /// registry, so an empty one is "mocked", not "unusable". Reporting it as
-    /// unusable sent every `--mock` session into the model picker instead of
-    /// its scripted session.
+    /// unusable would send every `--mock` session into the model picker instead
+    /// of its scripted session.
     #[test]
     fn an_offline_runtime_is_ready_with_an_empty_registry() {
         assert_eq!(

@@ -169,10 +169,8 @@ mod tests {
         parse(&path, contents, AgentSource::Markdown(path.clone()))
     }
 
-    /// R19. `str::lines` drops a CRLF terminator entirely, so a cursor
-    /// advanced by `line.len() + 1` fell a byte behind per line and the
-    /// closing fence was located in the wrong place — a file saved by a
-    /// Windows editor could not be loaded at all, on any platform.
+    /// `str::lines` drops the whole CRLF terminator, so offsets cannot be
+    /// derived from `line.len() + 1`.
     #[test]
     fn line_endings_do_not_change_what_is_parsed() {
         let unix = "+++\nname = \"agent\"\ndescription = \"d\"\n+++\nReview prompt.\n";
@@ -323,9 +321,8 @@ mod tests {
         ));
     }
 
-    /// `max_turns` was removed, not renamed. `deny_unknown_fields` is what
-    /// makes an unmigrated agent file fail loudly here instead of silently
-    /// running on the default budget.
+    /// `deny_unknown_fields` makes a `max_turns` agent file fail loudly
+    /// instead of silently running on the default budget.
     #[test]
     fn the_removed_max_turns_key_is_rejected() {
         let error = parse_str("a", "+++\nmax_turns = 40\n+++\nPrompt.\n")
