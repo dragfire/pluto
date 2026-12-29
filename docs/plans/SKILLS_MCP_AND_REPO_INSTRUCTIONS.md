@@ -4,11 +4,10 @@
 
 **Phase 1 in progress.** This plan defines the approved design and
 implementation gates. The `rmcp` 3.17.1 and ACP schema 1.5.0 adapter details
-were checked against their pinned source. Slices 1.1-1.3 are implemented, and
-the path policy applies in the TUI, `pluto run`, and ACP. Open gaps: ACP
-resource links skip the protected-path check, `write_file` creates parent
-directories before its boundary recheck, and `[access]` is undocumented.
-Slices 1.4 and 1.5 are not started.
+were checked against their pinned source. Slices 1.1-1.4 are implemented, and
+the path policy applies in the TUI, `pluto run`, and ACP. The
+instruction-precedence rule in layer 1 waits for Phase 2, which adds the
+sources it names. Slice 1.5 is not started.
 
 ## Summary and verified current gaps
 
@@ -611,11 +610,11 @@ map every existing line explicitly:
     sentence constants joined with one space (universal for any root count):
     - `Workspace root is the base for relative paths and the default permission boundary.`
     - `Prefer relative paths inside the workspace and absolute paths for paths outside it; paths containing '..' parent traversal are rejected.`
-  - Tool-specific permissions vs Bash — three complete single-line `&str`
-    sentence constants joined with one space:
+  - Filesystem tool permissions — one complete single-line `&str` constant:
     - `Filesystem tools (read_file, list_directory, search_files, write_file, edit_file) enforce their own path and revision rules.`
-    - `Bash runs commands under a separate shell sandbox and host-approval policy: filesystem path permissions and Bash sandbox/approval permissions never grant access to each other.`
-    - `Protected paths and hard-sandbox denials remain restricted.`
+    - The prompt MUST NOT claim that Bash always runs in a sandbox, or that
+      protected paths are always restricted. The sandbox can be off or
+      unavailable, and an approved host command can read protected paths.
 - Old `All tool paths are resolved against this root... absolute paths must lie
   inside it, and anything outside is rejected.` is **DELETED** (never emitted
   in any mode, even single root — outside paths are no longer categorically

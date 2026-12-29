@@ -1580,6 +1580,241 @@ mod tests {
         );
     }
 
+    /// Records each request's system message, then fails it.
+    #[derive(Debug, Default)]
+    struct SystemMessageProbe {
+        sent: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl Named for SystemMessageProbe {
+        fn name(&self) -> &'static str {
+            "system-message-probe"
+        }
+    }
+
+    #[async_trait]
+    impl crate::providers::LlmProvider for SystemMessageProbe {
+        async fn stream(
+            &self,
+            history: &[crate::history::Message],
+            _tools: &[serde_json::Value],
+            _options: crate::providers::LlmRequestOptions,
+        ) -> std::result::Result<crate::providers::TokenStream, crate::providers::ProviderError>
+        {
+            self.sent.lock().unwrap().push(history[0].content.clone());
+            Err(crate::providers::ProviderError::Http {
+                provider: self.name().to_string(),
+                status: 400,
+                body: "probe".to_string(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_child_request_states_its_own_agent_and_tools() {
+        let provider = Arc::new(SystemMessageProbe::default());
+        let mut providers: providers::LlmProviderRegistry = Registry::new();
+        providers.register(provider.name(), provider.clone());
+        let catalog = Arc::new(
+            crate::agent::AgentCatalog::builder()
+                .with_config_agents(&[AgentSpec {
+                    name: "narrow-child".to_string(),
+                    provider: provider.name().to_string(),
+                    system_prompt: "CHILD PROMPT".to_string(),
+                    tools: ToolFilter::Subset(vec!["read_file".to_string()]),
+                    budget: PromptTurnBudget::default(),
+                    max_history_bytes: None,
+                }])
+                .unwrap()
+                .build(),
+        );
+        let resolver_catalog = Arc::clone(&catalog);
+        let resolver: crate::agent::SpecResolver = Arc::new(move |selection| {
+            let spec = resolver_catalog
+                .resolve(&selection.agent, &selection.model)
+                .map_err(|error| crate::agent::AgentError::Configuration(error.to_string()))?;
+            Ok(Arc::new(spec))
+        });
+        let history = Arc::new(crate::history::History::in_memory().await.unwrap());
+        let workspace = std::env::current_dir().unwrap();
+        history
+            .register_session(
+                "narrow-child-session",
+                &crate::store::WorkspaceKey::new(&workspace),
+            )
+            .await
+            .unwrap();
+        let mut tools = ToolRegistry::new();
+        for name in ["read_file", "write_file"] {
+            tools.add(Arc::new(FilterProbeTool {
+                name,
+                executed: None,
+            }));
+        }
+        let (root_event_tx, _root_event_rx) = tokio::sync::mpsc::channel(8);
+        let (root_input_tx, _root_input_rx) = tokio::sync::mpsc::channel(8);
+        let root = Arc::new(
+            crate::agent::AgentRunner::new(
+                Arc::clone(&history),
+                providers,
+                tools,
+                ExecutionContext::with_test_policy(workspace),
+                root_event_tx,
+                root_input_tx,
+                Arc::new(AgentSpec {
+                    name: "root".to_string(),
+                    provider: provider.name().to_string(),
+                    system_prompt: "ROOT PROMPT".to_string(),
+                    tools: ToolFilter::All,
+                    budget: PromptTurnBudget::default(),
+                    max_history_bytes: None,
+                }),
+            )
+            .with_spec_resolver(resolver),
+        );
+        let factory = RuntimeChildFactory::new(history, catalog);
+        factory.attach_root(&root);
+        let request = crate::agent::ChildRunRequest {
+            session_id: "narrow-child-session".to_string(),
+            id: crate::identity::SubagentId::generate().unwrap(),
+            owner_operation: Some(crate::identity::OperationId::generate().unwrap()),
+            actor_operation: crate::identity::OperationId::generate().unwrap(),
+            prompt: "run once".to_string(),
+            agent: factory.resolve("narrow-child").unwrap(),
+            token_ceiling: None,
+        };
+
+        let mut actor = factory
+            .start_one_run(
+                request,
+                Arc::new(InertSubagentHost),
+                crate::agent::ChildActivitySink::new(|_| {}),
+            )
+            .await
+            .unwrap();
+        let _events = actor.take_events();
+        tokio::time::timeout(Duration::from_secs(10), actor.join())
+            .await
+            .expect("the probe fails the only request")
+            .unwrap();
+
+        let sent = provider.sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        let message = &sent[0];
+        assert!(message.contains("CHILD PROMPT"), "{message}");
+        assert!(!message.contains("ROOT PROMPT"), "{message}");
+        assert!(
+            message.contains("Active agent: narrow-child\n"),
+            "{message}"
+        );
+        assert!(
+            message.contains("Tools available in this request: read_file\n"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_sent_system_message_is_the_sized_one_and_lists_only_readable_roots() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/chat/completions"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(concat!(
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: [DONE]\n\n",
+                    )),
+            )
+            .mount(&server)
+            .await;
+        let base = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(base.path()).unwrap();
+        let workspace = base.join("workspace");
+        let extra = base.join("reference");
+        let protected = base.join("protected-state");
+        for directory in [&workspace, &extra, &protected] {
+            std::fs::create_dir(directory).unwrap();
+        }
+        let config_path = base.join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "[providers.lmstudio]\nmodel = \"fixture\"\nbase_url = \"{}\"\n\n[access]\nextra_read_roots = [{extra:?}, {protected:?}]\n",
+                server.uri()
+            ),
+        )
+        .unwrap();
+        let config = crate::config::EngineConfig::load(&config_path).unwrap();
+        let history = Arc::new(crate::history::History::in_memory().await.unwrap());
+        history
+            .register_session(
+                "system-message-session",
+                &crate::store::WorkspaceKey::new(&workspace),
+            )
+            .await
+            .unwrap();
+        let catalog = crate::agent::AgentCatalog::builder()
+            .with_builtins()
+            .build();
+        let options = super::RuntimeOptions::new(
+            history,
+            workspace.clone(),
+            Arc::new(catalog),
+            "build",
+            "lmstudio",
+        )
+        .with_context_limit(Some(32_000))
+        .with_protected_roots(vec![protected.clone()]);
+        let mut parts = super::build(&config, options).await.unwrap();
+        let runner = Arc::clone(&parts.runner);
+        let input_rx = parts.input_rx;
+        let running =
+            tokio::spawn(async move { runner.run_loop("system-message-session", input_rx).await });
+
+        parts.runner.prompt("hello".to_string()).await.unwrap();
+        let mut sized = None;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(event) = parts.event_rx.recv().await {
+                match event {
+                    crate::agent::AgentEvent::ContextSnapshot(snapshot) => {
+                        sized = snapshot.system_prompt_bytes;
+                    }
+                    crate::agent::AgentEvent::TextChunk(_) => break,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("the provider answers");
+        running.abort();
+
+        let requests = server.received_requests().await.unwrap();
+        let body: serde_json::Value = requests
+            .iter()
+            .find(|request| request.url.path() == "/chat/completions")
+            .expect("one chat request")
+            .body_json()
+            .unwrap();
+        assert_eq!(body["messages"][0]["role"], "system");
+        let message = body["messages"][0]["content"].as_str().unwrap();
+        assert_eq!(
+            sized,
+            Some(crate::context::plain_message_bytes(message) as u64)
+        );
+        let roots = format!(
+            "external-path approval):\n- {}\n- {}",
+            workspace.display(),
+            extra.display()
+        );
+        assert!(message.ends_with(&roots), "{message}");
+        assert!(!message.contains("protected-state"), "{message}");
+        assert!(!message.contains("anything outside is"), "{message}");
+        assert!(
+            message.contains("NOT available in this runtime"),
+            "{message}"
+        );
+    }
+
     #[tokio::test]
     async fn child_filter_intersects_custom_subset_and_rejects_a_delegation_attempt() {
         let (trap_tx, mut trap_rx) = tokio::sync::mpsc::unbounded_channel();

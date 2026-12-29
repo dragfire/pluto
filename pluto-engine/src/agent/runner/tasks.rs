@@ -12,6 +12,7 @@ use super::compaction::CompactionAttempt;
 use super::selection::snapshot_of;
 use super::turn::record_source_model_request;
 use super::turn::record_source_response;
+use crate::access::PromptExternalAccess;
 use crate::agent::budget::BudgetKind;
 use crate::agent::budget::SharedTokenCeiling;
 use crate::agent::child::ChildTerminalCause;
@@ -22,8 +23,8 @@ use crate::agent::protocol::{
 use crate::agent::{AgentError, Result};
 use crate::config::CompactionMode;
 use crate::context::{
-    BYTES_PER_TOKEN, ContextAssembler, ResolvedHistoryBudget, explicit_context_limit_tokens,
-    message_bytes, plain_message_bytes, system_message,
+    BYTES_PER_TOKEN, ContextAssembler, ResolvedHistoryBudget, build_system_message,
+    explicit_context_limit_tokens, message_bytes, plain_message_bytes,
 };
 use crate::history::MessageId;
 use crate::history::ToolCallOccurrence;
@@ -80,11 +81,14 @@ impl AgentRunner {
                 let schemas = view.schemas();
                 let capabilities = snapshot_of(spec.name(), &view);
                 let plan = this.execution_context.plan_handle().for_prompt();
-                let system_bytes = plain_message_bytes(&system_message(
+                let system_message = build_system_message(
                     spec.system_prompt(),
                     this.execution_context.workspace_root(),
+                    this.execution_context.read_roots(),
                     &capabilities,
-                ));
+                    PromptExternalAccess::from(this.execution_context.external_access()),
+                );
+                let system_bytes = plain_message_bytes(&system_message);
                 let schema_bytes = serde_json::to_vec(&schemas)
                     .map_err(|error| {
                         AgentError::Configuration(format!(
@@ -237,9 +241,7 @@ impl AgentRunner {
                 .await?;
 
                 let assembler = ContextAssembler {
-                    system_prompt: spec.system_prompt(),
-                    workspace_root: this.execution_context.workspace_root(),
-                    capabilities: &capabilities,
+                    system_message: &system_message,
                     budget,
                     plan,
                 };
