@@ -1,9 +1,8 @@
 //! The repo's gate, as a program.
 //!
-//! This program defines what has to be green before a change lands. Before it
-//! existed, that list was enforced by whoever remembered it, and four defects
-//! shipped in one session that the documented gate would have caught. CI and
-//! local hooks now invoke this program so their definitions cannot drift.
+//! This program defines what has to be green before a change lands, so that
+//! enforcing it does not depend on anyone remembering the list. CI and local
+//! hooks invoke it, so their definitions cannot drift.
 //!
 //! Stated once here, so the git hook, an agent hook, and a person at a
 //! terminal all run the same thing and cannot drift from each other or from
@@ -83,11 +82,10 @@ const FAST: &[Step] = &[
         "cli unit tests",
         &["test", "--locked", "-p", "pluto-cli", "--lib"],
     ),
-    // `--lib` above is the whole of what this tier used to run for `pluto-cli`,
-    // which meant no integration target reached the hook. A change that left
-    // `~/.pluto` world-readable passed it and was caught two tiers later by
-    // `mock_headless`, a suite that takes 1.3 seconds. These are the targets
-    // cheap enough to run on every commit; `CLI_TERMINAL_TESTS` holds the rest.
+    // `--lib` above reaches no integration target, and a suite such as
+    // `mock_headless` catches what unit tests cannot, like `~/.pluto` left
+    // world-readable. These are the targets cheap enough to run on every
+    // commit; `CLI_TERMINAL_TESTS` holds the rest.
     // `check_cli_test_coverage` fails if a new file lands in neither list.
     cargo(
         "cli process tests",
@@ -448,13 +446,10 @@ fn check_framework_boundary() -> Result<(), String> {
 /// Whether `line` names `word` as a whole identifier rather than as a fragment
 /// of a longer one.
 ///
-/// A plain `contains` was the same check for as long as `pluto-tui` had no
-/// input code, then rejected crossterm's `KeyCode::PrintScreen` — a name the
-/// framework is entitled to. Matching the word rather than the substring is
-/// what `pluto-tui/AGENTS.md` documents this check as doing; the two only
-/// disagreed because nothing had exercised the difference. Hand-rolled because
-/// this crate takes no dependencies: the gate has to run when the workspace
-/// does not compile.
+/// A plain `contains` would reject crossterm's `KeyCode::PrintScreen`, a name
+/// the framework is entitled to; `pluto-tui/AGENTS.md` documents this check as
+/// matching whole words. Hand-rolled because this crate takes no dependencies:
+/// the gate has to run when the workspace does not compile.
 fn contains_word(line: &str, word: &str) -> bool {
     let is_ident = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
     let bytes = line.as_bytes();
@@ -547,8 +542,8 @@ mod tests {
 
     #[test]
     fn the_boundary_check_reads_identifiers_not_substrings() {
-        // The case that sent a real fix the wrong way: an exhaustive crossterm
-        // match was replaced with a catch-all to get past this check.
+        // Rejecting this would push an exhaustive crossterm match into a
+        // catch-all just to get past the check.
         assert!(!contains_word("        | KeyCode::PrintScreen", "Screen"));
         assert!(!contains_word("let screenful = rows;", "Screen"));
         assert!(!contains_word("struct ScreenReader;", "Screen"));

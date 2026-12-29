@@ -229,9 +229,8 @@ pluto="$repo_root/target/release/pluto"
 # A benchmark exists to attribute a difference in the numbers to a change in the
 # code, so running a stale binary does not merely waste time — it produces a
 # confident, wrong answer. `~/.cargo/bin/pluto` is avoided for exactly that
-# reason (it was two commits behind the fixes under test once, and the run read
-# as a regression), and an `if [[ ! -x ]]` guard here reintroduced the same
-# defect one directory over: right path, arbitrarily old contents.
+# reason, and an `if [[ ! -x ]]` guard here would have the same defect one
+# directory over: right path, arbitrarily old contents.
 #
 # Cargo's freshness check makes this a sub-second no-op when nothing changed.
 printf 'building pluto (release)...\n' >&2

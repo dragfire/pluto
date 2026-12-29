@@ -87,11 +87,10 @@ mock_pid=""
 # That budget stops a live model that has stopped making progress, and it is
 # right to have on. A replay is not a live model: it reissues a recorded
 # sequence, and the early turns of a real session are often a long run of reads
-# and searches that the heuristic scores as futile. One recorded run that
-# finished cleanly in 17 requests with 6 edits was cut off at request 12 on
-# replay, before it reached its first edit — the harness reported zero edits and
-# a WRONG verdict for a transcript that had been correct. A replay that silently
-# diverges from what it is replaying is worse than no replay.
+# and searches that the heuristic scores as futile. The budget would then cut a
+# correct transcript off before its first edit and report a WRONG verdict. A
+# replay that silently diverges from what it is replaying is worse than no
+# replay.
 #
 # Built from the real config rather than written from scratch, because
 # `[runtime]` has required fields and a minimal file fails to parse with

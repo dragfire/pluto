@@ -16,9 +16,7 @@ For any new integration, tool, provider, or configurable subsystem:
 
 1. Identify what is stable and what is provider/vendor-specific.
 2. Keep wire types and protocol details private to an adapter. A type named
-   after one vendor that every vendor deserializes into is not an adapter type
-   — `OpenRouterConfig` was the shape behind lmstudio and every custom
-   endpoint before it became `EndpointConfig`.
+   after one vendor that every vendor deserializes into is not an adapter type.
 3. Expose a small provider-neutral domain interface.
 4. If configuration selects implementations, use a typed registry/factory.
    Classify a configured name into a closed enum **once**, and match it
@@ -88,6 +86,7 @@ For any new integration, tool, provider, or configurable subsystem:
   mutation-run results, and accounts of how a bug was found belong in the PR.
   Keep a rejected alternative in code only when its reason still constrains
   future edits, and state that reason briefly.
+- Do not describe earlier versions, past bugs, or how something was found.
 - Keep claims within the evidence. Explain the specific boundary a test covers;
   do not claim "only a real terminal can catch this" or "loss is unrecoverable"
   unless that limitation has been established.
@@ -188,8 +187,6 @@ The hazard is live, and a test can be written to sit on the wrong side of it.
 `cargo test -p pluto-engine` — the map is a `BTreeMap` there and sorts for free
 — and fails only under `--workspace`, where it keeps insertion order. A
 mutation check run per crate would have called that line dead.
-(`pluto-tui`'s `studio_role_lists_cover_every_shipped_role` was the earlier
-example; it has since been fixed to sort explicitly, and passes under both.)
 
 ## Adding to this file
 A new rule needs three things: it is non-obvious, it has come up more than once, and it is specific enough to act on. Document traps, not architecture — the architecture lives in `docs/ARCHITECTURE.md` and can drift out from under a rules file.

@@ -144,8 +144,8 @@ def test_a_registry_missing_a_scripted_tool_is_rejected_by_name() -> None:
 
 def test_a_registry_carrying_extra_tools_is_accepted() -> None:
     """The gate configures no tool filter, so the agent runs with every tool the
-    product ships. Requiring an exact set made this scenario fail whenever an
-    unrelated tool was added, which is what it did."""
+    product ships. Requiring an exact set would fail this scenario whenever an
+    unrelated tool is added."""
     payload = request([{"role": "user", "content": "do work"}])
     payload["tools"] = tool_registry() + [
         {"type": "function", "function": {"name": name, "parameters": {}}}
@@ -654,9 +654,7 @@ def test_a_second_run_validates_its_own_run_directory_not_the_whole_jobs_dir(
     tmp_path: Path,
 ) -> None:
     """Harbor keeps every previous run under the jobs directory, so validating
-    the jobs directory made the gate pass only on one that had never been used.
-    The real 2026-09-11 run aborted on `found 2` after Harbor had already
-    reported reward 1.0 and every tool result had succeeded."""
+    the jobs directory would pass only on one that had never been used."""
     output = _gate_run_against_a_used_jobs_directory(tmp_path)
 
     assert "found 2" not in output, output
