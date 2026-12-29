@@ -207,13 +207,14 @@ its transcript. Press `Esc` to return to the list. Press `m` to message or
 `c` to cancel a running child. When the parent is idle, press `f` on a finished
 child to continue its conversation in a new turn.
 
-The TUI also exposes the selected live child as a visible cancellation target.
-`Alt+j` / `Alt+k` selects root or child work, `Esc` cancels
-that selected child, and `Ctrl+o` opens its transcript. A transcript opened
-from the child band closes to the parent with `Esc`. With no selected child,
-`Esc` keeps its normal root-cancellation behavior. Child output and token use
-stay scoped to the child view; they do not replace the root response or root
-context meter.
+The TUI also exposes a selected live child as a visible cancellation target.
+`Alt+j` / `Alt+k` selects root or child work, and `Esc` cancels a selected live
+child when its row is visible. If a live child is selected but its row is not
+visible, `Esc` does nothing. If no child is selected or the selected child has
+finished, `Esc` cancels the busy root turn. `Ctrl+o` opens the selected child's
+transcript. A transcript opened from the child band closes to the parent with
+`Esc`. Child output and token use stay scoped to the child view; they do not
+replace the root response or root context meter.
 Host-bound child tool calls enter the same approval modal. Pluto routes each
 decision by child ID and request ID. Root approvals have priority.
 

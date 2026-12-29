@@ -55,6 +55,68 @@ fn queued_stream_cancellation_renders_retained_text_once_at_acknowledgement() {
 }
 
 #[test]
+fn escape_cancels_root_when_a_finished_child_is_selected() {
+    let mut state = UiState::new(test_registry());
+    state.start_session("root");
+    state.screen_mut().set_input("continue the root response");
+    state.reduce(UiEvent::Key(Key::Enter));
+    let id = SubagentId::try_from(format!("sa_{:032x}", 42)).unwrap();
+    state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::ToolBatch {
+        issuing_message_id: MessageId::from(1),
+        calls: vec![ToolBatchCall {
+            id: "delegate-call".to_string(),
+            name: "delegate".to_string(),
+        }],
+    })));
+    state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::Subagent {
+        id: id.clone(),
+        ordinal: 1,
+        event: Box::new(SubagentEvent::Spawned {
+            snapshot: SubagentSnapshot {
+                id: id.clone(),
+                ordinal: 1,
+                agent: "review".to_string(),
+                title: "Review the patch".to_string(),
+                mode: SubagentMode::Spawn,
+                status: SubagentStatus::Working,
+            },
+            occurrence: ToolCallOccurrence {
+                parent_session_id: "root".to_string(),
+                issuing_message_id: MessageId::from(1),
+                call_id: ToolCallId::from("delegate-call"),
+            },
+            model: "test/model".to_string(),
+            child_session_id: "child-session".to_string(),
+        }),
+    })));
+    state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::TextChunk(
+        "Root response is still streaming.".to_string(),
+    ))));
+    state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::Subagent {
+        id: id.clone(),
+        ordinal: 1,
+        event: Box::new(SubagentEvent::State(SubagentSnapshot {
+            id: id.clone(),
+            ordinal: 1,
+            agent: "review".to_string(),
+            title: "Review the patch".to_string(),
+            mode: SubagentMode::Spawn,
+            status: SubagentStatus::Finished(TerminalStatus::Completed),
+        })),
+    })));
+    state.reduce(UiEvent::Key(Key::Alt('j')));
+    ui_state_frame(&state, 120, 24);
+
+    assert_eq!(state.screen().selected_subagent(), Some(&id));
+    assert!(state.screen().turn().is_busy());
+    assert_eq!(
+        state.reduce(UiEvent::Key(Key::Esc)),
+        vec![UiEffect::CancelAgent]
+    );
+    assert!(state.screen().turn().is_cancelling());
+}
+
+#[test]
 fn active_subagent_occupancy_overrides_zen_and_hidden_statusline_preferences() {
     let mut screen = Screen::new();
     screen.set_layout(crate::ui::screen::statusline::UiLayout::Zen);

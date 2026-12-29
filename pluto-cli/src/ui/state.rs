@@ -590,10 +590,10 @@ impl UiState {
         }
         match key {
             Key::Esc if !self.model.composer().palette_visible() => {
-                if let Some(selected) = self.model.selected_subagent() {
-                    if self.model.selected_subagent_is_live()
-                        && self.visible_subagents.contains(selected)
-                    {
+                if let Some(selected) = self.model.selected_subagent()
+                    && self.model.selected_subagent_is_live()
+                {
+                    if self.visible_subagents.contains(selected) {
                         vec![UiEffect::CancelSubagents {
                             ids: vec![selected.clone()],
                         }]
@@ -5309,8 +5309,12 @@ mod tests {
             })),
         })));
         finished.render_frame(&Theme::dark(), 120, 24);
-        assert!(finished.reduce(UiEvent::Key(Key::Esc)).is_empty());
+        assert_eq!(
+            finished.reduce(UiEvent::Key(Key::Esc)),
+            vec![UiEffect::CancelAgent]
+        );
         assert!(finished.screen().turn().is_busy());
+        assert!(finished.screen().turn().is_cancelling());
     }
 
     #[test]

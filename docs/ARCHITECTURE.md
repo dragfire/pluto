@@ -453,9 +453,11 @@ The TUI keeps each child's text, reasoning, tool rows, plan, usage, approval,
 status, and restored transcript in a separate bounded view. `Alt+a` opens a
 list of child conversations and targets the selected conversation's latest
 run for live messaging or cancellation. `Alt+j`/`Alt+k`
-select root or child work; `Esc` cancels the selected live child only when its
-row is visible, while `Esc` with no child selected keeps its normal root-turn
-meaning. `Ctrl+o` inspects the selected child transcript. A child approval is
+select root or child work. `Esc` cancels the selected live child when its row
+is visible. If a live child is selected but its row is not visible, `Esc` does
+nothing. If no child is selected or the selected child has finished, `Esc`
+cancels the busy root turn. `Ctrl+o` inspects the selected child transcript. A
+child approval is
 queued by child id and request id, with root approval taking priority; the
 decision is routed to that exact child request. Child output does not replace
 the root response or root context occupancy.
