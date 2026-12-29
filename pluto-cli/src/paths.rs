@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use pluto_engine::access::{PromptSourcePaths, protected_state_roots};
 use std::path::{Path, PathBuf};
 
 /// Every file Pluto owns, under one root resolved once.
@@ -88,6 +89,27 @@ impl StateLayout {
     pub fn ensure_root(&self) -> Result<()> {
         pluto_engine::persist::create_private_dir(&self.root)
             .with_context(|| format!("failed to create {}", self.root.display()))
+    }
+}
+
+/// The path inputs every host hands the engine, which never looks for a home
+/// directory itself.
+#[derive(Debug, Clone)]
+pub struct HostPaths {
+    pub protected_roots: Vec<PathBuf>,
+    pub prompt_sources: PromptSourcePaths,
+}
+
+impl HostPaths {
+    pub fn from_home() -> Result<Self> {
+        let home = PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?);
+        Ok(Self {
+            protected_roots: protected_state_roots(&home),
+            prompt_sources: PromptSourcePaths {
+                pluto_home: Some(home.join(".pluto")),
+                home_dir: Some(home),
+            },
+        })
     }
 }
 

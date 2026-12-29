@@ -9,7 +9,12 @@ use crate::config::RetryConfig;
 use crate::config::{CompactionMode, ReasoningEffort};
 use crate::providers::{LlmProvider, LlmProviderRegistry, LlmRequestOptions};
 use crate::tools::ApprovalPolicy;
-use crate::tools::ToolRegistry;
+use crate::tools::{FilteredToolView, ToolRegistry};
+
+pub(super) fn snapshot_of(agent: &str, view: &FilteredToolView<'_>) -> AgentCapabilitySnapshot {
+    AgentCapabilitySnapshot::new(agent, view.exposed_names().map(str::to_string).collect())
+}
+
 /// The live behavior identity: which agent definition, running on which model.
 ///
 /// One type rather than two fields so the pair cannot drift. Resolving an agent
@@ -163,10 +168,9 @@ impl AgentRunner {
     }
 
     pub(super) fn capability_snapshot(&self, spec: &dyn Agent) -> AgentCapabilitySnapshot {
-        AgentCapabilitySnapshot::new(
+        snapshot_of(
             spec.name(),
-            self.tools
-                .exposed_tool_names(|name| spec.allowed_tools().is_allowed(name)),
+            &FilteredToolView::new(&self.tools, &spec.allowed_tools()),
         )
     }
 

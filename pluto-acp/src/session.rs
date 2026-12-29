@@ -100,6 +100,18 @@ impl SessionRuntime {
         });
 
         let forwarder = EventForwarder::new(Arc::clone(&session));
+        let warnings = parts.capability_report.warning_lines();
+        if !warnings.is_empty()
+            && let Err(error) = forwarder
+                .send_fresh_progress_notice(warnings.join("\n"))
+                .await
+        {
+            tracing::warn!(
+                session_id = %session.session_id,
+                %error,
+                "could not send the capability warnings to the ACP client"
+            );
+        }
         let forwarder_handle = tokio::spawn(forwarder.run(parts.event_rx));
 
         *session.engine_handle.lock().await = Some(engine_handle);

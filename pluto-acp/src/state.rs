@@ -317,6 +317,8 @@ impl AcpState {
         .with_auto_approve(self.options.auto_approve)
         .with_models(self.options.models.clone())
         .with_credentials(self.options.credentials.clone())
+        .with_protected_roots(self.options.protected_roots.clone())
+        .with_prompt_sources(self.options.prompt_sources.clone())
         .with_delegation_capability(DelegationCapability {
             approvals: DelegationSupport::Full,
         });
@@ -368,6 +370,8 @@ mod tests {
             auto_approve: false,
             models: std::collections::BTreeMap::new(),
             credentials: pluto_engine::credentials::Credentials::default(),
+            protected_roots: Vec::new(),
+            prompt_sources: Default::default(),
         });
 
         let runtime = state

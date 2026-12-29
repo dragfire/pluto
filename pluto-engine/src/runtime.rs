@@ -10,6 +10,7 @@ use async_trait::async_trait;
 use thiserror::Error;
 use tokio::sync::mpsc;
 
+use crate::access::{CapabilityReport, PromptSourcePaths, assemble_configured_read_roots};
 use crate::agent::subagent::{SubagentRuntimeHandle, SubagentSupervisor};
 use crate::agent::{
     Agent, AgentCatalog, AgentCatalogError, AgentError, AgentEvent, AgentInput, AgentRunner,
@@ -18,7 +19,9 @@ use crate::agent::{
 };
 use crate::agent::{ResolvedHistoryBudget, ToolFilter};
 use crate::config::CompactionMode;
-use crate::config::{EngineConfig, ModelCapability, ModelDescriptor, ReasoningEffort};
+use crate::config::{
+    AccessConfig, EngineConfig, ModelCapability, ModelDescriptor, ReasoningEffort,
+};
 use crate::credentials::{Credentials, SecretString};
 use crate::history::History;
 use crate::providers::{self, ProviderError, ProviderFailure};
@@ -126,6 +129,39 @@ pub struct RuntimeOptions {
     credentials: Credentials,
     compaction_mode: CompactionMode,
     delegation_capability: DelegationCapability,
+    paths: HostPathPolicy,
+}
+
+/// Path inputs only the host knows: the engine never discovers a home
+/// directory itself.
+#[derive(Debug, Default)]
+struct HostPathPolicy {
+    protected_roots: Vec<PathBuf>,
+    extra_read_roots: Vec<PathBuf>,
+    prompt_sources: PromptSourcePaths,
+}
+
+/// Fix the path policy before any runner or child can see the context.
+fn apply_path_policy(
+    context: ExecutionContext,
+    access: &AccessConfig,
+    paths: HostPathPolicy,
+) -> (ExecutionContext, CapabilityReport) {
+    let roots = assemble_configured_read_roots(
+        context.workspace_root(),
+        &access.extra_read_roots,
+        &paths.extra_read_roots,
+        &access.dependency_caches,
+        &paths.protected_roots,
+        &paths.prompt_sources,
+    );
+    let context = context
+        .with_protected_roots(paths.protected_roots)
+        .with_read_roots(roots.paths());
+    let report = CapabilityReport {
+        path_failures: roots.failures,
+    };
+    (context, report)
 }
 
 impl RuntimeOptions {
@@ -151,7 +187,25 @@ impl RuntimeOptions {
             delegation_capability: DelegationCapability {
                 approvals: DelegationSupport::Unavailable,
             },
+            paths: HostPathPolicy::default(),
         }
+    }
+
+    /// Roots no filesystem tool may read or write, whatever else allows it.
+    pub fn with_protected_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.paths.protected_roots = roots;
+        self
+    }
+
+    /// Read-only roots beside the workspace, merged with `[access]`.
+    pub fn with_extra_read_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.paths.extra_read_roots = roots;
+        self
+    }
+
+    pub fn with_prompt_sources(mut self, sources: PromptSourcePaths) -> Self {
+        self.paths.prompt_sources = sources;
+        self
     }
 
     /// Supply the merged model catalog. Without it the runtime knows only the
@@ -264,6 +318,9 @@ pub struct RuntimeParts {
     pub subagents: Option<SubagentRuntimeHandle>,
     /// The capability advertised to model-facing delegation tools.
     pub delegation_capability: DelegationCapability,
+    /// What was asked for and could not be provided. Hosts show it; nothing in
+    /// it stops the runtime from working.
+    pub capability_report: CapabilityReport,
 }
 
 #[derive(Debug)]
@@ -497,6 +554,8 @@ pub struct HeadlessOptions {
     extra_body: Option<providers::openai::ExtraBody>,
     retry: crate::config::RetryConfig,
     catalog: Option<Arc<AgentCatalog>>,
+    access: AccessConfig,
+    paths: HostPathPolicy,
 }
 
 impl HeadlessOptions {
@@ -529,7 +588,32 @@ impl HeadlessOptions {
             extra_body: None,
             retry: crate::config::RetryConfig::default(),
             catalog: None,
+            access: AccessConfig::default(),
+            paths: HostPathPolicy::default(),
         }
+    }
+
+    /// The `[access]` section of the configuration.
+    pub fn with_access(mut self, access: AccessConfig) -> Self {
+        self.access = access;
+        self
+    }
+
+    /// Roots no filesystem tool may read or write, whatever else allows it.
+    pub fn with_protected_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.paths.protected_roots = roots;
+        self
+    }
+
+    /// Read-only roots beside the workspace, merged with `[access]`.
+    pub fn with_extra_read_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.paths.extra_read_roots = roots;
+        self
+    }
+
+    pub fn with_prompt_sources(mut self, sources: PromptSourcePaths) -> Self {
+        self.paths.prompt_sources = sources;
+        self
     }
 
     /// How a failed model request is retried; defaults to two retries.
@@ -725,7 +809,11 @@ pub fn build_headless(options: HeadlessOptions) -> Result<RuntimeParts> {
         Some(context_tokens),
         context_tokens,
     );
-    let execution_context = ExecutionContext::with_policy(options.workspace, policy);
+    let (execution_context, capability_report) = apply_path_policy(
+        ExecutionContext::with_policy(options.workspace, policy),
+        &options.access,
+        options.paths,
+    );
     install_background_observer(&execution_context, event_tx.clone());
     let runner = Arc::new(
         AgentRunner::new(
@@ -758,6 +846,7 @@ pub fn build_headless(options: HeadlessOptions) -> Result<RuntimeParts> {
         readiness: ProviderReadiness::Ready,
         subagents: Some(supervisor.runtime_handle()),
         delegation_capability,
+        capability_report,
     })
 }
 
@@ -775,6 +864,7 @@ pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<Run
         credentials,
         compaction_mode,
         delegation_capability,
+        paths,
     } = options;
 
     // A declared provider that cannot be built does not stop the runtime being
@@ -850,8 +940,11 @@ pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<Run
     ));
     let supervisor = SubagentSupervisor::new(Arc::clone(&history), factory.clone())?;
     tools::subagent::register_tools(&mut tools, supervisor.host(), delegation_capability);
-    let execution_context =
-        ExecutionContext::new(workspace, policy).map_err(RuntimeError::Workspace)?;
+    let (execution_context, capability_report) = apply_path_policy(
+        ExecutionContext::new(workspace, policy).map_err(RuntimeError::Workspace)?,
+        &config.access,
+        paths,
+    );
     install_background_observer(&execution_context, event_tx.clone());
     let runner = Arc::new(
         AgentRunner::new(
@@ -896,6 +989,7 @@ pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<Run
         subagents: (delegation_capability.approvals != DelegationSupport::Unavailable)
             .then(|| supervisor.runtime_handle()),
         delegation_capability,
+        capability_report,
     })
 }
 

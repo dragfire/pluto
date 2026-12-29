@@ -92,16 +92,25 @@ impl Tool for SearchFilesTool {
         if args.pattern.is_empty() {
             return Err(anyhow::anyhow!("pattern must not be empty").into());
         }
-        let root = match &args.path {
-            Some(path) => ctx.resolve_existing(path)?.into_path_buf(),
-            None => ctx.workspace_root().to_path_buf(),
-        };
+        // An omitted path goes through the same check: the workspace may itself
+        // be inside a protected root.
+        let root = ctx.resolve_configured_read_target(args.path.as_deref().unwrap_or("."))?;
+        let workspace_root = ctx.workspace_root().to_path_buf();
+        let protected_roots = ctx.protected_roots().to_vec();
         let output_limit = ctx.policy().max_output_bytes();
         let file_limit = ctx.policy().max_file_bytes();
-        let output =
-            tokio::task::spawn_blocking(move || search_files(root, args, output_limit, file_limit))
-                .await
-                .context("search_files worker failed")??;
+        let output = tokio::task::spawn_blocking(move || {
+            search_files(
+                root,
+                args,
+                output_limit,
+                file_limit,
+                workspace_root,
+                protected_roots,
+            )
+        })
+        .await
+        .context("search_files worker failed")??;
         Ok(output.into())
     }
 }
@@ -174,6 +183,8 @@ fn search_files(
     args: SearchFilesArgs,
     output_limit: usize,
     file_limit: usize,
+    workspace_root: PathBuf,
+    protected_roots: Vec<PathBuf>,
 ) -> Result<String> {
     let matcher = RegexMatcherBuilder::new()
         .case_insensitive(args.case_insensitive)
@@ -186,6 +197,11 @@ fn search_files(
 
     let mut builder = WalkBuilder::new(&root);
     builder.sort_by_file_path(Path::cmp);
+    builder.filter_entry(move |entry| {
+        !protected_roots
+            .iter()
+            .any(|root| entry.path().starts_with(root))
+    });
     if let Some(glob) = &args.glob {
         let mut overrides = OverrideBuilder::new(&root);
         overrides
@@ -226,7 +242,7 @@ fn search_files(
         {
             continue;
         }
-        let display = relative(path, &root);
+        let display = relative(path, &root, &workspace_root);
         if let Some(resume) = &resume
             && resume.covers(&display, usize::MAX)
             && display != resume.path
@@ -281,8 +297,10 @@ pub fn benchmark_search_files(
     output_limit: usize,
     file_limit: usize,
 ) -> Result<String> {
+    let root: PathBuf = root.into();
+    let workspace_root = root.clone();
     search_files(
-        root.into(),
+        root,
         SearchFilesArgs {
             pattern: pattern.into(),
             glob: None,
@@ -295,6 +313,8 @@ pub fn benchmark_search_files(
         },
         output_limit,
         file_limit,
+        workspace_root,
+        Vec::new(),
     )
 }
 
@@ -455,11 +475,15 @@ fn trim_line_terminator(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
-fn relative(path: &Path, root: &Path) -> String {
-    path.strip_prefix(root)
-        .unwrap_or(path)
-        .display()
-        .to_string()
+fn relative(path: &Path, root: &Path, workspace_root: &Path) -> String {
+    if root.starts_with(workspace_root) {
+        path.strip_prefix(root)
+            .unwrap_or(path)
+            .display()
+            .to_string()
+    } else {
+        path.display().to_string()
+    }
 }
 
 /// Bytes a `next_after` cursor costs beyond its path: the JSON field name, the

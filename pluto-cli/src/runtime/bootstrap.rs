@@ -20,6 +20,7 @@ use crate::config::{
     sessions_arg,
 };
 use crate::mock;
+use crate::paths::HostPaths;
 use crate::paths::StateLayout;
 use crate::paths::home_relative;
 use crate::state::CliState;
@@ -50,6 +51,7 @@ pub async fn run() -> Result<()> {
         .context("failed to determine application directories (no home directory)")?;
     let layout = StateLayout::from_home()?;
     layout.ensure_root()?;
+    let host_paths = HostPaths::from_home()?;
     let config_path = layout.config();
     let created_config = ensure_config_file(&config_path)?;
     // No path in this context line: `ConfigError` already names the file it
@@ -246,7 +248,9 @@ pub async fn run() -> Result<()> {
         .with_auto_approve(yolo_requested)
         .with_compaction_mode(config.context.compaction)
         .with_models(model_descriptors.clone())
-        .with_credentials(pluto_engine::credentials::load(layout.credentials()));
+        .with_credentials(pluto_engine::credentials::load(layout.credentials()))
+        .with_protected_roots(host_paths.protected_roots.clone())
+        .with_prompt_sources(host_paths.prompt_sources.clone());
         runtime_options =
             runtime_options.with_delegation_capability(
                 pluto_engine::tools::subagent::DelegationCapability::full(),
@@ -284,6 +288,7 @@ pub async fn run() -> Result<()> {
             .collect::<Vec<_>>();
         let reasoning_effort = runtime_parts.reasoning_effort;
         let auto_approve = runtime_parts.auto_approve;
+        let capability_report = runtime_parts.capability_report.clone();
         let runtime_session = session::RuntimeSession::new(runtime_parts);
         // One startup refresh per process is enough. It is started by the
         // event loop after the terminal bridge exists, so its report can be
@@ -315,6 +320,7 @@ pub async fn run() -> Result<()> {
             agents: agent_choices.clone(),
             providers: providers.clone(),
             provider_state,
+            capability_report,
             reloader,
             cli_state: CliState::load(&layout.state()),
             workspace: workspace.clone(),

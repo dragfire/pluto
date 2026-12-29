@@ -1,9 +1,17 @@
 #![cfg(unix)]
 
+#[path = "support/mock_llm.rs"]
+mod mock_llm;
+
+#[path = "support/access.rs"]
+mod access;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use access::{AccessFixture, PROTECTED_CONTENT, WORKSPACE_CONTENT};
+use mock_llm::MockLlm;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -158,6 +166,112 @@ type = "openai"
     }
 }
 
+#[test]
+fn acp_applies_the_path_policy_and_reports_a_bad_root() {
+    let fixture = AccessFixture::new();
+    let mock = MockLlm::serving(&fixture.turns("."));
+    let home = tempfile::tempdir().expect("create isolated home");
+    std::fs::create_dir_all(home.path().join(".pluto")).expect("create isolated .pluto");
+    std::fs::write(
+        home.path().join(".pluto/config.toml"),
+        format!(
+            r#"default_model = "mock/mock"
+
+[agent]
+active_provider = "mock"
+
+[models."mock/mock"]
+max_context_size = 200000
+supports_tools = true
+model = "mock"
+provider = "mock"
+
+[providers.mock]
+api_key_env = "PLUTO_TEST_API_KEY"
+base_url = "{}"
+model = "mock"
+type = "openai"
+
+{}"#,
+            mock.api_base_url(),
+            fixture.access_section()
+        ),
+    )
+    .expect("write isolated config");
+    std::fs::write(home.path().join(".pluto/token.txt"), PROTECTED_CONTENT).expect("token");
+    std::fs::write(home.path().join("notes.md"), WORKSPACE_CONTENT).expect("notes");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pluto"))
+        .arg("acp")
+        .current_dir(home.path())
+        .env("HOME", home.path())
+        .env_remove("PLUTO_UI_EXPERIMENTS")
+        .env("PLUTO_TEST_API_KEY", "test-key")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("launch pluto acp");
+    let mut stdin = child.stdin.take().expect("child stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("child stdout"));
+
+    write_request(
+        &mut stdin,
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": 1, "clientCapabilities": {}}
+        }),
+    );
+    read_response(&mut stdout, 1);
+    write_request(
+        &mut stdin,
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 2, "method": "session/new",
+            "params": {"cwd": home.path(), "mcpServers": [], "additionalDirectories": []}
+        }),
+    );
+    let (updates, new_session) = read_until_response(&mut stdout, 2);
+    let session_id = new_session["result"]["sessionId"]
+        .as_str()
+        .expect("session id")
+        .to_string();
+    let missing = fixture.missing_root().display().to_string();
+    assert!(
+        updates.iter().any(|update| {
+            update["method"] == "session/update"
+                && update["params"]["update"]["content"]["text"]
+                    .as_str()
+                    .is_some_and(|text| {
+                        text.contains("skipped read root") && text.contains(&missing)
+                    })
+        }),
+        "the bad root was not reported: {updates:#?}"
+    );
+
+    write_request(
+        &mut stdin,
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+            "params": {
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": "probe the path policy"}]
+            }
+        }),
+    );
+    let prompt = read_response(&mut stdout, 3);
+    assert_eq!(prompt["result"]["stopReason"], "end_turn", "{prompt}");
+    fixture.assert_policy_held(&mock.conversation_requests());
+
+    drop(stdin);
+    let deadline = Instant::now() + EXIT_TIMEOUT;
+    while child.try_wait().expect("poll pluto acp").is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "pluto acp did not exit after stdin closed"
+        );
+        std::thread::sleep(POLL_INTERVAL);
+    }
+}
+
 fn write_request(stdin: &mut impl Write, request: serde_json::Value) {
     serde_json::to_writer(&mut *stdin, &request).expect("serialize ACP request");
     stdin.write_all(b"\n").expect("write ACP request");
@@ -165,6 +279,15 @@ fn write_request(stdin: &mut impl Write, request: serde_json::Value) {
 }
 
 fn read_response(stdout: &mut impl BufRead, id: u64) -> serde_json::Value {
+    read_until_response(stdout, id).1
+}
+
+/// The response, and what arrived ahead of it.
+fn read_until_response(
+    stdout: &mut impl BufRead,
+    id: u64,
+) -> (Vec<serde_json::Value>, serde_json::Value) {
+    let mut earlier = Vec::new();
     loop {
         let mut line = String::new();
         stdout.read_line(&mut line).expect("read ACP response");
@@ -176,7 +299,8 @@ fn read_response(stdout: &mut impl BufRead, id: u64) -> serde_json::Value {
             serde_json::from_str(line.trim_end()).expect("parse ACP response");
         assert_eq!(value["jsonrpc"], "2.0", "stdout contained non-ACP JSON");
         if value["id"].as_u64() == Some(id) {
-            return value;
+            return (earlier, value);
         }
+        earlier.push(value);
     }
 }

@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use super::context::WorkspacePath;
+use super::context::TargetPath;
 use super::diff::{FileDiff, MAX_DIFF_INPUT_BYTES, unified_diff};
 use crate::identity::WriterId;
 
@@ -72,6 +72,7 @@ pub enum Baseline {
 #[derive(Debug, Clone)]
 pub(in crate::tools) struct TrackedFile {
     kind: ChangeKind,
+    label: String,
     baseline: Baseline,
     writers: BTreeSet<WriterId>,
     /// The digest of the file as the session's last tracked write left it. A
@@ -81,7 +82,7 @@ pub(in crate::tools) struct TrackedFile {
 
 #[derive(Debug, Default)]
 pub(in crate::tools) struct ChangeLedgerState {
-    entries: HashMap<WorkspacePath, TrackedFile>,
+    entries: HashMap<std::path::PathBuf, TrackedFile>,
     overflowed: bool,
 }
 
@@ -139,11 +140,11 @@ impl ChangeLedgerHandle {
         let ledger = self.ledger();
         let mut tracked = BTreeSet::new();
         let mut shared = BTreeSet::new();
-        for (path, entry) in &ledger.entries {
+        for entry in ledger.entries.values() {
             if !entry.writers.contains(writer) {
                 continue;
             }
-            let path = path.display_relative();
+            let path = entry.label.clone();
             tracked.insert(path.clone());
             if entry.writers.iter().any(|candidate| candidate != writer) {
                 shared.insert(path);
@@ -167,14 +168,15 @@ impl ChangeLedgerHandle {
 pub fn record_change(
     ledger: ChangeLedgerHandle,
     writer: &WriterId,
-    target: &WorkspacePath,
+    target: &TargetPath,
+    workspace_root: &std::path::Path,
     previous: &str,
     kind: ChangeKind,
     content: &str,
 ) {
     let post_digest = sha256_string(content.as_bytes());
     let mut ledger = ledger.ledger();
-    if let Some(existing) = ledger.entries.get_mut(target) {
+    if let Some(existing) = ledger.entries.get_mut(target.as_path()) {
         // The floor stands; only the digest `/diff` compares against moves, so
         // a chain of mutations still reads as one cumulative change.
         existing.writers.insert(writer.clone());
@@ -184,7 +186,7 @@ pub fn record_change(
     if ledger.entries.len() >= MAX_TRACKED_PATHS {
         if !ledger.overflowed {
             tracing::warn!(
-                path = target.display().to_string(),
+                path = target.display_label(workspace_root),
                 "session change ledger reached its {MAX_TRACKED_PATHS}-path cap"
             );
         }
@@ -199,10 +201,12 @@ pub fn record_change(
     } else {
         Baseline::String(previous.to_string())
     };
+    let label = target.display_label(workspace_root);
     ledger.entries.insert(
-        target.clone(),
+        target.as_path().to_path_buf(),
         TrackedFile {
             kind,
+            label,
             baseline,
             writers: BTreeSet::from([writer.clone()]),
             post_digest,
@@ -262,7 +266,7 @@ pub enum DiffOutcome {
 
 /// Render `/diff` for every tracked path, sorted by display path.
 pub fn render_changes(handle: ChangeLedgerHandle) -> Vec<DiffOutcome> {
-    let snapshot: Vec<(WorkspacePath, TrackedFile)> = {
+    let snapshot: Vec<(std::path::PathBuf, TrackedFile)> = {
         let ledger = handle.ledger();
         ledger
             .entries
@@ -280,14 +284,15 @@ pub fn render_changes(handle: ChangeLedgerHandle) -> Vec<DiffOutcome> {
 
 /// Render `/diff <raw>`: render the one tracked path, or a `NotTracked` error
 /// when the name does not resolve to a path the session touched.
-/// `key` is the caller's already-resolved path, or `None` when `raw` did not
-/// resolve inside the workspace at all. Resolution belongs to
-/// `ExecutionContext::resolve_lookup`; reimplementing it here would be a second
-/// copy of the confinement rules that has to agree with the first.
+/// `key` is the caller's already-resolved canonical ledger lookup, or `None`
+/// when `raw` did not resolve at all. Resolution belongs to
+/// `ExecutionContext::canonicalize_for_ledger_lookup`; reimplementing it here
+/// would be a second copy of the confinement rules that has to agree with the
+/// first.
 pub fn render_change(
     handle: ChangeLedgerHandle,
     raw: &str,
-    key: Option<WorkspacePath>,
+    key: Option<std::path::PathBuf>,
 ) -> DiffOutcome {
     let not_tracked = || DiffOutcome::Error {
         path: raw.to_string(),
@@ -315,12 +320,11 @@ fn outcome_path(outcome: &DiffOutcome) -> String {
 
 /// Render one tracked path against the session floor.
 ///
-/// Takes a [`WorkspacePath`], so the workspace-relative display name is already
-/// computed and confinement is already proven. The previous version stripped the
-/// root here and needed an "impossible" branch for the failure; keying the
-/// ledger by a resolved path deleted both.
-fn render_tracked(path: &WorkspacePath, tracked: &TrackedFile) -> DiffOutcome {
-    let display = path.display_relative();
+/// Keys are canonical path buffers and the display label was captured from the
+/// target's source at record time, so workspace files keep workspace-relative
+/// labels and external files show canonical absolute paths.
+fn render_tracked(path: &std::path::Path, tracked: &TrackedFile) -> DiffOutcome {
+    let display = tracked.label.clone();
     if matches!(tracked.baseline, Baseline::TooLarge { .. }) {
         return DiffOutcome::Error {
             path: display,
@@ -514,9 +518,11 @@ mod tests {
         .await
         .unwrap();
 
-        let DiffOutcome::Rendered { path, .. } =
-            render_change(ctx.change_handle(), "a.txt", ctx.resolve_lookup("a.txt"))
-        else {
+        let DiffOutcome::Rendered { path, .. } = render_change(
+            ctx.change_handle(),
+            "a.txt",
+            ctx.canonicalize_for_ledger_lookup("a.txt"),
+        ) else {
             panic!("a.txt must render");
         };
         assert!(path.contains("a.txt"), "got {path}");
@@ -524,7 +530,7 @@ mod tests {
         let DiffOutcome::Error { path, error } = render_change(
             ctx.change_handle(),
             "never-touched.txt",
-            ctx.resolve_lookup("never-touched.txt"),
+            ctx.canonicalize_for_ledger_lookup("never-touched.txt"),
         ) else {
             panic!("untracked path must be an error");
         };
@@ -540,11 +546,12 @@ mod tests {
             // Through the resolver: a `WorkspacePath` cannot be fabricated, which
             // is the property that makes an uncanonicalized ledger key
             // unrepresentable rather than merely unlikely.
-            let target = ctx.resolve_write_target(name).unwrap();
+            let target = TargetPath::from(ctx.resolve_write_target(name).unwrap());
             record_change(
                 ctx.change_handle(),
                 &WriterId::Root,
                 &target,
+                ctx.workspace_root(),
                 "",
                 ChangeKind::Created,
                 content,
@@ -612,9 +619,11 @@ mod tests {
         .await
         .unwrap();
 
-        let shared_key = ctx.resolve_lookup("shared.txt").unwrap();
-        let root_key = ctx.resolve_lookup("root-only.txt").unwrap();
-        let child_key = ctx.resolve_lookup("child-only.txt").unwrap();
+        let shared_key = ctx.canonicalize_for_ledger_lookup("shared.txt").unwrap();
+        let root_key = ctx.canonicalize_for_ledger_lookup("root-only.txt").unwrap();
+        let child_key = ctx
+            .canonicalize_for_ledger_lookup("child-only.txt")
+            .unwrap();
         let change_handle = ctx.change_handle();
         let entries = change_handle.ledger();
         let shared_record = entries.entries.get(&shared_key).unwrap();
@@ -640,7 +649,7 @@ mod tests {
         let DiffOutcome::Rendered { diff, .. } = render_change(
             ctx.change_handle(),
             "shared.txt",
-            ctx.resolve_lookup("shared.txt"),
+            ctx.canonicalize_for_ledger_lookup("shared.txt"),
         ) else {
             panic!("the shared path remains diffable");
         };
@@ -665,7 +674,8 @@ mod tests {
             record_change(
                 ctx.change_handle(),
                 &writer,
-                &ctx.resolve_write_target(path).unwrap(),
+                &TargetPath::from(ctx.resolve_write_target(path).unwrap()),
+                ctx.workspace_root(),
                 "",
                 ChangeKind::Created,
                 "content",
@@ -687,7 +697,8 @@ mod tests {
             record_change(
                 ctx.change_handle(),
                 &WriterId::Root,
-                &ctx.resolve_write_target(&path).unwrap(),
+                &TargetPath::from(ctx.resolve_write_target(&path).unwrap()),
+                ctx.workspace_root(),
                 "",
                 ChangeKind::Created,
                 "content",
@@ -719,7 +730,8 @@ mod tests {
         record_change(
             ctx.change_handle(),
             &WriterId::Root,
-            &ctx.resolve_write_target("ghost.txt").unwrap(),
+            &TargetPath::from(ctx.resolve_write_target("ghost.txt").unwrap()),
+            ctx.workspace_root(),
             "",
             ChangeKind::Created,
             "content\n",
@@ -793,7 +805,8 @@ mod tests {
         record_change(
             ctx.change_handle(),
             &WriterId::Root,
-            &ctx.resolve_write_target("f.txt").unwrap(),
+            &TargetPath::from(ctx.resolve_write_target("f.txt").unwrap()),
+            ctx.workspace_root(),
             &huge,
             ChangeKind::Modified,
             "current",

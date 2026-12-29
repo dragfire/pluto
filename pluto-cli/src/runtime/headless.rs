@@ -24,6 +24,8 @@ use pluto_engine::tools::subagent::{
     SubagentStatus,
 };
 use pluto_engine::tools::{ApprovalPolicy, ApprovalReason, MutationDrain};
+
+use crate::paths::HostPaths;
 use serde::Serialize;
 
 use super::session;
@@ -435,6 +437,7 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
     } else {
         config.tools.approval
     };
+    let host_paths = HostPaths::from_home()?;
     let mut runtime_options = HeadlessOptions::new(
         store,
         workspace,
@@ -451,6 +454,9 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
         runtime.max_file_bytes,
     )
     .with_approval(approval)
+    .with_access(config.access.clone())
+    .with_protected_roots(host_paths.protected_roots)
+    .with_prompt_sources(host_paths.prompt_sources)
     .with_extra_body(runtime.extra_body.clone())
     .with_retry_policy(
         config
@@ -481,8 +487,13 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
             sandbox_runner.args.clone(),
         )?;
     }
-    let mut runtime_session =
-        session::RuntimeSession::new(pluto_engine::runtime::build_headless(runtime_options)?);
+    let parts = pluto_engine::runtime::build_headless(runtime_options)?;
+    // Straight to stderr: a `Notice` event is terminal here and would end the
+    // run before the first model turn.
+    for line in parts.capability_report.warning_lines() {
+        eprintln!("pluto run: {line}");
+    }
+    let mut runtime_session = session::RuntimeSession::new(parts);
     let runner = Arc::clone(runtime_session.runner());
     let subagents = runtime_session.subagents().cloned();
     let mut event_rx = runtime_session.take_event_rx()?;

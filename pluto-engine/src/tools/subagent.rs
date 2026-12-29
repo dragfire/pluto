@@ -3455,7 +3455,8 @@ mod tests {
             crate::tools::session_changes::record_change(
                 ctx.change_handle(),
                 &writer,
-                &ctx.resolve_write_target(path).unwrap(),
+                &crate::tools::TargetPath::from(ctx.resolve_write_target(path).unwrap()),
+                ctx.workspace_root(),
                 "",
                 crate::tools::ChangeKind::Created,
                 "content",

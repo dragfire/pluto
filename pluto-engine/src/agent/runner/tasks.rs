@@ -9,6 +9,7 @@ use tokio::time::Instant;
 
 use super::AgentRunner;
 use super::compaction::CompactionAttempt;
+use super::selection::snapshot_of;
 use super::turn::record_source_model_request;
 use super::turn::record_source_response;
 use crate::agent::budget::BudgetKind;
@@ -30,6 +31,7 @@ use crate::history::{History, Message, Role};
 use crate::identity::OperationId;
 use crate::providers::{ProviderError, ProviderTimeoutPhase, StreamEvent, ToolCall};
 use crate::store::HistoryStore as _;
+use crate::tools::FilteredToolView;
 use std::sync::Mutex;
 /// File-producing tool calls can stream thousands of argument fragments. A
 /// heartbeat keeps the frontend's volatile preparation state fresh without
@@ -74,11 +76,9 @@ impl AgentRunner {
                         ))
                     })?;
                 let spec = this.spec();
-                let allowed_tools = spec.allowed_tools();
-                let schemas = this
-                    .tools
-                    .schemas_matching(|name| allowed_tools.is_allowed(name));
-                let capabilities = this.capability_snapshot(spec.as_ref());
+                let view = FilteredToolView::new(&this.tools, &spec.allowed_tools());
+                let schemas = view.schemas();
+                let capabilities = snapshot_of(spec.name(), &view);
                 let plan = this.execution_context.plan_handle().for_prompt();
                 let system_bytes = plain_message_bytes(&system_message(
                     spec.system_prompt(),

@@ -505,8 +505,12 @@ impl AgentRunner {
         let handle = self.execution_context.change_handle();
         // Resolve here, where the `ExecutionContext` is: the ledger module has
         // no business owning a second copy of the workspace confinement rules.
-        let selected =
-            path.map(|raw| (raw.to_string(), self.execution_context.resolve_lookup(raw)));
+        let selected = path.map(|raw| {
+            (
+                raw.to_string(),
+                self.execution_context.canonicalize_for_ledger_lookup(raw),
+            )
+        });
         let outcomes = tokio::task::spawn_blocking(move || match selected {
             Some((raw, key)) => {
                 let outcome = crate::tools::session_changes::render_change(handle, &raw, key);

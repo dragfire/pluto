@@ -431,6 +431,7 @@ mod tests {
             delegation_capability: pluto_engine::tools::subagent::DelegationCapability {
                 approvals: pluto_engine::tools::subagent::DelegationSupport::Unavailable,
             },
+            capability_report: Default::default(),
         })
     }
 

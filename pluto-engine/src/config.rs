@@ -97,6 +97,8 @@ pub struct EngineConfig {
     /// for existing installations.
     #[serde(default)]
     pub model_catalog: ModelCatalogConfig,
+    #[serde(default)]
+    pub access: AccessConfig,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -112,6 +114,27 @@ impl Default for ModelCatalogConfig {
         Self {
             auto_refresh: true,
             metadata_enrichment: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccessConfig {
+    #[serde(default)]
+    pub extra_read_roots: Vec<PathBuf>,
+    #[serde(default)]
+    pub dependency_caches: Vec<String>,
+    #[serde(default = "default_true")]
+    pub enabled_external_approvals: bool,
+}
+
+impl Default for AccessConfig {
+    fn default() -> Self {
+        Self {
+            extra_read_roots: Vec::new(),
+            dependency_caches: Vec::new(),
+            enabled_external_approvals: true,
         }
     }
 }

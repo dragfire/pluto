@@ -9,6 +9,7 @@ pub mod sandbox;
 pub mod search;
 pub mod session_changes;
 pub mod subagent;
+mod view;
 pub mod web_search;
 
 use std::{fmt, sync::Arc};
@@ -34,7 +35,7 @@ pub use background::{
 };
 pub use context::{
     ApprovalPolicy, ExecutionContext, ExecutionPolicy, MutationAdmissionError, MutationDrain,
-    MutationSupervisor, WorkspacePath,
+    MutationSupervisor, TargetBoundary, TargetPath, WorkspacePath,
 };
 pub use grants::{GrantKey, GrantScope, PermissionRule};
 pub use plan::{PlanItem, PlanReport, PlanStatus};
@@ -44,6 +45,7 @@ pub use subagent::{
     ChildCleanup, ChildCleanupOutcome, CleanupIncompleteReason, CleanupReport, DelegateMode,
     MessageRejectionReason, SubagentCleanup, SubagentError, SubagentHost, TerminalStatus,
 };
+pub use view::FilteredToolView;
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -387,6 +389,42 @@ pub(crate) fn schema_json<T: schemars::JsonSchema>() -> serde_json::Value {
     })
 }
 
+/// Recursively sort every JSON object key while preserving array element
+/// order (never reorder `required`, `enum`, or any other array). Rebuilding
+/// each object by inserting keys in ascending order yields identical iteration
+/// order under both `serde_json` map implementations (`BTreeMap` and
+/// `preserve_order`'s `IndexMap`).
+pub fn canonicalize_json_keys(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut pairs: Vec<(&String, &serde_json::Value)> = map.iter().collect();
+            pairs.sort_by(|left, right| left.0.cmp(right.0));
+            let mut sorted = serde_json::Map::with_capacity(pairs.len());
+            for (key, entry) in pairs {
+                sorted.insert(key.clone(), canonicalize_json_keys(entry));
+            }
+            serde_json::Value::Object(sorted)
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(canonicalize_json_keys).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+/// Complete provider-facing tool schema with recursively canonical object keys.
+fn complete_tool_schema(tool: &dyn Tool) -> serde_json::Value {
+    let envelope = serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": tool.name(),
+            "description": tool.description(),
+            "parameters": tool.schema(),
+        }
+    });
+    canonicalize_json_keys(&envelope)
+}
+
 /// How this tool can change workspace files.
 ///
 /// `Tracked` writes use the shared mutation lock and change ledger. `Untracked`
@@ -411,7 +449,7 @@ pub struct ToolInvocation {
 
 #[async_trait]
 pub trait Tool: Named + Send + Sync + fmt::Debug {
-    fn description(&self) -> &'static str;
+    fn description(&self) -> &str;
     fn schema(&self) -> serde_json::Value;
     fn write_capability(&self) -> WriteCapability {
         WriteCapability::ReadOnly
@@ -463,39 +501,17 @@ impl ToolRegistry {
 
     /// Return schemas for tools accepted by `allowed`.
     pub fn schemas_matching(&self, allowed: impl Fn(&str) -> bool) -> Vec<serde_json::Value> {
-        let mut tools = self
-            .items()
-            .filter(|(_, tool)| allowed(tool.name()))
-            .map(|(_, tool)| tool.clone())
-            .collect::<Vec<_>>();
-        tools.sort_by(|left, right| left.name().cmp(right.name()));
-        tools
-            .into_iter()
-            .map(|tool| {
-                serde_json::json!({
-                    "type": "function",
-                    "function": {
-                        "name": tool.name(),
-                        "description": tool.description(),
-                        "parameters": tool.schema(),
-                    }
-                })
-            })
-            .collect()
+        FilteredToolView::matching(self, allowed).schemas()
     }
 
     /// Names exposed by the same registry filter used to build provider
     /// schemas. Keeping this derived from the registry, rather than the
     /// configured filter strings, prevents stale claims after a switch.
     pub fn exposed_tool_names(&self, allowed: impl Fn(&str) -> bool) -> Vec<String> {
-        let mut names = self
-            .items()
-            .filter(|(_, tool)| allowed(tool.name()))
-            .map(|(_, tool)| tool.name().to_string())
-            .collect::<Vec<_>>();
-        names.sort();
-        names.dedup();
-        names
+        FilteredToolView::matching(self, allowed)
+            .exposed_names()
+            .map(str::to_string)
+            .collect()
     }
 
     /// Executes a single tool call, returning the tool's output on success or
@@ -637,7 +653,7 @@ pub fn build_registry_with_web_search(
 }
 
 fn build_base_registry() -> ToolRegistry {
-    let mut reg: ToolRegistry = Registry::new();
+    let mut reg = ToolRegistry::new();
     let tools: Vec<Arc<dyn Tool>> = vec![
         Arc::new(fs::ReadFileTool),
         Arc::new(fs::ListDirectoryTool),
@@ -1146,7 +1162,7 @@ mod tests {
     #[tokio::test]
     async fn a_malformed_call_is_refused_before_any_tool_code_runs() {
         let tripwire = Arc::new(Tripwire::default());
-        let mut registry: ToolRegistry = Registry::new();
+        let mut registry = ToolRegistry::new();
         registry.add(tripwire.clone());
         let workspace = tempfile::tempdir().unwrap();
         let context = ExecutionContext::with_test_policy(workspace.path().to_path_buf());

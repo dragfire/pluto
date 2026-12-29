@@ -538,6 +538,17 @@ impl Headless {
         self.home.path()
     }
 
+    /// Move `HOME` to `<workspace>/home`. Call before writing home files.
+    pub fn home_inside_workspace(mut self) -> Self {
+        self.home = tempfile::Builder::new()
+            .prefix("home")
+            .rand_bytes(0)
+            .tempdir_in(self.workspace.path())
+            .expect("home inside the workspace");
+        std::fs::create_dir_all(self.home.path().join(".pluto")).expect("pluto home");
+        self
+    }
+
     /// The JSONL event log. Each event is flushed as it is recorded, so a test
     /// may poll it while the run is still in progress.
     pub fn events_path(&self) -> PathBuf {

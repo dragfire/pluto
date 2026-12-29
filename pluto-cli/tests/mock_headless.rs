@@ -11,6 +11,10 @@
 #[path = "support/mock_llm.rs"]
 mod mock_llm;
 
+#[path = "support/access.rs"]
+mod access;
+
+use access::{AccessFixture, PROTECTED_CONTENT, WORKSPACE_CONTENT};
 use mock_llm::{Fault, Headless, MockLlm, Turn};
 use serde_json::json;
 
@@ -23,6 +27,32 @@ const FAST_RETRY: &str =
 
 fn with_fast_retry(mock: &MockLlm) -> Headless {
     Headless::new(mock).with_home_file(".pluto/config.toml", FAST_RETRY)
+}
+
+#[test]
+fn headless_applies_the_path_policy_and_reports_a_bad_root() {
+    let fixture = AccessFixture::new();
+    let mock = MockLlm::serving(&fixture.turns("home"));
+    let run = Headless::new(&mock)
+        .home_inside_workspace()
+        .with_home_file(".pluto/config.toml", &fixture.access_section())
+        .with_home_file(".pluto/token.txt", PROTECTED_CONTENT)
+        .with_file("notes.md", WORKSPACE_CONTENT)
+        .run("probe the path policy");
+
+    fixture.assert_policy_held(&mock.conversation_requests());
+    let missing = fixture.missing_root().display().to_string();
+    assert!(
+        run.stderr.contains("pluto run: skipped read root") && run.stderr.contains(&missing),
+        "{}",
+        run.stderr
+    );
+    assert_eq!(
+        run.terminal_status(),
+        Some("completed"),
+        "{}",
+        run.summary()
+    );
 }
 
 /// The loop everything else depends on: a scripted call is dispatched, its

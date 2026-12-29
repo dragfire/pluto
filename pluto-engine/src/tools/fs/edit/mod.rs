@@ -34,7 +34,7 @@ use report::{batch_report, extra_report_fields, preview_report};
 use text::{canonicalize_line_endings, dominant_line_ending, line_of};
 
 use crate::registry::Named;
-use crate::tools::context::{ReadEvidence, ReadLedgerHandle, WorkspacePath};
+use crate::tools::context::{ReadEvidence, ReadLedgerHandle, TargetBoundary, TargetPath};
 use crate::tools::fs::{
     MutationEnv, check_expected_digest_preflight, commit_all, mutation_lock, mutation_report,
     read_within_limit, revalidate_target, sha256_bytes, stage, validate_digest,
@@ -103,11 +103,12 @@ impl Tool for EditFileTool {
         let mut requests = Vec::with_capacity(files.len());
         for file in files {
             requests.push(FileRequest {
-                target: ctx.resolve_existing(&file.absolute_path)?,
+                target: ctx.resolve_authorized_write_target(&file.absolute_path)?.0,
                 edits: file.edits,
             });
         }
         let workspace = ctx.workspace_root().to_path_buf();
+        let boundary = ctx.write_boundary();
         let env = MutationEnv::from_context(ctx);
         // Every file this call will refresh the ledger for, not just the first.
         // No one path can stand for a batch, and recording only one left the
@@ -133,6 +134,7 @@ impl Tool for EditFileTool {
                 edit_batch(
                     requests,
                     workspace,
+                    boundary,
                     expected_sha256,
                     preview,
                     env.with_cancel_token(cancel),
@@ -158,14 +160,14 @@ impl Tool for EditFileTool {
 /// One file and the hunks aimed at it, with the path already resolved.
 #[derive(Debug)]
 struct FileRequest {
-    target: WorkspacePath,
+    target: TargetPath,
     edits: Vec<TextEdit>,
 }
 
 /// A resolved edit that has touched nothing yet: the spliced result, plus what
 /// the commit phase and the report both need.
 struct FilePlan {
-    target: WorkspacePath,
+    target: TargetPath,
     permissions: fs::Permissions,
     /// The bytes the spans were resolved against. Guards the rename and is the
     /// pre-image the change ledger records against.
@@ -183,6 +185,7 @@ struct FilePlan {
 fn edit_batch(
     requests: Vec<FileRequest>,
     workspace: PathBuf,
+    boundary: TargetBoundary,
     expected_sha256: Option<String>,
     preview: bool,
     env: MutationEnv,
@@ -200,7 +203,7 @@ fn edit_batch(
     // the same two files in opposite orders would otherwise each hold what the
     // other waits for; a total order over the paths makes that deadlock
     // unrepresentable. The guards live until this function returns.
-    let mut ordered: Vec<&WorkspacePath> = requests.iter().map(|request| &request.target).collect();
+    let mut ordered: Vec<&TargetPath> = requests.iter().map(|request| &request.target).collect();
     ordered.sort_unstable_by(|left, right| left.as_path().cmp(right.as_path()));
     // Reject duplicate targets at the lock boundary: otherwise two entries
     // splice the same pre-image and the second rename discards the first edit.
@@ -226,7 +229,7 @@ fn edit_batch(
             lock_timeout,
             &cancel,
             progress.as_ref(),
-            &target.display_relative(),
+            &target.display_label(&workspace),
         )?);
     }
 
@@ -237,7 +240,7 @@ fn edit_batch(
         // belong to the one file in a single-file batch.
         plans.push(plan_file(
             request,
-            &workspace,
+            &boundary,
             expected_sha256.as_deref(),
             limit,
             &ledger,
@@ -270,7 +273,7 @@ fn edit_batch(
             plan.output.as_bytes(),
             Some(plan.permissions.clone()),
             false,
-            &workspace,
+            &boundary,
             Some(&plan.found),
         )?);
     }
@@ -290,6 +293,7 @@ fn edit_batch(
             changes.clone(),
             &writer,
             &plan.target,
+            &workspace,
             &plan.previous,
             ChangeKind::Modified,
             &plan.output,
@@ -332,15 +336,14 @@ fn edit_batch(
 
 fn plan_file(
     request: FileRequest,
-    workspace: &std::path::Path,
+    boundary: &TargetBoundary,
     expected_sha256: Option<&str>,
     limit: usize,
     ledger: &ReadLedgerHandle,
     single_file: bool,
 ) -> Result<FilePlan> {
     let FileRequest { target, edits } = request;
-    let workspace = workspace.to_path_buf();
-    revalidate_target(&workspace, &target)?;
+    revalidate_target(boundary, &target)?;
     let metadata = fs::metadata(&target)?;
     ensure!(
         metadata.file_type().is_file(),
@@ -2156,7 +2159,12 @@ impl Runner {
         );
         assert_eq!(
             call_context
-                .previous_read(call_context.resolve_lookup("file").unwrap().as_path())
+                .previous_read(
+                    call_context
+                        .canonicalize_for_ledger_lookup("file")
+                        .unwrap()
+                        .as_path()
+                )
                 .unwrap()
                 .digest,
             sha256_bytes(b"ANCHOR\noriginal body\n"),

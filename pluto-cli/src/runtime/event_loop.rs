@@ -73,6 +73,7 @@ pub(super) struct RunAppArgs<'a> {
     /// What this run has to talk to. Anything but `Ready` starts onboarding
     /// instead of an agent loop whose first act is to fail validation.
     pub(super) provider_state: super::onboarding::ProviderState,
+    pub(super) capability_report: pluto_engine::access::CapabilityReport,
     /// Rebuilds the provider registry when `/provider add` configures one
     /// mid-session, so the session becomes usable without a restart.
     pub(super) reloader: super::reload::ProviderReloader,
@@ -142,6 +143,7 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
         agents,
         providers,
         provider_state,
+        capability_report,
         reloader,
         cli_state,
         workspace,
@@ -208,6 +210,9 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
     }
     for notice in provider_state.notices(&layout.config()) {
         state.note_session(&notice);
+    }
+    for line in capability_report.warning_lines() {
+        state.note_session(&line);
     }
     if let Some(notice) = sandbox_notice(
         auto_approve,

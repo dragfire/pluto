@@ -22,6 +22,7 @@ use agent_client_protocol::schema::v1::{
 use agent_client_protocol::{
     Agent, Client, ConnectTo, ConnectionTo, Error as AcpError, Result as AcpResult,
 };
+use pluto_engine::access::PromptSourcePaths;
 use pluto_engine::agent::AgentCatalog;
 use pluto_engine::config::{EngineConfig, ModelDescriptor};
 use pluto_engine::credentials::Credentials;
@@ -51,6 +52,10 @@ pub struct AcpServeOptions {
     /// Stored provider credentials supplied by the host without exposing paths
     /// or file-format concerns to the ACP library.
     pub credentials: Credentials,
+    /// Roots no filesystem tool may touch in any session. The host computes
+    /// them because neither this library nor the engine looks for a home.
+    pub protected_roots: Vec<PathBuf>,
+    pub prompt_sources: PromptSourcePaths,
 }
 
 /// Serve ACP over the process stdio transport until stdin closes.
@@ -447,6 +452,8 @@ mod tests {
             auto_approve: false,
             models: BTreeMap::new(),
             credentials: Credentials::default(),
+            protected_roots: Vec::new(),
+            prompt_sources: Default::default(),
         }
     }
 
@@ -707,6 +714,8 @@ mod tests {
             auto_approve: false,
             models: BTreeMap::new(),
             credentials: Credentials::default(),
+            protected_roots: Vec::new(),
+            prompt_sources: Default::default(),
         };
 
         let (server_transport, client_transport) = Channel::duplex();
@@ -956,6 +965,8 @@ mod tests {
             auto_approve: false,
             models: BTreeMap::new(),
             credentials: Credentials::default(),
+            protected_roots: Vec::new(),
+            prompt_sources: Default::default(),
         };
 
         let (server_transport, client_transport) = Channel::duplex();
@@ -1078,6 +1089,8 @@ mod tests {
             auto_approve: false,
             models: BTreeMap::new(),
             credentials: Credentials::default(),
+            protected_roots: Vec::new(),
+            prompt_sources: Default::default(),
         };
 
         let (server_transport, client_transport) = Channel::duplex();
@@ -1305,6 +1318,8 @@ mod tests {
             auto_approve: false,
             models: BTreeMap::new(),
             credentials: Credentials::default(),
+            protected_roots: Vec::new(),
+            prompt_sources: Default::default(),
         };
 
         let (server_transport, client_transport) = Channel::duplex();
@@ -1517,6 +1532,8 @@ mod tests {
             auto_approve: false,
             models: BTreeMap::new(),
             credentials: Credentials::default(),
+            protected_roots: Vec::new(),
+            prompt_sources: Default::default(),
         };
 
         let (server_transport, client_transport) = Channel::duplex();
@@ -2014,6 +2031,8 @@ mod tests {
             auto_approve: false,
             models: BTreeMap::new(),
             credentials: Credentials::default(),
+            protected_roots: Vec::new(),
+            prompt_sources: Default::default(),
         };
 
         let (server_transport, client_transport) = Channel::duplex();

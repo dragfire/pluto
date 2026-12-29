@@ -115,16 +115,15 @@ impl Tool for ReadFileTool {
                 return Err(anyhow::anyhow!("end_line must not precede start_line").into());
             }
         }
-        let target = ctx.resolve_existing(&args.absolute_path)?;
+        let target = ctx.resolve_configured_read_target(&args.absolute_path)?;
         let output_limit = ctx.policy().max_output_bytes();
         let file_limit = ctx.policy().max_file_bytes();
         let forced = args.force;
         let path = target.clone();
-        let outcome = tokio::task::spawn_blocking(move || {
-            read_file(target.into_path_buf(), args, output_limit, file_limit)
-        })
-        .await
-        .context("read_file worker failed")??;
+        let outcome =
+            tokio::task::spawn_blocking(move || read_file(target, args, output_limit, file_limit))
+                .await
+                .context("read_file worker failed")??;
 
         // A read that never reached EOF establishes nothing: it saw a window
         // and cannot speak for the rest of the file.

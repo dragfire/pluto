@@ -4687,3 +4687,125 @@ async fn owner_protocol_precedes_queued_cancel_even_at_active_time_deadline() {
         super::Wake::Input(input) if matches!(*input, AgentInput::CancelRequested)
     ));
 }
+
+#[derive(Debug, Default)]
+struct RequestToolsProbe {
+    requests: std::sync::Mutex<Vec<Vec<serde_json::Value>>>,
+}
+
+impl crate::registry::Named for RequestToolsProbe {
+    fn name(&self) -> &'static str {
+        "request-tools-probe"
+    }
+}
+
+#[async_trait]
+impl crate::providers::LlmProvider for RequestToolsProbe {
+    async fn stream(
+        &self,
+        _history: &[crate::history::Message],
+        tools: &[serde_json::Value],
+        _options: crate::providers::LlmRequestOptions,
+    ) -> std::result::Result<crate::providers::TokenStream, crate::providers::ProviderError> {
+        self.requests.lock().unwrap().push(tools.to_vec());
+        Ok(Box::pin(stream! {
+            yield Ok(crate::providers::StreamEvent::TextChunk("done".to_string()));
+            yield Ok(crate::providers::StreamEvent::Done {
+                stop_reason: crate::providers::StopReason::EndTurn,
+                usage: None,
+            });
+        }))
+    }
+}
+
+#[derive(Debug, Default)]
+struct ShortlistTool {
+    shortlist: std::sync::Mutex<&'static str>,
+}
+
+impl crate::registry::Named for ShortlistTool {
+    fn name(&self) -> &str {
+        "shortlist"
+    }
+}
+
+#[async_trait]
+impl crate::tools::Tool for ShortlistTool {
+    fn description(&self) -> &str {
+        "test"
+    }
+
+    fn schema(&self) -> serde_json::Value {
+        serde_json::json!({ "title": *self.shortlist.lock().unwrap() })
+    }
+
+    async fn execute(
+        &self,
+        _raw_args: &str,
+        _ctx: &crate::tools::ExecutionContext,
+        _grant: crate::tools::ExecutionGrant,
+    ) -> crate::tools::Result<crate::tools::ToolOutput> {
+        Ok(crate::tools::ToolOutput::from(String::new()))
+    }
+}
+
+#[tokio::test]
+async fn each_request_carries_the_current_tool_schema() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        crate::history::History::connect(&directory.path().join("history.db"))
+            .await
+            .unwrap(),
+    );
+    let provider = Arc::new(RequestToolsProbe::default());
+    let mut providers: crate::providers::LlmProviderRegistry = crate::registry::Registry::new();
+    providers.add(provider.clone());
+    let tool = Arc::new(ShortlistTool::default());
+    *tool.shortlist.lock().unwrap() = "before";
+    let mut tools = crate::tools::ToolRegistry::new();
+    tools.add(tool.clone());
+    let (event_tx, mut event_rx) = mpsc::channel(256);
+    let (input_tx, input_rx) = mpsc::channel(64);
+    let runner = Arc::new(super::AgentRunner::new(
+        store,
+        providers,
+        tools,
+        crate::tools::ExecutionContext::with_test_policy(directory.path().to_path_buf()),
+        event_tx,
+        input_tx,
+        Arc::new(crate::agent::AgentSpec {
+            name: "shortlist".to_string(),
+            provider: "request-tools-probe".to_string(),
+            system_prompt: "You are a test agent.".to_string(),
+            tools: crate::agent::ToolFilter::All,
+            budget: crate::agent::PromptTurnBudget::default(),
+            max_history_bytes: None,
+        }),
+    ));
+    let running = Arc::clone(&runner);
+    let loop_task = tokio::spawn(async move { running.run_loop("shortlist", input_rx).await });
+
+    for shortlist in ["before", "after"] {
+        *tool.shortlist.lock().unwrap() = shortlist;
+        runner.prompt("go".to_string()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !matches!(
+                event_rx.recv().await.expect("runner stays alive"),
+                AgentEvent::PromptTurnComplete { .. }
+            ) {}
+        })
+        .await
+        .expect("the turn should complete");
+    }
+    runner.shutdown().await.unwrap();
+    loop_task.await.unwrap().unwrap();
+
+    let titles: Vec<serde_json::Value> = provider
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|tools| tools[0]["function"]["parameters"]["title"].clone())
+        .collect();
+    assert_eq!(titles, ["before", "after"]);
+}

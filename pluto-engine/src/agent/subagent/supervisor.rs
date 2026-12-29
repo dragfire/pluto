@@ -6473,7 +6473,9 @@ mod retained_lifecycle_tests {
         ) -> crate::tools::Result<ToolOutput> {
             let started = Arc::clone(&self.started);
             let release = Arc::clone(&self.release);
-            let output = context.resolve_write_target(&self.relative_path)?;
+            let output =
+                crate::tools::TargetPath::from(context.resolve_write_target(&self.relative_path)?);
+            let workspace = context.workspace_root().to_path_buf();
             let ledger = context.change_handle();
             let writer = context.writer_id().clone();
             let _worker = context
@@ -6491,6 +6493,7 @@ mod retained_lifecycle_tests {
                         ledger,
                         &writer,
                         &output,
+                        &workspace,
                         "",
                         crate::tools::ChangeKind::Created,
                         "mutation committed",

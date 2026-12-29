@@ -942,7 +942,10 @@ impl EventForwarder {
 
     /// Background job completion can arrive between turns or mid-stream; give
     /// it its own ACP message so clients never merge it with model output.
-    async fn send_fresh_progress_notice(&self, progress: String) -> Result<(), AcpError> {
+    pub(crate) async fn send_fresh_progress_notice(
+        &self,
+        progress: String,
+    ) -> Result<(), AcpError> {
         self.send_update(SessionUpdate::AgentMessageChunk(
             self.chunk(format!("[pluto] {progress}"), fresh_message_id()),
         ))
@@ -2050,6 +2053,8 @@ mod tests {
                 auto_approve: false,
                 models: BTreeMap::new(),
                 credentials: Credentials::default(),
+                protected_roots: Vec::new(),
+                prompt_sources: Default::default(),
             };
             let state = Arc::new(crate::AcpState::new(options));
             let (server_transport, client_transport) = Channel::duplex();

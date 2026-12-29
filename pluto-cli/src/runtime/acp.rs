@@ -9,7 +9,7 @@ use pluto_engine::history::History;
 
 use super::bootstrap;
 use crate::config::{agent_arg, agent_file_arg, model_arg};
-use crate::paths::StateLayout;
+use crate::paths::{HostPaths, StateLayout};
 use crate::state::CliState;
 
 #[derive(Debug, Default)]
@@ -80,6 +80,7 @@ pub async fn run(args: &[String]) -> Result<()> {
         .unwrap_or_else(|| config.active_model().to_string());
     let context_limit = parsed.context_limit.or(cli_config.ui.context_limit);
     let history = Arc::new(History::connect(layout.db()).await?);
+    let host_paths = HostPaths::from_home()?;
 
     pluto_acp::serve(pluto_acp::AcpServeOptions {
         config,
@@ -91,6 +92,8 @@ pub async fn run(args: &[String]) -> Result<()> {
         auto_approve: parsed.yolo,
         models: model_descriptors,
         credentials,
+        protected_roots: host_paths.protected_roots,
+        prompt_sources: host_paths.prompt_sources,
     })
     .await
 }

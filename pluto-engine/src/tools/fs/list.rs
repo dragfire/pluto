@@ -81,15 +81,25 @@ impl Tool for ListDirectoryTool {
         if depth > MAX_DEPTH {
             return Err(anyhow::anyhow!("max_depth must not exceed {MAX_DEPTH}").into());
         }
-        let root = match &args.absolute_path {
-            Some(path) => ctx.resolve_existing(path)?.into_path_buf(),
-            None => ctx.workspace_root().to_path_buf(),
-        };
+        // An omitted path goes through the same check: the workspace may itself
+        // be inside a protected root.
+        let root =
+            ctx.resolve_configured_read_target(args.absolute_path.as_deref().unwrap_or("."))?;
+        let workspace_root = ctx.workspace_root().to_path_buf();
+        let protected_roots = ctx.protected_roots().to_vec();
         let output_limit = ctx.policy().max_output_bytes();
-        let output =
-            tokio::task::spawn_blocking(move || list_directory(root, args, depth, output_limit))
-                .await
-                .context("list_directory worker failed")??;
+        let output = tokio::task::spawn_blocking(move || {
+            list_directory(
+                root,
+                args,
+                depth,
+                output_limit,
+                workspace_root,
+                protected_roots,
+            )
+        })
+        .await
+        .context("list_directory worker failed")??;
         Ok(output.into())
     }
 }
@@ -115,6 +125,8 @@ fn list_directory(
     args: ListDirectoryArgs,
     depth: usize,
     output_limit: usize,
+    workspace_root: PathBuf,
+    protected_roots: Vec<PathBuf>,
 ) -> Result<String> {
     ensure!(
         root.is_dir(),
@@ -130,6 +142,11 @@ fn list_directory(
     } else {
         builder.hidden(true);
     }
+    builder.filter_entry(move |entry| {
+        !protected_roots
+            .iter()
+            .any(|root| entry.path().starts_with(root))
+    });
 
     let reserve = envelope_reserve()?;
     let mut entries = Vec::new();
@@ -149,7 +166,7 @@ fn list_directory(
             continue;
         }
         let is_dir = entry.file_type().is_some_and(|kind| kind.is_dir());
-        let display = relative(entry.path(), &root);
+        let display = relative(entry.path(), &root, &workspace_root);
         let line = if is_dir {
             format!("{display}/")
         } else {
@@ -190,11 +207,15 @@ fn list_directory(
     })?)
 }
 
-fn relative(path: &Path, root: &Path) -> String {
-    path.strip_prefix(root)
-        .unwrap_or(path)
-        .display()
-        .to_string()
+fn relative(path: &Path, root: &Path, workspace_root: &Path) -> String {
+    if root.starts_with(workspace_root) {
+        path.strip_prefix(root)
+            .unwrap_or(path)
+            .display()
+            .to_string()
+    } else {
+        path.display().to_string()
+    }
 }
 
 /// Headroom for everything in the object that is not an entry — the field

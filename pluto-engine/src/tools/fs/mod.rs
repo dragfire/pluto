@@ -60,6 +60,7 @@ use tempfile::NamedTempFile;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
+use super::context::TargetBoundary;
 use crate::identity::WriterId;
 use crate::tools::diff;
 
@@ -148,19 +149,23 @@ struct Staged<'a> {
     target: &'a Path,
     temporary: NamedTempFile,
     create_new: bool,
+    boundary: TargetBoundary,
+    expected_sha256: Option<String>,
 }
 
 /// Write `content` beside `target` and check everything that guards the rename.
 ///
-/// The digest check lands here rather than in `commit` on purpose: it is the
-/// expensive part (it rehashes the file) and the part that can legitimately
-/// fail, so it belongs in the phase that is allowed to.
+/// The digest check lands here rather than in `commit` on purpose: the expensive
+/// part (rehashing the file) and the part that can legitimately fail belongs in
+/// the phase that is allowed to. Commit repeats the target-boundary revalidation
+/// and digest check immediately before the rename so the gap between check and
+/// rename stays minimal for both workspace and externally authorized targets.
 fn stage<'a>(
     target: &'a Path,
     content: &[u8],
     permissions: Option<fs::Permissions>,
     create_new: bool,
-    workspace: &Path,
+    boundary: &TargetBoundary,
     expected_sha256: Option<&str>,
 ) -> Result<Staged<'a>> {
     let parent = target.parent().context("target has no parent directory")?;
@@ -170,12 +175,14 @@ fn stage<'a>(
         temporary.as_file().set_permissions(permissions)?;
     }
     temporary.as_file().sync_all()?;
-    revalidate_target(workspace, target)?;
+    revalidate_target(boundary, target)?;
     check_expected_digest(target, expected_sha256)?;
     Ok(Staged {
         target,
         temporary,
         create_new,
+        boundary: boundary.clone(),
+        expected_sha256: expected_sha256.map(str::to_string),
     })
 }
 
@@ -211,6 +218,9 @@ impl Staged<'_> {
     /// sequence an acceptable stand-in for a transaction. The caller reports
     /// what did and did not land; see `commit_all`.
     fn commit(self) -> std::result::Result<(), CommitFailure> {
+        revalidate_target(&self.boundary, self.target).map_err(CommitFailure::NotApplied)?;
+        check_expected_digest(self.target, self.expected_sha256.as_deref())
+            .map_err(CommitFailure::NotApplied)?;
         let parent = self
             .target
             .parent()
@@ -280,7 +290,7 @@ fn atomic_persist(
     content: &[u8],
     permissions: Option<fs::Permissions>,
     create_new: bool,
-    workspace: &Path,
+    boundary: &TargetBoundary,
     expected_sha256: Option<&str>,
 ) -> Result<()> {
     stage(
@@ -288,7 +298,7 @@ fn atomic_persist(
         content,
         permissions,
         create_new,
-        workspace,
+        boundary,
         expected_sha256,
     )?
     // The single-file path has nothing to report a partial commit *against*,
@@ -298,7 +308,20 @@ fn atomic_persist(
     .map_err(CommitFailure::into_error)
 }
 
-fn revalidate_target(workspace: &Path, target: &Path) -> Result<()> {
+fn revalidate_target(boundary: &TargetBoundary, target: &Path) -> Result<()> {
+    match boundary {
+        TargetBoundary::WorkspaceRoot {
+            root,
+            protected_roots,
+        } => revalidate_within_root(root, protected_roots, target),
+    }
+}
+
+fn revalidate_within_root(
+    workspace: &Path,
+    protected_roots: &[PathBuf],
+    target: &Path,
+) -> Result<()> {
     let parent = target.parent().context("target has no parent")?;
     let canonical_parent = fs::canonicalize(parent)
         .with_context(|| format!("unable to resolve target parent {}", parent.display()))?;
@@ -307,6 +330,13 @@ fn revalidate_target(workspace: &Path, target: &Path) -> Result<()> {
         "target parent resolves outside workspace"
     );
     let expected = canonical_parent.join(target.file_name().context("target has no file name")?);
+    ensure!(
+        !protected_roots
+            .iter()
+            .any(|root| expected.starts_with(root)),
+        "Permission denied: '{}' is inside a protected path",
+        target.display()
+    );
     if target.exists() {
         let canonical_target = fs::canonicalize(target)?;
         ensure!(
@@ -870,6 +900,139 @@ pub(crate) mod tests {
             .unwrap();
         let ctx = ExecutionContext::with_policy(root.path().to_path_buf(), policy);
         (root, ctx)
+    }
+
+    fn unprotected(workspace: &Path) -> TargetBoundary {
+        TargetBoundary::WorkspaceRoot {
+            root: workspace.to_path_buf(),
+            protected_roots: Vec::new(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_parent_swapped_into_a_protected_directory_is_refused_at_stage_and_commit() {
+        let root = TempDir::new().unwrap();
+        let workspace = fs::canonicalize(root.path()).unwrap();
+        let directory = workspace.join("dir");
+        let secret = workspace.join("secret");
+        fs::create_dir(&directory).unwrap();
+        let boundary = ExecutionContext::with_test_policy(workspace.clone())
+            .with_protected_roots(vec![secret.clone()])
+            .write_boundary();
+        let target = directory.join("file");
+        let staged = stage(&target, b"after", None, false, &boundary, None).unwrap();
+
+        // Renaming carries the temporary along, so the commit rename would
+        // succeed if nothing refused it.
+        fs::rename(&directory, &secret).unwrap();
+        std::os::unix::fs::symlink(&secret, &directory).unwrap();
+
+        let CommitFailure::NotApplied(error) = staged.commit().unwrap_err() else {
+            panic!("the rename must not happen");
+        };
+        assert!(error.to_string().contains("protected path"), "{error}");
+        assert!(!secret.join("file").exists());
+        let error = stage(&target, b"after", None, false, &boundary, None).unwrap_err();
+        assert!(error.to_string().contains("protected path"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn read_tools_refuse_a_protected_directory_directly_and_from_its_parent() {
+        let (root, ctx) = context(4096, 4096);
+        let secret = root.path().join("secret");
+        fs::create_dir(&secret).unwrap();
+        fs::write(secret.join("token"), "NEEDLE-protected").unwrap();
+        fs::write(root.path().join("open"), "NEEDLE-open").unwrap();
+        let ctx = ctx.with_protected_roots(vec![secret.clone()]);
+        let search = crate::tools::search::SearchFilesTool;
+        let search_args = |path: Option<&Path>| serde_json::json!({ "pattern": "NEEDLE", "path": path, "glob": "**/*" });
+
+        for (tool, args) in [
+            (
+                &ReadFileTool as &dyn Tool,
+                serde_json::json!({ "absolute_path": secret.join("token") }),
+            ),
+            (
+                &ListDirectoryTool,
+                serde_json::json!({ "absolute_path": secret }),
+            ),
+            (&search, search_args(Some(&secret))),
+        ] {
+            let error = execute(tool, args, &ctx).await.unwrap_err().to_string();
+            assert!(error.contains("protected path"), "{error}");
+        }
+
+        let listed = execute(
+            &ListDirectoryTool,
+            serde_json::json!({ "max_depth": 3, "include_ignored": true }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(listed.contains("open"), "{listed}");
+        assert!(!listed.contains("secret"), "{listed}");
+        let found = execute(&search, search_args(None), &ctx).await.unwrap();
+        assert!(found.contains("NEEDLE-open"), "{found}");
+        assert!(!found.contains("NEEDLE-protected"), "{found}");
+
+        // A workspace that is itself protected, reached without a path.
+        let inside = ctx.with_protected_roots(vec![root.path().to_path_buf()]);
+        for (tool, args) in [
+            (&ListDirectoryTool as &dyn Tool, serde_json::json!({})),
+            (&search, search_args(None)),
+        ] {
+            let error = execute(tool, args, &inside).await.unwrap_err().to_string();
+            assert!(error.contains("protected path"), "{error}");
+        }
+    }
+
+    #[test]
+    fn commit_refuses_content_that_changed_after_staging() {
+        let root = TempDir::new().unwrap();
+        let workspace = fs::canonicalize(root.path()).unwrap();
+        let target = workspace.join("file");
+        fs::write(&target, "before").unwrap();
+        let digest = sha256_bytes(b"before");
+        let staged = stage(
+            &target,
+            b"after",
+            None,
+            false,
+            &unprotected(&workspace),
+            Some(&digest),
+        )
+        .unwrap();
+
+        fs::write(&target, "external").unwrap();
+
+        assert!(matches!(staged.commit(), Err(CommitFailure::NotApplied(_))));
+        assert_eq!(fs::read_to_string(&target).unwrap(), "external");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn commit_refuses_a_target_swapped_for_an_outside_symlink_after_staging() {
+        let root = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let workspace = fs::canonicalize(root.path()).unwrap();
+        let target = workspace.join("file");
+        let elsewhere = outside.path().join("file");
+        fs::write(&elsewhere, "outside").unwrap();
+        let staged = stage(
+            &target,
+            b"after",
+            None,
+            false,
+            &unprotected(&workspace),
+            None,
+        )
+        .unwrap();
+
+        std::os::unix::fs::symlink(&elsewhere, &target).unwrap();
+
+        assert!(matches!(staged.commit(), Err(CommitFailure::NotApplied(_))));
+        assert!(fs::symlink_metadata(&target).unwrap().is_symlink());
     }
 
     /// R08. A cancelled turn must not leave a rename behind it.
@@ -1817,8 +1980,8 @@ pub(crate) mod tests {
         }
 
         let staged = vec![
-            stage(&first, b"ONE", None, false, &workspace, None).unwrap(),
-            stage(&second, b"TWO", None, false, &workspace, None).unwrap(),
+            stage(&first, b"ONE", None, false, &unprotected(&workspace), None).unwrap(),
+            stage(&second, b"TWO", None, false, &unprotected(&workspace), None).unwrap(),
         ];
         // Write + execute, no read: rename works, opening the directory does not.
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o300)).unwrap();
