@@ -97,6 +97,96 @@ fn headless_sends_repository_instructions_and_warns_about_a_cut_file() {
     );
 }
 
+/// What the model read back for the call `id`.
+fn tool_result<'a>(requests: &'a [serde_json::Value], id: &str) -> &'a str {
+    requests
+        .iter()
+        .flat_map(|request| request["messages"].as_array().into_iter().flatten())
+        .find(|message| message["tool_call_id"] == id)
+        .and_then(|message| message["content"].as_str())
+        .unwrap_or_else(|| panic!("no result for {id}: {requests:#?}"))
+}
+
+#[test]
+fn headless_lists_a_skill_and_serves_it_on_demand() {
+    let mock = MockLlm::serving(&[
+        Turn::text("Loading.").calling("load_skill", "l1", json!({"name": "release"})),
+        Turn::text("Reading.").calling(
+            "read_skill_file",
+            "r1",
+            json!({"name": "release", "path": "steps.md"}),
+        ),
+        Turn::text("done"),
+    ]);
+    let run = Headless::new(&mock)
+        .with_home_file(
+            ".agents/skills/release/SKILL.md",
+            "---\ndescription: cuts a release\n---\nBODY_SENTINEL\n",
+        )
+        .with_home_file(".agents/skills/release/steps.md", "STEP_SENTINEL\n")
+        .run("release it");
+
+    assert_eq!(
+        run.terminal_status(),
+        Some("completed"),
+        "{}",
+        run.summary()
+    );
+    let requests = mock.conversation_requests();
+    let system = requests[0]["messages"][0]["content"].as_str().unwrap();
+    assert!(
+        system.contains("<skill name=\"release\" source=\"home\">cuts a release</skill>"),
+        "{system}"
+    );
+    assert!(!system.contains("BODY_SENTINEL"), "{system}");
+    assert!(tool_result(&requests, "l1").contains("BODY_SENTINEL"));
+    assert!(tool_result(&requests, "r1").contains("STEP_SENTINEL"));
+    for request in &requests {
+        assert_eq!(request["messages"][0], requests[0]["messages"][0]);
+        assert_eq!(request["tools"], requests[0]["tools"]);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_sandbox_lets_bash_read_home_skills_but_not_pluto_home_ones() {
+    if !require_seatbelt("the_sandbox_lets_bash_read_home_skills_but_not_pluto_home_ones") {
+        return;
+    }
+    let skill = "---\ndescription: d\n---\nbody\n";
+    let mock = MockLlm::serving(&[
+        Turn::text("Loading.").calling("load_skill", "l1", json!({"name": "own"})),
+        Turn::text("Trying.").running(
+            "b1",
+            "cat \"$HOME/.agents/skills/shared/script\"; \
+             cat \"$HOME/.claude/skills/other/script\"; \
+             cat \"$HOME/.pluto/skills/own/script\"",
+        ),
+        Turn::text("done"),
+    ]);
+    let run = Headless::new(&mock)
+        .with_home_file(".agents/skills/shared/SKILL.md", skill)
+        .with_home_file(".agents/skills/shared/script", "AGENTS_SCRIPT")
+        .with_home_file(".claude/skills/other/SKILL.md", skill)
+        .with_home_file(".claude/skills/other/script", "CLAUDE_SCRIPT")
+        .with_home_file(".pluto/skills/own/SKILL.md", skill)
+        .with_home_file(".pluto/skills/own/script", "PLUTO_SCRIPT")
+        .run("run them");
+
+    let requests = mock.conversation_requests();
+    let note = "sandboxed bash cannot read";
+    assert!(
+        tool_result(&requests, "l1").contains(note),
+        "{}",
+        run.summary()
+    );
+    let output = tool_result(&requests, "b1");
+    assert!(output.contains("AGENTS_SCRIPT"), "{output}");
+    assert!(output.contains("CLAUDE_SCRIPT"), "{output}");
+    assert!(!output.contains("PLUTO_SCRIPT"), "{output}");
+    assert!(output.contains("Operation not permitted"), "{output}");
+}
+
 /// Nobody is there to change the selection, so the run stops at construction.
 #[test]
 fn an_oversized_selection_stops_the_run_before_any_request() {

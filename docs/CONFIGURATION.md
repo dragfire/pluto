@@ -409,13 +409,25 @@ unknown key in `[instructions]` is a configuration error.
 
 ## Skills
 
-**Agents cannot use skills yet.** Pluto finds skills, checks them, and reports
-the broken ones. Nothing puts a skill in the system message or gives the model a
-tool to load it. There is no config section.
+A skill is instructions for one kind of task. The model sees each skill's name
+and description in every request, and reads the rest only when it loads the
+skill. There is no config section.
 
 A skill is a directory holding a `SKILL.md`: a YAML block between two `---`
-lines, then the instructions. Only direct children of these directories are
-searched. When two skills share a name, the earlier row wins:
+lines, then the instructions. For example,
+`<workspace>/.agents/skills/release-notes/SKILL.md`:
+
+```markdown
+---
+description: Write release notes for this project. Use when asked for a changelog.
+---
+Run `scripts/changes.sh` and group the commits by crate.
+Follow the style in `style.md`.
+```
+
+`scripts/changes.sh` and `style.md` sit beside `SKILL.md`. Only direct children
+of these directories are searched. When two skills share a name, the earlier row
+wins:
 
 | Order | Directory |
 |---|---|
@@ -459,6 +471,36 @@ A skill that breaks a rule or a limit is left out with a startup warning naming
 the path and the reason, never the file's text. It does not stop Pluto. Skills
 are read once, when the runtime is built; changes take effect after `/resume` or
 a restart. A skill adds no permission and no read root.
+
+### How an agent uses a skill
+
+| Tool | What it returns |
+|---|---|
+| `load_skill` | the instructions and the file list, as read at startup |
+| `read_skill_file` | lines of one file in the skill directory, as it is on disk now |
+
+The `build` agent and any agent with `tools = "all"` have both. The `plan` agent
+has neither. An agent with a tool list names the ones it wants; see
+[AGENTS_AUTHORING.md](AGENTS_AUTHORING.md#skills). With no usable skill, neither
+tool exists and nothing about skills is sent. [TOOLS.md](TOOLS.md#load_skill)
+has the tools' limits.
+
+**Cost.** Every request of an agent with `load_skill` carries the list. One
+skill takes about 35 bytes plus its name, source label, and description. Once
+for all skills, the introduction takes about 450 bytes and the two tool schemas
+about 1,350. The list is cut at 64 KiB, in name order, with a line counting the
+skills left out. `/context` includes these bytes. If a request does not fit the
+model window, the error gives the size of the skill list.
+
+### Running a skill's scripts
+
+A skill's scripts run through `bash` under the usual sandbox and approval rules.
+The platform sandbox can read skills under the workspace, `~/.agents/skills`,
+and `~/.claude/skills`. It **cannot** read `~/.pluto/skills`, because
+`~/.pluto` is protected state. To run a script there, `bash` needs
+`execution: "host"`, which asks for approval. `load_skill` tells the model this.
+To run a skill's scripts inside the sandbox, keep the skill outside
+`~/.pluto`.
 
 ## `[tools]`
 

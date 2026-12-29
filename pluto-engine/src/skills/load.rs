@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use super::frontmatter::{self, Parsed};
 use super::{
     MAX_SKILL_FILE_BYTES, MAX_SKILLS, MAX_SOURCE_ENTRIES, MAX_TOTAL_BODY_BYTES, SkillCatalog,
-    SkillEntry, SkillFailure, SkillFailureKind, SkillName, SkillSource, manifest,
+    SkillEntry, SkillFailure, SkillFailureKind, SkillName, SkillSource, is_refused, manifest,
 };
 use crate::access::PromptSourcePaths;
 use crate::bounded_file::{self, ReadError};
@@ -256,14 +256,15 @@ impl<'a> Loader<'a> {
                 name,
                 description,
                 body,
-            }) => (name, Some((description, body))),
+                body_line,
+            }) => (name, Some((description, body, body_line))),
         };
         if let Some(winner) = self.taken.get(&name).cloned() {
             tracing::warn!(%name, winner = %winner.display(), shadowed = %path.display(), "a skill name is taken twice");
             self.fail(path, SkillFailureKind::Shadowed { name, winner });
             return Scan::Continue;
         }
-        let Some((description, body)) = skill else {
+        let Some((description, body, body_line)) = skill else {
             self.taken.insert(name, path);
             return Scan::Continue;
         };
@@ -292,16 +293,13 @@ impl<'a> Loader<'a> {
                 source: source.kind,
                 root,
                 body,
+                body_line,
                 manifest,
+                allowed: source.allowed.clone(),
             },
         );
         Scan::Continue
     }
-}
-
-fn is_refused(path: &Path, protected: &[PathBuf], allowed: Option<&Path>) -> bool {
-    protected.iter().any(|root| path.starts_with(root))
-        && !allowed.is_some_and(|allowed| path.starts_with(allowed))
 }
 
 /// The canonical source directory, or `None` when there is none.

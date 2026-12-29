@@ -108,6 +108,80 @@ max_file_bytes = 64
     assert!(sent.contains("WORKSPACE_RULE_SENTINEL"), "{sent}");
 }
 
+#[test]
+fn tmux_shows_a_skill_load_by_name_with_its_output_folded() {
+    if !require_tmux("a skill load in the TUI") {
+        return;
+    }
+    let mock = MockLlm::serving(&[
+        Turn::text("Loading.").calling("load_skill", "l1", serde_json::json!({"name": "release"})),
+        Turn::text("SKILL_DONE"),
+    ]);
+    let body: String = (1..=60)
+        .map(|line| format!("BODY_LINE_{line:02}\n"))
+        .collect();
+    let home = IsolatedHome::with_config(&format!(
+        r#"default_model = "mock/mock"
+
+[model_catalog]
+auto_refresh = false
+metadata_enrichment = false
+
+[agent]
+active_provider = "mock"
+
+[models."mock/mock"]
+max_context_size = 200000
+supports_tools = true
+model = "mock"
+provider = "mock"
+
+[providers.mock]
+api_key_env = "PLUTO_TEST_API_KEY"
+base_url = "{}"
+model = "mock"
+type = "openai"
+"#,
+        mock.api_base_url()
+    ))
+    .with_home_file(
+        ".pluto/skills/release/SKILL.md",
+        &format!("---\ndescription: cuts a release\n---\n{body}"),
+    );
+    let workspace = home.path().to_path_buf();
+    let session = TmuxSession::start(
+        home,
+        LaunchSpec {
+            binary: Path::new(env!("CARGO_BIN_EXE_pluto")),
+            args: Vec::new(),
+            workspace: &workspace,
+            width: 170,
+            height: 50,
+            linger_after_exit: false,
+        },
+    )
+    .expect("launch Pluto in tmux");
+    let initial = session.capture_until(TIMEOUT, |p| p.contains("│ ❯"));
+    assert!(initial.contains("│ ❯"), "no composer:\n{initial}");
+
+    session.send_text("release it").expect("send prompt");
+    session.send_enter().expect("send enter");
+    let done = session.capture_until(TIMEOUT, |p| {
+        p.contains("SKILL_DONE") && !p.contains("Thinking")
+    });
+
+    assert!(done.contains("SKILL_DONE"), "turn did not finish:\n{done}");
+    assert!(
+        done.contains("load_skill") && done.contains("release"),
+        "the call is not named:\n{done}"
+    );
+    assert!(
+        !done.contains("BODY_LINE_60"),
+        "the body is unfolded:\n{done}"
+    );
+    eprintln!("{done}");
+}
+
 /// An 8K window cannot hold the built-in `build` agent. `/resume` rebuilds the
 /// runtime through the same path as launch.
 #[test]

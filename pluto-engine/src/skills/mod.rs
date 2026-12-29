@@ -1,9 +1,13 @@
 //! Agent skills found on disk. A skill is text: discovering it grants no
 //! permission, read root, or tool.
 
+mod file;
 mod frontmatter;
 mod load;
 mod manifest;
+mod prompt;
+#[cfg(test)]
+pub(crate) mod runner_tests;
 #[cfg(test)]
 mod tests;
 
@@ -17,6 +21,12 @@ use std::str::FromStr;
 use thiserror::Error;
 
 pub(crate) use load::{LoadedSkills, SkillRoots, load};
+pub(crate) use prompt::catalog_block;
+
+pub const LOAD_SKILL_TOOL_NAME: &str = "load_skill";
+pub const READ_SKILL_FILE_TOOL_NAME: &str = "read_skill_file";
+/// The tools registered only when the catalog holds a skill.
+pub const SKILL_TOOL_NAMES: [&str; 2] = [LOAD_SKILL_TOOL_NAME, READ_SKILL_FILE_TOOL_NAME];
 
 const MAX_NAME_BYTES: usize = 64;
 const MAX_SKILL_FILE_BYTES: usize = 128 * 1024;
@@ -86,6 +96,18 @@ pub enum SkillSource {
     Home,
 }
 
+impl SkillSource {
+    /// The name shown to the model.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Workspace => "workspace",
+            Self::ExtraRoot => "extra_root",
+            Self::PlutoHome => "pluto_home",
+            Self::Home => "home",
+        }
+    }
+}
+
 /// One skill as it was when the runtime was built. Nothing is read from disk
 /// again to describe it.
 #[derive(Debug)]
@@ -95,7 +117,10 @@ pub struct SkillEntry {
     source: SkillSource,
     root: PathBuf,
     body: String,
+    body_line: usize,
     manifest: String,
+    /// The protected directory this skill's source may be read from.
+    allowed: Option<PathBuf>,
 }
 
 impl SkillEntry {
@@ -121,6 +146,11 @@ impl SkillEntry {
         &self.body
     }
 
+    /// The line of `SKILL.md`, counted from 1, on which [`Self::body`] starts.
+    pub fn body_line(&self) -> usize {
+        self.body_line
+    }
+
     /// The other files below the skill directory, one relative path a line.
     pub fn manifest(&self) -> &str {
         &self.manifest
@@ -141,6 +171,47 @@ impl SkillCatalog {
     pub fn entries(&self) -> impl Iterator<Item = &SkillEntry> {
         self.entries.values()
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Up to five names that `name` may have been meant to be, nearest first.
+    pub fn close_names(&self, name: &str) -> impl Iterator<Item = &SkillName> {
+        let limit = (name.len() / 3).max(2);
+        let mut close: Vec<(usize, &SkillName)> = self
+            .entries
+            .keys()
+            .filter_map(|candidate| {
+                let distance = edit_distance(name, candidate.as_str());
+                let contains = candidate.as_str().contains(name) || name.contains(&candidate.0);
+                (distance <= limit || contains).then_some((distance, candidate))
+            })
+            .collect();
+        close.sort();
+        close.into_iter().take(5).map(|(_, candidate)| candidate)
+    }
+}
+
+/// Levenshtein distance. Skill names are ASCII.
+fn edit_distance(left: &str, right: &str) -> usize {
+    let mut row: Vec<usize> = (0..=right.len()).collect();
+    for (i, a) in left.bytes().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, b) in right.bytes().enumerate() {
+            let substitution = diagonal + usize::from(a != b);
+            diagonal = row[j + 1];
+            row[j + 1] = substitution.min(row[j] + 1).min(diagonal + 1);
+        }
+    }
+    row[right.len()]
+}
+
+/// Whether `path` is in a protected root and not under the one exception to it.
+fn is_refused(path: &Path, protected: &[PathBuf], allowed: Option<&Path>) -> bool {
+    protected.iter().any(|root| path.starts_with(root))
+        && !allowed.is_some_and(|allowed| path.starts_with(allowed))
 }
 
 /// Why something that looks like a skill is not in the catalog. No variant

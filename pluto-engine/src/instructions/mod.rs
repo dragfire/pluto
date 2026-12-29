@@ -17,6 +17,7 @@ use thiserror::Error;
 
 use crate::access::PromptSourcePaths;
 use crate::config::InstructionsConfig;
+use crate::markup::{escape_path, escape_xml};
 pub(crate) use attach::{Attachment, Deliveries, NestedInstructions};
 use source::Located;
 
@@ -274,25 +275,4 @@ fn format_block(path: &Path, scope: InstructionScope, contents: &source::Content
         scope.label(),
         escape_xml(body),
     )
-}
-
-fn escape_xml(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
-
-/// A path fit for an attribute or a list line: a file name may hold quotes and
-/// newlines.
-fn escape_path(path: &Path) -> String {
-    let escaped = escape_xml(&path.display().to_string()).replace('"', "&quot;");
-    let mut out = String::with_capacity(escaped.len());
-    for character in escaped.chars() {
-        if character.is_control() {
-            out.push_str(&format!("&#x{:X};", u32::from(character)));
-        } else {
-            out.push(character);
-        }
-    }
-    out
 }

@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use super::file::SkillFileError;
 use super::load::LoadedSkills;
 use super::*;
 use crate::access::{PromptSourcePaths, normalize_protected_roots};
@@ -968,6 +969,116 @@ fn names_follow_the_length_and_hyphen_rules() {
         &"x".repeat(MAX_NAME_BYTES + 1),
     ] {
         assert!(name.parse::<SkillName>().is_err(), "{name}");
+    }
+}
+
+/// The listed block when the skills `s000`.. have descriptions of `lengths`.
+fn catalog_of(lengths: &[usize]) -> String {
+    let fixture = Fixture::new();
+    for (index, length) in lengths.iter().enumerate() {
+        fixture.skill(
+            &format!("workspace/.claude/skills/s{index:03}"),
+            &format!("description: {}", "d".repeat(*length)),
+        );
+    }
+    super::catalog_block(&fixture.load().catalog, true).unwrap()
+}
+
+#[test]
+fn the_list_stops_at_its_limit_and_counts_what_it_left_out() {
+    // The footer's reserve is kept even when nothing is left out.
+    let full = super::prompt::MAX_CATALOG_BYTES - 128;
+    let probe = catalog_of(&[1]);
+    let line = "<skill name=\"s000\" source=\"workspace\">d</skill>\n";
+    let overhead = line.len() - 1;
+    let fixed = probe.len() - line.len();
+    let room = full - fixed;
+    let mut lengths = vec![1024; room / (overhead + 1024)];
+    let rest = room % (overhead + 1024);
+    if rest > overhead {
+        lengths.push(rest - overhead);
+    } else {
+        lengths[0] -= overhead + 1 - rest;
+        lengths.push(1);
+    }
+    let last = format!("name=\"s{:03}\"", lengths.len() - 1);
+
+    let block = catalog_of(&lengths);
+    assert_eq!(block.len(), full);
+    assert!(block.contains(&last) && !block.contains("Omitted"));
+
+    *lengths.last_mut().unwrap() += 1;
+    let block = catalog_of(&lengths);
+    assert!(!block.contains(&last));
+    assert!(
+        block.ends_with(
+            "</skill>\nOmitted 1 additional skills due to catalog size limit.\n</available_skills>"
+        ),
+        "{block}"
+    );
+
+    lengths.extend([1, 1, 1]);
+    let block = catalog_of(&lengths);
+    assert!(block.contains("\nOmitted 4 additional skills"));
+    assert!(block.len() <= super::prompt::MAX_CATALOG_BYTES);
+}
+
+#[test]
+fn each_body_knows_the_line_it_starts_on() {
+    let fixture = Fixture::new();
+    for (name, text) in [
+        ("plain", "---\ndescription: d\n---\nfirst\n"),
+        ("padded", "---\ndescription: d\n---\n\n  \n  first\n"),
+        ("crlf", "---\r\ndescription: d\r\n---\r\n\r\nfirst\r\n"),
+        ("marked", "\u{feff}---\ndescription: d\nx: y\n---\nfirst"),
+    ] {
+        fixture.write(&format!("workspace/.claude/skills/{name}/SKILL.md"), text);
+    }
+
+    let loaded = fixture.load();
+
+    let lines: Vec<_> = loaded
+        .catalog
+        .entries()
+        .map(|entry| (entry.name().as_str(), entry.body_line()))
+        .collect();
+    assert_eq!(
+        lines,
+        [("crlf", 5), ("marked", 5), ("padded", 6), ("plain", 4)]
+    );
+}
+
+#[test]
+fn a_file_is_refused_where_a_protected_root_lies_inside_the_skill() {
+    let mut fixture = Fixture::new();
+    fixture.valid("workspace/.claude/skills/s");
+    fixture.write("workspace/.claude/skills/s/held/key", "secret");
+    fixture
+        .roots
+        .protected
+        .push(fixture.path("workspace/.claude/skills/s/held"));
+    let loaded = fixture.load();
+    let entry = loaded.catalog.get("s").unwrap();
+
+    let refused = entry.open_file("held/key", &fixture.roots.protected);
+
+    assert_eq!(refused.unwrap_err(), SkillFileError::Protected);
+}
+
+#[test]
+fn the_open_itself_follows_no_link_below_the_skill() {
+    use crate::bounded_file::open_beneath;
+
+    let fixture = Fixture::new();
+    fixture.write("root/dir/file", "x");
+    fixture.write("outside/file", "x");
+    fixture.link(fixture.path("outside"), "root/linked");
+    fixture.link("dir/file", "root/alias");
+    let root = fixture.path("root");
+
+    assert!(open_beneath(&root, Path::new("dir/file")).is_ok());
+    for path in ["linked/file", "alias"] {
+        assert!(open_beneath(&root, Path::new(path)).is_err(), "{path}");
     }
 }
 

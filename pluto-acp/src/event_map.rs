@@ -13,7 +13,7 @@ use agent_client_protocol::Error as AcpError;
 use agent_client_protocol::schema::v1::{
     ContentBlock, ContentChunk, MessageId, Meta, SessionId, SessionNotification, SessionUpdate,
     TextContent, ToolCall as AcpToolCall, ToolCallContent, ToolCallId as AcpToolCallId,
-    ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, UsageUpdate,
+    ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind, UsageUpdate,
 };
 use pluto_engine::agent::{AgentEvent, ApprovalCall, BudgetKind, BudgetUsage, ToolStatus};
 use pluto_engine::history::{
@@ -22,6 +22,7 @@ use pluto_engine::history::{
 };
 use pluto_engine::identity::SubagentId;
 use pluto_engine::providers::ToolCall;
+use pluto_engine::skills::SKILL_TOOL_NAMES;
 use pluto_engine::tools::subagent::{
     DelegateMode, SubagentEvent, SubagentOutcome, SubagentSnapshot, SubagentStatus,
 };
@@ -175,10 +176,9 @@ impl EventForwarder {
                     };
                     self.root_calls.insert(call.id.clone(), identity.clone());
                     if self.announced_tools.insert(identity.id.clone()) {
-                        let tool_call =
-                            AcpToolCall::new(AcpToolCallId::new(identity.id.clone()), call.name)
-                                .status(ToolCallStatus::Pending)
-                                .meta(Some(identity.meta));
+                        let tool_call = named_tool_call(identity.id.clone(), call.name)
+                            .status(ToolCallStatus::Pending)
+                            .meta(Some(identity.meta));
                         self.send_update(SessionUpdate::ToolCall(tool_call)).await?;
                     } else {
                         let update = ToolCallUpdate::new(
@@ -613,12 +613,9 @@ impl EventForwarder {
                     };
                     self.child_calls.insert(key, identity.clone());
                     if self.announced_tools.insert(identity.id.clone()) {
-                        let tool_call = AcpToolCall::new(
-                            AcpToolCallId::new(identity.id.clone()),
-                            call.name,
-                        )
-                        .status(ToolCallStatus::Pending)
-                        .meta(Some(identity.meta));
+                        let tool_call = named_tool_call(identity.id.clone(), call.name)
+                            .status(ToolCallStatus::Pending)
+                            .meta(Some(identity.meta));
                         self.send_update(SessionUpdate::ToolCall(tool_call)).await?;
                     } else {
                         let update = ToolCallUpdate::new(
@@ -1397,7 +1394,7 @@ fn identified_message_updates(
                 let identity = root_call_identity(issuer, call.id.as_str());
                 issued_calls.insert(call.id.as_str().to_string(), identity.clone());
                 updates.push(SessionUpdate::ToolCall(
-                    AcpToolCall::new(AcpToolCallId::new(identity.id.clone()), call.name)
+                    named_tool_call(identity.id.clone(), call.name)
                         .status(ToolCallStatus::Pending)
                         .raw_input(parse_tool_args(call.args.raw()))
                         .meta(Some(identity.meta)),
@@ -1709,9 +1706,19 @@ fn fresh_message_id() -> MessageId {
     MessageId::new(format!("pluto-{}", uuid::Uuid::new_v4()))
 }
 
+/// A call announced by its tool's name. The skill tools are marked as reads.
+fn named_tool_call(id: impl Into<Arc<str>>, name: String) -> AcpToolCall {
+    let kind = if SKILL_TOOL_NAMES.contains(&name.as_str()) {
+        ToolKind::Read
+    } else {
+        ToolKind::Other
+    };
+    AcpToolCall::new(AcpToolCallId::new(id), name).kind(kind)
+}
+
 fn history_tool_call(call: &ToolCall) -> SessionUpdate {
     SessionUpdate::ToolCall(
-        AcpToolCall::new(AcpToolCallId::new(call.id.as_str()), call.name.clone())
+        named_tool_call(call.id.as_str(), call.name.clone())
             .status(ToolCallStatus::Pending)
             .raw_input(parse_tool_args(call.args.raw())),
     )

@@ -54,7 +54,7 @@ use crate::context::SessionPromptSnapshot;
 use crate::history::{History, Message, Role};
 use crate::instructions::Deliveries;
 use crate::providers::{LlmProviderRegistry, ToolCall, ToolCallId};
-use crate::skills::SkillCatalog;
+use crate::skills::{SKILL_TOOL_NAMES, SkillCatalog};
 use crate::store::{HistoryStore as _, WorkspaceKey};
 use crate::tools::{ExecutionContext, ToolRegistry};
 /// Smallest history budget an agent may declare.
@@ -575,7 +575,10 @@ impl AgentRunner {
         }
         if let ToolFilter::Subset(names) = self.spec().allowed_tools() {
             for name in names {
-                if self.tools.get(&name).is_none() {
+                // Registered only when there is a skill, so naming one is not
+                // an error without.
+                let absent_skill_tool = SKILL_TOOL_NAMES.contains(&name.as_str());
+                if self.tools.get(&name).is_none() && !absent_skill_tool {
                     return Err(AgentError::Configuration(format!(
                         "agent '{}' allows unregistered tool '{}'",
                         self.spec().name(),

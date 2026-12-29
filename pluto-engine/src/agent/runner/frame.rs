@@ -13,6 +13,7 @@ use crate::context::{
     AutomaticBudgetSizing, BYTES_PER_TOKEN, MIN_AUTOMATIC_HISTORY_BYTES, ResolvedHistoryBudget,
     build_system_message, estimate_max_history_bytes, plain_message_bytes,
 };
+use crate::skills::{LOAD_SKILL_TOOL_NAME, READ_SKILL_FILE_TOOL_NAME, catalog_block};
 use crate::tools::FilteredToolView;
 
 /// The parts of a request that trimming cannot shrink, and the history bound
@@ -60,15 +61,24 @@ impl AgentRunner {
         let view = FilteredToolView::new(&self.tools, &spec.allowed_tools());
         let schemas = view.schemas();
         let instructions = self.prompt_snapshot.instructions_block.as_deref();
+        let skills = view
+            .contains(LOAD_SKILL_TOOL_NAME)
+            .then(|| {
+                let read_files = view.contains(READ_SKILL_FILE_TOOL_NAME);
+                catalog_block(&self.prompt_snapshot.skills, read_files)
+            })
+            .flatten();
         let system_message = build_system_message(
             spec.system_prompt(),
             self.execution_context.workspace_root(),
             self.execution_context.read_roots(),
             &snapshot_of(spec.name(), &view),
             instructions,
+            skills.as_deref(),
             PromptExternalAccess::from(self.execution_context.external_access()),
         );
         let instruction_bytes = instructions.map_or(0, str::len);
+        let skill_bytes = skills.as_deref().map_or(0, str::len);
         let system_bytes = plain_message_bytes(&system_message);
         let schema_bytes = serde_json::to_vec(&schemas)
             .map_err(FrameError::UnsizedSchemas)?
@@ -85,12 +95,22 @@ impl AgentRunner {
             } else {
                 ""
             };
+            let (skill_size, skill_remedy) = if skill_bytes > 0 {
+                (
+                    format!("skill list {skill_bytes}, "),
+                    " Or leave load_skill out of the agent's tools, or remove skills or shorten \
+                     their descriptions.",
+                )
+            } else {
+                (String::new(), "")
+            };
             FrameError::Oversized(format!(
                 "agent '{}' does not fit the estimated model context window of {context_tokens} \
                  tokens: {reason}. Estimated bytes: base prompt {}, repository instructions \
-                 {instruction_bytes}, system message {system_bytes}, tool schemas {schema_bytes}, \
-                 plan {plan_bytes}. {remedy}{instruction_remedy} All sizes are estimates at \
-                 {BYTES_PER_TOKEN} bytes per token; the provider's count may differ.",
+                 {instruction_bytes}, {skill_size}system message {system_bytes}, tool schemas \
+                 {schema_bytes}, plan {plan_bytes}. {remedy}{instruction_remedy}{skill_remedy} All \
+                 sizes are estimates at {BYTES_PER_TOKEN} bytes per token; the provider's count \
+                 may differ.",
                 spec.name(),
                 spec.system_prompt().len(),
             ))

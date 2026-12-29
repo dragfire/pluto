@@ -876,6 +876,7 @@ pub fn build_headless(options: HeadlessOptions) -> Result<RuntimeParts> {
         skills::load(&skill_roots(&instruction_roots)),
         &mut capability_report,
     );
+    tools::skills::register(&mut tools, &prompt_snapshot.skills);
     install_background_observer(&execution_context, event_tx.clone());
     let runner = Arc::new(
         AgentRunner::new(
@@ -1041,6 +1042,7 @@ pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<Run
             }
         });
     let prompt_snapshot = prompt_snapshot(loaded, loaded_skills, &mut capability_report);
+    tools::skills::register(&mut tools, &prompt_snapshot.skills);
     install_background_observer(&execution_context, event_tx.clone());
     let runner = Arc::new(
         AgentRunner::new(
@@ -2502,7 +2504,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn skills_are_fixed_at_build_and_change_nothing_that_is_sent() {
+    async fn skills_are_fixed_at_build_and_send_nothing_when_there_are_none() {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::path("/chat/completions"))
             .respond_with(
@@ -2578,28 +2580,33 @@ mod tests {
 
         let (bare, report) = run("bare").await;
         assert!(report.skills.is_empty());
-        for directory in ["workspace/.claude/skills/first", "home/.pluto/skills/own"] {
-            skill(
-                directory,
-                "---\ndescription: SKILL_SENTINEL\n---\nBODY_SENTINEL",
-            );
-        }
         skill("workspace/.agents/skills/broken", "BODY_SENTINEL");
-        let (skilled, report) = run("skilled").await;
-
-        assert_eq!(names(&skilled), ["first", "own"]);
+        let (_, report) = run("broken").await;
         assert_eq!(report.skills.len(), 1);
         assert!(
             report.warning_lines()[0].starts_with("skipped skill "),
             "{:?}",
             report.warning_lines()
         );
+        for directory in ["workspace/.claude/skills/first", "home/.pluto/skills/own"] {
+            skill(
+                directory,
+                "---\ndescription: SKILL_SENTINEL\n---\nBODY_SENTINEL",
+            );
+        }
+        let (skilled, _) = run("skilled").await;
+
+        assert_eq!(names(&skilled), ["first", "own"]);
         let bodies = chat_bodies(&server).await;
-        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies.len(), 3);
         for key in ["tools", "messages"] {
             let sent = |index: usize| bodies[index][key].to_string();
             assert_eq!(sent(0), sent(1), "{key}");
+            assert_ne!(sent(0), sent(2), "{key}");
         }
+        let sent = bodies[2].to_string();
+        assert!(sent.contains("SKILL_SENTINEL"), "{sent}");
+        assert!(!sent.contains("BODY_SENTINEL"), "{sent}");
         assert_eq!(
             bare.execution_context().read_roots(),
             skilled.execution_context().read_roots()
@@ -2612,6 +2619,102 @@ mod tests {
         assert_eq!(names(&skilled), ["first", "own"]);
         let (rebuilt, _) = run("rebuilt").await;
         assert_eq!(names(&rebuilt), ["first", "own", "second"]);
+    }
+
+    #[tokio::test]
+    async fn children_share_the_catalog_and_follow_their_own_tools() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/chat/completions"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(concat!(
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: [DONE]\n\n",
+                    )),
+            )
+            .mount(&server)
+            .await;
+        let base = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(base.path()).unwrap();
+        let skill = base.join(".claude/skills/shared");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(skill.join("SKILL.md"), "---\ndescription: d\n---\nbody").unwrap();
+        let agents = base.join("agents");
+        std::fs::create_dir(&agents).unwrap();
+        std::fs::write(
+            agents.join("skilled.md"),
+            "+++\ndescription = \"d\"\ntools = [\"load_skill\"]\n+++\nPrompt.\n",
+        )
+        .unwrap();
+        let config_path = base.join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "[providers.lmstudio]\nmodel = \"fixture\"\nbase_url = \"{}\"\n",
+                server.uri()
+            ),
+        )
+        .unwrap();
+        let config = crate::config::EngineConfig::load(&config_path).unwrap();
+        let history = Arc::new(crate::history::History::in_memory().await.unwrap());
+        let catalog = Arc::new(
+            crate::agent::AgentCatalog::builder()
+                .with_builtins()
+                .with_directory(&agents)
+                .unwrap()
+                .build(),
+        );
+        for session in ["skilled", "plan"] {
+            history
+                .register_session(session, &crate::store::WorkspaceKey::new(&base))
+                .await
+                .unwrap();
+        }
+        let options = super::RuntimeOptions::new(
+            Arc::clone(&history),
+            base.clone(),
+            Arc::clone(&catalog),
+            "build",
+            "lmstudio",
+        );
+        let parts = super::build(&config, options).await.unwrap();
+        let factory = RuntimeChildFactory::new(Arc::clone(&history), Arc::clone(&catalog));
+        factory.attach_root(&parts.runner);
+
+        for agent in ["skilled", "plan"] {
+            let request = crate::agent::ChildRunRequest {
+                session_id: agent.to_string(),
+                id: crate::identity::SubagentId::generate().unwrap(),
+                owner_operation: Some(crate::identity::OperationId::generate().unwrap()),
+                actor_operation: crate::identity::OperationId::generate().unwrap(),
+                prompt: "run once".to_string(),
+                agent: factory.resolve(agent).unwrap(),
+                token_ceiling: None,
+            };
+            let mut actor = factory
+                .start_one_run(
+                    request,
+                    Arc::new(InertSubagentHost),
+                    crate::agent::ChildActivitySink::new(|_| {}),
+                )
+                .await
+                .unwrap();
+            let _events = actor.take_events();
+            tokio::time::timeout(Duration::from_secs(10), actor.join())
+                .await
+                .expect("the child run ends")
+                .unwrap();
+        }
+
+        let bodies = chat_bodies(&server).await;
+        let [skilled, plan] = bodies.as_slice() else {
+            panic!("one request per child");
+        };
+        assert!(system_message(skilled).contains("<skill name=\"shared\""));
+        assert_eq!(skilled["tools"].as_array().unwrap().len(), 1);
+        assert!(!system_message(plan).contains("available_skills"));
+        assert!(!plan["tools"].to_string().contains("skill"));
     }
 
     #[tokio::test]

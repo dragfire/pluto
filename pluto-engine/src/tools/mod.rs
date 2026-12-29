@@ -8,6 +8,7 @@ pub mod plan;
 pub mod sandbox;
 pub mod search;
 pub mod session_changes;
+pub(crate) mod skills;
 pub mod subagent;
 mod view;
 pub mod web_search;
@@ -455,6 +456,8 @@ pub enum WriteCapability {
 pub struct ToolInvocation {
     pub occurrence: Option<crate::history::ToolCallOccurrence>,
     pub operation_id: Option<crate::identity::OperationId>,
+    /// The tools of the agent that made the call, when the runtime knows them.
+    pub offered: Option<crate::agent::ToolFilter>,
 }
 
 #[async_trait]
@@ -554,6 +557,7 @@ impl ToolRegistry {
             ToolInvocation {
                 occurrence: Some(occurrence),
                 operation_id,
+                offered: None,
             },
         )
         .await

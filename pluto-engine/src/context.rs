@@ -755,7 +755,8 @@ pub(crate) struct SessionPromptSnapshot {
 }
 
 /// The one system message of a request: the rules every agent shares, then the
-/// agent and its capabilities, then the paths and repository instructions.
+/// agent and its capabilities, then the paths, repository instructions, and
+/// skills.
 ///
 /// `configured_read_roots` is listed in the order given.
 pub(crate) fn build_system_message(
@@ -764,6 +765,7 @@ pub(crate) fn build_system_message(
     configured_read_roots: &[PathBuf],
     capabilities: &AgentCapabilitySnapshot,
     instructions_block: Option<&str>,
+    skills_block: Option<&str>,
     external_prompt: PromptExternalAccess,
 ) -> String {
     let external_access: &[&str] = match external_prompt {
@@ -807,7 +809,11 @@ pub(crate) fn build_system_message(
     for root in configured_read_roots {
         paths.push_str(&format!("\n- {}", root.display()));
     }
-    if let Some(block) = instructions_block.filter(|block| !block.is_empty()) {
+    for block in [instructions_block, skills_block]
+        .into_iter()
+        .flatten()
+        .filter(|block| !block.is_empty())
+    {
         paths.push_str("\n\n");
         paths.push_str(block);
     }
@@ -845,6 +851,7 @@ mod tests {
                 &[PathBuf::from("/w/project"), PathBuf::from("/w/reference")],
                 capabilities,
                 instructions_block,
+                None,
                 external_prompt,
             )
         }

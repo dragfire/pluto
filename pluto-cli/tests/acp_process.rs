@@ -312,6 +312,116 @@ max_file_bytes = 64
 }
 
 #[test]
+fn acp_reports_a_skill_load_as_a_read_naming_the_skill() {
+    let mock = MockLlm::serving(&[
+        Turn::text("Loading.").calling("load_skill", "l1", serde_json::json!({"name": "release"})),
+        Turn::text("done"),
+    ]);
+    let home = tempfile::tempdir().expect("create isolated home");
+    std::fs::create_dir_all(home.path().join(".pluto/skills/release")).expect("skill directory");
+    std::fs::write(
+        home.path().join(".pluto/skills/release/SKILL.md"),
+        "---\ndescription: cuts a release\n---\nBODY_SENTINEL\n",
+    )
+    .expect("skill");
+    std::fs::write(
+        home.path().join(".pluto/config.toml"),
+        format!(
+            r#"default_model = "mock/mock"
+
+[agent]
+active_provider = "mock"
+
+[models."mock/mock"]
+max_context_size = 200000
+supports_tools = true
+model = "mock"
+provider = "mock"
+
+[providers.mock]
+api_key_env = "PLUTO_TEST_API_KEY"
+base_url = "{}"
+model = "mock"
+type = "openai"
+"#,
+            mock.api_base_url()
+        ),
+    )
+    .expect("write isolated config");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pluto"))
+        .arg("acp")
+        .current_dir(home.path())
+        .env("HOME", home.path())
+        .env_remove("PLUTO_UI_EXPERIMENTS")
+        .env("PLUTO_TEST_API_KEY", "test-key")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("launch pluto acp");
+    let mut stdin = child.stdin.take().expect("child stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("child stdout"));
+
+    write_request(
+        &mut stdin,
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": 1, "clientCapabilities": {}}
+        }),
+    );
+    read_response(&mut stdout, 1);
+    write_request(
+        &mut stdin,
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 2, "method": "session/new",
+            "params": {"cwd": home.path(), "mcpServers": [], "additionalDirectories": []}
+        }),
+    );
+    let new_session = read_response(&mut stdout, 2);
+    write_request(
+        &mut stdin,
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+            "params": {
+                "sessionId": new_session["result"]["sessionId"],
+                "prompt": [{"type": "text", "text": "release it"}]
+            }
+        }),
+    );
+    let (updates, prompt) = read_until_response(&mut stdout, 3);
+    assert_eq!(prompt["result"]["stopReason"], "end_turn", "{prompt}");
+
+    let of_type = |kind: &str| {
+        updates
+            .iter()
+            .map(|update| &update["params"]["update"])
+            .filter(|update| update["sessionUpdate"] == kind)
+            .collect::<Vec<_>>()
+    };
+    let announced = of_type("tool_call");
+    assert_eq!(announced.len(), 1, "{updates:#?}");
+    assert_eq!(announced[0]["kind"], "read", "{updates:#?}");
+    assert_eq!(announced[0]["title"], "load_skill", "{updates:#?}");
+    let progress = of_type("tool_call_update");
+    assert!(
+        progress
+            .iter()
+            .any(|update| update["rawInput"]["name"] == "release"),
+        "{updates:#?}"
+    );
+
+    drop(stdin);
+    let deadline = Instant::now() + EXIT_TIMEOUT;
+    while child.try_wait().expect("poll pluto acp").is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "pluto acp did not exit after stdin closed"
+        );
+        std::thread::sleep(POLL_INTERVAL);
+    }
+}
+
+#[test]
 fn acp_opens_an_oversized_session_and_warns() {
     let mock = MockLlm::serving(&[Turn::text("unreachable")]);
     let home = tempfile::tempdir().expect("create isolated home");

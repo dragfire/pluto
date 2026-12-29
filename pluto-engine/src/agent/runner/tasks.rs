@@ -700,12 +700,15 @@ impl AgentRunner {
 
                 let result = this
                     .tools
-                    .execute_call_at(
+                    .execute_invocation(
                         &call,
-                        occurrence,
-                        Some(operation_id),
                         &this.execution_context,
                         grant,
+                        crate::tools::ToolInvocation {
+                            occurrence: Some(occurrence),
+                            operation_id: Some(operation_id),
+                            offered: Some(this.spec().allowed_tools()),
+                        },
                     )
                     .await;
                 let mut attachment = None;

@@ -9,6 +9,7 @@ pub mod identity;
 pub mod instructions;
 #[cfg(test)]
 mod log_capture;
+mod markup;
 pub mod models;
 pub mod persist;
 pub mod providers;

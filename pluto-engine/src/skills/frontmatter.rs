@@ -16,6 +16,8 @@ pub(super) enum Parsed {
         name: SkillName,
         description: String,
         body: String,
+        /// The line of the file, counted from 1, on which `body` starts.
+        body_line: usize,
     },
 }
 
@@ -66,6 +68,8 @@ pub(super) fn parse(text: &str, directory_name: Option<&str>) -> Result<Parsed, 
             limit: MAX_DESCRIPTION_BYTES,
         });
     }
+    // `body` is a suffix of `text`, so this is where its first shown byte is.
+    let body_start = text.len() - body.trim_start().len();
     let body = body.trim();
     if body.is_empty() {
         return Err(SkillFailureKind::EmptyBody);
@@ -74,6 +78,7 @@ pub(super) fn parse(text: &str, directory_name: Option<&str>) -> Result<Parsed, 
         name,
         description: description.to_string(),
         body: body.to_string(),
+        body_line: text[..body_start].matches('\n').count() + 1,
     })
 }
 

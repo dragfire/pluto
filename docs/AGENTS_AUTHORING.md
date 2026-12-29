@@ -44,7 +44,7 @@ replaces it on the next request without adding synthetic conversation messages.
 | `name` | file stem | A value that disagrees with the stem wins, and is warned about. |
 | `provider` | unpinned | Unpinned agents follow whatever model is active, which keeps "which agent" and "which model" independent choices. A value pins the agent to one model regardless of `/model`. |
 | `description` | none | Shown beside the name in `/agent` and the picker. |
-| `tools` | `"all"` | `"all"`, `"none"`, or a list of tool names. Registered tools include `read_file`, `list_directory`, `write_file`, `edit_file`, `search_files`, `bash`, `bash_output`, `bash_kill`, and the root-only delegation tools listed below. Naming `"bash"` in a list also allows `bash_output` and `bash_kill`. See [shell and background tool access](#shell-and-background-tool-access) and [filesystem write and revision guarantees](#filesystem-writes-and-revision-evidence). |
+| `tools` | `"all"` | `"all"`, `"none"`, or a list of tool names. Registered tools include `read_file`, `list_directory`, `write_file`, `edit_file`, `search_files`, `bash`, `bash_output`, `bash_kill`, the [skill tools](#skills) `load_skill` and `read_skill_file`, and the root-only delegation tools listed below. Naming `"bash"` in a list also allows `bash_output` and `bash_kill`. See [shell and background tool access](#shell-and-background-tool-access) and [filesystem write and revision guarantees](#filesystem-writes-and-revision-evidence). |
 | `budget` | see below | Per-prompt-turn resource limits. A TOML table, so it must come after every scalar key in the block. |
 | `max_history_bytes` | derived | Omit it: the budget is then sized from the serving model's context window, and re-sized on every model switch. A value larger than the estimated room left in the model window is an [error, not a clamp](CONFIGURATION.md), as is a prompt and tool list that leave under 4 KiB for history. |
 
@@ -94,6 +94,20 @@ and count toward the same 8-active-job limit, and any agent with access to
 `bash_output` in that runtime can read them by `task_id`. For argument and
 JSON response details, see [`bash`](TOOLS.md#bash), [`bash_output`](TOOLS.md#bash_output),
 and [`bash_kill`](TOOLS.md#bash_kill).
+
+### Skills
+
+`"all"` includes `load_skill` and `read_skill_file`. A list includes only the
+ones it names; neither implies the other, and `plan` has neither.
+
+| Names | The agent gets |
+|---|---|
+| both | the skill list, instructions, and bundled files |
+| `load_skill` only | the list and instructions; it is not told about `read_skill_file`, so it cannot page a cut skill |
+| `read_skill_file` only | no list, so it has no names to read from |
+
+Naming them is not an error when no skill is installed. A child agent follows its
+own list. See [Skills](CONFIGURATION.md#skills).
 
 ### Filesystem writes and revision evidence
 

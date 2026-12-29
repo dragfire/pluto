@@ -1,9 +1,10 @@
 # Pluto Tools Reference
 
-All built-in tools are registered by `pluto_engine::tools::build_registry`.
+All built-in tools are registered by `pluto_engine::tools::build_registry`,
+except the [skill tools](#load_skill), which exist only when a skill loaded.
 Built-in agents have code-defined access: `build` receives every tool, while
 `plan` receives `read_file`, `list_directory`, and `search_files` (and none of
-the shell tools). Custom agents select tools with their
+the shell or skill tools). Custom agents select tools with their
 `tools = "all" | "none" | [...]` setting. In a tool-name list, naming `"bash"`
 also allows its companions `bash_output` and `bash_kill`; each companion can
 also be named alone without `"bash"`.
@@ -490,6 +491,45 @@ The result is JSON with `task_id`, `status`, `already_terminal`, and optional
 
 Once a single-task `bash_kill` observes terminal state it clears that job's
 pending model completion notice.
+
+## `load_skill`
+
+Registered only when at least one [skill](CONFIGURATION.md#skills) loaded.
+Read-only, and no approval.
+
+| Argument | Notes |
+|---|---|
+| `name` | a skill in the system message's `<available_skills>` list |
+
+It returns the instructions and the bundled file list as they were read at
+startup, never from disk, with the skill's source and directory. An unknown name
+is an error that offers up to five close names. `&`, `<`, and `>` are escaped,
+and the result says so.
+
+The result fits `max_output_bytes`. Longer instructions are cut at a line break
+when possible, and the result names the line of `SKILL.md` where the rest
+starts.
+
+## `read_skill_file`
+
+Registered with `load_skill`.
+
+| Argument | Default | Notes |
+|---|---|---|
+| `name` | required | the skill |
+| `path` | required | relative to the skill directory; `SKILL.md` is allowed |
+| `start_line` | 1 | 1 to 100000 |
+| `max_lines` | 200 | at most 2000 |
+
+It reads the file as it is on disk now, so it can differ from what `load_skill`
+returns. The result fits `max_output_bytes` and says where to continue. A line
+too long for one result is cut and marked. A returned line over 256 KiB, or one
+that is not UTF-8, is an error.
+
+The path must stay inside the skill directory: no absolute path, no `..`, no
+link that leads out, regular files only. A protected path is refused, except
+under `~/.pluto/skills`. These reads count for nothing in the read and revision
+record, and attach no `AGENTS.md`.
 
 ## `web_search`
 

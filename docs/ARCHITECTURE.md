@@ -605,7 +605,8 @@ three layers into the system message:
 ┌ 1 runtime rules ──── concurrency, untrusted content, instruction
 │                      precedence, path and external-access rules
 ├ 2 agent ──────────── prompt, agent name, tool names
-└ 3 workspace ──────── workspace root, read roots, repository instructions
+└ 3 workspace ──────── workspace root, read roots, repository instructions,
+                       skill list
 ```
 
 Layer 3's instructions come from `instructions/`, which reads `AGENTS.md`
@@ -644,10 +645,25 @@ list of failures. It takes canonical roots and host-supplied home paths, reads
 no environment, and depends on no tool, policy, or prompt code. `build` (on a
 blocking thread) and `build_headless` load it once per runtime generation. The
 catalog travels in `SessionPromptSnapshot`, so children share it, and is exposed
-as `AgentRunner::skills`. Failures go to `CapabilityReport::skills`. Nothing
-reads the catalog to build a request. `bounded_file.rs` is the shared way both
-loaders open a file they found. Rules and limits are in
-[CONFIGURATION.md](CONFIGURATION.md#skills).
+as `AgentRunner::skills`. Failures go to `CapabilityReport::skills`.
+`bounded_file.rs` is the shared way files found on disk are opened. Rules and
+limits are in [CONFIGURATION.md](CONFIGURATION.md#skills).
+
+```text
+                 SkillCatalog (immutable, one per runtime)
+        ┌──────────────────┴───────────────────┐
+skills::catalog_block                 tools/skills.rs
+  request_frame adds it when          load_skill       from memory
+  the view has load_skill             read_skill_file  from disk, via
+                                                       SkillEntry::open_file
+```
+
+The two tools are ordinary registry entries, added only when the catalog is not
+empty, so a session without skills sends what it would without the feature.
+`ToolInvocation::offered` carries the caller's tool filter, so a result names no
+tool that agent lacks. `open_file` repeats containment at read time and walks
+the path with `O_NOFOLLOW`, because the directory can change after discovery.
+Neither tool adds a read root or touches the read ledger.
 
 ## Request sizing, summarization, and trimming
 
