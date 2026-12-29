@@ -1,8 +1,7 @@
-//! Named seeds for repaint bugs that shipped.
+//! Named seeds for repaint bugs.
 //!
-//! Each guards one failure that was already found and fixed; the sweep in
-//! [`super::repaint_invariants`] is how they were found. The seed records
-//! *what* is guarded, while the sweep records *how*.
+//! Each guards one specific failure; the generative sweep is in
+//! [`super::repaint_invariants`]. The seed records *what* is guarded.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -547,9 +546,9 @@ fn children_wait_is_dropped_at_turn_completion_instead_of_cemented() {
     assert_eq!(screen.transcript().live(), &LiveContent::Empty);
 }
 
-// At 38×14, an expanded child used to append its full panel after the root
-// transcript and push the composer below the viewport. The panel now spends
-// only rows left after the root, selected cancel target, and composer.
+// At 38×14, an expanded child must spend only the rows left after the root,
+// selected cancel target, and composer, or it pushes the composer below the
+// viewport.
 #[test]
 fn expanded_child_inspection_preserves_short_viewport_composer_and_root() {
     let mut screen = Screen::new();
@@ -713,12 +712,12 @@ fn palette_open_close_restores_transcript_after_full_height_surface() {
 /// into the band above that palette: the append scrolls, the blank row is not
 /// in the band to be scrolled with it, and native scrollback ends up holding
 /// the rows either side of it with nothing between. Scrollback is append-only,
-/// so the close cannot repair that — it restored from an offset that no longer
-/// described what was there and drew `a` a second time.
+/// so the close cannot repair that: restoring from an offset that does not
+/// describe what is there would draw `a` a second time.
 ///
-/// Found by the sweep (seed `044926bf…`, width 12, height 26, Zen, verbose).
-/// The driver now repaints the band instead of scrolling it while an overlay is
-/// up, so nothing is evicted past a covered row.
+/// Width 12, height 26, Zen, verbose. The driver repaints the band instead of
+/// scrolling it while an overlay is up, so nothing is evicted past a covered
+/// row.
 #[test]
 fn cement_under_a_palette_does_not_bank_past_the_rows_it_covers() {
     let size = Size::new(12, 26);
@@ -772,12 +771,11 @@ fn cement_under_a_palette_does_not_bank_past_the_rows_it_covers() {
     );
 }
 
-/// Manual repro: a large `write_file` call streams its file body as hidden
-/// tool arguments. Before that body finished, the transcript retained the
-/// preceding model state and looked hung; only the terminal `Wrote` receipt
-/// appeared. The provider/runner integration test proves the event crosses
-/// that boundary; this seed drives the production screen event entrypoint and
-/// guards the visible `Preparing → Writing` transition.
+/// A large `write_file` call streams its file body as hidden tool arguments,
+/// during which the transcript must not look hung. The provider/runner
+/// integration test proves the event crosses that boundary; this seed drives
+/// the production screen event entrypoint and guards the visible
+/// `Preparing → Writing` transition.
 #[test]
 fn a_file_call_is_visible_while_its_arguments_are_still_streaming() {
     let mut screen = Screen::new();
@@ -1106,11 +1104,9 @@ fn unified_palette_keeps_selection_and_second_stage_glyphs_distinct() {
     );
 }
 
-/// Found when the expanded repaint sweep opened `/permissions` at ten columns:
-/// picker titles were styled spans and bypassed the row truncation path, so a
-/// live overlay wrote well past the terminal's final column. The model keeps
-/// its tabs and thinking control locally, so exercise those alongside the
-/// shared title under the experiment gate.
+/// Picker titles must go through row truncation: a live overlay at ten columns
+/// must not reach the terminal's final column. The model picker keeps its tabs
+/// and thinking control locally, so exercise those alongside the shared title.
 #[test]
 fn picker_chrome_never_reaches_the_wrap_pending_column() {
     use pluto_engine::config::{CapabilityEvidence, ModelDescriptor};
@@ -1143,11 +1139,9 @@ fn picker_chrome_never_reaches_the_wrap_pending_column() {
     assert_frame_fits_terminal(&model, 10);
 }
 
-/// Found when the expanded repaint sweep opened the legacy model picker at ten
-/// columns. Its title was emitted as unbounded styled spans, so the off path
-/// reached the terminal's wrap-pending column even though model rows were
-/// already truncated. The experiment selects chrome, not whether the picker
-/// is a live region; both renderers must satisfy the same width invariant.
+/// The model picker title must be bounded: unbounded styled spans reach the
+/// terminal's wrap-pending column at ten columns even though model rows are
+/// truncated.
 #[test]
 fn legacy_model_picker_title_never_reaches_the_wrap_pending_column() {
     use pluto_engine::config::{CapabilityEvidence, ModelDescriptor};
@@ -1170,10 +1164,7 @@ fn legacy_model_picker_title_never_reaches_the_wrap_pending_column() {
     assert_frame_fits_terminal(&model, 10);
 }
 
-/// The first ungated sweep failure was the legacy permissions picker at ten
-/// columns. Its generated proptest seed was incorrectly deleted when the step
-/// was gated; preserve the direct reproduction now that both render paths are
-/// in the sweep.
+/// Direct reproduction of the permissions picker title at ten columns.
 #[test]
 fn legacy_permissions_picker_title_never_reaches_the_wrap_pending_column() {
     let mut permissions = Screen::new();
@@ -1252,17 +1243,13 @@ fn verbose_reasoning_remains_visible_when_answer_text_begins() {
     assert!(!rendered.contains("thought for"), "{rendered:?}");
 }
 
-/// Found by rendering the approval prompt at widths no test had used: the
-/// heading, the action rows, and the hint line were all pushed unbounded,
-/// while the command and reason lines beside them were wrapped.
+/// The approval heading, action rows and hint line must be bounded. The hint
+/// is 41 columns at five actions, and an unbounded one reaches the terminal's
+/// final column — the wrap-pending state a later resize turns into volatile
+/// rows reflowed into native scrollback. The repaint sweep asserts that
+/// property, but its step strategy never opens an approval.
 ///
-/// The hint line is 41 columns at five actions, so **every pane narrower
-/// than 42** wrote the terminal's final column — the wrap-pending state a
-/// later resize turns into volatile rows reflowed into native scrollback. The
-/// repaint sweep asserts that property, but its step strategy never opens an
-/// approval, so the palette sits outside everything that checks it.
-///
-/// Guards the widths, not the strings: the action labels will change again.
+/// Guards the widths, not the strings: the action labels can change.
 #[test]
 fn the_approval_palette_fits_every_narrow_pane() {
     use pluto_tui::geometry::inline_content_width;
@@ -1307,11 +1294,8 @@ fn the_approval_palette_fits_every_narrow_pane() {
     }
 }
 
-/// Found through the approval golden when `AllowWorkspace` was added: the
-/// action rows were rendered from the enum, but the hint line beneath them
-/// spelled the selectable digits out as a literal `1/2/3/4`. Five rows were
-/// on screen and the hint still offered four, and nothing failed to
-/// compile.
+/// The action rows render from the enum, and a literal digit list in the hint
+/// beneath them would drift without failing to compile.
 ///
 /// Guards the agreement, not the string: the digits must cover exactly the
 /// rows on offer, whatever that count becomes next.
@@ -1360,9 +1344,9 @@ fn the_approval_hint_offers_a_digit_for_every_action_row() {
     }
 }
 
-/// Manual repro: Escape used to replace a partial response with the
-/// cancelling spinner, then normal completion removed the spinner without
-/// leaving any evidence that the turn was interrupted.
+/// Escape must not replace a partial response with the cancelling spinner:
+/// completion removes the spinner and would leave no evidence that the turn
+/// was interrupted.
 #[test]
 fn cancellation_preserves_streamed_body_and_marks_the_turn_interrupted() {
     let mut screen = Screen::new();
@@ -1401,14 +1385,12 @@ fn cancellation_preserves_streamed_body_and_marks_the_turn_interrupted() {
     assert!(!screen.turn().is_busy());
 }
 
-/// Manual repro: on a short terminal a long turn rendered the same tool
-/// call two and three times. The rail was cemented while its calls were
-/// still in flight — by Escape, or repeatedly by the live-overflow
-/// transition — and cement is never revised, so each arriving result was
-/// re-pushed into a fresh rail beneath the frozen `•` row it belonged to.
+/// A rail can be cemented while its calls are in flight — by Escape, or by the
+/// live-overflow transition — and cement is never revised, so an arriving
+/// result must not be re-pushed into a fresh rail beneath the frozen `•` row.
 ///
-/// The seed asserts on the rendered frame rather than on model state: what
-/// the user reported is a row appearing twice on screen.
+/// The seed asserts on the rendered frame rather than on model state: the
+/// failure is a row appearing twice on screen.
 #[test]
 fn a_cancelled_turn_renders_each_tool_call_once() {
     let mut screen = Screen::new();
@@ -1449,19 +1431,16 @@ fn a_cancelled_turn_renders_each_tool_call_once() {
     );
 }
 
-/// Found by the sweep, not by a user: `[ToolStart(0), Text("a"),
-/// ToolSettle(0, false)]` at 10x4 in compact.
+/// `[ToolStart(0), Text("a"), ToolSettle(0, false)]` at 10x4 in compact.
 ///
 /// A text chunk arriving while a call is in flight cements the activity
 /// segment the call's rail row lives in. Cement is never revised, so when the
-/// result lands the row cannot be updated in place — and re-creating it in a
-/// fresh rail is what rendered the same call twice. `on_tool_result` drops the
-/// update instead, guarded by membership in `railed`.
+/// result lands the row cannot be updated in place, and re-creating it in a
+/// fresh rail renders the same call twice. `on_tool_result` drops the update
+/// instead, guarded by membership in `railed`.
 ///
-/// The seed exists because deleting that guard fails the sweep while **every**
-/// other named seed passes: the sibling seed above reaches the same defect
-/// through `begin_cancel`, which is a different arm. A streamed answer
-/// interleaved with a tool call is the ordinary case, and nothing guarded it.
+/// The sibling seed above reaches this through `begin_cancel`, a different
+/// arm, so only this seed guards the text-interleaved case.
 #[test]
 fn a_result_after_a_text_chunk_cemented_its_rail_renders_once() {
     let mut screen = Screen::new();
@@ -1622,10 +1601,8 @@ fn multiline_approval_collapse_does_not_duplicate_growing_activity_rail() {
 /// wording is the whole feature here — a message saying "limit of 12" without
 /// saying 12 *of what* would send the user to the config file.
 ///
-/// Written against the notice this shipped as; a budget stop now renders as a
-/// terminal block, so the assertions below follow the block's vocabulary while
-/// guarding the same three claims: name the repetition, name no resource, and
-/// state the recovery.
+/// Three claims: name the repetition, name no resource, and state the
+/// recovery.
 #[test]
 fn a_no_progress_stop_explains_repetition_rather_than_naming_a_resource() {
     let mut screen = Screen::new();
@@ -1853,16 +1830,12 @@ fn theme_reflow_of_a_fresh_session_does_not_append_the_header_on_typing() {
     );
 }
 
-/// R21, found by the sweep once its generator produced Unicode: a frame line
-/// reached the terminal's final column, which is the wrap-pending state the
-/// geometry deliberately avoids — a later width change reflows those rows into
-/// native scrollback before the application hears about it.
-///
-/// The cause was width measured per character. An emoji presentation sequence
-/// is two columns, while its base and its variation selector measure 1 and 0
-/// separately, so every per-character wrapper undercounted it by one and the
-/// frame — which measures the finished string — then reported a row one column
-/// wider than the budget it was given.
+/// Width must not be measured per character. An emoji presentation sequence is
+/// two columns, while its base and its variation selector measure 1 and 0
+/// separately, so a per-character wrapper undercounts it and the row reaches
+/// the terminal's final column: the wrap-pending state, from which a later
+/// width change reflows rows into native scrollback before the application
+/// hears about it.
 #[test]
 fn an_emoji_presentation_sequence_does_not_overflow_the_frame() {
     let width = 10;
@@ -1883,11 +1856,10 @@ fn an_emoji_presentation_sequence_does_not_overflow_the_frame() {
     }
 }
 
-/// R03. Tool output, tool arguments, and streamed model text are bytes
-/// someone else chose. Rendered as text they were not text: `\x1b[2J` erased
-/// the screen, `\x1b[H` re-homed the cursor, and an OSC sequence reached the
-/// window title — none of it visible to the frame that thought it had drawn
-/// one row.
+/// Tool output, tool arguments, and streamed model text are bytes someone else
+/// chose. Unsanitized they are not text: `\x1b[2J` erases the screen, `\x1b[H`
+/// re-homes the cursor, and an OSC sequence reaches the window title — none of
+/// it visible to the frame that thinks it has drawn one row.
 ///
 /// Asserted against `vt100` rather than against the frame: the question is
 /// what a terminal does with the bytes, and a frame assertion would pass for
@@ -2229,7 +2201,7 @@ fn repeated_width_changes_while_thinking_leave_one_footer() {
     }
 }
 
-/// Reported tmux sequence: preview a reasoning stream through alternating
+/// A tmux sequence: preview a reasoning stream through alternating
 /// dimensions, continue into the answer, finish, then inspect the rebuilt
 /// native transcript. The viewport-top bookkeeping after reflow is part of
 /// the assertion: losing it leaves a stale live block beside its cemented
@@ -2564,7 +2536,7 @@ fn overtall_unsplittable_stream_leaks_no_live_rows_into_scrollback() {
         |screen, index| screen.on_text_chunk(format!("unique tall line {index:02}\n")),
         |index, driver| {
             // Only the prompt is genuine cement while the answer streams;
-            // pre-fix this grew by a batch of live rows every frame.
+            // a leak grows it by a batch of live rows every frame.
             let leaked = normalized_scrollback(driver)
                 .into_iter()
                 .filter(|row| row.starts_with("uniquetallline"))
@@ -2602,7 +2574,7 @@ fn overtall_unsplittable_stream_leaks_no_live_rows_into_scrollback() {
     }
 }
 
-/// The reported repro: a streaming markdown table. A table has no interior
+/// A streaming markdown table. A table has no interior
 /// blank line, so `paragraph_boundary` never finds a safe cut and the block
 /// stays live and over-tall for the whole stream — the same path as
 /// `overtall_unsplittable_stream_leaks_no_live_rows_into_scrollback`, with
@@ -3666,10 +3638,9 @@ fn a_budget_stop_never_leaves_a_tool_row_running() {
     }
 }
 
-/// Compact activity retains provider reasoning as an activity record. The
-/// state-band initially treated that record as an unknown busy state, so a
-/// model that was actively sending reasoning appeared to be silently stuck at
-/// `working`. Drive the provider event through the screen and assert the
+/// Compact activity retains provider reasoning as an activity record. Treating
+/// that record as an unknown busy state would show a model that is actively
+/// sending reasoning as silently stuck at `working`. Drive the provider event through the screen and assert the
 /// volatile band reports a fresh update without exposing the reasoning text.
 #[test]
 fn state_band_names_compact_reasoning_instead_of_generic_working() {
@@ -3737,7 +3708,7 @@ fn state_band_names_compact_reasoning_instead_of_generic_working() {
 
 /// The state band's activity glyph is the only continuously moving part of a
 /// quiet status line. It must pulse through fixed-width diamond frames without
-/// changing the status copy or leaking into the non-experimental UI.
+/// changing the status copy.
 #[test]
 fn state_band_activity_diamond_pulses_without_changing_status_copy() {
     let mut screen = Screen::new();
@@ -3775,7 +3746,7 @@ fn state_band_activity_diamond_pulses_without_changing_status_copy() {
 /// work. Rendering the turn age as reasoning time makes that update claim the
 /// model has been thinking continuously for the whole turn. Once the provider
 /// stops updating after tool activity, it must return to a generic work label
-/// status rather than treating the whole turn age as active thinking. This
+/// rather than treating the whole turn age as active thinking. This
 /// drives the provider event and repaint clock through the same screen boundary
 /// as production rather than constructing a live state by hand.
 #[test]
@@ -3913,10 +3884,9 @@ fn compact_reasoning_after_a_tool_gets_its_own_duration_receipt() {
 }
 
 /// Hidden tool-argument traffic is a provider update, so the tick that records it
-/// must not sit behind an experiment the state band does not require. With only
-/// the band enabled, a provider streaming a long tool call otherwise goes quiet
-/// in the UI and crosses the 15-second threshold mid-stream. Driven through the
-/// real event entrypoint with the band's own repaint clock.
+/// must not be gated: otherwise a provider streaming a long tool call goes
+/// quiet in the UI and crosses the 15-second threshold mid-stream. Driven
+/// through the real event entrypoint with the band's own repaint clock.
 #[test]
 fn state_band_counts_streaming_tool_arguments_as_model_activity() {
     let mut screen = Screen::new();
@@ -4094,10 +4064,9 @@ fn state_band_turn_that_never_starts_says_still_working() {
     }
 }
 
-/// Reported from a real compact transcript: the model had completed its tool,
-/// then the UI kept repainting `⠏ Waiting for the model…` for minutes. The
-/// rail and the band are different render paths, and the band owns the wait,
-/// so this seed drives the same reducer lifecycle and asserts both halves: the
+/// After a tool completes, the rail must not keep repainting `⠏ Waiting for the
+/// model…`. The rail and the band are different render paths, and the band owns
+/// the wait, so this seed drives the reducer lifecycle and asserts both halves: the
 /// rail stops animating, and the band is the surface that names the wait and
 /// how to recover.
 #[test]
@@ -4299,9 +4268,8 @@ fn state_band_reports_active_and_completed_tool_work_without_fraction_only_copy(
     );
 }
 
-/// Manual repro: in verbose mode a finished batch cemented as `╭─ 3 calls`,
-/// then the next assistant batch's running calls rendered as loose spinner
-/// rows above the composer and kept spinning until every batch-mate settled.
+/// In verbose mode, after a batch cements as `╭─ 3 calls`, the next batch's
+/// running calls must not render as loose spinner rows above the composer.
 /// The live batch must sit inside a rail and flip each row's marker on result.
 #[test]
 fn verbose_running_tools_live_in_a_rail_and_update_status_per_call() {
@@ -4634,14 +4602,12 @@ fn model_picker_rows(screen: &Screen) -> Vec<String> {
 /// screen and the timestamp dating them both belong to the last enumeration
 /// that succeeded.
 /// A synced provider id is three components and routinely near 50 columns
-/// (`openrouter/inclusionai/ling-3.0-flash-sante:free`), which pushed the
-/// status line onto a second row on an 80-column terminal — spending a row to
-/// restate a provider the user chose once. The line must fit, and what it
-/// keeps must be the part that names the model.
+/// (`openrouter/inclusionai/ling-3.0-flash-sante:free`), enough to push the
+/// status line onto a second row on an 80-column terminal. The line must fit,
+/// and what it keeps must be the part that names the model.
 ///
 /// A unit test over the elision ladder cannot see this: the segment's budget
-/// is whatever the *other* segments leave, and that arithmetic is the half
-/// that was wrong first. This drives the real view.
+/// is whatever the *other* segments leave. This drives the real view.
 #[test]
 fn a_long_model_id_does_not_push_the_status_line_onto_a_second_row() {
     const FULL: &str = "openrouter/inclusionai/ling-3.0-flash-sante:free";
@@ -4731,9 +4697,9 @@ fn transcript_rows(screen: &Screen) -> Vec<String> {
 }
 
 /// The startup sweep dials *every* configured provider, so one placeholder
-/// endpoint — a local mock server that is not running, say — opened every
+/// endpoint — a local mock server that is not running, say — would open every
 /// launch with `refresh failed … no cached models remain`, about a provider
-/// the session was never going to use. Nobody asked for that refresh, so its
+/// the session is not going to use. Nobody asked for that refresh, so its
 /// result does not belong in the transcript; the picker still carries it.
 #[test]
 fn an_unrequested_refresh_failure_stays_out_of_the_transcript() {
@@ -4869,10 +4835,9 @@ fn tool_model(context: u32) -> pluto_engine::models::CachedModel {
     }
 }
 
-/// The picker stored the *sentence* "Updated just now" and replayed it into
-/// every later open, so a catalog synced hours ago still claimed to be current
-/// — and the claim got louder the more stale it was. The age must be derived
-/// from the enumeration timestamp at the moment it is read.
+/// A stored *sentence* such as "Updated just now" would let a catalog synced
+/// hours ago claim to be current. The age must be derived from the enumeration
+/// timestamp at the moment it is read.
 #[test]
 fn model_picker_ages_the_catalog_instead_of_replaying_just_now() {
     let mut screen = Screen::new();
@@ -4937,8 +4902,7 @@ fn model_picker_reports_nothing_when_a_refresh_changed_nothing() {
         "an unchanged catalog annotated its rows: {rendered:?}"
     );
     // Asserting the absence of particular words cannot see a line whose
-    // wording nobody predicted, and the line this replaced was two rows of
-    // exactly that kind. Assert the geometry instead: the model rows begin
+    // wording nobody predicted. Assert the geometry instead: the model rows begin
     // immediately under the tabs, so a quiet refresh has spent no row at all.
     let tabs = rows
         .iter()
@@ -4955,9 +4919,8 @@ fn model_picker_reports_nothing_when_a_refresh_changed_nothing() {
     );
 }
 
-/// The delta was reported as counts on a line of its own, which named nothing
-/// the reader could select. It belongs on the rows the refresh produced — and
-/// only on those rows.
+/// The delta belongs on the rows the refresh produced, and only on those rows:
+/// counts on a line of their own name nothing the reader can select.
 #[test]
 fn model_picker_marks_only_the_models_a_refresh_produced() {
     let mut screen = Screen::new();
@@ -5000,9 +4963,8 @@ fn model_picker_marks_only_the_models_a_refresh_produced() {
     );
 }
 
-/// A failed provider was one clause inside a run-on status sentence joined by
-/// the same separator its own fields used. It has to be visible on the tab it
-/// belongs to, and it must say what survived.
+/// A failed provider has to be visible on the tab it belongs to, and it must
+/// say what survived.
 #[test]
 fn model_picker_marks_a_failed_provider_and_says_what_survived() {
     let mut screen = Screen::new();
@@ -5039,16 +5001,13 @@ fn model_picker_marks_a_failed_provider_and_says_what_survived() {
 /// a `▸ thought for Ns` receipt that holds its text for `ctrl+o` and none of
 /// it on screen.
 ///
-/// Two defects met here. The answer and tool paths closed the window while the
-/// activity's call list was still empty and kept the text in an
-/// `ActivityReceipt` they never cemented, dropping it outright. The three
-/// turn-enders did not close the window at all, so `cement_live` turned the
-/// live activity into a rail captioned with the thought's first sentence —
-/// no receipt, no duration, and the text on screen in the mode that hides it.
+/// The answer and tool paths close the window while the activity's call list
+/// is still empty, so they must cement the receipt or the text is lost. The
+/// turn-enders must close the window too, or `cement_live` rails the thought's
+/// first sentence on screen in the mode that hides it.
 ///
-/// Driven through the key route, not `expand_latest`: the defect in the first
-/// pair is that the receipt the key lands on holds no text, which a direct
-/// call to the expansion helper would report just as happily either way.
+/// Driven through the key route, not `expand_latest`, which cannot tell a
+/// receipt holding no text from a full one.
 #[test]
 fn compact_reasoning_settles_into_one_receipt_however_its_window_closed() {
     const THOUGHT: &str = "I will inspect the workspace layout before editing anything, \

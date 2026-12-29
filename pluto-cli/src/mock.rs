@@ -242,9 +242,6 @@ pub(crate) const FIXTURES_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/fixt
 pub const ALL_FIXTURES: &[&str] = &[
     "complex.jsonl",
     "batch-reads.jsonl",
-    // `debug-and-fix` carries the long tool-driven session and `review-session`
-    // carries cancellation mid-dump; a third multi-turn research fixture and a
-    // standalone cancel fixture only replayed what these two already cover.
     "debug-and-fix.jsonl",
     "review-session.jsonl",
     "markdown-rendering.jsonl",
@@ -1174,9 +1171,9 @@ mod tests {
     }
 
     /// Nothing globs the fixtures directory, so a file added there is dead
-    /// weight until someone appends it to `ALL_FIXTURES` — and `resize-reflow`
-    /// showed the other half of that: an unregistered fixture was never even
-    /// parse-checked. Every file must be in one list or the other.
+    /// weight until someone appends it to `ALL_FIXTURES`, and an unregistered
+    /// one is never even parse-checked. Every file must be in one list or the
+    /// other.
     #[test]
     fn every_fixture_file_is_accounted_for() {
         for entry in std::fs::read_dir(FIXTURES_DIR).unwrap() {

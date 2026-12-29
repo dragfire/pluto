@@ -10,12 +10,11 @@
 //! than resolution order, `next_cement_id` and `expanded_items` so a clipped
 //! item can be given exactly one expansion companion afterwards.
 //!
-//! These nine fields, plus `activity_detail`, were ten of the forty-two on
-//! `Screen`. `activity_detail` belongs with them because it is a policy the
-//! transcript *applies* — every streamed chunk branches on it to decide what
-//! `live` becomes — rather than a neighbouring setting the transcript reads.
+//! `activity_detail` belongs here because it is a policy the transcript
+//! *applies* — every streamed chunk branches on it to decide what `live`
+//! becomes — rather than a neighbouring setting the transcript reads.
 //!
-//! What deliberately stayed on `Screen`: `busy` and `modals`. They genuinely
+//! What deliberately stays on `Screen`: `busy` and `modals`. They genuinely
 //! change together with the live region at every turn boundary, but that
 //! coupling is better as an explicit call next to `self.busy = …` than as two
 //! fields sharing a `self`.
@@ -262,8 +261,8 @@ impl Transcript {
     /// Cement what the live region holds, then put `content` in its place.
     ///
     /// The pair exists as one call because splitting it is the trap: writing
-    /// `live` without cementing first discards whatever was streaming, which is
-    /// how a partial answer vanished when an approval landed on top of it.
+    /// `live` without cementing first discards whatever was streaming, such as a
+    /// partial answer when an approval lands on top of it.
     /// `replace_live` deliberately discards the previous live content, while
     /// also refreshing the cached spinner detail when the replacement is a
     /// spinner so later tool transitions can restore the same provider/model.
@@ -284,13 +283,12 @@ impl Transcript {
     ///
     /// `reasoning_elapsed` is a parameter rather than something read here
     /// because the clock belongs to the turn — and because taking it is what
-    /// makes every cement boundary answer the question. There are five, and
-    /// the three that close a turn used to skip it: `cement_live` turns a live
-    /// compact activity into an `ActivityReceipt`, so a turn that only ever
-    /// reasoned cemented an activity rail captioned with the thought's first
-    /// sentence, rather than the `▸ thought for Ns` receipt compact mode
-    /// promises — exposing in the transcript the text that mode hides behind
-    /// `ctrl+o`.
+    /// makes every cement boundary answer the question, turn-enders included:
+    /// `cement_live` turns a live compact activity into an `ActivityReceipt`,
+    /// so skipping this would cement a turn that only ever reasoned as a rail
+    /// captioned with the thought's first sentence, rather than the
+    /// `▸ thought for Ns` receipt compact mode promises — exposing the text
+    /// that mode hides behind `ctrl+o`.
     #[must_use]
     pub(super) fn settle_and_cement(&mut self, reasoning_elapsed: std::time::Duration) -> bool {
         self.flush_batch();
@@ -322,8 +320,8 @@ impl Transcript {
     /// Replace the live region, discarding whatever was there.
     ///
     /// Discarding is the point, and it is also the trap: overwriting `live`
-    /// when an approval resolved once dropped a streamed answer outright. A
-    /// caller that wants the current content kept must `cement_live()` first —
+    /// when an approval resolves can drop a streamed answer outright. A caller
+    /// that wants the current content kept must `cement_live()` first —
     /// this is deliberately not done here, because the turn-enders and the
     /// cancel path differ on exactly that question.
     pub(super) fn replace_live(&mut self, content: LiveContent) {
@@ -1021,8 +1019,8 @@ impl Transcript {
     /// it because the calls are optional and the thought is not: the window
     /// closes on the turn's *first* tool start and on the first answer chunk,
     /// both of which happen while `calls` is still empty. Hiding the text in
-    /// an `ActivityReceipt` that those two paths never cement is how a thought
-    /// that preceded its first call was dropped outright.
+    /// an `ActivityReceipt` that those two paths never cement would drop a
+    /// thought that preceded its first call.
     pub(super) fn collapse_compact_reasoning_to_receipt(
         &mut self,
         elapsed: std::time::Duration,
@@ -1256,9 +1254,9 @@ impl Transcript {
                     }
                 }
             }
-            // Mutations and failures are never cemented on *arrival*: doing so
-            // put them above the live rail that was still counting them, so the
-            // same call rendered twice and out of order. The batch boundary is
+            // Mutations and failures are never cemented on *arrival*: that would
+            // put them above the live rail that is still counting them, so the
+            // same call would render twice and out of order. The batch boundary is
             // the earliest point at which that cannot happen, because no call
             // dispatched alongside them is still in flight.
             self.close_activity_segment_if_settled();

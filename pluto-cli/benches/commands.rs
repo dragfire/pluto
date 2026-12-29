@@ -273,15 +273,12 @@ fn parser_scaling(c: &mut Criterion) {
 /// this function, and plugins are not a feature. The 10 and 100 tiers are
 /// already past any real install; 1000 is hypothetical.
 ///
-/// **The 1000 tier cannot resolve small changes.** Two runs of *identical*
-/// code measured `parser-scaling/unknown/1000` at 663 ns and 968 ns — a 46%
-/// spread — while every 10 and 100 case stayed within ~2%. That case fails on
-/// the first byte of each path, so it pointer-chases a thousand separately
-/// allocated `Arc<str>`s and reports whatever layout the allocator happened to
-/// hand out; it measures the allocator as much as the code. Treat anything
-/// under ~50% there as noise, and re-run before believing a result. (Measured
-/// on a developer laptop with other builds running, so the true floor may be
-/// lower — but it has never been shown to be.)
+/// **The 1000 tier cannot resolve small changes.** `parser-scaling/unknown/1000`
+/// fails on the first byte of each path, so it pointer-chases a thousand
+/// separately allocated `Arc<str>`s and measures allocator layout as much as
+/// code: identical code can differ by about 50%, against about 2% for the 10
+/// and 100 tiers. Treat anything under ~50% there as noise, and re-run before
+/// believing a result.
 ///
 /// **It can reward the wrong change.** Turning `command_exact_at_path` into a
 /// map lookup would improve `path-lookup/1000` and make production *slower*:

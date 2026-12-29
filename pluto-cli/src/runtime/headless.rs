@@ -35,9 +35,9 @@ use crate::paths::StateLayout;
 /// v5 adds scoped child lifecycle events. Older schema files stay on disk
 /// unchanged as historical contracts; the binary emits the newest only.
 ///
-/// v3 added `progress` and `session_diff`. `session_diff` predates it and was
-/// emitted under the v2 discriminator without ever appearing in its enum, so v2
-/// streams from that period do not validate against v2.
+/// `progress` and `session_diff` are listed from v3. Some v2 streams carry
+/// `session_diff`, which the v2 enum does not list, so they do not validate
+/// against v2.
 const EVENT_SCHEMA: &str = "pluto.events/v5";
 
 /// One rendered `/diff` file in a `SessionDone` payload: the workspace-relative
@@ -426,8 +426,8 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
         bail!("prompt file is empty");
     }
 
-    // `pluto.db` inside the override directory. A `visor.db` left there by a
-    // pre-rename run is not opened and not merged.
+    // `pluto.db` inside the override directory. A `visor.db` there is not
+    // opened and not merged.
     let db_path = StateLayout::at(&state_dir).db();
     let store = Arc::new(History::connect(&db_path).await?);
     let history = Arc::clone(&store);
@@ -1830,8 +1830,7 @@ mod tests {
     ///
     /// The sample list below is checked against the schema's `kind` enum in
     /// both directions, and `kind_of` matches `EventData` exhaustively. A
-    /// hand-maintained list alone is what let `session_diff` ship for releases
-    /// under a discriminator whose enum never listed it.
+    /// hand-maintained list alone can emit a kind whose enum never lists it.
     #[test]
     fn every_emitted_event_kind_conforms_to_the_published_schema() {
         let schema_source = fs::read_to_string(
@@ -2432,9 +2431,8 @@ mod tests {
         assert!(validator.validate(&oversized_tool_result).is_err());
     }
 
-    /// Valueless flags must not swallow the flag after them. `--yolo` had this
-    /// test; `--no-sandbox` is parsed the same way and needs the same guard,
-    /// because getting it wrong silently drops whatever follows.
+    /// Valueless flags must not swallow the flag after them: getting it wrong
+    /// silently drops whatever follows.
     #[test]
     fn parse_args_accepts_no_sandbox_without_consuming_the_next_flag() {
         let args = vec![
@@ -2466,10 +2464,10 @@ mod tests {
     }
 
     /// An API root must reach the same endpoint here as it does in the TUI.
-    /// Passing the resolved `base_url` straight to the provider made an
+    /// Passing the resolved `base_url` straight to the provider would make an
     /// identical `[providers.*]` entry work interactively and 404 under
-    /// `pluto run` — and the 404 came back as an HTML page, so the failure
-    /// named nothing.
+    /// `pluto run` — and the 404 comes back as an HTML page, so the failure
+    /// names nothing.
     #[test]
     fn a_bare_api_root_reaches_chat_completions() {
         let resolved = |base: &str| {
@@ -2762,9 +2760,9 @@ max_output_size = 4000
         );
     }
 
-    /// `--max-turns` was removed, not renamed. The unknown-argument path is
-    /// what makes a stale wrapper script fail loudly rather than silently run
-    /// under a default budget nobody chose.
+    /// The unknown-argument path makes a wrapper script passing `--max-turns`
+    /// fail loudly rather than silently run under a default budget nobody
+    /// chose.
     #[test]
     fn the_removed_max_turns_flag_is_rejected() {
         let error = parse_args(&["--max-turns".to_string(), "40".to_string()])

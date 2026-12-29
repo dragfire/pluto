@@ -1034,9 +1034,9 @@ pub fn profile_narrow_band_append_workload(appends: usize) -> Result<NarrowBandA
 /// below whatever the shell printed, and the transcript grows into the rows
 /// between that output and the composer. The block descends past them while the
 /// pane has room, so the appends are written in place and cost no terminal
-/// scroll and no scrollback. Scrolling one shell row out per cemented row — the
-/// previous shape — spent a `NewLine` each time and moved visible shell output
-/// into native history to make room on a screen that was mostly empty.
+/// scroll and no scrollback. Scrolling one shell row out per cemented row would
+/// spend a `NewLine` each time and move visible shell output into native history
+/// to make room on a mostly empty screen.
 ///
 /// `FrameDriver::with_viewport` is the production constructor the runtime uses
 /// when it knows where the shell left its cursor, and `CountingBackend` is fed
@@ -1236,9 +1236,8 @@ pub fn profile_approval_workload(
     };
     // A triangle wave over the whole action list rather than a toggle between
     // the first two rows: the palette's repaint cost depends on which row the
-    // marker leaves and enters, and the old oscillation never moved past row
-    // one — it profiled two rows of a list that had four, and now has five.
-    // Derived from `COUNT` so it keeps covering the list as that changes.
+    // marker leaves and enters. Derived from `COUNT` so it keeps covering the
+    // list as that changes.
     let span = ApprovalAction::COUNT.saturating_sub(1).max(1);
     for step in 0..navigation_steps {
         if let Some(approval) = screen.modals_mut().approval_mut() {
@@ -2649,20 +2648,19 @@ mod tests {
         // whole open/close must not scroll the terminal even once. Every line
         // break here would evict a visible transcript row into native
         // scrollback, where the restore then draws it a second time — one
-        // duplicate per open/close cycle, which is how this was reported.
+        // duplicate per open/close cycle.
         assert_eq!(
             metrics.line_breaks, 0,
             "opening and closing a palette scrolled the terminal"
         );
     }
 
-    /// The cost the reconstruction request introduced, measured.
+    /// What the reconstruction request costs, measured.
     ///
     /// The number that matters is purges per covered append. One bounded replay
     /// restores a canonical offset, so the appends after the first are ordinary;
     /// a purge per append would mean the ordering guarantee costs a
     /// reconstruction every frame, which is the trade this asserts against.
-    /// What the reconstruction request costs, measured rather than reasoned about.
     ///
     /// Two configurations, because they answer different halves of the question.
     /// Under the shipped row cap the replay is complete, so a canonical offset

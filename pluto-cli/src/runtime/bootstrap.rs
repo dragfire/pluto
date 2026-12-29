@@ -233,7 +233,7 @@ pub async fn run() -> Result<()> {
         // this is about ordering, not about listing empty sessions.
         db.register_session(&session_id, &workspace_key).await?;
 
-        // Providers that cannot be built no longer fail this call: they arrive
+        // Providers that cannot be built do not fail this call: they arrive
         // on `RuntimeParts` as failures, so a bad section degrades to a line in
         // the transcript instead of an abort before the terminal is even set up.
         let run_agent = iteration_agent.clone();
@@ -683,10 +683,6 @@ fn startup_refresh_requested(first_iteration: bool, auto_refresh: bool) -> bool 
     first_iteration && auto_refresh
 }
 
-/// Fails rather than degrading: this runs before any subscriber exists, so a
-/// warning here would have nowhere to go, and a missing log directory means the
-/// whole session's diagnostics are silently lost — the one thing a user needs
-/// when they come back to report what went wrong.
 /// Days of logs kept. Long enough to describe a problem reported the next
 /// morning, short enough that a diagnostic copy of conversations is not
 /// indefinite.
@@ -700,6 +696,10 @@ const RETAINED_LOG_FILES: usize = 7;
 /// `PLUTO_LOG_PAYLOADS` for the provider payloads themselves, are the opt-ins.
 pub(super) const DEFAULT_LOG_FILTER: &str = "pluto=info";
 
+/// Fails rather than degrading: this runs before any subscriber exists, so a
+/// warning here would have nowhere to go, and a missing log directory means the
+/// whole session's diagnostics are silently lost — the one thing a user needs
+/// when they come back to report what went wrong.
 pub(super) fn init_tracing(
     logs_dir: impl AsRef<Path>,
     filter: &str,
@@ -708,9 +708,8 @@ pub(super) fn init_tracing(
     let logs_dir = logs_dir.as_ref();
     pluto_engine::persist::create_private_dir(logs_dir)
         .with_context(|| format!("failed to create log directory {}", logs_dir.display()))?;
-    // Rotated and expired. `never` grew one file for the life of the install,
-    // so a log holding conversation payloads was also a log nothing ever
-    // removed.
+    // Rotated and expired: a log can hold conversation payloads, and `never`
+    // rotation would keep them for the life of the install.
     let file_appender = tracing_appender::rolling::Builder::new()
         .rotation(tracing_appender::rolling::Rotation::DAILY)
         .filename_prefix("pluto")
@@ -879,9 +878,9 @@ mod tests {
         assert!(notice.starts_with('⚠'), "{notice}");
     }
 
-    /// The same policy through the flag. An unreadable `--theme-file` used to
-    /// abort before the terminal existed, which put the failure somewhere the
-    /// user could not act on it.
+    /// The same policy through the flag. An unreadable `--theme-file` must not
+    /// abort before the terminal exists, which would put the failure somewhere
+    /// the user cannot act on it.
     #[test]
     fn an_unloadable_theme_file_starts_on_the_default_with_a_visible_notice() {
         let root = tempfile::tempdir().expect("tempdir");

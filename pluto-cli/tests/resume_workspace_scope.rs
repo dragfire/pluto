@@ -1,10 +1,10 @@
 //! Restart coverage for the binding between a session and the directory it ran
 //! in.
 //!
-//! The bug being guarded: `~/.pluto/pluto.db` is global to the machine, so
-//! `--resume` picking the "latest" session offered one recorded in a main
-//! checkout to a process launched from a git worktree beside it — restoring a
-//! transcript about one working set while every tool acted on another.
+//! `~/.pluto/pluto.db` is global to the machine, so `--resume` must scope the
+//! "latest" session to the workspace. Otherwise a process launched from a git
+//! worktree can restore a session recorded in the checkout beside it: a
+//! transcript about one working set while every tool acts on another.
 //!
 //! This needs real processes rather than a unit test on the selector: what is
 //! wrong is only observable *across a restart*, where the second process reads
@@ -108,9 +108,9 @@ async fn resume_in_a_worktree_does_not_reach_into_the_main_checkout() {
     );
 }
 
-/// The positive half, and the one that fails against the original defect: the
-/// worktree's session is written *second*, so it is globally the most recent.
-/// An unscoped "latest" hands it to the main checkout.
+/// The positive half: the worktree's session is written *second*, so it is
+/// globally the most recent. An unscoped "latest" would hand it to the main
+/// checkout.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn resume_restores_the_session_from_this_checkout_not_the_newest_on_the_machine() {
     if !support::require_tmux("tmux worktree resume selection") {

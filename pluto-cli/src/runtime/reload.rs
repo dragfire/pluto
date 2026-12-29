@@ -173,10 +173,7 @@ mod tests {
     }
 
     /// The whole point of the reload: a provider written to the config while
-    /// the session is running becomes selectable in that session. Before this,
-    /// the registry was built once at launch and the flow ended by telling the
-    /// user to restart — on a fresh install, that meant quitting was the first
-    /// thing they did.
+    /// the session is running becomes selectable in that session.
     #[tokio::test]
     async fn a_provider_written_mid_session_becomes_selectable_without_a_restart() {
         let home = tempfile::tempdir().expect("tempdir");

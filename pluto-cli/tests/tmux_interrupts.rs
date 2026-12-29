@@ -478,9 +478,9 @@ fn checkpoint_coverages(
 /// An unusable startup theme must not cost the user their session.
 ///
 /// Asserted through the terminal because the contract spans three boundaries a
-/// unit test sits inside: the process must reach a terminal at all (the
-/// `--theme-file` failure used to abort before one existed, so the remedy could
-/// not be reached from the failure that required it), the notice must reach the
+/// unit test sits inside: the process must reach a terminal at all (a
+/// `--theme-file` failure that aborted first would put the remedy out of
+/// reach), the notice must reach the
 /// transcript rather than only the log file, and the composer must still accept
 /// input afterwards. `resolve_initial_theme` returning a value proves none of
 /// those three.
@@ -508,8 +508,7 @@ async fn an_unusable_startup_theme_warns_and_leaves_the_session_usable() {
         ),
         // A path that does not exist fails in resolution rather than in the
         // parser, so it carries `ThemeError::Io` where the case above carries
-        // `Parse`. Both must reach the same visible substitution; master's
-        // `ac588232f` covered only this one and this branch only the other.
+        // `Parse`. Both must reach the same visible substitution.
         (
             "missing --theme-file",
             "",
@@ -753,10 +752,9 @@ fn context_report_projection(pane: &str) -> String {
 
 /// The first run of a fresh install.
 ///
-/// The default config used to name `openrouter` with no section behind it, so
-/// every clean install opened with `invalid agent configuration: unknown
-/// provider: openrouter` — an error about a provider the user never chose,
-/// and no mention of the flow that fixes it. Asserted through the terminal
+/// A default config naming a provider with no section behind it would open
+/// every clean install on an error about a provider the user never chose, with
+/// no mention of the flow that fixes it. Asserted through the terminal
 /// because the contract spans the config writer, the provider registry, the
 /// reducer's refusal and the overlay: each half passes its own unit tests
 /// while the session as a whole opens on an error.
@@ -832,12 +830,10 @@ async fn a_first_run_offers_provider_setup_instead_of_an_unknown_provider_error(
 
 /// A configuration that is wrong, rather than absent.
 ///
-/// This used to be the worst of the failures: `runtime::build` returned the
-/// provider error out of `bootstrap::run`, so the process printed one line and
-/// exited before the terminal was ever set up — the `/provider` form that
-/// fixes the problem could not be reached from the failure that required it.
-/// The session must start, name the section and what it is missing, and offer
-/// the form.
+/// Returning the provider error out of `bootstrap::run` would exit before the
+/// terminal is set up, putting the `/provider` form that fixes the problem out
+/// of reach. The session must start, name the section and what it is missing,
+/// and offer the form.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unusable_provider_starts_the_session_and_names_the_reason() {
     if !require_tmux("tmux unusable-provider startup regression") {
@@ -890,9 +886,8 @@ async fn an_unusable_provider_starts_the_session_and_names_the_reason() {
 
 /// One bad section must not take the working ones with it.
 ///
-/// `build_registry` used to return on the first failure, so a
-/// `[providers.broken]` discarded a perfectly good endpoint beside it and
-/// aborted the process. The session must run on what works, and still say
+/// A `[providers.broken]` must not discard a good endpoint beside it or abort
+/// the process. The session must run on what works, and still say
 /// which provider it left out — asserted by completing a real turn against
 /// the working endpoint while the warning is on screen.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -950,12 +945,10 @@ async fn a_broken_section_warns_without_costing_the_working_provider() {
 
 /// Everything the UI calls persistent, checked as one class.
 ///
-/// Written against the *class* rather than the case, because the case was
-/// caught by a person: a first model choice reported `(this session only)`,
-/// wrote no `default_model`, and reopened the picker on every launch forever
-/// — and the session it happened in looked perfectly correct. Any setting
-/// that claims to persist can fail the same way, so each is applied in one
-/// process and asserted in the next.
+/// An unwritten setting leaves the session that chose it looking perfectly
+/// correct: an unsaved first model choice reopens the picker on every launch.
+/// So each setting that claims to persist is applied in one process and
+/// asserted in the next.
 ///
 /// Both halves matter. The file proves the write happened; the second launch
 /// proves the write is the one the next session reads. A test that checked
@@ -990,8 +983,7 @@ async fn every_persisted_setting_survives_a_restart() {
     // Asserted here, before any other setting is touched. Every preference
     // write persists `default_model` from the live screen, so a later
     // `/layout` would save the model as a side effect and this test would pass
-    // against a first choice that was never saved on its own — which is the
-    // defect it exists to catch.
+    // against a first choice that was never saved on its own.
     let after_model = std::fs::read_to_string(first.home().join(".pluto/config.toml"))
         .expect("read the isolated config");
     assert!(
@@ -1059,7 +1051,7 @@ async fn every_persisted_setting_survives_a_restart() {
 /// that choice is not persisted, nothing is written and the picker opens
 /// again on the next launch, and the one after that — the install is
 /// configured and never done. Asserted across two processes against the same
-/// home because the defect is invisible inside one: the first session looks
+/// home because the failure is invisible inside one: the first session looks
 /// perfectly correct.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn choosing_the_first_model_is_saved_and_the_next_launch_skips_the_picker() {
@@ -4913,10 +4905,9 @@ fn assert_approval_cursor(state: &TmuxAppState, context: &str) {
     );
 }
 
-/// R20. Directory discovery propagated the first per-file error into startup,
-/// so an agent file the user never asked for could stop the session opening at
-/// all. Asserted at the terminal because that is where "the session did not
-/// start" is visible; the catalog's own tests cover which files were skipped.
+/// An agent file the user never asked for must not stop the session opening.
+/// Asserted at the terminal because that is where "the session did not start"
+/// is visible; the catalog's own tests cover which files are skipped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_corrupt_agent_file_does_not_stop_the_session_starting() {
     if !require_tmux("tmux corrupt agent file regression") {

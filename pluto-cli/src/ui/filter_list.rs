@@ -17,8 +17,8 @@
 /// A row that a typed query can narrow.
 pub trait FilterRow {
     /// Whether this row survives `query`, which is **already lowercased** —
-    /// lowercasing it per row was the shape of the original copies and turned
-    /// one allocation per keystroke into one per row per keystroke.
+    /// lowercasing it per row would turn one allocation per keystroke into one
+    /// per row per keystroke.
     fn matches(&self, query: &str) -> bool;
 }
 

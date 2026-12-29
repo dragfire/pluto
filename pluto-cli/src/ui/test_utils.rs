@@ -164,7 +164,7 @@ pub fn step_strategy() -> impl Strategy<Value = Step> {
     // needed. The wide characters are what catch width accounting that uses
     // `chars().count()` instead of display width; the combining acute is the
     // other direction, where a character occupies no column at all and
-    // `chars().count()` over-counts (R21).
+    // `chars().count()` over-counts.
     let characters = prop_oneof![
         Just('界'),
         Just('a'),
@@ -297,11 +297,10 @@ impl Fixture {
     }
 }
 
-/// `seq` makes each `ToolOk`/`ToolErr` a distinct dispatch. Reusing one id was
-/// a fixture artifact, not a behaviour: an engine never issues the same tool
-/// call id twice, and the sweep's duplication property reads a repeated id as
-/// the bug it exists to catch. It is the step index, so replay and shrinking
-/// stay deterministic.
+/// `seq` makes each `ToolOk`/`ToolErr` a distinct dispatch: an engine never
+/// issues the same tool call id twice, and the sweep's duplication property
+/// reads a repeated id as the bug it exists to catch. It is the step index, so
+/// replay and shrinking stay deterministic.
 pub fn apply(screen: &mut Screen, step: &Step, seq: usize, fixture: &mut Fixture) {
     match step {
         Step::Push(character) => screen.push_char(*character),
@@ -623,9 +622,8 @@ pub fn apply(screen: &mut Screen, step: &Step, seq: usize, fixture: &mut Fixture
         }
         Step::PaletteUp => screen.palette_up(),
         Step::PaletteDown => screen.palette_down(),
-        // The experiment selects the renderer, not whether the overlay exists.
-        // Exercise both paths: picker chrome is a variable-height live region,
-        // and a legacy width failure is still a repaint invariant failure.
+        // Picker chrome is a variable-height live region, so its width failures
+        // are repaint invariant failures.
         Step::OpenPicker(surface) => open_picker(screen, *surface),
         // The transcript load is a runtime effect; the sweep keeps the live
         // child transcript, which is the case root cement can race.

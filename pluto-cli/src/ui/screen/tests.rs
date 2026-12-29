@@ -116,9 +116,9 @@ fn legacy_layout_labels_map_to_transcript() {
     assert_eq!(UiLayout::from_label("zen"), Some(UiLayout::Zen));
 }
 
-/// Cycling asks; it does not decide. The predecessor of this method
-/// mutated the label directly and told the user the mode had changed while
-/// the engine kept running the previous agent's tools.
+/// Cycling asks; it does not decide. Mutating the label directly would tell
+/// the user the mode had changed while the engine kept running the previous
+/// agent's tools.
 #[test]
 fn cycling_requests_the_next_agent_without_moving_the_active_one() {
     let mut screen = Screen::new();
@@ -727,8 +727,8 @@ fn repeated_overflow_cement_does_not_triplicate_the_rail() {
     assert_one_row_per_call(&screen, &["t-1"]);
 }
 
-/// An approval arriving mid-stream overwrote the live region outright,
-/// dropping a partial answer that had never reached scrollback.
+/// An approval arriving mid-stream must not overwrite the live region and drop
+/// a partial answer that has not reached scrollback.
 #[test]
 fn an_approval_cements_the_partial_answer_it_interrupts() {
     let mut screen = Screen::new();
@@ -752,10 +752,9 @@ fn an_approval_cements_the_partial_answer_it_interrupts() {
 
 /// Cement is appended to scrollback and never revised, so the overflow
 /// transition may only cut streamed markdown where both halves still render
-/// as they did. Regression: cutting at the byte the stream happened to
-/// reach severed words mid-token and split tables and lists, which the
-/// markdown renderer then re-rendered with duplicated headers and restarted
-/// numbering.
+/// as they did. Cutting at whatever byte the stream has reached severs words
+/// and splits tables and lists, which the markdown renderer then re-renders
+/// with duplicated headers and restarted numbering.
 #[test]
 fn markdown_only_cements_at_a_paragraph_boundary() {
     // The cut lands where the following content begins, so each side is a
@@ -937,9 +936,8 @@ fn restoring_shows_cancelled_tools_and_the_interruption_cause() {
     );
 }
 
-/// A restored tool row keeps the outcome that was persisted with it. The
-/// verbose path used to stamp every row `Ok`, so a resumed session showed a
-/// failed call in success coloring — with its error text as the body.
+/// A restored tool row keeps the outcome that was persisted with it: a failed
+/// call must not resume in success coloring with its error text as the body.
 #[test]
 fn restoring_keeps_the_stored_outcome_of_each_tool_row() {
     use pluto_engine::history::{HistoryEntry, Message, Role, ToolOutcome};
@@ -1027,9 +1025,8 @@ fn restoring_keeps_only_the_newest_blocks() {
 
 /// Tool calls run concurrently in the engine, so results arrive interleaved
 /// and out of order. Each must cement against the dispatch it belongs to.
-/// Regression: a single in-flight slot orphaned the first spinner row forever,
-/// cemented the first result under the *second* call's arguments, and
-/// dropped the second result without a trace.
+/// A single in-flight slot would orphan the first spinner row, cement the first
+/// result under the *second* call's arguments, and drop the second result.
 #[test]
 fn concurrent_tools_pair_each_result_with_its_own_dispatch() {
     let mut screen = Screen::new();
@@ -1977,9 +1974,9 @@ fn compact_activity_spans_sequential_calls_and_cements_at_prose() {
 }
 
 /// The turn-end path carries a thought to the same receipt the answer and
-/// tool paths do. It used to cement the live activity instead, which renders
-/// the thought's first sentence as a visible rail headline — the text this
-/// test is named for keeping hidden.
+/// tool paths do. Cementing the live activity instead would render the
+/// thought's first sentence as a visible rail headline — the text this test is
+/// named for keeping hidden.
 #[test]
 fn compact_activity_keeps_full_reasoning_until_expansion() {
     let mut screen = Screen::new();

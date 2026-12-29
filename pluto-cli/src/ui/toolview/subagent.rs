@@ -456,8 +456,8 @@ struct SendOutput {
 
 /// `Sent to #2 reviewer`.
 ///
-/// `text` is never read. It is a steering message, unbounded, and the same
-/// hazard `prompt` was. The result carries only `route`, whose sole variant is
+/// `text` is never read. It is a steering message, unbounded, the same hazard
+/// as `prompt`. The result carries only `route`, whose sole variant is
 /// `steered` — a rejection comes back as a tool error — so it earns no detail;
 /// the row's `✓` already says the message landed.
 fn send_row(args: &str, output: &str, children: &ChildIndex) -> SubagentRow {
@@ -663,8 +663,7 @@ impl StatusEntry {
     /// `#1 reviewer · "supervisor review" working`.
     ///
     /// Unlike every other row here, a status entry carries its own ordinal,
-    /// agent and title — so this needs no join, and the plan's claim that it
-    /// did was wrong.
+    /// agent and title, so this needs no join.
     fn line(&self, state: &str) -> String {
         let slot = self
             .ordinal
@@ -756,8 +755,8 @@ struct ResultOutput {
     failed: Vec<serde_json::Value>,
     /// Page rows whose stored id was not canonical enough to expose, present
     /// only for an operation-scoped page. They are outcomes the call *asked*
-    /// for and did not get, so leaving them out of the total made a page of
-    /// nothing but unreadable rows read `Collected 0 of 0 outcomes`.
+    /// for and did not get, so leaving them out of the total would make a page
+    /// of nothing but unreadable rows read `Collected 0 of 0 outcomes`.
     #[serde(default)]
     failed_rows: Vec<FailedRow>,
     #[serde(default)]
@@ -770,10 +769,9 @@ struct ResultOutput {
 /// over one line per child.
 ///
 /// The body is a report rather than the raw payload: up to 32 outcomes at
-/// 16 KiB each is not something to show three lines of. It is also not empty,
-/// which is what the first version of this row got wrong — an empty body is
-/// not expandable, so `ctrl+o` reached nothing at all and a failure's message
-/// was discarded rather than merely collapsed.
+/// 16 KiB each is not something to show three lines of. It must not be empty:
+/// an empty body is not expandable, so `ctrl+o` would reach nothing and a
+/// failure's message would be discarded rather than merely collapsed.
 fn result_row(output: &str, children: &ChildIndex) -> SubagentRow {
     let Ok(parsed) = serde_json::from_str::<ResultOutput>(output) else {
         return SubagentRow::default();
@@ -1200,7 +1198,7 @@ mod tests {
     }
 
     /// An operation page's unreadable rows are outcomes the call asked for and
-    /// did not get. Omitting them made a page of nothing else read
+    /// did not get. Omitting them would make a page of nothing else read
     /// `Collected 0 of 0 outcomes` — a call that asked for nothing.
     #[test]
     fn a_result_row_counts_unreadable_page_rows_and_names_their_reason() {
@@ -1250,7 +1248,7 @@ mod tests {
 
     /// An explicit `null` where a string was modelled must cost at most the
     /// field. `#[serde(default)]` covers an absent field and not a null one, so
-    /// a `"title": null` failed the whole envelope and discarded the row —
+    /// a `"title": null` could fail the whole envelope and discard the row —
     /// counts, tally and every reason with it.
     #[test]
     fn a_null_field_costs_its_own_line_and_not_the_whole_row() {

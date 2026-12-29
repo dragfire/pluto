@@ -436,8 +436,7 @@ impl UiState {
 }
 
 /// Preferences resolved before the interactive loop starts. Borrowed slices
-/// keep this value cheap to assemble from `CliConfig`; the copied experiment
-/// policy is the only setting the model needs after bootstrap returns.
+/// keep this value cheap to assemble from `CliConfig`.
 #[derive(Debug, Default, Clone)]
 pub struct ConfigDefaults<'a> {
     pub layout: Option<UiLayout>,
@@ -520,8 +519,8 @@ impl UiState {
 
         // One precedence, shared with the renderer: keys go to whatever
         // `ui::modal` says is in front. Asking `overlay()` and `approval()` in
-        // sequence here is what let this routing disagree with `view::layout`,
-        // delivering Enter to a picker the user could not see.
+        // sequence here could disagree with `view::layout` and deliver Enter to
+        // a picker the user cannot see.
         match self.model.modals().top() {
             Some(Modal::Overlay(_)) => return self.model.handle_overlay_key(key),
             Some(Modal::Approval(_)) => {
@@ -911,9 +910,8 @@ fn reduce_agent(model: &mut Screen, event: AgentEvent) -> Effects {
             Vec::new()
         }
         // Everything else is presentation, which `Screen` owns. Enumerated
-        // rather than caught by `event =>`: the catch-all here is what let the
-        // switch acknowledgements above compile into silence when they were
-        // first added.
+        // rather than caught by `event =>`: a catch-all would let a new variant
+        // that needs handling above compile into silence.
         event @ (AgentEvent::TextChunk(_)
         | AgentEvent::ReasoningChunk(_)
         | AgentEvent::ToolCallPreparing { .. }
@@ -1294,8 +1292,6 @@ mod tests {
             rendered.contains("runs directly on your machine"),
             "the prompt must say what approving does: {rendered}"
         );
-        // The old wording named a configuration key instead of a consequence.
-        // Pinned by absence so it cannot drift back in unnoticed.
         assert!(
             !rendered.contains("configured"),
             "the prompt explains a consequence, not a configuration fact: {rendered}"
@@ -1328,14 +1324,11 @@ mod tests {
     }
 
     /// An approval that lands while a picker is open must be the modal that
-    /// *both* renders and receives keys. It was neither consistently: the
-    /// renderer checked `approval` first (`view/layout.rs`) while key routing
-    /// checked `overlay` first (`reduce_key`), so the terminal showed the
-    /// approval prompt while Enter was delivered to the invisible session
-    /// picker — approving a tool by resuming a session.
+    /// *both* renders and receives keys, or the terminal shows the approval
+    /// prompt while Enter reaches the invisible picker and resumes a session.
     ///
     /// The state is reachable because `ApprovalRequested` arrives asynchronously
-    /// and never consults the overlay, so this is not a hypothetical ordering.
+    /// and never consults the overlay.
     #[test]
     fn an_approval_over_an_open_picker_renders_and_routes_to_the_same_modal() {
         let mut state = UiState::new(test_registry());
@@ -1478,9 +1471,8 @@ mod tests {
         assert_eq!(state.screen().pending_approval(), None);
     }
 
-    /// The durable option must not have displaced Reject: the two rows that
-    /// were at indices 2 and 3 both moved, and a stale index would turn a
-    /// rejection into an approval.
+    /// The durable option must not displace Reject: a stale row index would turn
+    /// a rejection into an approval.
     #[test]
     fn the_new_action_did_not_shift_reject_onto_an_approving_decision() {
         let mut state = UiState::new(test_registry());
@@ -1885,10 +1877,8 @@ mod tests {
     /// answerable: nothing is selected yet, and `run_loop` validates the
     /// active provider before receiving anything — it fails on an unset model
     /// and consumes the input receiver on its way out, so a loop started here
-    /// cannot be replaced by a later one. That shipped once: adding the first
-    /// provider printed `invalid agent configuration: unknown provider:` and
-    /// left the session with no loop at all. The block must survive the
-    /// reload and lift only when a model is accepted.
+    /// cannot be replaced by a later one. The block must survive the reload and
+    /// lift only when a model is accepted.
     #[test]
     fn a_provider_reload_without_a_model_keeps_the_session_blocked() {
         let mut state = UiState::new(test_registry());
@@ -5247,12 +5237,11 @@ mod tests {
 
     #[test]
     fn escape_starts_cancelling_without_declaring_idle() {
-        // Regression for the P1 defect: cancellation used to clear `busy`
-        // immediately, so the UI looked idle/ready while the engine was
-        // still tearing down — and a prompt submitted in that window was
-        // silently dropped by the engine's FSM. It must now enter an
-        // explicit `Cancelling` state that stays busy (composer locked)
-        // until `AgentEvent::PromptTurnCancelled` confirms the engine caught up.
+        // Clearing `busy` immediately would make the UI look ready while the
+        // engine is still tearing down, and its FSM silently drops a prompt
+        // submitted in that window. Cancel enters an explicit `Cancelling`
+        // state that stays busy (composer locked) until
+        // `AgentEvent::PromptTurnCancelled` confirms the engine caught up.
         let mut state = UiState::new(test_registry());
         state.screen_mut().set_input("x");
         state.screen_mut().submit_input(); // busy
@@ -5542,13 +5531,9 @@ mod tests {
 
     #[test]
     fn cancelling_drops_a_submitted_prompt_and_locks_the_composer() {
-        // The lost-prompt bug: cancel, then submit immediately. Before the
-        // fix, `busy` was already false so the composer accepted the new
-        // text and emitted `SubmitPrompt`, which the engine's FSM would then
-        // silently drop (an `AwaitingLlm`/mid-cancel state ignores a stray
-        // `Prompt`). The honest fix is to never accept the submission in the
-        // first place: the composer must stay locked until the engine
-        // confirms it is actually ready.
+        // Cancel, then submit immediately. The engine's FSM silently drops a
+        // stray `Prompt` mid-cancel, so the submission must never be accepted:
+        // the composer stays locked until the engine confirms it is ready.
         let mut state = UiState::new(test_registry());
         state.screen_mut().set_input("first");
         state.screen_mut().submit_input();
@@ -5985,10 +5970,7 @@ mod tests {
         );
     }
 
-    /// An overlay consumes input ahead of the composer and palette. This is the
-    /// half of the old `active_overlay_consumes_input_before_approval_and_palette`
-    /// that was actually about overlays; the approval half of it asserted the
-    /// defect — see the test below.
+    /// An overlay consumes input ahead of the composer and palette.
     #[test]
     fn an_active_overlay_consumes_input_before_the_palette() {
         let mut state = UiState::new(test_registry());
@@ -6946,7 +6928,7 @@ mod tests {
     /// easy half: what has to hold is that `Screen` resolves the child the
     /// call names and hands the facts over *before* the transcript cements.
     /// Supplying the index to the renderer would assert the formatting and
-    /// leave the resolution — the part that was missing — untested.
+    /// leave the resolution untested.
     #[test]
     fn a_send_row_names_the_child_the_reducer_spawned_rather_than_its_id() {
         let mut state = UiState::new(test_registry());
@@ -7139,12 +7121,10 @@ mod tests {
 
     /// Settle one subagent call, press `ctrl+o`, and return the frame.
     ///
-    /// Driven through the reducer because the first version of these rows was
-    /// broken exactly here and nowhere else: the collapsed row read correctly,
-    /// and the body it summarized was empty — so `is_expandable_tool` said no,
-    /// the key did nothing, and a failure's reason existed in neither form. A
-    /// row-shape assertion passes against that defect; only rendering after
-    /// the key press catches it.
+    /// Driven through the reducer: with an empty body the collapsed row still
+    /// reads correctly, but `is_expandable_tool` says no, the key does nothing,
+    /// and a failure's reason exists in neither form. Only rendering after the
+    /// key press catches that.
     ///
     /// Whether the key expands anything is deliberately not asserted here. A
     /// report inside the body budget is already whole in the collapsed row and
@@ -7204,8 +7184,8 @@ mod tests {
         // Four report lines over a three-line budget, so this one does expand.
         let rendered = expand_subagent_row("subagent_result", r#"{"mode":"all"}"#, &output, true);
 
-        // The collapsed row counts the unreadable slot; before this fix the
-        // total omitted it and a page of nothing else read `0 of 0 outcomes`.
+        // The collapsed row counts the unreadable slot; omitting it would make
+        // a page of nothing else read `0 of 0 outcomes`.
         assert!(rendered.contains("1 of 4 outcomes"), "{rendered}");
         assert!(
             rendered.contains("1 pending, 1 failed, 1 unreadable, timed out"),
@@ -7381,8 +7361,7 @@ mod tests {
         // prompt yields no `SubmitPrompt` effect. Because the executor only
         // acts (runner submission / prompt record) in response to that effect,
         // an empty prompt can never reach the runner or the session history.
-        // The legacy bridge handler saved unconditionally; the reducer contract
-        // now guarantees no empty submission.
+        // The reducer contract guarantees no empty submission.
         let mut state = UiState::new(test_registry());
         let effects = state.reduce(UiEvent::App(PlutoEvent::Command(UiCommand::Prompt {
             text: String::new(),

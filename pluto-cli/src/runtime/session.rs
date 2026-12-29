@@ -122,10 +122,8 @@ impl ShutdownReport {
 /// event/control bridge, the tick source — plus the signal used to unwind
 /// them.
 ///
-/// Before this type, those tasks were spawned and their `JoinHandle`s
-/// discarded (`event_loop::run_app` bound the actor handle to `_loop_task`
-/// and never awaited it); shutdown was whatever happened when the process
-/// exited and dropped everything at once. `own_task` makes that ownership
+/// Discarding a `JoinHandle` would leave shutdown to whatever happens when the
+/// process exits and drops everything at once. `own_task` makes that ownership
 /// explicit, and `shutdown` gives it a defined, observable end.
 #[derive(Debug)]
 pub struct RuntimeSession {
@@ -451,7 +449,7 @@ mod tests {
             .expect("mutation admission is open")
     }
 
-    /// F01/R08. The actor settles the supervisor when it handles
+    /// The actor settles the supervisor when it handles
     /// `ShutdownRequested`, but that await lives inside the actor's own
     /// future: the escalation to `abort()` at the join bound drops the waiter
     /// while the blocking commit runs on. Shutdown must not report back until
@@ -559,7 +557,7 @@ mod tests {
     /// A commit that outlasts even the drain bound is reported as still
     /// running rather than counted as a clean shutdown. There is no way to
     /// stop a blocking worker, so the honest options are to wait or to say so;
-    /// silently returning `Settled` is what F01 was.
+    /// it must not silently return `Settled`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_commit_outlasting_the_drain_bound_is_reported_not_hidden() {
         let workspace = TempDir::new().expect("workspace");

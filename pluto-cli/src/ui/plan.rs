@@ -39,10 +39,8 @@ const PLAN_HEADING: &str = "Implementation Plan";
 
 /// Titles and source offsets of every top-level H2, in document order.
 ///
-/// Collecting first and deciding second is what fixes the original defect: the
-/// previous single-pass state machine reused one title buffer across headings,
-/// so a plan preceded by any other H2 compared the concatenation of every
-/// title seen so far and never matched.
+/// Collect first, decide second: one title buffer reused across headings would
+/// compare the concatenation of every title seen so far.
 fn h2_headings(response: &str) -> Vec<(String, usize)> {
     let mut headings = Vec::new();
     // Headings cannot nest, so `current` is `Some` only between an H2's start
@@ -163,11 +161,9 @@ impl PlanHandoffState {
 mod tests {
     use super::{PlanExtractError, extract_plan_artifact};
 
-    /// The response that shipped the defect: four H2s, the plan preceded by two
-    /// other sections and its own heading repeated at the end. Kept verbatim
-    /// because both failure modes it exercises were invisible to hand-written
-    /// cases — every earlier test either had no preceding H2 or placed the
-    /// extra heading after the plan.
+    /// A real response: four H2s, the plan preceded by two other sections and
+    /// its own heading repeated at the end. Kept verbatim because it exercises
+    /// both failure modes at once.
     const REAL_PLAN: &str = include_str!("fixtures/plan_with_repeated_heading.md");
 
     #[test]
@@ -180,9 +176,8 @@ mod tests {
         );
     }
 
-    /// The buffer defect: titles accumulated across headings, so a plan behind
-    /// any other section compared "DecisionsImplementation Plan" and never
-    /// matched. Handoff was silently unavailable for every such response.
+    /// Titles accumulated across headings would compare
+    /// "DecisionsImplementation Plan" and silently disable handoff.
     #[test]
     fn a_plan_preceded_by_other_sections_still_extracts() {
         let response =

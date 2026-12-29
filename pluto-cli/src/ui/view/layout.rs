@@ -466,9 +466,8 @@ fn render_overlay(
     None
 }
 
-/// The portion below the state band. It is rendered into the final context on
-/// the legacy path and into a scratch context on the experiment path so the
-/// latter can reserve its exact height before choosing band detail.
+/// The portion below the state band. It is also rendered into a scratch context
+/// so its exact height can be reserved before choosing band detail.
 fn render_input_tail(ctx: &mut ViewContext) {
     InputView.render(ctx);
     // Zen hides ordinary status metrics, but an automatic host-approval

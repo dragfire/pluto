@@ -2,7 +2,7 @@
 //!
 //! These are the properties `regression_seeds` cannot express: each named seed
 //! there guards one failure that was already found, while this searches the
-//! (step sequence × width × height × layout × activity detail × experiment) space
+//! (step sequence × width × height × layout × activity detail) space
 //! that produced them.
 //!
 //! The properties are independent of the harness they happen to be driven
@@ -212,7 +212,6 @@ proptest! {
             // receipts and the live rail together. Cement is never revised,
             // so a call cemented mid-flight whose result then lands in a
             // fresh rail renders twice — once frozen at `•`, once at `✓`.
-            // Three of these in one turn is what shipped.
             let mut rows_by_id: std::collections::HashMap<String, usize> =
                 std::collections::HashMap::new();
             for (id, _) in screen.transcript().rail_rows() {
@@ -230,9 +229,7 @@ proptest! {
             // above notices a repeat: the rows still render, still append,
             // and still only carry cement. But `expanded_items` is keyed by
             // this id, so two items sharing one id means a single `/expand`
-            // gives both a companion — or gives the wrong one. Found by
-            // mutation, not by a shipped bug: freezing `next_cement_id`
-            // passed the whole sweep and all of `regression_seeds`.
+            // gives both a companion — or gives the wrong one.
             let mut highest: Option<u64> = None;
             for item in screen.transcript().cemented() {
                 prop_assert!(
@@ -312,8 +309,7 @@ proptest! {
             // once. This is the property `declared_cement` above cannot
             // express: it is a set of whitespace-stripped strings, so it
             // sees neither a row appearing twice nor two legitimate rows
-            // with the same text collapsing into one. Both terminal
-            // defects that reached a user were multiplicity failures.
+            // with the same text collapsing into one.
             //
             // Only checkable while the transcript is not covered: a
             // full-height overlay may legitimately displace it from both

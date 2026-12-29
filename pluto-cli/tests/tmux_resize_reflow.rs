@@ -15,10 +15,9 @@ use std::time::Duration;
 use support::{IsolatedHome, LaunchSpec, TmuxAppState, TmuxSession, require_tmux};
 
 /// Lines of the first turn, each of which must appear exactly once. Compact
-/// activity keeps provider reasoning private, so the durable receipt replaces
-/// the reasoning headline that older versions exposed. Losing one means a
-/// rebuild dropped history; seeing one twice means a rebuild appended instead
-/// of replacing.
+/// activity keeps provider reasoning private, so the durable receipt stands in
+/// for the reasoning headline. Losing one means a rebuild dropped history;
+/// seeing one twice means a rebuild appended instead of replacing.
 const TURN_ONE: [&str; 4] = [
     "Inspect the repository and summarize the architecture",
     "The workspace contains a CLI and an",
@@ -309,8 +308,8 @@ fn rapid_resize_while_streaming_rebuilds_native_tmux_history() {
     // A fixture of its own, whose last line sits ten minutes out so playback
     // never reaches the `Quit` that `play_automated` sends when a timeline
     // runs dry. `complex.jsonl` quits at 1850 ms — once pluto exits, the
-    // alternate screen goes with it and the capture is empty, so this test
-    // used to be racing a shutdown it could not see.
+    // alternate screen goes with it and the capture is empty, so using it would
+    // race a shutdown this test cannot see.
     let fixture = package.join("fixtures/resize-reflow.jsonl");
     let server = start_playback(workspace, binary, &fixture);
 
@@ -1296,10 +1295,9 @@ fn palette_round_trip_preserves_transcript_across_terminal_size_matrix() {
 // real SIGWINCH and the emulator's own scrollback, which the virtual terminal
 // only models.
 //
-// Not a regression guard for the deferral. Against a reintroduced defect this
-// fails in roughly half of isolated runs and passes under parallel load,
-// because the runtime's follow-up size recheck often repaints correctly before
-// the pane settles. The deterministic guards are `pluto-tui`'s driver tests and
+// Not a regression guard for the deferral. With the deferral broken this can
+// still pass, especially under parallel load, because the runtime's follow-up
+// size recheck often repaints correctly before the pane settles. The deterministic guards are `pluto-tui`'s driver tests and
 // `runtime::renderer`'s blocked-reflow tests.
 //
 // Only the height changes, so a dropped row is loss rather than a rewrap.
@@ -1548,9 +1546,9 @@ fn theme_switch_a_to_b_to_a_repaints_cemented_native_history() {
     let baseline_transcript = transcript_rows_above_composer(&baseline);
 
     let before = server.capture_pane(true);
-    // Observe a role owned by the cemented transcript itself. `tool_call` used
-    // to appear in the status line too, which let this assertion pass without
-    // proving that native history had been repainted.
+    // Observe a role owned by the cemented transcript itself. A role the status
+    // line also paints would pass without proving that native history had been
+    // repainted.
     let default_palette = role_sequence("ember-dark", |theme| theme.tool_result);
     let solarized = role_sequence("solarized-dark", |theme| theme.tool_result);
     assert!(
@@ -1713,9 +1711,9 @@ fn model_switch_closes_the_palette_without_a_blank_band() {
     // exactly one separator before the live transcript — only exists while the
     // assistant stream is live: the notice cements *above* the live region,
     // and that is what puts the transcript beneath it. `resize-reflow` calls
-    // `turn_complete` 200ms after its last chunk, so the send raced completion
-    // and the markdown cemented out from under the assertion. Widening the
-    // window there would have retimed the three other tests sharing it.
+    // `turn_complete` 200ms after its last chunk, so the send would race
+    // completion and the markdown cement out from under the assertion. Widening
+    // the window there would retime the other tests sharing it.
     let fixture = package.join("fixtures/model-switch.jsonl");
     let server = start_playback(workspace, binary, &fixture);
     // The subject of this test is a *rejected* switch, and mock playback builds

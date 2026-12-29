@@ -329,8 +329,7 @@ fn parse_config_doc(content: &str, path: &Path) -> Result<toml_edit::DocumentMut
 
 /// The `section.key` assignment shared by the persist writers: create missing
 /// sections as regular tables and keep whatever decor the user wrote. A
-/// section that exists but is not a table is a config error, same as the old
-/// `toml::Value` writers reported.
+/// section that exists but is not a table is a config error.
 fn set_config_value(
     doc: &mut toml_edit::DocumentMut,
     section: &str,

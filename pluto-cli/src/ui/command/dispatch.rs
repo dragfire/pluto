@@ -86,7 +86,7 @@ pub(crate) fn submit(screen: &mut Screen, registry: &CommandRegistry) -> Vec<UiE
         }
     }
 
-    // Under the experiment, a slash that has no candidate is explicitly plain
+    // A slash that has no candidate is explicitly plain
     // prompt text. The palette says this is what Enter will do; keeping the
     // transition here, at the real reducer entry point, makes that promise
     // true instead of leaving the user with a command-parse error.

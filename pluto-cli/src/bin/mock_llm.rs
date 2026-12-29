@@ -254,10 +254,8 @@ const TAMED_DIRECTORY: &str = ".mock-replay";
 
 /// Neuter a recorded call's side effects unless `--untamed`.
 ///
-/// A transcript is full of commands and edits aimed at the tree as it was weeks
-/// ago. Replaying them verbatim would rewrite present-day files against
-/// long-stale expectations — 56 `edit_file` calls in one recorded session is not
-/// a hypothetical.
+/// A transcript is full of commands and edits aimed at an old tree. Replaying
+/// them verbatim would rewrite present-day files against stale expectations.
 ///
 /// The call's *shape* is preserved rather than dropped: the tool still runs, the
 /// approval prompt still appears, the sandbox still confines it, and a result
@@ -559,8 +557,8 @@ fn serve(
     let retry_key = (summary_request, request["messages"].to_string());
     // A real endpoint validates the replayed history before it generates
     // anything. Without the same refusal here, a request carrying a truncated
-    // argument string would be served happily and the defect that poisoned a
-    // live session could not fail a test.
+    // argument string would be served happily and replaying one could not fail
+    // a test.
     if let Some(violation) = replayed_arguments_violation(&request) {
         let body = serde_json::json!({ "error": { "message": violation, "code": 400 } });
         return respond(

@@ -192,14 +192,14 @@ mod tests {
         assert_eq!(loaded.last_agent(dir.path()), Some("reviewer"));
     }
 
-    /// F06/R13. Two sessions load the file, then each records a selection for
-    /// its own project. Writing the session's whole snapshot meant the second
-    /// write carried the first session's *stale* `last_agent_by_workspace` and
-    /// erased the other project's mapping — changing what its next launch
-    /// opened on. Atomic rename cannot merge two snapshots, and neither can a
-    /// lock around writing one.
+    /// Two sessions load the file, then each records a selection for its own
+    /// project. Writing the session's whole snapshot would carry the first
+    /// session's *stale* `last_agent_by_workspace` in the second write and
+    /// erase the other project's mapping — changing what its next launch opens
+    /// on. Atomic rename cannot merge two snapshots, and neither can a lock
+    /// around writing one.
     ///
-    /// Two `CliState` values rather than two processes on purpose: the defect
+    /// Two `CliState` values rather than two processes on purpose: the hazard
     /// is the staleness of the snapshot, not a race for the file, and the
     /// cross-process locking `persist::update` provides has its own test in
     /// the engine. The writes here need not even overlap to lose the mapping.

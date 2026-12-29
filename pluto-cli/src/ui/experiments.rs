@@ -1,11 +1,9 @@
 //! Classification of the `[ui] experiments` configuration key.
 //!
-//! No experiment is currently gated: every flag this gate carried graduated.
-//! What remains is the retirement graveyard, so a config that opted into one
-//! of them is told the
-//! behavior is now unconditional rather than being scolded for a typo, and
-//! unrecognised names are still reported. A future experiment re-adds the
-//! typed registry here; nothing else in the UI reads configuration.
+//! No experiment is currently gated. Retired labels are still recognised, so a
+//! config naming one is told the behavior is unconditional rather than being
+//! scolded for a typo, and unrecognised names are reported. A new experiment
+//! re-adds the typed registry here; nothing else in the UI reads configuration.
 
 use std::fmt;
 

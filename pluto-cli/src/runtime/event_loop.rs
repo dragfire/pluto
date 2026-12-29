@@ -998,11 +998,8 @@ struct AgentLoopStart<'a> {
 /// switch — because starting early is unrecoverable: `run_loop` validates the
 /// active provider before receiving anything, fails when nothing is selected,
 /// and consumes the input receiver on its way out, so no later attempt can
-/// replace it. That is precisely the bug this function exists to make
-/// unrepresentable: the reload path started a loop against a registry that had
-/// just been built and a model that had not yet been chosen, which reproduced
-/// `invalid agent configuration: unknown provider:` and left the session with
-/// no loop at all.
+/// replace it. A reload, in particular, has a freshly built registry before any
+/// model is chosen.
 ///
 /// `Screen::prompt_block` is the predicate because it is already the one that
 /// decides whether a prompt may be *submitted*. "May submit" and "may run"
@@ -1261,7 +1258,7 @@ fn refresh_subagent_occupancy(
 /// are empty and `let _ =` would look harmless. It is not: on the day one of
 /// them emits an effect, that effect disappears here with no diagnostic at all.
 /// The assertion states the expectation to the debug build; a release build
-/// discards exactly what the old code discarded.
+/// discards the effects.
 fn reduce_without_effects(state: &mut UiState, event: UiEvent) {
     let effects = state.reduce(event);
     debug_assert!(

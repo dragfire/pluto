@@ -717,9 +717,9 @@ impl EffectDeps {
     /// Spawn background work and hand the task to the session.
     ///
     /// Registered rather than detached: `/provider add` writes
-    /// `~/.pluto/config.toml`, and a quit during it was once reported as a clean
-    /// shutdown with the write still in flight. Everything spawned here is
-    /// joined or aborted at shutdown.
+    /// `~/.pluto/config.toml`, and a quit during it must not be reported as a
+    /// clean shutdown with the write still in flight. Everything spawned here
+    /// is joined or aborted at shutdown.
     fn spawn(
         &self,
         name: &'static str,
@@ -812,8 +812,6 @@ pub(super) enum ExecutionOutcome {
     LaunchSession(SessionLaunch),
 }
 
-/// Write the current screen mode/layout and bundled theme back to the global
-/// config, `~/.pluto/config.toml`.
 /// One line for the transcript: what was added.
 ///
 /// Deliberately mentions no restart. `apply_provider_reload` rebuilds the
@@ -1001,12 +999,8 @@ mod tests {
     ///
     /// The session side of this contract is covered by
     /// `session::tests::a_registered_task_is_collected_before_shutdown_joins`,
-    /// which proves a registered task reaches the join/abort pass. What was
-    /// missing was the other half — that these effects register at all — and
-    /// the gap was real: replacing `EffectDeps::spawn`'s body with a bare
-    /// `tokio::spawn` passed every test in the workspace. Detaching once made a
-    /// quit during `/provider add` report a clean shutdown while the write to
-    /// `~/.pluto/config.toml` was still in flight.
+    /// which proves a registered task reaches the join/abort pass. This covers
+    /// the other half: that these effects register at all.
     ///
     /// All four spawners are driven, not one, so a future spawner that calls
     /// `tokio::spawn` directly instead of going through `spawn` is caught here

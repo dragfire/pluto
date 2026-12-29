@@ -15,14 +15,13 @@ Scoped rules for this crate. The repo-wide rules in ../AGENTS.md still apply.
   It asserts five properties: scrollback is append-only, the emission watermark
   never rewinds, no row reaches the wrap-pending final column, live lines stay
   on screen in order, and **only cement reaches scrollback**. This sweep existed
-  before, was deleted in `ee70a4f` along with the legacy renderer it was written
-  against, and three of its properties each corresponded to a bug that shipped
-  during its absence (`7c2249e`, `4686995`, `51b87bf`). Do not delete it
-  alongside a harness again — port it.
+  before, was deleted along with the legacy renderer it was written against, and
+  three of its properties each corresponded to a bug that shipped during its
+  absence. Do not delete it alongside a harness again — port it.
 - The "verify it can fail" rule in ../AGENTS.md applies to properties too, and here it
   bites hardest: a property can pass for a reason unrelated to what it claims.
   The over-tall-block property was written twice because the first passed
-  against a deliberately reintroduced `7c2249e` — the live-fidelity check skips exactly
+  against the deliberately reintroduced bug — the live-fidelity check skips exactly
   the overflow case, and append-only holds when leaked rows are appended.
 - A proptest failure writes `pluto-cli/proptest-regressions/ui/mod.txt`. Commit
   it when it records a real defect; delete it when the failure came from a

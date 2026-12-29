@@ -253,9 +253,8 @@ pub(crate) fn render_cemented_item(
         // unless the user explicitly expands it.
         LiveContent::Reasoning(_) => Vec::new(),
         // Every remaining kind renders identically live and cemented, and the
-        // live renderer is the exhaustive match — including the terminal
-        // blocks, which are cemented on arrival but must still see the
-        // experiment policy.
+        // live renderer is the exhaustive match, including the terminal
+        // blocks, which are cemented on arrival.
         _ => render_item_with_policy(
             &item.content,
             width,
@@ -281,7 +280,7 @@ pub(crate) fn render_cemented_item(
 /// Only the status marker carries the status color. A headline in one
 /// full-width color run makes every successful call shout as loudly as the one
 /// failure among them and leaves nothing to distinguish the file that was read
-/// from the fact that it was read. Instead the verb takes the tool accent, the
+/// from the fact that it was read. Instead the verb takes `theme.status`, the
 /// directory recedes, and the basename is lit — with a compact gap that keeps
 /// short labels from pushing their targets toward the right edge.
 ///
@@ -356,11 +355,9 @@ fn pad(text: &str) -> String {
 /// subdued, the target lit, then a mutation's line counts and any detail.
 ///
 /// Several surfaces render this same headline — the cemented row, the promoted
-/// mutation block, an expanded group's members — and all but the first used to
-/// hand the whole thing to `styled` as one string, in the marker's color. That
-/// is how a promoted edit arrived as a solid green line: the ink that means
-/// "this succeeded" was applied to the sentence it introduces, so the target
-/// the reader is looking for had no ink of its own.
+/// mutation block, an expanded group's members. It is spans rather than one
+/// `styled` string so the marker's outcome color does not ink the target the
+/// reader is looking for.
 fn tool_headline_spans(
     view: &toolview::ToolView,
     name: &str,
@@ -388,9 +385,8 @@ fn tool_headline_spans(
     //
     // `theme.status`, the same ink the activity rail gives its verbs. These are
     // not separate surfaces to the reader: a promoted mutation block renders
-    // directly beneath the rail rows of the receipt it belongs to, so a verb in
-    // the accent here put `Edited` in violet one line under an aqua `Read` and
-    // `Ran`. One thing, named the same way, gets one ink.
+    // directly beneath the rail rows of the receipt it belongs to. One thing,
+    // named the same way, gets one ink.
     let verb = if running {
         toolview::running_call_verb(name)
     } else {
@@ -796,8 +792,8 @@ fn terminal_block_body(text: &str, width: u16, color: Color) -> Vec<Row> {
     let inner = width.saturating_sub(TERMINAL_BLOCK_INDENT).max(1);
     // The prefix is derived from the same constant the wrap width subtracts.
     // A literal `"  "` beside a constant is two places to change: halving the
-    // constant alone left rows two columns wider than they were wrapped for,
-    // which is the wrap-pending final column the sweep exists to catch.
+    // constant alone would leave rows wider than they were wrapped for, into
+    // the wrap-pending final column.
     let indent = " ".repeat(TERMINAL_BLOCK_INDENT as usize);
     wrap_text(text, inner)
         .into_iter()
@@ -984,9 +980,8 @@ fn body_width(width: u16) -> u16 {
     width.saturating_sub(2).max(1)
 }
 
-/// Renders live or simple (non-collapsible) content with no experiment
-/// enabled. Production renders through `render_item_with_policy`; this wrapper
-/// keeps the compact unit-test API.
+/// Renders live or simple (non-collapsible) content. Production renders through
+/// `render_item_with_policy`; this wrapper keeps the compact unit-test API.
 #[cfg(test)]
 pub(crate) fn render_item(
     item: &LiveContent,
@@ -1010,9 +1005,7 @@ pub(crate) fn render_item(
 }
 
 /// Render a live block with the resolved render policy and deterministic live
-/// elapsed time supplied by `Screen`. Keeping the old `render_item` wrapper
-/// preserves the compact unit-test API while production views pass the actual
-/// experiment gate and phase-relative clock.
+/// elapsed time supplied by `Screen`.
 pub(crate) fn render_item_with_policy(
     item: &LiveContent,
     width: u16,
@@ -1586,9 +1579,7 @@ fn activity_target(call: &ActivityCall, children: &ChildIndex) -> String {
 /// outcome color alone — green tick, red cross, muted circle, violet spinner —
 /// so scanning the rail for the failed row works on glyph and color together.
 /// The verb stays subdued; the target is the part the eye is actually looking
-/// for, so it is the lit one. This is the shape the successful shell row had
-/// first, and every other row read as a solid block of outcome color until it
-/// was generalized.
+/// for, so it is the lit one.
 ///
 /// Syntax highlighting the target is deliberately confined to a successful
 /// shell call: a cancelled or failed row is muted or red precisely so it reads
@@ -3766,9 +3757,8 @@ mod tests {
     /// runs that were never adjacent, and the merged row would claim a batch
     /// that never happened.
     ///
-    /// The assertion names the rendered verb, `Updated plan`, not the wire name
-    /// — the first version of this test looked for `update_plan`, which the
-    /// receipt never prints, and passed against both guards removed.
+    /// The assertion names the rendered verb, `Updated plan`: the receipt never
+    /// prints the wire name `update_plan`, so asserting on it cannot fail.
     #[test]
     fn a_hidden_plan_update_does_not_fold_the_runs_around_it() {
         let lines = receipt_lines(
@@ -3937,10 +3927,9 @@ mod tests {
     /// the same weights.
     ///
     /// They read as one group — a promoted block renders directly under the
-    /// receipt's rail rows — but three functions build them, so every part has
-    /// drifted at least once: the verb's ink, the verb's weight, the target's
-    /// weight, the separator's ink. Compare the surfaces to each other rather
-    /// than naming a constant in each, which is what let them diverge.
+    /// receipt's rail rows — but three functions build them, so compare the
+    /// surfaces to each other: naming a constant in each would let them
+    /// diverge.
     #[test]
     fn a_rail_row_and_a_cemented_headline_are_styled_alike() {
         let theme = Theme::dark();

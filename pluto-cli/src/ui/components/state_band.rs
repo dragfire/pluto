@@ -25,7 +25,7 @@ use pluto_tui::text::{styled, truncate_plain};
 const ACTIVITY_MARKER_FRAMES: [&str; 4] = ["◇", "◈", "◆", "◈"];
 const ACTIVITY_MARKER_HOLD_TICKS: usize = 3;
 
-/// The volatile state strip selected by the `state-band` experiment.
+/// The volatile state strip.
 #[derive(Debug)]
 pub struct StateBandView;
 

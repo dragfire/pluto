@@ -328,11 +328,9 @@ pub struct LaunchSpec<'a> {
 /// reporting a domain failure the session then handles.
 ///
 /// Checked on every capture rather than per assertion. A test only sees what
-/// its author thought to assert, so an error line nobody predicted sat on
-/// screen while every assertion passed: 48 of the 50 capture sites in these
-/// suites checked for nothing of the sort, and the first run shipped opening
-/// on `invalid agent configuration: unknown provider:` for exactly that
-/// reason. This is the mechanical form of a person noticing a red line.
+/// its author thought to assert, so an error line nobody predicted can sit on
+/// screen while every assertion passes. This is the mechanical form of a person
+/// noticing a red line.
 ///
 /// Deliberately narrow. `✗` is not here: it is also how a failed tool call
 /// renders, which several tests legitimately produce. These five have no

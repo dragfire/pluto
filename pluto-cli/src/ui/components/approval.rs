@@ -144,16 +144,14 @@ fn render_approval(approval: &ApprovalState, ctx: &mut ViewContext, cement_befor
 
     ctx.push_plain(Region::Palette, "", None);
     // Built from the action list rather than written out, so the digits the
-    // hint offers cannot come to disagree with the rows above it. It said
-    // "1/2/3/4" while five rows were on screen the moment a variant was added.
+    // hint offers cannot come to disagree with the rows above it.
     let digits = (1..=ApprovalAction::COUNT)
         .map(|number| number.to_string())
         .collect::<Vec<_>>()
         .join("/");
     ctx.push_plain(
         Region::Palette,
-        // 41 columns at five actions, so every pane under 42 wide overflowed
-        // before this was bounded.
+        // 41 columns at five actions, so it must be bounded on narrow panes.
         truncate_plain(
             &format!("↑/↓ select · {digits} choose · ↵ confirm"),
             width as usize,
@@ -233,9 +231,8 @@ mod tests {
         assert_eq!(details.cwd, None);
     }
 
-    /// Three keys are accepted, and only `cwd` was covered. A provider that
-    /// spells it either of the other two ways would have silently stopped
-    /// showing the directory a command is about to run in.
+    /// Three keys are accepted. Dropping one would silently stop showing the
+    /// directory a command is about to run in for a provider that spells it so.
     #[test]
     fn command_details_accepts_every_working_directory_spelling() {
         for key in ["cwd", "working_directory", "directory"] {

@@ -71,9 +71,8 @@ impl RegionView for ModelPickerView {
             });
         }
         // Freshness rides the tab row rather than owning a line of its own.
-        // The tabs already name the provider it describes, and the two lines
-        // this replaces — a fixed key hint and a result sentence — were
-        // indistinguishable from each other and cost two rows permanently.
+        // The tabs already name the provider it describes, and separate lines
+        // for a key hint and a result would cost rows permanently.
         let tabs_width =
             UnicodeWidthStr::width(tabs.iter().map(Span::text).collect::<String>().as_str());
         let status = refresh_status(picker, ctx.env.screen);
@@ -191,8 +190,7 @@ impl RegionView for ModelPickerView {
 ///
 /// The age is computed here, from a timestamp and the screen's clock, rather
 /// than stored as a sentence when the refresh landed. A stored "just now"
-/// stayed on screen for the rest of the session — a picker reopened an hour
-/// later replayed it verbatim.
+/// would stay on screen for the rest of the session.
 fn refresh_status(picker: &ModelPickerState, screen: &Screen) -> String {
     if picker.refreshing() {
         return "refreshing…".to_string();

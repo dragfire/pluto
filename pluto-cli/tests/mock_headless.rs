@@ -1,9 +1,8 @@
 //! End-to-end agent behavior, scripted and free.
 //!
 //! These drive the real binary against a scripted model: real HTTP, real SSE
-//! parsing, real tool dispatch, real sandbox. What is asserted here could
-//! previously only be checked by paying a provider and reading the screen,
-//! which is why several of these properties had no test at all.
+//! parsing, real tool dispatch, real sandbox. Without this, what is asserted
+//! here could only be checked by paying a provider and reading the screen.
 //!
 //! Included by path rather than through `support/mod.rs`, which is tmux-only
 //! and would drag a terminal harness into runs that need none.
@@ -1394,10 +1393,9 @@ fn a_malformed_tool_call_is_reported_to_the_model_rather_than_faulting_the_turn(
     );
 }
 
-/// An upstream that stops mid-argument and still reports `tool_calls` used to
-/// poison the session: the fragment was replayed on the next request, and the
-/// endpoint refused it every time after. The mock enforces the endpoint's rule,
-/// so this passes only if the fragment never reaches the wire.
+/// An upstream can stop mid-argument and still report `tool_calls`; replaying
+/// the fragment would get every later request refused. The mock enforces the
+/// endpoint's rule, so this passes only if the fragment never reaches the wire.
 #[test]
 fn a_truncated_tool_call_is_reported_and_the_next_request_is_accepted() {
     let truncated = r#"{"absolute_path": "partial.ts", "content": "export const a = 1; // In prac"#;
@@ -1436,8 +1434,7 @@ fn a_truncated_tool_call_is_reported_and_the_next_request_is_accepted() {
     );
 }
 
-/// The fault that killed two live sessions: an upstream's own 500, delivered
-/// inside a 200 stream before any content. Real HTTP and real SSE parsing, so
+/// An upstream's own 500, delivered inside a 200 stream before any content. Real HTTP and real SSE parsing, so
 /// the classification of the error frame is part of what is tested. The fault
 /// applies to the first request only; a completed run therefore means the
 /// request was sent again.
@@ -1490,7 +1487,7 @@ fn a_400_is_reported_at_once_and_not_retried() {
 }
 
 /// Once text has reached the transcript an error is final: a second request
-/// would print the answer twice. Exactly the behavior before retrying existed.
+/// would print the answer twice.
 #[test]
 fn an_error_after_streamed_text_is_final_and_the_text_is_not_repeated() {
     let mock =
@@ -1651,9 +1648,9 @@ fn cli_seatbelt_guard_accepts_a_permissive_control_profile() {
 
 /// The gap credential-variable stripping cannot close.
 ///
-/// `excluded_environment` hides the key *variable*; the file on disk was always
-/// readable by any approved command. This proves the sandbox closes it in a real
-/// Pluto process — which until now had only been checked by hand.
+/// `excluded_environment` hides the key *variable*, not the file on disk, which
+/// any approved command could read without the sandbox. This proves the sandbox
+/// denies it in a real Pluto process.
 #[cfg(target_os = "macos")]
 #[test]
 fn the_sandbox_stops_a_command_reading_pluto_credentials() {
@@ -1758,14 +1755,13 @@ fn the_sandbox_refuses_a_write_outside_the_workspace() {
     );
 }
 
-/// R16. `~/.pluto` holds credentials, transcripts and logs; transcripts hold
-/// whole files from the workspace. Created with the process umask, that
-/// directory and the database under it were world-readable on an ordinary
-/// system.
+/// `~/.pluto` holds credentials, transcripts and logs; transcripts hold whole
+/// files from the workspace. Created with the process umask, that directory and
+/// the database under it would be world-readable on an ordinary system.
 ///
-/// Run under a deliberately permissive umask, because the default one hides
-/// the defect: `create_dir_all` produces 0700 under `umask 077` whatever the
-/// code intends.
+/// Run under a deliberately permissive umask, because a strict one proves
+/// nothing: `create_dir_all` produces 0700 under `umask 077` whatever the code
+/// intends.
 #[cfg(unix)]
 #[test]
 fn an_installation_is_private_under_a_permissive_umask() {
@@ -1812,14 +1808,14 @@ fn an_installation_is_private_under_a_permissive_umask() {
     );
 }
 
-/// R06. Pluto used to copy a cloned repository's `pluto.toml` into
-/// `~/.pluto/config.toml` whenever the global config was absent, so the
-/// repository set the approval policy for every later session.
+/// A cloned repository's `pluto.toml` must never become
+/// `~/.pluto/config.toml`, even when the global config is absent: the
+/// repository would set the approval policy for every later session.
 ///
 /// Pluto reads no workspace-local config at all, so the property holds by
 /// construction rather than by a check — which is exactly why it is worth a
-/// test: nothing would fail if someone added such a reader tomorrow. Both
-/// names are planted, the legacy one and the one a future reader would use.
+/// test: nothing else would fail if someone added such a reader. Both
+/// `pluto.toml` and the name a future reader would use are planted.
 ///
 /// Asserted through behavior, not the file alone: `auto_approve` from the
 /// hostile file would run the command, and the paired
@@ -1891,7 +1887,7 @@ fn without_a_sandbox_the_same_command_is_denied_instead_of_confined() {
 // ---------------------------------------------------------------------------
 
 /// `tests/fixtures/recorded_session.json` is a curated, sanitized slice of a
-/// real 155-turn session — one turn per distinct call shape, covering all six
+/// real session — one turn per distinct call shape, covering all six
 /// tools, with machine paths and prose stripped.
 ///
 /// The database it came from is deliberately *not* committed: it is a megabyte

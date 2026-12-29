@@ -1,8 +1,8 @@
 //! The built-in command table.
 //!
-//! Split out of `command.rs` because that file was the registry *types* and
-//! this is the one place that lists what Pluto actually offers — two things
-//! that change for unrelated reasons. Keeping them apart also makes the
+//! Kept apart from `command.rs`, which holds the registry *types*: this is the
+//! one place that lists what Pluto actually offers, and the two change for
+//! unrelated reasons. Keeping them apart also makes the
 //! conditional registrations below visible instead of buried mid-file.
 
 use std::collections::BTreeMap;

@@ -19,10 +19,9 @@ impl Screen {
     /// mid-flight (in-flight tool `JoinHandle`s, a not-yet-aborted LLM
     /// stream) and could still emit events between now and then.
     pub fn begin_cancel(&mut self) {
-        // A rail with calls still in flight stays live. Cementing it here froze
-        // those rows at `•` — cement is never revised, so their results had
-        // nowhere to land and were re-pushed into the next rail, rendering the
-        // same call twice. The calls are still running until `PromptTurnCancelled`
+        // A rail with calls still in flight stays live. Cementing it here would
+        // freeze those rows at `•` — cement is never revised, so their results
+        // would be re-pushed into the next rail, rendering the same call twice. The calls are still running until `PromptTurnCancelled`
         // confirms otherwise, and `on_turn_cancelled` cements the final receipt
         // once they have resolved.
         if !self.transcript.has_unresolved_rail() {
@@ -239,18 +238,17 @@ impl Screen {
         }
     }
 
-    /// Record hidden tool-argument traffic as a provider update, and only
-    /// render the safe file-mutation wording while the phased-live experiment
-    /// is enabled. A partial call never reaches the execution bookkeeping.
+    /// Record hidden tool-argument traffic as a provider update, and render the
+    /// safe wording for file mutations only. A partial call never reaches the
+    /// execution bookkeeping.
     pub fn on_tool_call_preparing(&mut self, name: String, args_bytes: usize) {
         if self.turn.is_cancelling() {
             return;
         }
         self.close_compact_reasoning_window();
-        // Hidden argument traffic is provider activity regardless of which
-        // experiments are on: without this tick the state band declares
-        // an idle wait mid-stream while a long tool call is arriving.
-        // Only the rendered wording is gated.
+        // Hidden argument traffic is provider activity for every tool: without
+        // this tick the state band declares an idle wait mid-stream while a
+        // long tool call is arriving.
         self.turn.note_model_update();
         self.turn.mark_busy();
         if toolview::is_file_mutation_tool(&name) {

@@ -97,10 +97,9 @@ impl StatusLine {
 
     /// Parse a configured segment name.
     ///
-    /// `"mode"` is accepted as a legacy alias for `agent`: the segment was
-    /// renamed when the cosmetic plan/build toggle became a real agent switch,
-    /// and an existing `[ui] statusline` on disk still spells it the old way.
-    /// The next persist rewrites it as `"agent"`.
+    /// `"mode"` is accepted as a legacy alias for `agent`, which an existing
+    /// `[ui] statusline` on disk may still spell. The next persist rewrites it
+    /// as `"agent"`.
     pub fn from_label(label: &str) -> Option<Self> {
         if label == "mode" {
             tracing::debug!("accepted the legacy status-line segment name 'mode' as 'agent'");

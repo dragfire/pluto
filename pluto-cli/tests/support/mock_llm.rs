@@ -18,8 +18,7 @@
 //! Every run is hermetic: its own workspace, its own state directory, and its
 //! own `HOME`. The last one matters more than it looks — headless Pluto reads
 //! `$HOME/.pluto/config.toml`, so without it these tests would pass or fail
-//! based on the developer's personal configuration. A pre-existing test did
-//! exactly that and broke the day a sandbox backend was added.
+//! based on the developer's personal configuration.
 
 #![allow(dead_code)] // Each test file uses a different slice of the harness.
 
@@ -356,9 +355,9 @@ impl MockLlm {
     }
 
     /// `--port 0`: the server binds an OS-assigned port and reports it on
-    /// stdout. Picking a free port here and passing it in was a race — under
-    /// parallel test load the port could be claimed between the check and the
-    /// child's bind, after which requests reached a stranger and failed as a
+    /// stdout. Picking a free port here and passing it in would race: under
+    /// parallel test load the port can be claimed between the check and the
+    /// child's bind, after which requests reach a stranger and fail as a
     /// transport error.
     fn spawn_owning(
         fixture: &std::path::Path,
