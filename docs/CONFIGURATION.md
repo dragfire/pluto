@@ -149,7 +149,9 @@ is left for the provider to reject if it exceeds the model's window.
 
 Automatic sizing reserves output and safety headroom before budgeting active
 history, and accounts for the system prompt, enabled tool schemas, and plan
-text as request overhead.
+text as request overhead. Trimming holds back plan room in steps of up to
+4 KiB, so it can start that much below the reported history budget and an
+ordinary plan edit does not rewrite the trimmed history.
 
 A request whose estimated size cannot fit the model window fails with an
 `invalid agent configuration` error before any provider call. An automatic

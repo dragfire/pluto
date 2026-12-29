@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 
 use super::{InstructionRoots, load};
 use crate::access::PromptSourcePaths;
-use crate::agent::{AgentEvent, AgentRunner, AgentSpec, ToolFilter, ToolStatus};
+use crate::agent::{Agent, AgentEvent, AgentRunner, AgentSpec, ToolFilter, ToolStatus};
 use crate::config::{CompactionMode, InstructionsConfig};
 use crate::context::SessionPromptSnapshot;
 use crate::history::{History, HistoryEntry, Message, Role};
@@ -164,6 +164,28 @@ impl Harness {
         budget: Option<usize>,
         compaction: CompactionMode,
     ) -> Self {
+        let spec = Arc::new(Self::spec(budget));
+        Self::with_agent(history, context, snapshot, spec, compaction).await
+    }
+
+    pub(crate) fn spec(max_history_bytes: Option<usize>) -> AgentSpec {
+        AgentSpec {
+            name: "test".to_string(),
+            provider: "script".to_string(),
+            system_prompt: "You are a test agent.".to_string(),
+            tools: ToolFilter::All,
+            budget: crate::agent::PromptTurnBudget::default(),
+            max_history_bytes,
+        }
+    }
+
+    pub(crate) async fn with_agent(
+        history: Arc<History>,
+        context: ExecutionContext,
+        snapshot: Arc<SessionPromptSnapshot>,
+        agent: Arc<dyn Agent>,
+        compaction: CompactionMode,
+    ) -> Self {
         let script = Arc::new(Script::default());
         let mut providers: LlmProviderRegistry = crate::registry::Registry::new();
         providers.register("script", script.clone());
@@ -176,14 +198,7 @@ impl Harness {
             context,
             event_tx,
             input_tx,
-            Arc::new(AgentSpec {
-                name: "test".to_string(),
-                provider: "script".to_string(),
-                system_prompt: "You are a test agent.".to_string(),
-                tools: ToolFilter::All,
-                budget: crate::agent::PromptTurnBudget::default(),
-                max_history_bytes: budget,
-            }),
+            agent,
         )
         .with_prompt_snapshot(snapshot);
         runner.set_compaction_mode(compaction);

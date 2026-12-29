@@ -705,12 +705,27 @@ Expected to change the prefix:
 | Last reasoning message leaves the window | those keys disappear |
 | Trim | see below |
 
-A trim is recomputed from the whole history on each request. While eliding tool
-results reaches its target, the rewrite happens once per `budget / 2` bytes of
-growth and the prefix holds between. After that stops being enough, newly
-elidable results reduce how much must be dropped, so the window start moves
-back and most requests differ from the second message on. Caching then covers
-little more than the system message and the opening task.
+A trim is recomputed from the history on each request, with nothing stored. It
+folds over the call groups in order (`Cut` in `context.rs`), so a longer history
+only continues the decision for a shorter one:
+
+- The decision changes when the history crosses another step of `budget / 2`
+  bytes past the budget. Each change reclaims that many bytes, so every request
+  until the next step extends the previous one.
+- A change only elides or drops more. Nothing comes back.
+- When the protected prefix, the pinned prompts and the newest group exceed about
+  half the budget, a step cannot reclaim its whole target. The request is then
+  rewritten as soon as it stops fitting, which can be before the next step.
+
+Those promises hold for appended history under one budget. A different budget
+(model, agent, or overhead change) or a different active view (checkpoint, or
+the dropped second pin above) decides afresh.
+
+An automatic budget reserves plan text in whole steps of up to 4 KiB, at most a
+sixteenth of the history room, so an ordinary plan edit leaves the trim budget
+alone. `/context` reports the room beside the actual plan; trimming can start up
+to one step below it. A window too small to spare a step uses the exact room,
+and a plan edit there can rewrite the history.
 
 ## Persistence
 

@@ -208,6 +208,11 @@ impl AgentRunner {
                 }))
                 .await?;
 
+                // Summarization keeps the exact budget; only the trim holds
+                // back the plan's reserved step.
+                let budget = automatic_sizing
+                    .map(|sizing| sizing.trim_budget_bytes)
+                    .or(budget);
                 let assembler = ContextAssembler {
                     system_message: &system_message,
                     budget,

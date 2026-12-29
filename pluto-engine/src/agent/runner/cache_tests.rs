@@ -1,12 +1,15 @@
 //! What the provider prompt cache relies on, driven through the runner loop.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use crate::agent::AgentEvent;
+use crate::agent::{
+    Agent, AgentEvent, AgentSpec, PromptTurnBudget, ResolvedHistoryBudget, ToolFilter,
+};
 use crate::config::{CompactionMode, InstructionsConfig};
-use crate::context::ContextAssembler;
+use crate::context::{ContextAssembler, message_bytes};
 use crate::history::History;
 use crate::instructions::runner_tests::{Harness, Step, Workspace};
 use crate::store::{Message, Role, assert_extends, first_divergence, msg_bytes};
@@ -222,6 +225,9 @@ struct Trimmed {
     requests: Vec<Vec<Message>>,
     /// Messages the trim elided or dropped, per request.
     touched: Vec<usize>,
+    dropped: Vec<usize>,
+    /// Steps of the trim target the untrimmed history had crossed.
+    steps: Vec<usize>,
 }
 
 async fn trimmed_session(turns: usize) -> Trimmed {
@@ -252,12 +258,16 @@ async fn trimmed_session(turns: usize) -> Trimmed {
     assert_append_only(&untrimmed);
     assert_eq!(requests.len(), untrimmed.len());
 
+    let mut steps = Vec::new();
+    let mut dropped = Vec::new();
     let touched = requests
         .iter()
         .zip(untrimmed)
         .enumerate()
         .map(|(index, (request, mut whole))| {
             let system = whole.remove(0);
+            let total: usize = whole.iter().map(message_bytes).sum();
+            steps.push(total.saturating_sub(BUDGET).div_ceil(BUDGET / 2));
             let prepared = ContextAssembler {
                 system_message: &system.content,
                 budget: Some(BUDGET),
@@ -270,10 +280,16 @@ async fn trimmed_session(turns: usize) -> Trimmed {
                 &format!("request {index} against its own trim"),
             );
             assert_eq!(prepared.messages.len(), request.len());
+            dropped.push(prepared.dropped);
             prepared.touched()
         })
         .collect();
-    Trimmed { requests, touched }
+    Trimmed {
+        requests,
+        touched,
+        dropped,
+        steps,
+    }
 }
 
 /// Where each request stops repeating the one before it.
@@ -287,7 +303,9 @@ fn rewrites(requests: &[Vec<Message>]) -> Vec<(usize, usize)> {
 
 #[tokio::test]
 async fn while_elision_suffices_a_trim_rewrites_in_steps_and_the_prefix_holds_between() {
-    let Trimmed { requests, touched } = trimmed_session(3).await;
+    let Trimmed {
+        requests, touched, ..
+    } = trimmed_session(3).await;
 
     let rewrites = rewrites(&requests);
 
@@ -303,33 +321,191 @@ async fn while_elision_suffices_a_trim_rewrites_in_steps_and_the_prefix_holds_be
     assert!(touched.last() > Some(&0));
 }
 
-/// Existing behavior, and a cost: once eliding every eligible result no longer
-/// reaches the trim target, each newly elidable result shrinks the amount that
-/// has to be dropped, so the window start moves back and dropped messages
-/// return. A fix to the trim is expected to fail this test.
 #[tokio::test]
-async fn once_elision_is_exhausted_most_requests_rewrite_from_the_second_message() {
-    let Trimmed { requests, touched } = trimmed_session(12).await;
-    let late = requests.len() - 40;
+async fn past_elision_a_trimmed_request_is_rewritten_only_at_a_step() {
+    let Trimmed {
+        requests,
+        dropped,
+        steps,
+        ..
+    } = trimmed_session(12).await;
 
-    let rewritten: Vec<_> = rewrites(&requests[late..]);
-
-    // Request sizes follow the temporary path, so leave a margin for the steps
-    // where eliding alone still reaches the target.
-    let from_second = rewritten.iter().filter(|&&(_, at)| at == 2).count();
-    assert!(from_second >= 30, "{rewritten:?}");
-    assert!(rewritten.iter().all(|&(_, at)| at >= 2), "{rewritten:?}");
-    assert!(touched[late..].iter().all(|&count| count > 0));
-    // More than the one call and result a step adds.
-    assert!(
-        requests[late..]
-            .windows(2)
-            .any(|pair| pair[1].len() > pair[0].len() + 4),
-        "no dropped messages returned"
-    );
-    for request in &requests {
+    let mut gone = HashSet::new();
+    let mut seen = HashSet::new();
+    for (index, request) in requests.iter().enumerate() {
+        if index > 0 && steps[index] == steps[index - 1] {
+            assert_extends(
+                &requests[index - 1],
+                request,
+                &format!("request {index} between steps"),
+            );
+        }
+        let sent: HashSet<&str> = request
+            .iter()
+            .filter_map(|message| message.tool_call_id.as_deref())
+            .collect();
+        let returned: Vec<_> = gone.intersection(&sent).collect();
+        assert!(returned.is_empty(), "request {index}: {returned:?}");
+        gone.extend(seen.difference(&sent).copied());
+        seen.extend(sent);
         assert_eq!(request[0], requests[0][0]);
     }
+    assert!(!gone.is_empty() && dropped.last() > Some(&0));
+    assert!(steps.last() >= Some(&8), "{steps:?}");
+}
+
+/// An agent whose window, and so whose automatic budget, a test chooses.
+#[derive(Debug)]
+struct Windowed(AgentSpec);
+
+const WINDOW_TOKENS: u32 = 40_000;
+
+impl Agent for Windowed {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+    fn provider_id(&self) -> &str {
+        self.0.provider_id()
+    }
+    fn system_prompt(&self) -> &str {
+        self.0.system_prompt()
+    }
+    fn allowed_tools(&self) -> ToolFilter {
+        self.0.allowed_tools()
+    }
+    fn prompt_turn_budget(&self) -> PromptTurnBudget {
+        self.0.prompt_turn_budget()
+    }
+    fn max_history_bytes(&self) -> usize {
+        self.0.max_history_bytes()
+    }
+    fn resolved_history_budget(&self) -> ResolvedHistoryBudget {
+        ResolvedHistoryBudget::Automatic
+    }
+    fn automatic_budget_inputs(&self) -> (u32, Option<u32>) {
+        (WINDOW_TOKENS, None)
+    }
+}
+
+#[tokio::test]
+async fn plan_edits_leave_the_trim_budget_of_a_trimmed_session_alone() {
+    let ws = Workspace::new();
+    for i in 0..60 {
+        ws.write(&format!("f{i:02}.txt"), "filler line\n".repeat(200));
+    }
+    let snapshot = ws.snapshot(&InstructionsConfig::default());
+    let steps = || {
+        let mut items = Vec::new();
+        (0..60)
+            .map(|i| {
+                if i % 6 != 5 {
+                    return Step::Calls(vec![ws.read(&format!("f{i:02}.txt"))]);
+                }
+                items.push(json!({
+                    "content": format!("step {i}: {}", "detail ".repeat(12)),
+                    "status": "pending",
+                }));
+                Step::Calls(vec![("update_plan", json!({ "items": items }))])
+            })
+            .chain([Step::Text])
+            .collect::<Vec<_>>()
+    };
+    let mut runs = Vec::new();
+    let mut seen_events = Vec::new();
+    for mode in [CompactionMode::Off, CompactionMode::Trim] {
+        let mut harness = Harness::with_agent(
+            Arc::new(History::in_memory().await.unwrap()),
+            ws.context(),
+            Arc::clone(&snapshot),
+            Arc::new(Windowed(Harness::spec(None))),
+            mode,
+        )
+        .await;
+        harness.turn(steps()).await;
+        runs.push(harness.requests());
+        seen_events = std::mem::take(&mut harness.seen_events);
+        harness.shutdown().await;
+    }
+    let trimmed = runs.pop().unwrap();
+    let whole = runs.pop().unwrap();
+
+    let snapshots: Vec<_> = seen_events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::ContextSnapshot(snapshot) => Some(snapshot),
+            _ => None,
+        })
+        .collect();
+    let size = |bytes: Option<u64>| usize::try_from(bytes.unwrap()).unwrap();
+    let sizing = ResolvedHistoryBudget::automatic_sizing(
+        WINDOW_TOKENS,
+        None,
+        size(snapshots[0].system_prompt_bytes),
+        size(snapshots[0].tool_schema_bytes),
+        0,
+    )
+    .unwrap();
+    // `/context` keeps reporting the room beside the actual plan.
+    let last = snapshots.last().unwrap();
+    assert!(size(last.plan_bytes) > 500);
+    assert!(size(last.history_budget_bytes) > sizing.trim_budget_bytes);
+
+    assert_eq!(trimmed.len(), whole.len());
+    let mut engaged = 0;
+    for (index, (request, whole)) in trimmed.iter().zip(&whole).enumerate() {
+        let (request, _) = split_plan(request);
+        let (whole, _) = split_plan(whole);
+        let expected = ContextAssembler {
+            system_message: &whole[0].content,
+            budget: Some(sizing.trim_budget_bytes),
+            plan: None,
+        }
+        .assemble(whole[1..].to_vec());
+        assert_eq!(request, expected.messages, "request {index}");
+        engaged += usize::from(expected.touched() > 0);
+    }
+    assert!(engaged > 10, "{engaged}");
+}
+
+#[tokio::test]
+async fn a_session_reloaded_mid_trim_sends_what_an_uninterrupted_one_sends() {
+    const BUDGET: usize = 32 * 1024;
+    let ws = Workspace::new();
+    for i in 0..30 {
+        ws.write(&format!("f{i:02}.txt"), "filler line\n".repeat(150));
+    }
+    let snapshot = ws.snapshot(&InstructionsConfig::default());
+    let mut sent = Vec::new();
+    for reload in [false, true] {
+        let store = tempfile::tempdir().unwrap();
+        let database = store.path().join("history.db");
+        let open = async || {
+            Harness::with_history(
+                Arc::new(History::connect(&database).await.unwrap()),
+                ws.context(),
+                Arc::clone(&snapshot),
+                Some(BUDGET),
+                CompactionMode::Trim,
+            )
+            .await
+        };
+        let mut harness = open().await;
+        let steps = (0..30)
+            .map(|i| Step::Calls(vec![ws.read(&format!("f{i:02}.txt"))]))
+            .chain([Step::Text])
+            .collect();
+        harness.turn(steps).await;
+        if reload {
+            harness.shutdown().await;
+            harness = open().await;
+        }
+        harness.turn(vec![Step::Text]).await;
+        sent.push(harness.requests().pop().unwrap());
+        harness.shutdown().await;
+    }
+
+    assert!(stubs(&sent[0]) > 0, "the session must be trimmed");
+    assert_eq!(msg_bytes(&sent[0]), msg_bytes(&sent[1]));
 }
 
 #[tokio::test]

@@ -2539,8 +2539,9 @@ fn failed_compaction_trim_preserves_checkpoint_pins_and_complete_tool_groups() {
         .events
         .iter()
         .position(|event| {
+            // `elided` counts stubs that are sent; here every stubbed result
+            // is dropped again.
             event["kind"] == "context_compaction_failed"
-                && event["elided"].as_u64().unwrap_or_default() > 0
                 && event["dropped"].as_u64().unwrap_or_default() > 0
         })
         .unwrap_or_else(|| {
@@ -2550,7 +2551,7 @@ fn failed_compaction_trim_preserves_checkpoint_pins_and_complete_tool_groups() {
                 .filter(|event| event["kind"] == "context_compaction_failed")
                 .collect::<Vec<_>>();
             panic!(
-                "a provider failure must reach stage-two trimming after elision; failures={failures:#?}\n{}",
+                "a provider failure must reach stage-two trimming; failures={failures:#?}\n{}",
                 run.summary()
             )
         });
