@@ -10,7 +10,9 @@ use async_trait::async_trait;
 use thiserror::Error;
 use tokio::sync::mpsc;
 
-use crate::access::{CapabilityReport, PromptSourcePaths, assemble_configured_read_roots};
+use crate::access::{
+    CapabilityReport, PromptSourcePaths, RequestBudgetFailure, assemble_configured_read_roots,
+};
 use crate::agent::subagent::{SubagentRuntimeHandle, SubagentSupervisor};
 use crate::agent::{
     Agent, AgentCatalog, AgentCatalogError, AgentError, AgentEvent, AgentInput, AgentRunner,
@@ -159,6 +161,7 @@ fn apply_path_policy(
         .with_protected_roots(paths.protected_roots)
         .with_read_roots(roots.paths());
     let report = CapabilityReport {
+        request_budget: None,
         path_failures: roots.failures,
     };
     (context, report)
@@ -497,8 +500,8 @@ impl Agent for FilteredChildAgent {
         self.inner.resolved_history_budget()
     }
 
-    fn context_window_tokens(&self) -> Option<u32> {
-        self.inner.context_window_tokens()
+    fn automatic_budget_inputs(&self) -> (u32, Option<u32>) {
+        self.inner.automatic_budget_inputs()
     }
 }
 
@@ -832,6 +835,9 @@ pub fn build_headless(options: HeadlessOptions) -> Result<RuntimeParts> {
     runner
         .install_subagent_runtime(Arc::new(supervisor.clone()))
         .map_err(RuntimeError::Agent)?;
+    if let Some(reason) = runner.active_request_overflow()? {
+        return Err(RuntimeError::Agent(AgentError::Configuration(reason)));
+    }
     Ok(RuntimeParts {
         runner,
         event_rx,
@@ -940,7 +946,7 @@ pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<Run
     ));
     let supervisor = SubagentSupervisor::new(Arc::clone(&history), factory.clone())?;
     tools::subagent::register_tools(&mut tools, supervisor.host(), delegation_capability);
-    let (execution_context, capability_report) = apply_path_policy(
+    let (execution_context, mut capability_report) = apply_path_policy(
         ExecutionContext::new(workspace, policy).map_err(RuntimeError::Workspace)?,
         &config.access,
         paths,
@@ -973,6 +979,11 @@ pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<Run
         .install_subagent_runtime(Arc::new(supervisor.clone()))
         .map_err(RuntimeError::Agent)?;
     runner.set_compaction_mode(compaction_mode);
+    // An interactive host starts anyway: the user can change the selection, and
+    // each request is checked again before it is sent.
+    capability_report.request_budget = runner
+        .active_request_overflow()?
+        .map(|reason| RequestBudgetFailure { reason });
     let reasoning_effort = default_reasoning_effort(config, &models, &active_model);
     runner.set_reasoning_effort(reasoning_effort);
 
@@ -996,8 +1007,8 @@ pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<Run
 #[derive(Debug)]
 struct RuntimeAgent {
     spec: AgentSpec,
-    automatic: ResolvedHistoryBudget,
     context_tokens: u32,
+    max_output_tokens: Option<u32>,
 }
 
 impl Agent for RuntimeAgent {
@@ -1020,13 +1031,10 @@ impl Agent for RuntimeAgent {
         self.spec.max_history_bytes()
     }
     fn resolved_history_budget(&self) -> ResolvedHistoryBudget {
-        match self.spec.resolved_history_budget() {
-            ResolvedHistoryBudget::Explicit(bytes) => ResolvedHistoryBudget::Explicit(bytes),
-            ResolvedHistoryBudget::Automatic { .. } => self.automatic,
-        }
+        self.spec.resolved_history_budget()
     }
-    fn context_window_tokens(&self) -> Option<u32> {
-        Some(self.context_tokens)
+    fn automatic_budget_inputs(&self) -> (u32, Option<u32>) {
+        (self.context_tokens, self.max_output_tokens)
     }
 }
 
@@ -1037,11 +1045,8 @@ fn sized_agent(
 ) -> RuntimeAgent {
     RuntimeAgent {
         spec,
-        automatic: ResolvedHistoryBudget::Automatic {
-            context_tokens,
-            max_output_tokens,
-        },
         context_tokens,
+        max_output_tokens,
     }
 }
 
@@ -1371,6 +1376,380 @@ mod tests {
                 retry_after: String::new(),
             })
         }
+    }
+
+    fn assert_oversized(result: super::Result<super::RuntimeParts>) {
+        match result {
+            Err(super::RuntimeError::Agent(crate::agent::AgentError::Configuration(message))) => {
+                assert!(message.contains("4000 tokens"), "{message}");
+            }
+            other => panic!("expected a configuration error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn build_headless_rejects_a_setup_that_cannot_fit_its_window() {
+        let workspace = tempfile::tempdir().unwrap();
+        let history = Arc::new(crate::history::History::in_memory().await.unwrap());
+        let build = |window| {
+            super::build_headless(
+                super::HeadlessOptions::new(
+                    Arc::clone(&history),
+                    workspace.path(),
+                    "mock",
+                    "model",
+                    "http://127.0.0.1:9/v1",
+                    "key",
+                    "MOCK_API_KEY",
+                )
+                .without_sandbox()
+                .with_model_context(super::ModelContext::for_model(Some(window), None)),
+            )
+        };
+
+        assert_oversized(build(4_000));
+        build(200_000).unwrap();
+    }
+
+    #[tokio::test]
+    async fn build_reports_a_setup_that_cannot_fit_its_window() {
+        let workspace = tempfile::tempdir().unwrap();
+        let config_path = workspace.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            "[providers.lmstudio]\nmodel = \"fixture\"\nbase_url = \"http://127.0.0.1:9/v1\"\n",
+        )
+        .unwrap();
+        let config = crate::config::EngineConfig::load(&config_path).unwrap();
+        let history = Arc::new(crate::history::History::in_memory().await.unwrap());
+        use crate::config::CompactionMode;
+        let build = async |agent: &str, window, mode| {
+            let options = super::RuntimeOptions::new(
+                Arc::clone(&history),
+                workspace.path().to_path_buf(),
+                Arc::new(
+                    crate::agent::AgentCatalog::builder()
+                        .with_builtins()
+                        .build(),
+                ),
+                agent,
+                "lmstudio",
+            )
+            .with_context_limit(Some(window))
+            .with_compaction_mode(mode);
+            super::build(&config, options).await
+        };
+        let reported = async |window, mode| {
+            build("build", window, mode)
+                .await
+                .unwrap()
+                .capability_report
+                .request_budget
+        };
+
+        for mode in [CompactionMode::Summarize, CompactionMode::Trim] {
+            let failure = reported(4_000, mode).await.expect("a budget failure");
+            assert!(failure.reason.contains("4000 tokens"), "{failure:?}");
+        }
+        assert_eq!(reported(4_000, CompactionMode::Off).await, None);
+        assert_eq!(reported(200_000, CompactionMode::Summarize).await, None);
+        build("missing", 4_000, CompactionMode::Summarize)
+            .await
+            .unwrap_err();
+    }
+
+    #[tokio::test]
+    async fn an_oversized_start_recovers_when_a_fitting_model_is_selected() {
+        use crate::agent::AgentEvent;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(concat!(
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: [DONE]\n\n"
+                    )),
+            )
+            .mount(&server)
+            .await;
+        let workspace = tempfile::tempdir().unwrap();
+        let config_path = workspace.path().join("config.toml");
+        let model = |id: &str, window: u32| {
+            format!(
+                "[models.{id}]\nprovider = \"lmstudio\"\nmodel = \"{id}\"\nmax_context_size = {window}\nsupports_tools = true\n"
+            )
+        };
+        std::fs::write(
+            &config_path,
+            format!(
+                "[providers.lmstudio]\nmodel = \"small\"\nbase_url = \"{}\"\n\n{}{}{}",
+                server.uri(),
+                model("small", 4_000),
+                model("smaller", 3_000),
+                model("big", 200_000),
+            ),
+        )
+        .unwrap();
+        let config = crate::config::EngineConfig::load(&config_path).unwrap();
+        let models = config
+            .models
+            .iter()
+            .map(|(id, model)| {
+                (
+                    id.clone(),
+                    crate::config::ModelDescriptor::from_config(id, model),
+                )
+            })
+            .collect();
+        let history = Arc::new(crate::history::History::in_memory().await.unwrap());
+        history
+            .register_session(
+                "oversized",
+                &crate::store::WorkspaceKey::new(workspace.path()),
+            )
+            .await
+            .unwrap();
+        let options = super::RuntimeOptions::new(
+            history,
+            workspace.path().to_path_buf(),
+            Arc::new(
+                crate::agent::AgentCatalog::builder()
+                    .with_builtins()
+                    .build(),
+            ),
+            "build",
+            "small",
+        )
+        .with_models(models);
+        let parts = super::build(&config, options).await.unwrap();
+        assert!(parts.capability_report.request_budget.is_some());
+        let runner = parts.runner;
+        let mut events = parts.event_rx;
+        let loop_runner = Arc::clone(&runner);
+        let input_rx = parts.input_rx;
+        let running =
+            tokio::spawn(async move { loop_runner.run_loop("oversized", input_rx).await });
+        let mut next = async |wanted: fn(&AgentEvent) -> bool| {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let event = events.recv().await.expect("event channel closed");
+                    if wanted(&event) {
+                        return event;
+                    }
+                }
+            })
+            .await
+            .expect("the expected event")
+        };
+        let turn_end = |event: &AgentEvent| {
+            matches!(
+                event,
+                AgentEvent::Error(_) | AgentEvent::PromptTurnComplete { .. }
+            )
+        };
+        let switch_end = |event: &AgentEvent| {
+            matches!(
+                event,
+                AgentEvent::ModelSwitchAccepted { .. } | AgentEvent::ModelSwitchRejected { .. }
+            )
+        };
+
+        runner.prompt("first".to_string()).await.unwrap();
+        let refused = next(turn_end).await;
+        assert!(
+            matches!(&refused, AgentEvent::Error(error)
+                if error.starts_with("invalid agent configuration: agent 'build' does not fit")),
+            "{refused:?}"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        runner.request_model_switch("smaller").await.unwrap();
+        let rejected = next(switch_end).await;
+        assert!(
+            matches!(rejected, AgentEvent::ModelSwitchRejected { .. }),
+            "{rejected:?}"
+        );
+
+        runner.request_model_switch("big").await.unwrap();
+        let accepted = next(switch_end).await;
+        assert!(
+            matches!(accepted, AgentEvent::ModelSwitchAccepted { .. }),
+            "{accepted:?}"
+        );
+        runner.prompt("second".to_string()).await.unwrap();
+        let answered = next(turn_end).await;
+        assert!(
+            matches!(&answered, AgentEvent::PromptTurnComplete { response } if response == "hi"),
+            "{answered:?}"
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        runner.shutdown().await.unwrap();
+        running.await.unwrap().unwrap();
+    }
+
+    /// Delegates to `oversized` on the first request and answers on the second.
+    #[derive(Debug, Default)]
+    struct DelegatingProvider {
+        requests: std::sync::Mutex<Vec<Vec<crate::history::Message>>>,
+    }
+
+    impl Named for DelegatingProvider {
+        fn name(&self) -> &'static str {
+            "delegating-probe"
+        }
+    }
+
+    #[async_trait]
+    impl crate::providers::LlmProvider for DelegatingProvider {
+        async fn stream(
+            &self,
+            history: &[crate::history::Message],
+            _tools: &[serde_json::Value],
+            _options: crate::providers::LlmRequestOptions,
+        ) -> std::result::Result<crate::providers::TokenStream, crate::providers::ProviderError>
+        {
+            use crate::providers::{StopReason, StreamEvent};
+            let request = {
+                let mut requests = self.requests.lock().unwrap();
+                requests.push(history.to_vec());
+                requests.len()
+            };
+            let (event, stop_reason) = if request == 1 {
+                (
+                    StreamEvent::ToolCalls(vec![crate::providers::ToolCall {
+                        id: "delegate-oversized".into(),
+                        name: "delegate".to_string(),
+                        args: serde_json::json!({
+                            "agent": "oversized",
+                            "prompt": "work",
+                        })
+                        .to_string()
+                        .into(),
+                    }]),
+                    StopReason::ToolCalls,
+                )
+            } else {
+                (
+                    StreamEvent::TextChunk("done".to_string()),
+                    StopReason::EndTurn,
+                )
+            };
+            Ok(Box::pin(futures::stream::iter([
+                Ok(event),
+                Ok(StreamEvent::Done {
+                    stop_reason,
+                    usage: None,
+                }),
+            ])))
+        }
+    }
+
+    #[tokio::test]
+    async fn an_oversized_child_fails_alone_and_the_root_continues() {
+        use crate::agent::AgentEvent;
+
+        let provider = Arc::new(DelegatingProvider::default());
+        let mut providers: providers::LlmProviderRegistry = Registry::new();
+        providers.register(provider.name(), provider.clone());
+        let agent = |name: &str, prompt: String| AgentSpec {
+            name: name.to_string(),
+            provider: provider.name().to_string(),
+            system_prompt: prompt,
+            tools: ToolFilter::All,
+            budget: PromptTurnBudget::default(),
+            max_history_bytes: None,
+        };
+        let catalog = Arc::new(
+            crate::agent::AgentCatalog::builder()
+                .with_config_agents(&[agent("oversized", "p".repeat(700_000))])
+                .unwrap()
+                .build(),
+        );
+        let resolver_catalog = Arc::clone(&catalog);
+        let resolver: crate::agent::SpecResolver = Arc::new(move |selection| {
+            let spec = resolver_catalog.resolve(&selection.agent, &selection.model)?;
+            Ok(Arc::new(spec))
+        });
+        let history = Arc::new(crate::history::History::in_memory().await.unwrap());
+        history
+            .register_session(
+                "oversized-child",
+                &crate::store::WorkspaceKey::new(&std::env::current_dir().unwrap()),
+            )
+            .await
+            .unwrap();
+        let factory = Arc::new(RuntimeChildFactory::new(Arc::clone(&history), catalog));
+        let supervisor =
+            super::SubagentSupervisor::new(Arc::clone(&history), factory.clone()).unwrap();
+        let mut tools = ToolRegistry::new();
+        crate::tools::subagent::register_tools(
+            &mut tools,
+            supervisor.host(),
+            crate::tools::subagent::DelegationCapability::operation_only(),
+        );
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(1_024);
+        let (input_tx, input_rx) = tokio::sync::mpsc::channel(32);
+        let root = Arc::new(
+            crate::agent::AgentRunner::new(
+                history,
+                providers,
+                tools,
+                ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
+                event_tx,
+                input_tx,
+                Arc::new(agent("root", "root".to_string())),
+            )
+            .with_spec_resolver(resolver),
+        );
+        factory.attach_root(&root);
+        root.install_subagent_runtime(Arc::new(supervisor.clone()))
+            .unwrap();
+        let loop_root = Arc::clone(&root);
+        let running =
+            tokio::spawn(async move { loop_root.run_loop("oversized-child", input_rx).await });
+
+        root.prompt("delegate it".to_string()).await.unwrap();
+        let (mut child_error, mut child_ended, mut root_done) = (None, false, false);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            use crate::tools::subagent::SubagentEvent;
+            while !child_ended || !root_done {
+                match event_rx.recv().await.expect("event channel closed") {
+                    AgentEvent::PromptTurnComplete { .. } => root_done = true,
+                    AgentEvent::Error(error) => panic!("the root failed: {error}"),
+                    AgentEvent::Subagent { event, .. } => match *event {
+                        SubagentEvent::Terminal { .. } => child_ended = true,
+                        SubagentEvent::Inner(inner) => {
+                            if let AgentEvent::Error(error) = *inner {
+                                child_error = Some(error);
+                            }
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("the child ends and the root turn completes");
+        root.shutdown().await.unwrap();
+        running.await.unwrap().unwrap();
+
+        let error = child_error.expect("the child reports why it failed");
+        assert!(error.contains("agent 'oversized' does not fit"), "{error}");
+        let requests = provider.requests.lock().unwrap();
+        assert!(
+            requests
+                .iter()
+                .all(|request| request[0].content.len() < 100_000),
+            "the child must not reach the provider"
+        );
+        assert!(requests.len() >= 2, "the root did not continue");
     }
 
     #[derive(Debug)]

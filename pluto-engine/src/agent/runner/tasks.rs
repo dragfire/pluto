@@ -9,10 +9,9 @@ use tokio::time::Instant;
 
 use super::AgentRunner;
 use super::compaction::CompactionAttempt;
-use super::selection::snapshot_of;
+use super::frame::{HistoryBound, RequestFrame};
 use super::turn::record_source_model_request;
 use super::turn::record_source_response;
-use crate::access::PromptExternalAccess;
 use crate::agent::budget::BudgetKind;
 use crate::agent::budget::SharedTokenCeiling;
 use crate::agent::child::ChildTerminalCause;
@@ -23,8 +22,7 @@ use crate::agent::protocol::{
 use crate::agent::{AgentError, Result};
 use crate::config::CompactionMode;
 use crate::context::{
-    BYTES_PER_TOKEN, ContextAssembler, ResolvedHistoryBudget, build_system_message,
-    explicit_context_limit_tokens, message_bytes, plain_message_bytes,
+    BYTES_PER_TOKEN, ContextAssembler, explicit_context_limit_tokens, message_bytes,
 };
 use crate::history::MessageId;
 use crate::history::ToolCallOccurrence;
@@ -32,7 +30,6 @@ use crate::history::{History, Message, Role};
 use crate::identity::OperationId;
 use crate::providers::{ProviderError, ProviderTimeoutPhase, StreamEvent, ToolCall};
 use crate::store::HistoryStore as _;
-use crate::tools::FilteredToolView;
 use std::sync::Mutex;
 /// File-producing tool calls can stream thousands of argument fragments. A
 /// heartbeat keeps the frontend's volatile preparation state fresh without
@@ -77,68 +74,37 @@ impl AgentRunner {
                         ))
                     })?;
                 let spec = this.spec();
-                let view = FilteredToolView::new(&this.tools, &spec.allowed_tools());
-                let schemas = view.schemas();
-                let capabilities = snapshot_of(spec.name(), &view);
                 let plan = this.execution_context.plan_handle().for_prompt();
-                let system_message = build_system_message(
-                    spec.system_prompt(),
-                    this.execution_context.workspace_root(),
-                    this.execution_context.read_roots(),
-                    &capabilities,
-                    PromptExternalAccess::from(this.execution_context.external_access()),
-                );
-                let system_bytes = plain_message_bytes(&system_message);
-                let schema_bytes = serde_json::to_vec(&schemas)
-                    .map_err(|error| {
-                        AgentError::Configuration(format!(
-                            "unable to size tool schemas: {error}"
-                        ))
-                    })?
-                    .len();
-                let plan_bytes = plan
-                    .as_ref()
-                    .map_or(0, |plan| plain_message_bytes(plan));
-                let overhead_bytes = system_bytes
-                    .saturating_add(schema_bytes)
-                    .saturating_add(plan_bytes);
                 let mode = this.compaction_mode();
-                let resolved = spec.resolved_history_budget();
+                let RequestFrame {
+                    schemas,
+                    system_message,
+                    system_bytes,
+                    schema_bytes,
+                    plan_bytes,
+                    overhead_bytes,
+                    bound,
+                } = this.request_frame(spec.as_ref(), plan.as_deref(), mode)?;
+                let (context_tokens, max_output_tokens) = spec.automatic_budget_inputs();
+                let context_window_tokens = Some(context_tokens);
                 let mut automatic_sizing = None;
-                let mut context_window_tokens = spec.context_window_tokens();
                 let mut advertised_output_tokens = None;
                 let budget_source;
-                let budget = match resolved {
-                    ResolvedHistoryBudget::Explicit(bytes) => {
+                let budget = match bound {
+                    HistoryBound::Explicit(bytes) => {
                         budget_source = ContextBudgetSource::Explicit;
                         Some(bytes)
                     }
-                    ResolvedHistoryBudget::Automatic {
-                        context_tokens,
-                        max_output_tokens,
-                    } => {
-                        context_window_tokens = Some(context_tokens);
+                    HistoryBound::Automatic(sizing) => {
                         advertised_output_tokens = max_output_tokens;
-                        if mode.bounds_history() {
-                            let sizing = ResolvedHistoryBudget::automatic_sizing(
-                                context_tokens,
-                                max_output_tokens,
-                                system_bytes,
-                                schema_bytes,
-                                plan_bytes,
-                            )
-                            .ok_or_else(|| {
-                                AgentError::Configuration(format!(
-                                    "model context window ({context_tokens} tokens) is too small after output and request overhead"
-                                ))
-                            })?;
-                            automatic_sizing = Some(sizing);
-                            budget_source = ContextBudgetSource::Automatic;
-                            Some(sizing.history_budget_bytes)
-                        } else {
-                            budget_source = ContextBudgetSource::Unbounded;
-                            None
-                        }
+                        automatic_sizing = Some(sizing);
+                        budget_source = ContextBudgetSource::Automatic;
+                        Some(sizing.history_budget_bytes)
+                    }
+                    HistoryBound::Unbounded => {
+                        advertised_output_tokens = max_output_tokens;
+                        budget_source = ContextBudgetSource::Unbounded;
+                        None
                     }
                 };
 

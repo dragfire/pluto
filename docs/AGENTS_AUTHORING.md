@@ -46,7 +46,7 @@ replaces it on the next request without adding synthetic conversation messages.
 | `description` | none | Shown beside the name in `/agent` and the picker. |
 | `tools` | `"all"` | `"all"`, `"none"`, or a list of tool names. Registered tools include `read_file`, `list_directory`, `write_file`, `edit_file`, `search_files`, `bash`, `bash_output`, `bash_kill`, and the root-only delegation tools listed below. Naming `"bash"` in a list also allows `bash_output` and `bash_kill`. See [shell and background tool access](#shell-and-background-tool-access) and [filesystem write and revision guarantees](#filesystem-writes-and-revision-evidence). |
 | `budget` | see below | Per-prompt-turn resource limits. A TOML table, so it must come after every scalar key in the block. |
-| `max_history_bytes` | derived | Omit it: the budget is then sized from the serving model's context window, and re-sized on every model switch. |
+| `max_history_bytes` | derived | Omit it: the budget is then sized from the serving model's context window, and re-sized on every model switch. A value larger than the estimated room left in the model window is an [error, not a clamp](CONFIGURATION.md), as is a prompt and tool list that leave under 4 KiB for history. |
 
 An unknown key is an error, not a silently ignored setting — a `max_tokens` typo
 for `max_history_bytes` would otherwise run the agent under a limit nobody chose.

@@ -35,10 +35,8 @@ pub(crate) struct ContextAssembler<'a> {
 /// Provenance-aware history retention policy resolved for a running agent.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ResolvedHistoryBudget {
-    Automatic {
-        context_tokens: u32,
-        max_output_tokens: Option<u32>,
-    },
+    /// Sized from [`Agent::automatic_budget_inputs`](crate::agent::Agent::automatic_budget_inputs).
+    Automatic,
     Explicit(usize),
 }
 
@@ -50,8 +48,7 @@ impl ResolvedHistoryBudget {
         tool_schema_bytes: usize,
     ) -> Option<usize> {
         let overhead_bytes = system_bytes.saturating_add(tool_schema_bytes);
-        automatic_budget(context_tokens, max_output_tokens, overhead_bytes)
-            .map(|sizing| sizing.history_budget_bytes)
+        estimate_max_history_bytes(context_tokens, max_output_tokens, overhead_bytes)
     }
 
     pub(crate) fn automatic_sizing(
@@ -76,6 +73,17 @@ pub(crate) struct AutomaticBudgetSizing {
     pub(crate) safety_tokens: u32,
     pub(crate) overhead_bytes: usize,
     pub(crate) overhead_tokens: u32,
+}
+
+/// The history bytes that fit the window beside `overhead_bytes`, or `None`
+/// when less than [`MIN_AUTOMATIC_HISTORY_BYTES`] would remain.
+pub(crate) fn estimate_max_history_bytes(
+    context_tokens: u32,
+    max_output_tokens: Option<u32>,
+    overhead_bytes: usize,
+) -> Option<usize> {
+    automatic_budget(context_tokens, max_output_tokens, overhead_bytes)
+        .map(|sizing| sizing.history_budget_bytes)
 }
 
 fn automatic_budget(
@@ -134,7 +142,7 @@ pub(crate) fn explicit_context_limit_tokens(
     .ok()
 }
 
-const MIN_AUTOMATIC_HISTORY_BYTES: usize = 4 * 1024;
+pub(crate) const MIN_AUTOMATIC_HISTORY_BYTES: usize = 4 * 1024;
 
 /// Largest share of the context window reserved for the completion, as a
 /// divisor. A reservation past a quarter of the window is a catalog restating

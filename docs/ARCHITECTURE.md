@@ -602,7 +602,13 @@ policy before each provider request. Automatic sizing reserves bounded output
 and safety headroom, accounts for the system prompt, enabled tool schemas, and
 plan text, then converts the remaining input allowance with the fixed
 three-bytes-per-token estimator. Explicit `max_history_bytes` remains an
-independent history cap. The engine emits `ContextSnapshot` from the exact
+independent history cap, but a request whose cap exceeds the estimated room
+beside that overhead fails with `AgentError::Configuration` before any provider
+call, as does an automatic budget leaving under 4 KiB of history
+(`agent/runner/frame.rs`; the same check guards selection switches and runtime
+construction). `build_headless` fails on it. `build`, which serves interactive
+hosts, succeeds and records it in `CapabilityReport::request_budget`; the check
+before each request remains the guard. The engine emits `ContextSnapshot` from the exact
 assembled request view before fallback trimming; it includes the active
 request demand and byte cap, total original durable-history bytes (including
 the active tail), budget source,

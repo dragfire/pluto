@@ -4,6 +4,7 @@
 
 mod actor;
 mod compaction;
+mod frame;
 mod grants;
 mod selection;
 mod subagent;

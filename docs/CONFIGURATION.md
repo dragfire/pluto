@@ -149,7 +149,27 @@ is left for the provider to reject if it exceeds the model's window.
 
 Automatic sizing reserves output and safety headroom before budgeting active
 history, and accounts for the system prompt, enabled tool schemas, and plan
-text as request overhead. `/context` reports the engine's actual budget and
+text as request overhead.
+
+A request whose estimated size cannot fit the model window fails with an
+`invalid agent configuration` error before any provider call. An automatic
+budget fails when less than 4 KiB would remain for history. An explicit
+`max_history_bytes` fails in that case too, and when it exceeds the estimated
+cap (the automatic budget for the same request); it is never reduced to fit.
+The same check, without a plan, rejects a `/model` or `/agent` switch, leaving
+the current selection in place. A subagent that does not fit fails on its own.
+
+At startup the TUI and `pluto acp` still open an oversized selection and show a
+warning; prompts are refused until it fits. In the TUI, change it with `/model`
+or `/agent`. ACP has no in-session model switch, so change the configuration
+and restart. `pluto run` exits with the error instead. With compaction `off`,
+automatic budgets are not checked; explicit ones still are. The sizes are estimates at three bytes per
+token. To fix the error, use a larger-window model, correct
+`[ui] context_limit`, lower or remove `max_history_bytes`, or shorten the
+agent's prompt, tool list, or plan. With all tools, the built-in `build` agent
+needs a window of roughly 16K tokens.
+
+`/context` reports the engine's actual budget and
 pre-trim active demand, total retained original durable-history bytes
 (including the active tail), and any active summary checkpoint. Its
 bytes-per-token figure is the fixed conservative estimator; adaptive

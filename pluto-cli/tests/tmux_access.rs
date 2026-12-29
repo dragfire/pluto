@@ -1,5 +1,5 @@
-//! The interactive host's path policy: protected roots, configured read roots,
-//! and the startup warning for a bad root.
+//! The interactive host's startup policy: protected roots, configured read
+//! roots, and the startup warnings for a bad root or an oversized selection.
 
 #![cfg(unix)]
 
@@ -15,7 +15,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use access::{AccessFixture, PROTECTED_CONTENT, WORKSPACE_CONTENT};
-use mock_llm::MockLlm;
+use mock_llm::{MockLlm, Turn};
 use support::{IsolatedHome, LaunchSpec, TmuxSession, require_tmux};
 
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -95,4 +95,106 @@ type = "openai"
     assert!(done.contains("ACCESS_DONE"), "turn did not finish:\n{done}");
 
     fixture.assert_policy_held(&mock.conversation_requests());
+}
+
+/// An 8K window cannot hold the built-in `build` agent. `/resume` rebuilds the
+/// runtime through the same path as launch.
+#[test]
+fn tmux_starts_oversized_survives_a_rebuild_and_recovers_with_model() {
+    if !require_tmux("an oversized selection in the TUI") {
+        return;
+    }
+    let mock = MockLlm::serving(&[Turn::text("FITS_NOW")]);
+    let home = IsolatedHome::with_config(&format!(
+        r#"default_model = "mock/small"
+
+[model_catalog]
+auto_refresh = false
+metadata_enrichment = false
+
+[agent]
+active_provider = "mock"
+
+[models."mock/small"]
+max_context_size = 8000
+supports_tools = true
+model = "small"
+provider = "mock"
+
+[models."mock/big"]
+max_context_size = 200000
+supports_tools = true
+model = "big"
+provider = "mock"
+
+[providers.mock]
+api_key_env = "PLUTO_TEST_API_KEY"
+base_url = "{}"
+model = "small"
+type = "openai"
+"#,
+        mock.api_base_url()
+    ));
+    let workspace = home.path().to_path_buf();
+    let session = TmuxSession::start(
+        home,
+        LaunchSpec {
+            binary: Path::new(env!("CARGO_BIN_EXE_pluto")),
+            args: Vec::new(),
+            workspace: &workspace,
+            width: 170,
+            height: 50,
+            linger_after_exit: false,
+        },
+    )
+    .expect("launch Pluto in tmux");
+    let warned = |pane: &str| {
+        let pane = compact_ws(pane);
+        pane.contains("doesnotfittheestimatedmodelcontextwindowof8000tokens")
+            && pane.contains("Run/modeltochoose")
+    };
+    let expect = |what: &str, settled: &dyn Fn(&str) -> bool| {
+        let pane = session.capture_until(TIMEOUT, settled);
+        assert!(settled(&pane), "{what}:\n{pane}");
+        pane
+    };
+
+    let initial = expect("the app did not open with the warning", &|p| {
+        p.contains("│ ❯") && warned(p)
+    });
+    assert!(!compact_ws(&initial).contains("skippedreadroot"));
+
+    session.permit_failure("invalid agent configuration");
+    let refused = |p: &str| compact_ws(p).contains("invalidagentconfiguration");
+    session.send_text("first probe").expect("send prompt");
+    session.send_enter().expect("send enter");
+    expect("the prompt was not refused", &|p| {
+        refused(p) && p.contains("│ ❯") && !p.contains("Thinking")
+    });
+    assert!(mock.requests().is_empty(), "{:#?}", mock.requests());
+
+    session.send_text("/resume").expect("send resume");
+    session.send_enter().expect("send enter");
+    expect("the resume picker did not open", &|p| {
+        p.contains("Resume a past session") && p.contains("first probe")
+    });
+    session.send_enter().expect("choose the session");
+    // The error line is not restored, so its absence shows a rebuilt screen.
+    expect("the rebuild did not come back with the warning", &|p| {
+        !p.contains("Resume a past session") && !refused(p) && p.contains("│ ❯") && warned(p)
+    });
+    assert!(session.child_running());
+
+    session.send_text("/model mock/big").expect("send model");
+    session.send_enter().expect("send enter");
+    expect("the fitting model was not selected", &|p| {
+        p.contains("│ ❯") && compact_ws(p).contains("mock/big")
+    });
+    session.send_text("second probe").expect("send prompt");
+    session.send_enter().expect("send enter");
+    expect("the fitting model did not answer", &|p| {
+        p.contains("FITS_NOW") && !p.contains("Thinking")
+    });
+    assert_eq!(mock.requests().len(), 1);
+    assert_eq!(mock.requests()[0]["model"], "big");
 }

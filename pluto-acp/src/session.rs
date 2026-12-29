@@ -28,6 +28,10 @@ use crate::event_map::EventForwarder;
 /// client permission response must not hang server exit forever.
 const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// ACP has no in-session model switch, so the remedy is in the configuration.
+const OVERSIZED_SELECTION_HINT: &str =
+    "Set a model with a larger context window in Pluto's configuration and restart the agent.";
+
 /// Why a prompt stopped. The ACP `PromptResponse` carries a stop reason;
 /// engine/provider faults stay text so they can be returned as JSON-RPC errors.
 #[derive(Debug)]
@@ -100,7 +104,10 @@ impl SessionRuntime {
         });
 
         let forwarder = EventForwarder::new(Arc::clone(&session));
-        let warnings = parts.capability_report.warning_lines();
+        let mut warnings = parts.capability_report.warning_lines();
+        if parts.capability_report.request_budget.is_some() {
+            warnings.insert(1, OVERSIZED_SELECTION_HINT.to_string());
+        }
         if !warnings.is_empty()
             && let Err(error) = forwarder
                 .send_fresh_progress_notice(warnings.join("\n"))

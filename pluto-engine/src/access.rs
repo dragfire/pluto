@@ -105,8 +105,15 @@ impl std::fmt::Display for PathSourceFailure {
     }
 }
 
+/// The selected agent and model cannot fit a request in the model window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestBudgetFailure {
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CapabilityReport {
+    pub request_budget: Option<RequestBudgetFailure>,
     pub path_failures: Vec<PathSourceFailure>,
 }
 
@@ -117,21 +124,29 @@ const REPORT_PREFIX_BYTES: usize = 32;
 
 impl CapabilityReport {
     /// Warning lines for a host to show: at most 20 failures and a count of
-    /// the rest, 16 KiB in all, with control characters removed.
+    /// the rest, 16 KiB in all, with control characters removed. A request
+    /// budget failure comes first.
     pub fn warning_lines(&self) -> Vec<String> {
         let line_limit = REPORT_MAX_BYTES / (REPORT_MAX_ITEMS + 1) - REPORT_PREFIX_BYTES;
-        let mut lines = self
+        let budget = self
+            .request_budget
+            .iter()
+            .map(|failure| failure.reason.clone());
+        let paths = self
             .path_failures
             .iter()
+            .map(|failure| format!("skipped read root {failure}"));
+        let mut lines = budget
+            .chain(paths)
             .take(REPORT_MAX_ITEMS)
-            .map(|failure| {
-                let mut line =
-                    format!("skipped read root {failure}").replace(|c: char| c.is_control(), "?");
+            .map(|line| {
+                let mut line = line.replace(|c: char| c.is_control(), "?");
                 line.truncate(line.floor_char_boundary(line_limit));
                 line
             })
             .collect::<Vec<_>>();
-        let rest = self.path_failures.len().saturating_sub(REPORT_MAX_ITEMS);
+        let total = self.path_failures.len() + usize::from(self.request_budget.is_some());
+        let rest = total.saturating_sub(REPORT_MAX_ITEMS);
         if rest > 0 {
             lines.push(format!("and {rest} more"));
         }
@@ -420,6 +435,7 @@ mod tests {
             kind: PathFailureKind::NotADirectory,
         };
         let report = CapabilityReport {
+            request_budget: None,
             path_failures: vec![failure; 25],
         };
 
@@ -429,5 +445,27 @@ mod tests {
         assert_eq!(lines[20], "and 5 more");
         assert!(lines.iter().map(|line| line.len() + 32).sum::<usize>() <= 16 * 1024);
         assert!(lines.iter().all(|line| !line.contains('\u{1b}')));
+    }
+
+    #[test]
+    fn a_request_budget_failure_leads_the_report_within_the_same_bounds() {
+        let failure = PathSourceFailure {
+            path: "é".repeat(4_000),
+            source: PathFailureSource::ExtraReadRoot,
+            kind: PathFailureKind::NotADirectory,
+        };
+        let report = CapabilityReport {
+            request_budget: Some(RequestBudgetFailure {
+                reason: format!("too big\u{1b}{}", "é".repeat(4_000)),
+            }),
+            path_failures: vec![failure; 20],
+        };
+
+        let lines = report.warning_lines();
+
+        assert_eq!(lines.len(), 21);
+        assert!(lines[0].starts_with("too big?"), "{}", lines[0]);
+        assert_eq!(lines[20], "and 1 more");
+        assert!(lines.iter().map(|line| line.len() + 32).sum::<usize>() <= 16 * 1024);
     }
 }

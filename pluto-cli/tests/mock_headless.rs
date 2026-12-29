@@ -55,6 +55,23 @@ fn headless_applies_the_path_policy_and_reports_a_bad_root() {
     );
 }
 
+/// Nobody is there to change the selection, so the run stops at construction.
+#[test]
+fn an_oversized_selection_stops_the_run_before_any_request() {
+    let mock = MockLlm::serving(&[Turn::text("unreachable")]);
+    let run = Headless::new(&mock).context_limit(8_000).run("hello");
+
+    assert_ne!(run.exit_code, 0, "{}", run.summary());
+    assert!(
+        run.stderr
+            .contains("does not fit the estimated model context window of 8000 tokens"),
+        "{}",
+        run.stderr
+    );
+    assert!(mock.requests().is_empty(), "{:#?}", mock.requests());
+    assert!(run.events.is_empty(), "{}", run.summary());
+}
+
 /// The loop everything else depends on: a scripted call is dispatched, its
 /// result is fed back, and the next turn runs.
 #[test]

@@ -113,6 +113,8 @@ pub(crate) enum UiMessage {
 const RESIZE_PREVIEW_INTERVAL: Duration = Duration::from_millis(16);
 const RESIZE_FOLLOWUP_DELAY: Duration = Duration::from_millis(75);
 
+const OVERSIZED_SELECTION_HINT: &str = "Run /model to choose a model with a larger context window, or /agent to choose a smaller agent.";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LoopTimer {
     None,
@@ -213,6 +215,9 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
     }
     for line in capability_report.warning_lines() {
         state.note_session(&line);
+    }
+    if capability_report.request_budget.is_some() {
+        state.note_session(OVERSIZED_SELECTION_HINT);
     }
     if let Some(notice) = sandbox_notice(
         auto_approve,

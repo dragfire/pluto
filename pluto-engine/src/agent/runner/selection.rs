@@ -134,7 +134,8 @@ impl AgentRunner {
             .clone()
     }
 
-    /// Resolve a selection without applying it.
+    /// Resolve a selection without applying it, rejecting one whose requests
+    /// could not fit its model window.
     ///
     /// Separate from [`apply`] so a caller can reject a bad target at the moment
     /// the user asks, rather than at some later boundary where the error has no
@@ -145,7 +146,9 @@ impl AgentRunner {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        self.resolve_with_snapshot(selection, &snapshot)
+        let active = self.resolve_with_snapshot(selection, &snapshot)?;
+        self.check_request_budget(active.spec.as_ref())?;
+        Ok(active)
     }
 
     /// Hot-swap the live selection, taking effect on the next LLM call.
@@ -288,7 +291,7 @@ impl AgentRunner {
             Ok(()) => AgentEvent::ModelSwitchAccepted {
                 id: id.to_string(),
                 reasoning_effort,
-                context_tokens: self.spec().context_window_tokens().unwrap_or(0),
+                context_tokens: self.spec().automatic_budget_inputs().0,
             },
             Err(error) => AgentEvent::ModelSwitchRejected {
                 id: id.to_string(),

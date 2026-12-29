@@ -151,9 +151,10 @@ pub trait Agent: Send + Sync + std::fmt::Debug {
         ResolvedHistoryBudget::Explicit(self.max_history_bytes())
     }
 
-    fn context_window_tokens(&self) -> Option<u32> {
-        None
-    }
+    /// The serving model's context window in tokens, and its maximum output
+    /// when known. Automatic budgets are sized from these, and every budget is
+    /// checked against them before a request.
+    fn automatic_budget_inputs(&self) -> (u32, Option<u32>);
 }
 
 /// Reserved agent names — users cannot define agents with these names in TOML.
@@ -224,15 +225,15 @@ impl Agent for AgentSpec {
 
     fn resolved_history_budget(&self) -> ResolvedHistoryBudget {
         self.max_history_bytes.map_or(
-            ResolvedHistoryBudget::Automatic {
-                // Direct `AgentSpec` runners have no catalog resolver. Keep
-                // their historical unknown-model fallback; runtime-resolved
-                // agents replace this with catalog or configured metadata.
-                context_tokens: 200_000,
-                max_output_tokens: None,
-            },
+            ResolvedHistoryBudget::Automatic,
             ResolvedHistoryBudget::Explicit,
         )
+    }
+
+    /// Direct `AgentSpec` runners have no catalog resolver; runtime-resolved
+    /// agents replace this with catalog or configured metadata.
+    fn automatic_budget_inputs(&self) -> (u32, Option<u32>) {
+        (200_000, None)
     }
 }
 
