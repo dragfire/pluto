@@ -1,7 +1,8 @@
-//! The latest engine-owned context-sizing snapshot and its live compaction
-//! state. The UI displays the sizing decision; it never re-derives it.
+//! The latest engine-owned context-sizing snapshot, its live compaction state,
+//! and the session's prompt-cache figures. The UI displays the sizing decision;
+//! it never re-derives it.
 
-use pluto_engine::agent::{ContextBudgetSource, ContextSnapshot};
+use pluto_engine::agent::{CacheHit, CacheUsageSummary, ContextBudgetSource, ContextSnapshot};
 use pluto_engine::config::CompactionMode;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -12,9 +13,15 @@ pub(crate) struct ContextState {
     /// snapshot that `/context` reports.
     mode_override: Option<CompactionMode>,
     compacting: bool,
+    /// Outlives a model or agent switch; a session change builds a new screen.
+    cache: CacheUsageSummary,
 }
 
 impl ContextState {
+    pub(crate) fn cache_mut(&mut self) -> &mut CacheUsageSummary {
+        &mut self.cache
+    }
+
     pub(crate) fn snapshot(&self) -> Option<&ContextSnapshot> {
         self.snapshot.as_ref()
     }
@@ -180,7 +187,60 @@ impl ContextState {
                 "Summarization: disabled for this session after repeated failures".to_string(),
             );
         }
+        lines.extend(cache_lines(&self.cache));
         lines.join("\n")
+    }
+}
+
+fn cache_lines(cache: &CacheUsageSummary) -> Vec<String> {
+    let requests = cache.requests();
+    if requests == 0 {
+        return vec!["Prompt cache: no requests yet".to_string()];
+    }
+    let mut lines = Vec::new();
+    if cache.reported_requests() == 0 {
+        let noun = if requests == 1 { "request" } else { "requests" };
+        lines.push(format!(
+            "Prompt cache: not reported by the provider ({} {noun})",
+            grouped(requests)
+        ));
+    } else {
+        lines.push(match cache.hit() {
+            Some(hit) => {
+                let writes = match cache.cache_write_tokens() {
+                    0 => String::new(),
+                    written => format!(", {} written", grouped(written)),
+                };
+                format!(
+                    "Prompt cache: {} of {} input tokens ({} cached{writes})",
+                    hit_percent(hit),
+                    grouped(hit.input_tokens),
+                    grouped(hit.cached_tokens)
+                )
+            }
+            None => "Prompt cache: no input tokens reported".to_string(),
+        });
+        if cache.unreported_requests() > 0 {
+            lines.push(format!(
+                "Prompt cache coverage: reported by {} of {} requests",
+                grouped(cache.reported_requests()),
+                grouped(requests)
+            ));
+        }
+        if let Some(last) = cache.last_hit().filter(|_| requests > 1) {
+            lines.push(format!("Prompt cache, last request: {}", hit_percent(last)));
+        }
+    }
+    lines.push(
+        "Prompt cache scope: main requests this run, across model and agent switches".to_string(),
+    );
+    lines
+}
+
+fn hit_percent(hit: CacheHit) -> String {
+    match hit.percent() {
+        0 if hit.cached_tokens > 0 => "<1%".to_string(),
+        percent => format!("{percent}%"),
     }
 }
 

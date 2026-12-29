@@ -505,6 +505,7 @@ impl ChildView {
             }
             AgentEvent::ApprovalRequested { .. }
             | AgentEvent::AuxiliaryUsage { usage: None }
+            | AgentEvent::RequestUsageUnreported
             | AgentEvent::ContextSnapshot(_)
             | AgentEvent::PromptTurnComplete { .. }
             | AgentEvent::ChildrenWaitStarted

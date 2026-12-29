@@ -1469,6 +1469,132 @@ async fn resume_command_reinitializes_on_the_chosen_past_session() {
     exit_cleanly(&session);
 }
 
+/// The child and summary requests report large cache misses, so counting
+/// either one would move the rate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn context_reports_cache_use_of_root_requests_until_the_session_changes() {
+    if !require_tmux("tmux prompt-cache report") {
+        return;
+    }
+
+    let report = "## Summary\nDone.\n\n## Verification\n- none\n\n## Unresolved\nNone";
+    let mut turns = vec![
+        Turn::summary(compaction_briefing("CACHE-CHECKPOINT")).with_cached_usage(70_000, 0),
+        Turn::text("Delegating.")
+            .calling(
+                "delegate",
+                "delegate-call",
+                serde_json::json!({
+                    "agent": "build",
+                    "prompt": "CHILD-TASK",
+                    "title": "Child"
+                }),
+            )
+            .with_cached_usage(1_000, 800),
+        Turn::text(report)
+            .when_user_contains_once("CHILD-TASK")
+            .with_cached_usage(50_000, 0),
+        Turn::text("Collecting.")
+            .calling(
+                "subagent_result",
+                "result-call",
+                serde_json::json!({"mode": "all", "timeout_secs": 30}),
+            )
+            .with_cached_usage(1_000, 900),
+        Turn::text("ANSWER-1").without_usage(),
+    ];
+    // Compaction keeps the last 12 entries, so it needs many short turns.
+    turns.extend((2..=12).map(|n| {
+        Turn::text(format!("{} ANSWER-{n}", "word ".repeat(1_200)))
+            .text_chunk_chars(8_192)
+            .with_cached_usage(2_000, 1_000)
+    }));
+    let mock = MockLlm::serving_in_order(&turns);
+    let home = IsolatedHome::with_config(&format!(
+        r#"default_model = "mock/mock"
+
+[model_catalog]
+auto_refresh = false
+metadata_enrichment = false
+
+[agent]
+active_provider = "mock"
+
+[models."mock/mock"]
+max_context_size = 50000
+supports_tools = true
+model = "mock/replay"
+provider = "mock"
+
+[providers.mock]
+api_key_env = "PLUTO_TEST_API_KEY"
+base_url = "{}"
+model = "mock/replay"
+type = "openai"
+
+[context]
+compaction = "summarize"
+"#,
+        mock.api_base_url()
+    ));
+    let directory = tempfile::tempdir().expect("workspace");
+    let session = launch_openai(home, directory.path(), Vec::new());
+    wait_for_initial_composer(&session);
+
+    for n in 1..=12 {
+        session.send_text(&format!("prompt number {n}")).unwrap();
+        session.send_enter().unwrap();
+        let answer = format!("ANSWER-{n}");
+        let settled = session.capture_until(COMPACTION_TIMEOUT, turn_idle_with(&answer));
+        assert!(
+            turn_idle_with(&answer)(&settled),
+            "turn {n} did not settle:\n{settled}\n{}",
+            mock_fixture_diagnostics(&mock)
+        );
+    }
+    assert!(
+        !mock.summary_requests().is_empty(),
+        "the fixture must compact:\n{}",
+        mock_fixture_diagnostics(&mock)
+    );
+
+    session.send_text("/context").unwrap();
+    session.send_enter().unwrap();
+    let shown = session.capture_until(TIMEOUT, |pane| pane.contains("Prompt cache scope:"));
+    for line in [
+        "Prompt cache: 52% of 24,000 input tokens (12,700 cached)",
+        "Prompt cache coverage: reported by 13 of 14 requests",
+        "Prompt cache, last request: 50%",
+    ] {
+        assert!(
+            shown.contains(line),
+            "missing {line:?}:\n{shown}\n{}",
+            mock_fixture_diagnostics(&mock)
+        );
+    }
+
+    session.send_text("/resume").unwrap();
+    session.send_enter().unwrap();
+    let picker = session.capture_until(TIMEOUT, |pane| pane.contains("Resume a past session"));
+    assert!(picker.contains("prompt number 1"), "{picker}");
+    let requests_before_resume = mock.requests().len();
+    session.send_enter().unwrap();
+    let restored = session.capture_until(TIMEOUT, |pane| {
+        turn_idle_with("ANSWER-12")(pane)
+            && !pane.contains("Resume a past session")
+            && !pane.contains("Prompt cache")
+    });
+    assert!(!restored.contains("Prompt cache"), "{restored}");
+
+    session.send_text("/context").unwrap();
+    session.send_enter().unwrap();
+    let after = session.capture_until(TIMEOUT, |pane| pane.contains("Prompt cache"));
+    assert!(after.contains("Prompt cache: no requests yet"), "{after}");
+    assert_eq!(mock.requests().len(), requests_before_resume);
+
+    exit_cleanly(&session);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn escape_during_real_bash_kills_the_process_tree_and_restores_idle() {
     if !require_tmux("tmux Bash cancellation regression") {

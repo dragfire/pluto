@@ -1,0 +1,5 @@
+---
+source: pluto-cli/src/ui/view/tests.rs
+expression: "rows[start..=end.max(start)].join(\"\\n\")"
+---
+Prompt cache: no requests yet

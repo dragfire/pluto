@@ -2439,6 +2439,55 @@ fn frame_text(screen: &Screen, width: u16) -> Vec<String> {
         .collect()
 }
 
+#[test]
+fn golden_context_prompt_cache_states() {
+    let usage = |input_tokens, cached_input_tokens, cache_write_tokens| AgentEvent::StreamUsage {
+        input_tokens,
+        output_tokens: 1,
+        cached_input_tokens,
+        cache_write_tokens,
+    };
+    for (name, events) in [
+        ("none", vec![]),
+        (
+            "unreported",
+            vec![AgentEvent::RequestUsageUnreported, usage(1_000, None, 500)],
+        ),
+        ("one", vec![usage(1_000, Some(0), 0)]),
+        ("zero-input", vec![usage(0, Some(0), 0)]),
+        (
+            "partial",
+            vec![
+                usage(1_200_000, Some(1_092_000), 40_000),
+                AgentEvent::RequestUsageUnreported,
+                usage(100_000, Some(12), 0),
+            ],
+        ),
+    ] {
+        let mut screen = Screen::new();
+        for event in events {
+            screen.on_event(event);
+        }
+        let report = screen.context_report();
+        screen.on_progress(report);
+        for width in [100u16, 32] {
+            let rows = frame_text(&screen, width);
+            let start = rows
+                .iter()
+                .position(|row| row.contains("Prompt cache"))
+                .expect("the report names the prompt cache");
+            let end = rows
+                .iter()
+                .rposition(|row| row.contains("switches") || row.contains("no requests yet"))
+                .unwrap_or(rows.len() - 1);
+            insta::assert_snapshot!(
+                format!("context-cache-{name}-{width}"),
+                rows[start..=end.max(start)].join("\n")
+            );
+        }
+    }
+}
+
 /// The fault block promises "send a follow-up to resume from saved history".
 /// It has to still be there afterwards. A live `LiveContent::Error` is replaced
 /// by the next submission, so the block deleted itself the instant the user did

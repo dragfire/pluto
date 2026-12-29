@@ -71,6 +71,7 @@ struct FileReleaseGate {
 struct ScriptedUsage {
     prompt_tokens: u64,
     completion_tokens: u64,
+    cached_tokens: u64,
 }
 
 /// How a request for a turn fails. Mirrors `mock-llm`'s `Fault`.
@@ -169,6 +170,18 @@ impl Turn {
         self.usage = Some(ScriptedUsage {
             prompt_tokens: input_tokens,
             completion_tokens: output_tokens,
+            cached_tokens: 0,
+        });
+        self.omit_usage = false;
+        self
+    }
+
+    /// Report input tokens of which `cached_tokens` came from the cache.
+    pub fn with_cached_usage(mut self, input_tokens: u64, cached_tokens: u64) -> Self {
+        self.usage = Some(ScriptedUsage {
+            prompt_tokens: input_tokens,
+            completion_tokens: 1,
+            cached_tokens,
         });
         self.omit_usage = false;
         self

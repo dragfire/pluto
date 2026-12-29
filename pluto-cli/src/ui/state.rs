@@ -922,6 +922,7 @@ fn reduce_agent(model: &mut Screen, event: AgentEvent) -> Effects {
         | AgentEvent::ToolStarted { .. }
         | AgentEvent::ToolResult { .. }
         | AgentEvent::StreamUsage { .. }
+        | AgentEvent::RequestUsageUnreported
         | AgentEvent::AuxiliaryUsage { .. }
         | AgentEvent::ContextSnapshot(_)
         | AgentEvent::BudgetExhausted { .. }
@@ -4342,7 +4343,7 @@ mod tests {
             .expect("/context records its report in the transcript");
         assert_eq!(
             report,
-            "Context sizing has not been measured for the current model yet.\nCompaction mode: reported with the next sizing snapshot"
+            "Context sizing has not been measured for the current model yet.\nCompaction mode: reported with the next sizing snapshot\nPrompt cache: no requests yet"
         );
     }
 
@@ -4355,7 +4356,7 @@ mod tests {
         state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::StreamUsage {
             input_tokens: 53_123,
             output_tokens: 456,
-            cached_input_tokens: 0,
+            cached_input_tokens: Some(0),
             cache_write_tokens: 0,
         })));
         state.reduce(UiEvent::App(PlutoEvent::Agent(
@@ -4415,6 +4416,54 @@ mod tests {
     }
 
     #[test]
+    fn prompt_cache_counts_only_root_requests_and_outlives_a_model_switch() {
+        let usage = |input_tokens, cached_input_tokens| AgentEvent::StreamUsage {
+            input_tokens,
+            output_tokens: 1,
+            cached_input_tokens,
+            cache_write_tokens: 0,
+        };
+        let child = |event| AgentEvent::Subagent {
+            id: SubagentId::try_from(format!("sa_{:032x}", 7)).unwrap(),
+            ordinal: 1,
+            event: Box::new(SubagentEvent::Inner(Box::new(event))),
+        };
+        let auxiliary = AgentEvent::AuxiliaryUsage {
+            usage: Some(pluto_engine::providers::TokenUsage {
+                input_tokens: 70_000,
+                cached_input_tokens: Some(70_000),
+                ..Default::default()
+            }),
+        };
+        let mut state = UiState::new(test_registry());
+        state.start_session("root");
+        for event in [
+            usage(100, Some(80)),
+            child(usage(50_000, Some(0))),
+            child(AgentEvent::RequestUsageUnreported),
+            auxiliary,
+            usage(1_000, None),
+            AgentEvent::RequestUsageUnreported,
+        ] {
+            state.reduce(UiEvent::App(PlutoEvent::Agent(event)));
+        }
+        state
+            .screen_mut()
+            .invalidate_context_for_model_switch(8_192);
+        state.reduce(UiEvent::App(PlutoEvent::Agent(usage(100, Some(0)))));
+
+        let report = state.screen().context_report();
+        let cache = &report[report.find("Prompt cache").expect("cache lines")..];
+        assert_eq!(
+            cache,
+            "Prompt cache: 40% of 200 input tokens (80 cached)\n\
+             Prompt cache coverage: reported by 2 of 4 requests\n\
+             Prompt cache, last request: 0%\n\
+             Prompt cache scope: main requests this run, across model and agent switches"
+        );
+    }
+
+    #[test]
     fn child_usage_adds_to_session_spend_without_changing_root_context_or_double_counting_terminal()
     {
         fn event(id: SubagentId, ordinal: u16, event: SubagentEvent) -> AgentEvent {
@@ -4441,7 +4490,7 @@ mod tests {
         state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::StreamUsage {
             input_tokens: 500,
             output_tokens: 50,
-            cached_input_tokens: 0,
+            cached_input_tokens: Some(0),
             cache_write_tokens: 0,
         })));
         let first = SubagentId::try_from(format!("sa_{:032x}", 31)).unwrap();
@@ -4492,7 +4541,7 @@ mod tests {
             SubagentEvent::Inner(Box::new(AgentEvent::StreamUsage {
                 input_tokens: 100,
                 output_tokens: 10,
-                cached_input_tokens: 40,
+                cached_input_tokens: Some(40),
                 cache_write_tokens: 3,
             })),
         ))));
@@ -4503,7 +4552,7 @@ mod tests {
                 usage: Some(pluto_engine::providers::TokenUsage {
                     input_tokens: 200,
                     output_tokens: 20,
-                    cached_input_tokens: 75,
+                    cached_input_tokens: Some(75),
                     cache_write_tokens: 4,
                 }),
             })),
@@ -4515,7 +4564,7 @@ mod tests {
             SubagentEvent::Inner(Box::new(AgentEvent::StreamUsage {
                 input_tokens: 9_000,
                 output_tokens: 900,
-                cached_input_tokens: 0,
+                cached_input_tokens: Some(0),
                 cache_write_tokens: 0,
             })),
         ))));
@@ -4525,7 +4574,7 @@ mod tests {
             SubagentEvent::Inner(Box::new(AgentEvent::StreamUsage {
                 input_tokens: 8_000,
                 output_tokens: 800,
-                cached_input_tokens: 0,
+                cached_input_tokens: Some(0),
                 cache_write_tokens: 0,
             })),
         ))));
@@ -4673,7 +4722,7 @@ mod tests {
         state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::StreamUsage {
             input_tokens: 500,
             output_tokens: 50,
-            cached_input_tokens: 0,
+            cached_input_tokens: Some(0),
             cache_write_tokens: 0,
         })));
         state.restore_subagents([first.clone(), second.clone()]);
@@ -4791,7 +4840,7 @@ mod tests {
         state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::StreamUsage {
             input_tokens: 900,
             output_tokens: 90,
-            cached_input_tokens: 0,
+            cached_input_tokens: Some(0),
             cache_write_tokens: 0,
         })));
         state.restore_identified_transcript(&root_entries, 20);
@@ -4937,7 +4986,7 @@ mod tests {
         state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::StreamUsage {
             input_tokens: 53_123,
             output_tokens: 456,
-            cached_input_tokens: 0,
+            cached_input_tokens: Some(0),
             cache_write_tokens: 0,
         })));
 
@@ -5141,7 +5190,7 @@ mod tests {
         state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::StreamUsage {
             input_tokens: 53_123,
             output_tokens: 456,
-            cached_input_tokens: 0,
+            cached_input_tokens: Some(0),
             cache_write_tokens: 0,
         })));
         state
@@ -5180,7 +5229,7 @@ mod tests {
         state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::StreamUsage {
             input_tokens: 9_876,
             output_tokens: 123,
-            cached_input_tokens: 0,
+            cached_input_tokens: Some(0),
             cache_write_tokens: 0,
         })));
         assert_eq!(state.screen().tokens().context_limit(), 256_000);
@@ -5650,7 +5699,7 @@ mod tests {
             UiEvent::App(PlutoEvent::Agent(AgentEvent::StreamUsage {
                 input_tokens: 1,
                 output_tokens: 2,
-                cached_input_tokens: 0,
+                cached_input_tokens: Some(0),
                 cache_write_tokens: 0,
             })),
             now,

@@ -426,7 +426,7 @@ pub fn apply(screen: &mut Screen, step: &Step, seq: usize, fixture: &mut Fixture
         Step::Usage(input_tokens, output_tokens) => screen.on_event(AgentEvent::StreamUsage {
             input_tokens: *input_tokens,
             output_tokens: *output_tokens,
-            cached_input_tokens: 0,
+            cached_input_tokens: None,
             cache_write_tokens: 0,
         }),
         Step::Error(message) => screen.on_event(AgentEvent::Error(message.clone())),

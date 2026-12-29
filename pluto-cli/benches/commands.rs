@@ -172,7 +172,7 @@ fn context_window_statusline(c: &mut Criterion) {
                 state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::StreamUsage {
                     input_tokens: 530_000,
                     output_tokens: 1_024,
-                    cached_input_tokens: 0,
+                    cached_input_tokens: Some(0),
                     cache_write_tokens: 0,
                 })));
                 state

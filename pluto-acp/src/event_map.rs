@@ -272,12 +272,14 @@ impl EventForwarder {
                      ({} cached input, {} cache writes)",
                     usage.input_tokens,
                     usage.output_tokens,
-                    usage.cached_input_tokens,
+                    usage.cached_input_tokens.unwrap_or(0),
                     usage.cache_write_tokens,
                 ))
                 .await
             }
-            AgentEvent::AuxiliaryUsage { usage: None } | AgentEvent::ContextSnapshot(_) => Ok(()),
+            AgentEvent::AuxiliaryUsage { usage: None }
+            | AgentEvent::RequestUsageUnreported
+            | AgentEvent::ContextSnapshot(_) => Ok(()),
             AgentEvent::BudgetWarning(warning) => {
                 self.send_notice(format!("Budget warning: {warning:?}"))
                     .await
@@ -561,7 +563,9 @@ impl EventForwarder {
             AgentEvent::ReasoningChunk(text) => {
                 self.send_child_chunk(&child_id, text, true).await
             }
-            AgentEvent::ToolCallPreparing { .. } | AgentEvent::ContextSnapshot(_) => Ok(()),
+            AgentEvent::ToolCallPreparing { .. }
+            | AgentEvent::RequestUsageUnreported
+            | AgentEvent::ContextSnapshot(_) => Ok(()),
             AgentEvent::ApprovalRequested {
                 request_id,
                 issuing_message_id,
@@ -671,6 +675,7 @@ impl EventForwarder {
                 cached_input_tokens,
                 cache_write_tokens,
             } => {
+                let cached_input_tokens = cached_input_tokens.unwrap_or(0);
                 if let Some(attachment) = self.children.get_mut(&child_id) {
                     attachment.usage.model_requests =
                         attachment.usage.model_requests.saturating_add(1);

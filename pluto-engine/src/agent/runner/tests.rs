@@ -4178,7 +4178,7 @@ impl crate::agent::child::SubagentRuntimeBridge for TokenWakeRuntime {
                         ceiling.charge(Some(&crate::providers::TokenUsage {
                             input_tokens: usage.reported_input_tokens,
                             output_tokens: usage.reported_output_tokens,
-                            cached_input_tokens: usage.cached_input_tokens,
+                            cached_input_tokens: Some(usage.cached_input_tokens),
                             cache_write_tokens: usage.cache_write_tokens,
                         }));
                     }
@@ -4301,7 +4301,7 @@ impl crate::providers::LlmProvider for BlockingUsageProvider {
                 usage: Some(crate::providers::TokenUsage {
                     input_tokens: 8,
                     output_tokens: 4,
-                    cached_input_tokens: 3,
+                    cached_input_tokens: Some(3),
                     cache_write_tokens: 1,
                 }),
             });

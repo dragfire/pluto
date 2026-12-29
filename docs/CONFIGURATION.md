@@ -183,6 +183,29 @@ pre-trim byte demand, effective budget, overhead, and the compaction threshold.
 It is a transcript command and can be used while a turn is running without
 releasing the busy state.
 
+### Prompt cache figures
+
+`/context` ends with what the provider reported about its prompt cache:
+
+- `Prompt cache: 40% of 200 input tokens (80 cached)` is total cached input
+  over total input, weighted by tokens. Cache writes are appended when the
+  provider reports any.
+- `coverage` appears when some requests did not report a cached count. Those
+  requests are left out of the rate and the totals.
+- `last request` shows the latest request alone, which exposes a recent drop
+  that the total hides. It is omitted when that request reported no count.
+- `not reported by the provider` means no request carried a count. It does not
+  mean nothing was cached. A reported 0 shows as `0%`.
+
+Only the root agent's finished model requests count. Subagent, summarization,
+and other auxiliary requests do not, and neither do failed, retried, or
+cancelled ones. The figures survive `/model` and `/agent` switches. They are not
+saved: they cover this process's view of the session, and start again after
+`/resume`, a new session, or a restart.
+
+The provider decides what is cached, how long it stays cached, and what it
+costs. Pluto only reports it.
+
 ## Top-level keys
 
 | Key | Values | Default |

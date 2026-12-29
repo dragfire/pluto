@@ -15,6 +15,7 @@ use crate::providers::ProviderError;
 use crate::tools::ToolError;
 
 mod budget;
+mod cache_usage;
 mod catalog;
 pub(crate) mod child;
 mod compaction;
@@ -30,6 +31,7 @@ pub use budget::{
     BudgetKind, BudgetUsage, BudgetWarning, DEFAULT_MAX_ACTIVE_SECS, DEFAULT_MAX_MODEL_REQUESTS,
     DEFAULT_MAX_MODEL_SILENCE_SECS, PromptTurnBudget,
 };
+pub use cache_usage::{CacheHit, CacheUsageSummary};
 pub use catalog::{
     AgentCatalog, AgentCatalogBuilder, AgentCatalogError, AgentDefinition, AgentLoadFailure,
     AgentSource,

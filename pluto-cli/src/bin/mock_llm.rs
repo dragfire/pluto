@@ -102,6 +102,7 @@ fn default_text_chunk_chars() -> usize {
 struct ScriptedUsage {
     prompt_tokens: u64,
     completion_tokens: u64,
+    cached_tokens: u64,
 }
 
 /// A provider failure to inject, so a test can tell a retry from a duplicate.
@@ -1244,7 +1245,7 @@ fn usage_chunk(scripted: Option<&ScriptedUsage>) -> StreamChunk {
         .map(|usage| (usage.prompt_tokens, usage.completion_tokens))
         .unwrap_or((1_000, 250));
     let (cached_tokens, cache_write_tokens) = if scripted.is_some() {
-        (0, 0)
+        (scripted.map_or(0, |usage| usage.cached_tokens), 0)
     } else {
         (800, 200)
     };
@@ -1260,7 +1261,7 @@ fn usage_chunk(scripted: Option<&ScriptedUsage>) -> StreamChunk {
         // nesting is proven through real SSE framing and real parsing — a
         // hand-built `ChunkUsage` would prove only that the struct round-trips.
         prompt_tokens_details: Some(pluto_engine::providers::openai_types::PromptTokensDetails {
-            cached_tokens,
+            cached_tokens: Some(cached_tokens),
             cache_write_tokens,
         }),
     });

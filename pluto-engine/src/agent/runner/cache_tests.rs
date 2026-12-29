@@ -6,12 +6,13 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use crate::agent::{
-    Agent, AgentEvent, AgentSpec, PromptTurnBudget, ResolvedHistoryBudget, ToolFilter,
+    Agent, AgentEvent, AgentRunner, AgentSpec, PromptTurnBudget, ResolvedHistoryBudget, ToolFilter,
 };
-use crate::config::{CompactionMode, InstructionsConfig};
+use crate::config::{CompactionMode, InstructionsConfig, RetryConfig};
 use crate::context::{ContextAssembler, message_bytes};
 use crate::history::History;
 use crate::instructions::runner_tests::{Harness, Step, Workspace};
+use crate::providers::{StopReason, StreamEvent, TokenUsage};
 use crate::store::{Message, Role, assert_extends, first_divergence, msg_bytes};
 
 /// The request without its trailing plan message, and that message.
@@ -194,6 +195,18 @@ async fn compaction_keeps_the_system_message_and_requests_append_again_after_it(
 
     assert_eq!(compactions(&harness), 1);
     let requests = harness.requests();
+    // `requests` leaves the summarization request out, and so must the reports.
+    let usage_reports = harness
+        .seen_events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                AgentEvent::StreamUsage { .. } | AgentEvent::RequestUsageUnreported
+            )
+        })
+        .count();
+    assert_eq!(usage_reports, requests.len());
     let checkpointed = requests
         .iter()
         .position(|request| {
@@ -547,4 +560,147 @@ async fn a_reloaded_session_repeats_its_history_byte_for_byte() {
     assert_extends(&before, &after, "first request after reload");
     // The reply to that request, and the new prompt.
     assert_eq!(after.len(), before.len() + 2);
+}
+
+/// One scripted provider response per request, in order.
+#[derive(Debug, Clone, Copy)]
+enum Attempt {
+    Rejected,
+    EndsWithoutDone,
+    CachedMiss,
+    CacheNotReported,
+    FailsAfterText,
+    Hangs,
+}
+
+#[derive(Debug)]
+struct Attempts(std::sync::Mutex<std::collections::VecDeque<Attempt>>);
+
+impl crate::registry::Named for Attempts {
+    fn name(&self) -> &'static str {
+        "attempts"
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::providers::LlmProvider for Attempts {
+    async fn stream(
+        &self,
+        _history: &[Message],
+        _tools: &[Value],
+        _options: crate::providers::LlmRequestOptions,
+    ) -> crate::providers::Result<crate::providers::TokenStream> {
+        let attempt = self.0.lock().unwrap().pop_front().expect("unscripted");
+        let rejected = || crate::providers::ProviderError::Rejected {
+            provider: "attempts".to_string(),
+            status: 503,
+            message: "busy".to_string(),
+            hint: String::new(),
+        };
+        if matches!(attempt, Attempt::Rejected) {
+            return Err(rejected());
+        }
+        Ok(Box::pin(async_stream::stream! {
+            yield Ok(StreamEvent::TextChunk("text".to_string()));
+            match attempt {
+                Attempt::Rejected | Attempt::EndsWithoutDone => {}
+                Attempt::CachedMiss | Attempt::CacheNotReported => yield Ok(StreamEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                    usage: Some(TokenUsage {
+                        input_tokens: 10,
+                        cached_input_tokens: matches!(attempt, Attempt::CachedMiss).then_some(0),
+                        ..TokenUsage::default()
+                    }),
+                }),
+                Attempt::FailsAfterText => yield Err(rejected()),
+                Attempt::Hangs => std::future::pending().await,
+            }
+        }))
+    }
+}
+
+#[tokio::test]
+async fn only_a_finished_request_reports_usage_and_reports_it_once() {
+    let provider = Arc::new(Attempts(std::sync::Mutex::new(
+        [
+            Attempt::Rejected,
+            Attempt::EndsWithoutDone,
+            Attempt::CachedMiss,
+            Attempt::CacheNotReported,
+            Attempt::FailsAfterText,
+            Attempt::Hangs,
+        ]
+        .into(),
+    )));
+    let mut providers: crate::providers::LlmProviderRegistry = crate::registry::Registry::new();
+    providers.register("attempts", provider);
+    let (event_tx, mut events) = tokio::sync::mpsc::channel(256);
+    let (input_tx, input_rx) = tokio::sync::mpsc::channel(16);
+    let workspace = Workspace::new();
+    let runner = Arc::new(
+        AgentRunner::new(
+            Arc::new(History::in_memory().await.unwrap()),
+            providers,
+            crate::registry::Registry::new(),
+            workspace.context(),
+            event_tx,
+            input_tx,
+            Arc::new(AgentSpec {
+                name: "test".to_string(),
+                provider: "attempts".to_string(),
+                system_prompt: "test".to_string(),
+                tools: ToolFilter::All,
+                budget: PromptTurnBudget::default(),
+                max_history_bytes: None,
+            }),
+        )
+        .with_retry_policy(RetryConfig::new(2, 1, 2).unwrap()),
+    );
+    let looping = Arc::clone(&runner);
+    let running = tokio::spawn(async move { looping.run_loop("reports", input_rx).await });
+
+    let mut reports = Vec::new();
+    for turn in [
+        "retried",
+        "reported",
+        "no cache count",
+        "failed",
+        "cancelled",
+    ] {
+        runner.prompt(turn.to_string()).await.unwrap();
+        let mut seen = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                match events.recv().await.expect("the runner is alive") {
+                    AgentEvent::StreamUsage {
+                        cached_input_tokens,
+                        ..
+                    } => seen.push(Some(cached_input_tokens)),
+                    AgentEvent::RequestUsageUnreported => seen.push(None),
+                    AgentEvent::TextChunk(_) if turn == "cancelled" => {
+                        runner.cancel().await.unwrap();
+                    }
+                    AgentEvent::PromptTurnComplete { .. }
+                    | AgentEvent::PromptTurnCancelled
+                    | AgentEvent::Error(_) => break,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("the turn ends");
+        reports.push((turn, seen));
+    }
+    running.abort();
+
+    assert_eq!(
+        reports,
+        [
+            ("retried", vec![None]),
+            ("reported", vec![Some(Some(0))]),
+            ("no cache count", vec![Some(None)]),
+            ("failed", vec![]),
+            ("cancelled", vec![]),
+        ]
+    );
 }

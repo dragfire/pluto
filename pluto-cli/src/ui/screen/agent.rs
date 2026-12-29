@@ -77,14 +77,17 @@ impl Screen {
             AgentEvent::StreamUsage {
                 input_tokens,
                 output_tokens,
-                // The status line reports how full the window is and what the
-                // session spent; the cached share changes neither. Bound and
-                // dropped here rather than stored: a field kept "for later" is
-                // a field no producer consumes, which is dead code behind an
-                // `#[allow]` waiting to happen.
-                cached_input_tokens: _,
-                cache_write_tokens: _,
-            } => self.tokens.record_usage(input_tokens, output_tokens),
+                cached_input_tokens,
+                cache_write_tokens,
+            } => {
+                self.tokens.record_usage(input_tokens, output_tokens);
+                self.context.cache_mut().record(
+                    input_tokens,
+                    cached_input_tokens,
+                    cache_write_tokens,
+                );
+            }
+            AgentEvent::RequestUsageUnreported => self.context.cache_mut().record_unreported(),
             AgentEvent::AuxiliaryUsage { usage } => {
                 if let Some(usage) = usage {
                     self.tokens

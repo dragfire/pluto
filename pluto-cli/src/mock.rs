@@ -160,10 +160,9 @@ pub enum FixtureAction {
     StreamUsage {
         input_tokens: u64,
         output_tokens: u64,
-        /// Defaulted so existing fixtures stay valid: a fixture that predates
-        /// cache accounting means "no cache activity", which is exactly zero.
+        /// Omitted means not reported; an explicit 0 is a reported miss.
         #[serde(default)]
-        cached_input_tokens: u64,
+        cached_input_tokens: Option<u64>,
         #[serde(default)]
         cache_write_tokens: u64,
     },
@@ -616,7 +615,7 @@ fn events_for(script: MockScript) -> Vec<AgentEvent> {
             AgentEvent::StreamUsage {
                 input_tokens: 12,
                 output_tokens: 18,
-                cached_input_tokens: 0,
+                cached_input_tokens: Some(0),
                 cache_write_tokens: 0,
             },
             AgentEvent::PromptTurnComplete {
@@ -632,7 +631,7 @@ fn events_for(script: MockScript) -> Vec<AgentEvent> {
             AgentEvent::StreamUsage {
                 input_tokens: 20,
                 output_tokens: 14,
-                cached_input_tokens: 0,
+                cached_input_tokens: Some(0),
                 cache_write_tokens: 0,
             },
             AgentEvent::PromptTurnComplete {
@@ -656,7 +655,7 @@ fn events_for(script: MockScript) -> Vec<AgentEvent> {
             AgentEvent::StreamUsage {
                 input_tokens: 16,
                 output_tokens: 12,
-                cached_input_tokens: 0,
+                cached_input_tokens: Some(0),
                 cache_write_tokens: 0,
             },
             AgentEvent::PromptTurnComplete {
@@ -679,7 +678,7 @@ fn events_for(script: MockScript) -> Vec<AgentEvent> {
             AgentEvent::StreamUsage {
                 input_tokens: 22,
                 output_tokens: 9,
-                cached_input_tokens: 0,
+                cached_input_tokens: Some(0),
                 cache_write_tokens: 0,
             },
             AgentEvent::Notice("the model request ended without a reply".to_string()),

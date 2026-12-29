@@ -433,6 +433,11 @@ impl AgentRunner {
                                             reasoning_text,
                                             calls.clone(),
                                         ).await?;
+                                        tokio::select! {
+                                            biased;
+                                            _ = cancel_token.cancelled() => {}
+                                            result = this.emit(AgentEvent::RequestUsageUnreported) => result?,
+                                        }
                                         output.input(AgentInput::LlmCompleted {
                                             calls,
                                             issuing_message_id,
@@ -505,29 +510,30 @@ impl AgentRunner {
                                                 output_tokens = usage.as_ref().map(|usage| usage.output_tokens),
                                                 "context request usage observation"
                                             );
-                                            if let Some(usage) = &usage {
-                                                let usage_event = this.emit(AgentEvent::StreamUsage {
+                                            let usage_event = this.emit(match &usage {
+                                                Some(usage) => AgentEvent::StreamUsage {
                                                     input_tokens: usage.input_tokens,
                                                     output_tokens: usage.output_tokens,
                                                     cached_input_tokens: usage.cached_input_tokens,
                                                     cache_write_tokens: usage.cache_write_tokens,
-                                                });
-                                                tokio::select! {
-                                                    biased;
-                                                    _ = cancel_token.cancelled() => {
-                                                        save_assistant_turn(
-                                                            this.history_store.as_ref(),
-                                                            &session_id,
-                                                            assistant_text.clone(),
-                                                            reasoning_text.clone(),
-                                                            calls.clone(),
-                                                        )
-                                                        .await?;
-                                                        input_tx.send(AgentInput::LlmCancelled).await?;
-                                                        return Ok::<(), AgentError>(());
-                                                    }
-                                                    result = usage_event => result?,
+                                                },
+                                                None => AgentEvent::RequestUsageUnreported,
+                                            });
+                                            tokio::select! {
+                                                biased;
+                                                _ = cancel_token.cancelled() => {
+                                                    save_assistant_turn(
+                                                        this.history_store.as_ref(),
+                                                        &session_id,
+                                                        assistant_text.clone(),
+                                                        reasoning_text.clone(),
+                                                        calls.clone(),
+                                                    )
+                                                    .await?;
+                                                    input_tx.send(AgentInput::LlmCancelled).await?;
+                                                    return Ok::<(), AgentError>(());
                                                 }
+                                                result = usage_event => result?,
                                             }
                                             if let Err(error) = this.validate_model_tool_calls(&calls) {
                                                 save_assistant_turn(

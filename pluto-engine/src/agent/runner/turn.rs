@@ -799,7 +799,7 @@ pub(super) fn record_source_response(
         .saturating_add(reported.output_tokens);
     usage.cached_input_tokens = usage
         .cached_input_tokens
-        .saturating_add(reported.cached_input_tokens);
+        .saturating_add(reported.cached_input_tokens.unwrap_or(0));
     usage.cache_write_tokens = usage
         .cache_write_tokens
         .saturating_add(reported.cache_write_tokens);

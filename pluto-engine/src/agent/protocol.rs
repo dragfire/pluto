@@ -566,8 +566,9 @@ pub enum AgentEvent {
         /// The share of `input_tokens` the provider served from cache. Carried
         /// so a frontend can distinguish a turn that resent a large context
         /// cheaply from one that paid full price for it — the two are the same
-        /// number in `input_tokens` and very different in what they cost.
-        cached_input_tokens: u64,
+        /// number in `input_tokens` and very different in what they cost. `None`
+        /// when the provider reported no count.
+        cached_input_tokens: Option<u64>,
         /// Input tokens written to cache on this request. Carried alongside the
         /// read count rather than folded into it: a run that writes the cache
         /// on every request and reads it on none is paying a premium for
@@ -576,6 +577,9 @@ pub enum AgentEvent {
         /// exhaustion, which is exactly the run that never gets diagnosed.
         cache_write_tokens: u64,
     },
+    /// A main-agent model request finished without any usage. Sent in place of
+    /// `StreamUsage`, so each finished request yields exactly one of the two.
+    RequestUsageUnreported,
     /// Usage from an engine-owned request. Adds to spend totals without
     /// changing the latest user-request context occupancy.
     AuxiliaryUsage {

@@ -1786,8 +1786,38 @@ mod tests {
         assert_eq!(usage.output_tokens, 56);
         // Absent details read as zero, not as an error: a provider that does
         // not report caching is not a protocol violation.
-        assert_eq!(usage.cached_input_tokens, 0);
+        assert_eq!(usage.cached_input_tokens, None);
         assert_eq!(usage.cache_write_tokens, 0);
+    }
+
+    #[test]
+    fn a_missing_cached_count_is_distinct_from_an_explicit_zero() {
+        for (details, expected) in [
+            ("", None),
+            (r#","prompt_tokens_details":null"#, None),
+            (r#","prompt_tokens_details":{}"#, None),
+            (r#","prompt_tokens_details":{"cache_write_tokens":4}"#, None),
+            (r#","prompt_tokens_details":{"cached_tokens":null}"#, None),
+            (r#","prompt_tokens_details":{"cached_tokens":0}"#, Some(0)),
+            (r#","prompt_tokens_details":{"cached_tokens":7}"#, Some(7)),
+        ] {
+            let mut parser = OpenAiParser::new();
+            let chunk = format!(
+                r#"{{"choices":[],"usage":{{"prompt_tokens":10,"completion_tokens":1{details}}}}}"#
+            );
+            let mut events = parser.parse_event(event(&chunk)).unwrap();
+            events.extend(parser.parse_event(event("[DONE]")).unwrap());
+            let usage = events
+                .iter()
+                .find_map(|e| match e {
+                    StreamEvent::Done { usage, .. } => usage.clone(),
+                    _ => None,
+                })
+                .expect("Done must carry usage");
+
+            assert_eq!(usage.cached_input_tokens, expected, "details {details:?}");
+            assert_eq!(usage.input_tokens, 10, "details {details:?}");
+        }
     }
 
     /// The nesting is the whole point, and it is easy to get wrong from a
@@ -1813,13 +1843,13 @@ mod tests {
             })
             .expect("stream must finish with Done")
             .expect("Done must carry usage");
-        assert_eq!(usage.cached_input_tokens, 128);
+        assert_eq!(usage.cached_input_tokens, Some(128));
         assert_eq!(usage.cache_write_tokens, 64);
         // Cached tokens are a *share of* the prompt tokens, not additional to
         // them. Asserting this pins the interpretation: a reader who assumed
         // otherwise would double-count every cached request.
         assert_eq!(usage.input_tokens, 194);
-        assert!(usage.cached_input_tokens <= usage.input_tokens);
+        assert!(usage.cached_input_tokens <= Some(usage.input_tokens));
     }
 
     /// `audio_tokens` is real and unread. A details object carrying only fields
@@ -1843,7 +1873,7 @@ mod tests {
             .expect("stream must finish with Done")
             .expect("an unfamiliar details field must not discard the usage");
         assert_eq!(usage.input_tokens, 10);
-        assert_eq!(usage.cached_input_tokens, 0);
+        assert_eq!(usage.cached_input_tokens, None);
     }
 
     #[test]

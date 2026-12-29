@@ -596,7 +596,7 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
                             recorder.record(EventData::Usage {
                                 input_tokens,
                                 output_tokens,
-                                cached_input_tokens,
+                                cached_input_tokens: cached_input_tokens.unwrap_or(0),
                                 cache_write_tokens,
                             })?;
                         }
@@ -604,11 +604,12 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
                             recorder.record(EventData::AuxiliaryUsage {
                                 input_tokens: usage.input_tokens,
                                 output_tokens: usage.output_tokens,
-                                cached_input_tokens: usage.cached_input_tokens,
+                                cached_input_tokens: usage.cached_input_tokens.unwrap_or(0),
                                 cache_write_tokens: usage.cache_write_tokens,
                             })?;
                         }
                         AgentEvent::AuxiliaryUsage { usage: None }
+                        | AgentEvent::RequestUsageUnreported
                         | AgentEvent::ContextSnapshot(_) => {}
                         AgentEvent::Subagent { id, ordinal, event } => {
                             record_subagent_event(
@@ -1066,6 +1067,7 @@ async fn record_subagent_inner_event(
         | AgentEvent::ToolCallPreparing { .. }
         | AgentEvent::ToolBatch { .. }
         | AgentEvent::AuxiliaryUsage { usage: None }
+        | AgentEvent::RequestUsageUnreported
         | AgentEvent::ContextSnapshot(_) => None,
         AgentEvent::ApprovalRequested {
             request_id, calls, ..
@@ -1129,13 +1131,13 @@ async fn record_subagent_inner_event(
         } => Some(EventData::Usage {
             input_tokens,
             output_tokens,
-            cached_input_tokens,
+            cached_input_tokens: cached_input_tokens.unwrap_or(0),
             cache_write_tokens,
         }),
         AgentEvent::AuxiliaryUsage { usage: Some(usage) } => Some(EventData::AuxiliaryUsage {
             input_tokens: usage.input_tokens,
             output_tokens: usage.output_tokens,
-            cached_input_tokens: usage.cached_input_tokens,
+            cached_input_tokens: usage.cached_input_tokens.unwrap_or(0),
             cache_write_tokens: usage.cache_write_tokens,
         }),
         AgentEvent::BudgetWarning(warning) => Some(EventData::Warning {

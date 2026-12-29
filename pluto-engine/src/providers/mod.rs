@@ -395,11 +395,9 @@ pub struct TokenUsage {
     /// `input_tokens` and `cached_input_tokens` would double-count.
     pub input_tokens: u64,
     pub output_tokens: u64,
-    /// The share of `input_tokens` served from cache, when the provider says.
-    /// Zero means "no cache activity reported", which a provider that does not
-    /// report caching at all is indistinguishable from — deliberately, since
-    /// neither case gives us anything to act on.
-    pub cached_input_tokens: u64,
+    /// The share of `input_tokens` served from cache. `None` when the provider
+    /// reported no count, which is not the same as a reported 0.
+    pub cached_input_tokens: Option<u64>,
     /// Input tokens written to cache on this request. Separate from
     /// `cached_input_tokens` because a run that writes the cache on every
     /// request and reads it on none is paying a premium for nothing, and that

@@ -1,0 +1,6 @@
+---
+source: pluto-cli/src/ui/view/tests.rs
+expression: "rows[start..=end.max(start)].join(\"\\n\")"
+---
+Prompt cache: 0% of 1,000 input tokens (0 cached)
+Prompt cache scope: main requests this run, across model and agent switches

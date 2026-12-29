@@ -2,7 +2,8 @@
 
 ## Status
 
-**Phase 1 and slice 2.1 are implemented, with the instruction part of 2.2.**
+**Phases 1 and 2 are implemented; Phase 3 is next.** The skill catalog input of
+slice 2.2 lands with Phase 3.
 This plan defines the approved design and implementation gates. The `rmcp`
 3.17.1 and ACP schema 1.5.0 adapter details were checked against their pinned
 source. The path policy applies in the TUI, `pluto run`, and ACP. The

@@ -723,7 +723,7 @@ impl PromptTurnBudgetTracker {
                     .saturating_add(usage.output_tokens);
                 self.cached_input_tokens = self
                     .cached_input_tokens
-                    .saturating_add(usage.cached_input_tokens);
+                    .saturating_add(usage.cached_input_tokens.unwrap_or(0));
                 self.cache_write_tokens = self
                     .cache_write_tokens
                     .saturating_add(usage.cache_write_tokens);
@@ -835,13 +835,13 @@ mod tests {
         let input = TokenUsage {
             input_tokens: 4,
             output_tokens: 0,
-            cached_input_tokens: 0,
+            cached_input_tokens: None,
             cache_write_tokens: 0,
         };
         let output = TokenUsage {
             input_tokens: 0,
             output_tokens: 6,
-            cached_input_tokens: 0,
+            cached_input_tokens: None,
             cache_write_tokens: 0,
         };
 
@@ -938,7 +938,7 @@ mod tests {
         let usage = TokenUsage {
             input_tokens: 25,
             output_tokens: 15,
-            cached_input_tokens: 7,
+            cached_input_tokens: Some(7),
             cache_write_tokens: 3,
         };
         tracker.record_auxiliary_usage(39, Some(&usage), false);
