@@ -2581,7 +2581,10 @@ tools = "maybe"
             .send(AgentInput::Prompt("hi".into()))
             .await
             .unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        wait_until_event(&mut event_rx, "the partial reply", |event| {
+            matches!(event, AgentEvent::TextChunk(_))
+        })
+        .await;
 
         // Back-to-back on the same channel, no gap: exactly the sequence the
         // review called out — CancelRequested, then a new Prompt, before the
@@ -2592,16 +2595,25 @@ tools = "maybe"
             .await
             .unwrap();
 
-        let mut events = vec![];
-        while let Ok(Some(event)) =
-            tokio::time::timeout(std::time::Duration::from_millis(500), event_rx.recv()).await
-        {
-            events.push(event);
-        }
+        let mut events = wait_until_event(&mut event_rx, "the cancellation", |event| {
+            matches!(event, AgentEvent::PromptTurnCancelled)
+        })
+        .await;
 
         // The engine settles at Idle — not mid-way through a second turn it
         // silently started for the dropped prompt.
         assert_eq!(runner.state(&session_id).await.unwrap(), AgentState::Idle);
+
+        // Shutdown queues behind anything the prompt left, so the join settles it.
+        runner.shutdown().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), loop_handle)
+            .await
+            .expect("actor did not stop after shutdown")
+            .expect("actor task panicked")
+            .expect("actor loop failed");
+        while let Ok(event) = event_rx.try_recv() {
+            events.push(event);
+        }
 
         // Exactly one PromptTurnCancelled: the dropped prompt did not trigger a
         // second cancellation or a phantom completion.
@@ -2621,8 +2633,28 @@ tools = "maybe"
                 .iter()
                 .any(|message| message.content == "new request")
         );
+    }
 
-        loop_handle.abort();
+    /// Returns every event up to and including the first that `matches`.
+    async fn wait_until_event(
+        event_rx: &mut mpsc::Receiver<AgentEvent>,
+        what: &str,
+        matches: impl Fn(&AgentEvent) -> bool,
+    ) -> Vec<AgentEvent> {
+        let mut seen = Vec::new();
+        let found = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let event = event_rx.recv().await.expect("event channel closed");
+                let found = matches(&event);
+                seen.push(event);
+                if found {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(found.is_ok(), "timed out waiting for {what}; saw {seen:?}");
+        seen
     }
 
     /// Faulted recovery: a Prompt after Faulted returns to AwaitingLlm.
@@ -2630,16 +2662,31 @@ tools = "maybe"
     async fn faulted_recovery() {
         // A 400 is not retryable, so the turn faults at once. A transport
         // error would be retried first and not reach `Faulted` in time.
-        let provider = MockProvider::new(
+        let provider = MultiTurnProvider::new(
             "mock",
-            vec![StreamEvent::Error(ProviderError::Rejected {
-                provider: "mock".to_string(),
-                status: 400,
-                message: "bad request".to_string(),
-                hint: String::new(),
-            })],
+            vec![
+                vec![StreamEvent::Error(ProviderError::Rejected {
+                    provider: "mock".to_string(),
+                    status: 400,
+                    message: "bad request".to_string(),
+                    hint: String::new(),
+                })],
+                vec![
+                    StreamEvent::TextChunk("recovered".into()),
+                    StreamEvent::Done {
+                        stop_reason: pluto_engine::providers::StopReason::EndTurn,
+                        usage: None,
+                    },
+                ],
+            ],
         );
-        let (runner, input_tx, input_rx, _event_rx) = build_mock_runner(provider, vec![]).await;
+        let (runner, input_tx, input_rx, mut event_rx) = build_runner_with_context(
+            "mock",
+            Arc::new(provider),
+            vec![],
+            ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
+        )
+        .await;
         let session_id = "test-faulted".to_string();
 
         let runner_clone = Arc::clone(&runner);
@@ -2651,7 +2698,12 @@ tools = "maybe"
             .send(AgentInput::Prompt("hi".into()))
             .await
             .unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        wait_until_event(&mut event_rx, "the fault", |event| {
+            matches!(event, AgentEvent::Error(_))
+        })
+        .await;
+        let faulted = runner.state(&session_id).await.unwrap();
+        assert!(matches!(faulted, AgentState::Faulted(_)), "{faulted:?}");
 
         // Second message should recover: Faulted + Prompt → AwaitingLlm.
         input_tx
@@ -2659,7 +2711,10 @@ tools = "maybe"
             .await
             .unwrap();
 
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        wait_until_event(&mut event_rx, "the recovered reply", |event| {
+            matches!(event, AgentEvent::PromptTurnComplete { .. })
+        })
+        .await;
         assert_eq!(runner.state(&session_id).await.unwrap(), AgentState::Idle);
 
         loop_handle.abort();

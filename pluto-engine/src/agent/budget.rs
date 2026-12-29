@@ -40,6 +40,8 @@ use crate::providers::{ToolCall, ToolCallId};
 pub(crate) struct SharedTokenCeiling {
     limit: NonZeroU64,
     spent: Arc<AtomicU64>,
+    #[cfg(test)]
+    charged: Arc<tokio::sync::Notify>,
 }
 
 impl SharedTokenCeiling {
@@ -47,6 +49,16 @@ impl SharedTokenCeiling {
         Self {
             limit,
             spent: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            charged: Arc::default(),
+        }
+    }
+
+    /// Resolves once the cap is spent. Supports one waiter at a time.
+    #[cfg(test)]
+    pub(crate) async fn exhausted(&self) {
+        while !self.is_exhausted() {
+            self.charged.notified().await;
         }
     }
 
@@ -69,6 +81,8 @@ impl SharedTokenCeiling {
                 tracing::error!(current, "shared token counter update unexpectedly declined");
             }
         }
+        #[cfg(test)]
+        self.charged.notify_one();
         self.is_exhausted()
     }
 

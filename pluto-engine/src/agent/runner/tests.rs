@@ -2921,20 +2921,15 @@ async fn budget_report_includes_root_usage_completed_during_cleanup_publication(
     providers.add(provider.clone());
     let (event_tx, mut event_rx) = mpsc::channel(1);
     let (input_tx, input_rx) = mpsc::channel(32);
-    let first_id = crate::identity::SubagentId::generate().unwrap();
-    let second_id = crate::identity::SubagentId::generate().unwrap();
     let cleanup = Arc::new(TokenWakeCleanup::default());
+    // Three notices: one is taken below, one refills the channel, one blocks.
     *cleanup.report.lock().unwrap() = crate::tools::subagent::CleanupReport {
-        children: vec![
-            crate::tools::subagent::ChildCleanup {
-                id: first_id,
-                outcome: crate::tools::subagent::ChildCleanupOutcome::Aborted,
-            },
-            crate::tools::subagent::ChildCleanup {
-                id: second_id,
-                outcome: crate::tools::subagent::ChildCleanupOutcome::Aborted,
-            },
-        ],
+        children: std::iter::repeat_with(|| crate::tools::subagent::ChildCleanup {
+            id: crate::identity::SubagentId::generate().unwrap(),
+            outcome: crate::tools::subagent::ChildCleanupOutcome::Aborted,
+        })
+        .take(3)
+        .collect(),
     };
     let runtime = Arc::new(TokenWakeRuntime {
         authority: crate::agent::subagent::ActivityAuthority::default(),
@@ -2957,7 +2952,7 @@ async fn budget_report_includes_root_usage_completed_during_cleanup_publication(
             system_prompt: "test".to_string(),
             tools: crate::agent::ToolFilter::None,
             budget: crate::agent::PromptTurnBudget {
-                max_active_secs: std::num::NonZeroU64::new(30).unwrap(),
+                max_active_secs: std::num::NonZeroU64::new(20).unwrap(),
                 max_total_tokens: std::num::NonZeroU64::new(7),
                 ..crate::agent::PromptTurnBudget::default()
             },
@@ -2993,15 +2988,21 @@ async fn budget_report_includes_root_usage_completed_during_cleanup_publication(
         reported_input_tokens: 2,
         ..crate::agent::BudgetUsage::default()
     });
+    // A paused clock auto-advances while SQLite works on its own thread, which
+    // expires sqlx's 30 s acquire timeout. Jump less than that and resume.
     tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::time::advance(Duration::from_secs(21)).await;
+    tokio::time::resume();
 
-    loop {
-        if cleanup.closes.load(std::sync::atomic::Ordering::Relaxed) == 1 && !event_rx.is_empty() {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
+    // Taking one notice proves publication started and leaves it blocked.
+    let notice = tokio::time::timeout(Duration::from_secs(10), event_rx.recv())
+        .await
+        .expect("cleanup publication should start after the deadline");
+    assert!(
+        matches!(&notice, Some(AgentEvent::Progress(text)) if text.contains("cleanup is incomplete")),
+        "{notice:?}"
+    );
+    assert_eq!(cleanup.closes.load(std::sync::atomic::Ordering::Relaxed), 1);
 
     release_done.notify_one();
     let ceiling = runtime
@@ -3010,23 +3011,27 @@ async fn budget_report_includes_root_usage_completed_during_cleanup_publication(
         .unwrap()
         .clone()
         .expect("the operation should expose its shared token ceiling");
-    while !ceiling.is_exhausted() {
-        tokio::task::yield_now().await;
-    }
+    tokio::time::timeout(Duration::from_secs(10), ceiling.exhausted())
+        .await
+        .expect("the root response should be charged while cleanup is publishing");
 
-    let usage = loop {
-        if let Some(AgentEvent::BudgetExhausted { kind, usage, .. }) = event_rx.recv().await {
-            assert_eq!(kind, crate::agent::BudgetKind::ActiveTime);
-            break usage;
+    let usage = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let event = event_rx.recv().await.expect("event channel stays open");
+            if let AgentEvent::BudgetExhausted { kind, usage, .. } = event {
+                assert_eq!(kind, crate::agent::BudgetKind::ActiveTime);
+                break usage;
+            }
         }
-    };
+    })
+    .await
+    .expect("the active-time budget should be reported");
     assert_eq!(usage.reported_input_tokens, 5);
     assert_eq!(usage.reported_output_tokens, 2);
     assert_eq!(usage.tool_calls, 3);
     assert_eq!(usage.model_requests, 1);
     assert_eq!(cleanup.closes.load(std::sync::atomic::Ordering::Relaxed), 1);
 
-    tokio::time::resume();
     runner.shutdown().await.unwrap();
     loop_task.await.unwrap().unwrap();
 }
