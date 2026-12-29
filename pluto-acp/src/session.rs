@@ -140,7 +140,7 @@ impl SessionRuntime {
         resource: &ResourceLink,
         request_cancellation: &RequestCancellation,
     ) -> Result<String, AcpError> {
-        let path = resolve_resource_path(&self.workspace, &resource.uri)?;
+        let path = self.readable_resource_path(&resource.uri)?;
         if self.client_can_read_files {
             match self
                 .connection
@@ -165,6 +165,9 @@ impl SessionRuntime {
             }
         }
 
+        // Resolved again: the link may have been retargeted while the client
+        // was being asked.
+        let path = self.readable_resource_path(&resource.uri)?;
         tokio::fs::read_to_string(&path).await.map_err(|error| {
             AcpError::invalid_params().data(format!(
                 "cannot read resource link {} at {}: {error}",
@@ -172,6 +175,15 @@ impl SessionRuntime {
                 path.display()
             ))
         })
+    }
+
+    fn readable_resource_path(&self, uri: &str) -> Result<PathBuf, AcpError> {
+        let path = resolve_resource_path(&self.workspace, uri)?;
+        if self.runner.execution_context().is_protected(&path) {
+            return Err(AcpError::invalid_params()
+                .data(format!("resource link is inside a protected path: {uri:?}")));
+        }
+        Ok(path)
     }
 
     pub fn shutdown_token(&self) -> CancellationToken {

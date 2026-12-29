@@ -12,8 +12,8 @@ use crate::registry::Named;
 use crate::tools::context::{ReadEvidence, TargetBoundary, TargetPath};
 use crate::tools::fs::{
     MutationEnv, atomic_persist, check_expected_digest_preflight, check_overwrite_revision,
-    mutation_lock, mutation_report, read_within_limit, revalidate_target, sha256_bytes,
-    validate_digest,
+    create_parent_dirs, mutation_lock, mutation_report, read_within_limit, revalidate_target,
+    sha256_bytes, validate_digest,
 };
 use crate::tools::session_changes::{ChangeKind, record_change};
 use crate::tools::{ExecutionContext, Tool, ToolOutput, ToolResultMetadata, schema_json};
@@ -149,10 +149,8 @@ fn write_file(
         progress.as_ref(),
         &target.display_label(&workspace),
     )?;
-    if args.create_parent_dirs
-        && let Some(parent) = target.parent()
-    {
-        fs::create_dir_all(parent)?;
+    if args.create_parent_dirs {
+        create_parent_dirs(&boundary, &target)?;
     }
     revalidate_target(&boundary, &target)?;
     let existing = target.exists();
@@ -387,6 +385,74 @@ mod tests {
         .to_string();
         assert!(typo.contains("mistyped digest"), "{typo}");
         assert_eq!(fs::read(&path).unwrap(), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_parent_swapped_after_resolution_gets_no_new_directories() {
+        let base = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(base.path()).unwrap();
+        let workspace = base.join("workspace");
+        let secret = workspace.join("secret");
+        let outside = base.join("outside");
+        let other = workspace.join("other");
+        for directory in [&secret, &outside, &other] {
+            fs::create_dir_all(directory).unwrap();
+        }
+        // Protecting `other/new/deeper` leaves `other/new` itself creatable, so
+        // only a check of the whole destination keeps it from appearing.
+        let ctx = ExecutionContext::with_test_policy(workspace.clone())
+            .with_protected_roots(vec![secret.clone(), other.join("new/deeper")]);
+
+        for (index, (destination, refusal)) in [
+            (&secret, "protected path"),
+            (&outside, "outside workspace"),
+            (&other, "protected path"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let parent = workspace.join(format!("dir-{index}"));
+            fs::create_dir(&parent).unwrap();
+            let raw = parent.join("new/deeper/file");
+            let (target, boundary) = ctx
+                .resolve_authorized_write_target(raw.to_str().unwrap())
+                .unwrap();
+            fs::remove_dir(&parent).unwrap();
+            std::os::unix::fs::symlink(destination, &parent).unwrap();
+
+            let args =
+                serde_json::from_value(serde_json::json!({"absolute_path": raw, "content": "x"}))
+                    .unwrap();
+            let error = write_file(
+                target,
+                workspace.clone(),
+                boundary,
+                args,
+                MutationEnv::from_context(&ctx),
+            )
+            .unwrap_err()
+            .to_string();
+
+            assert!(error.contains(refusal), "{error}");
+            assert_eq!(fs::read_dir(destination).unwrap().count(), 0, "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn write_creates_missing_parents_one_below_another() {
+        let (root, ctx) = context(4096, 4096);
+        let path = root.path().join("a/b/c/file");
+
+        execute(
+            &WriteFileTool,
+            serde_json::json!({"absolute_path": path, "content": "nested"}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), "nested");
     }
 
     #[tokio::test]

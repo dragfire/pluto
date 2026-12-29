@@ -268,6 +268,30 @@ Zen and when omitted from `statusline`. When idle, a visible indicator shows
 the conversation count, including finished children. `statusline_order`
 controls the indicator's position.
 
+## `[access]`
+
+What the filesystem tools may read outside the workspace:
+
+| Key | Values | Default |
+|---|---|---|
+| `extra_read_roots` | directory paths | `[]` |
+| `dependency_caches` | `"cargo_registry"` (`~/.cargo/registry/src`) | `[]` |
+| `enabled_external_approvals` | `true`, `false` | `true`; has no effect yet |
+
+Extra roots and dependency caches are **read-only**: `read_file`,
+`list_directory`, and `search_files` accept paths in them, and `write_file` and
+`edit_file` stay limited to the workspace. These keys do not change what `bash`
+can reach.
+
+A relative `extra_read_roots` entry resolves against the workspace. `~` is not
+expanded. Protected roots (`~/.pluto` and `~/.visor`) always win: an entry
+inside one is refused, and the filesystem tools refuse their contents even when
+an allowed root contains them.
+
+An entry that does not resolve, is not a directory, lies inside a protected
+root, or names an unknown cache is skipped with a warning. The valid entries
+still apply. An unknown key in `[access]` is a configuration error.
+
 ## `[tools]`
 
 Limits and guardrails for the agent's tool calls:

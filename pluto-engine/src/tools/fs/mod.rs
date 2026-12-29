@@ -169,6 +169,8 @@ fn stage<'a>(
     expected_sha256: Option<&str>,
 ) -> Result<Staged<'a>> {
     let parent = target.parent().context("target has no parent directory")?;
+    // Before the temporary exists, so a swapped parent never receives content.
+    revalidate_target(boundary, target)?;
     let mut temporary = NamedTempFile::new_in(parent)?;
     temporary.write_all(content)?;
     if let Some(permissions) = permissions {
@@ -330,13 +332,7 @@ fn revalidate_within_root(
         "target parent resolves outside workspace"
     );
     let expected = canonical_parent.join(target.file_name().context("target has no file name")?);
-    ensure!(
-        !protected_roots
-            .iter()
-            .any(|root| expected.starts_with(root)),
-        "Permission denied: '{}' is inside a protected path",
-        target.display()
-    );
+    ensure_unprotected(protected_roots, &expected, target)?;
     if target.exists() {
         let canonical_target = fs::canonicalize(target)?;
         ensure!(
@@ -347,6 +343,77 @@ fn revalidate_within_root(
             canonical_target == expected,
             "target changed during operation"
         );
+    }
+    Ok(())
+}
+
+fn ensure_unprotected(protected_roots: &[PathBuf], resolved: &Path, target: &Path) -> Result<()> {
+    ensure!(
+        !protected_roots
+            .iter()
+            .any(|root| resolved.starts_with(root)),
+        "Permission denied: '{}' is inside a protected path",
+        target.display()
+    );
+    Ok(())
+}
+
+fn ensure_within_boundary(boundary: &TargetBoundary, resolved: &Path, target: &Path) -> Result<()> {
+    match boundary {
+        TargetBoundary::WorkspaceRoot {
+            root,
+            protected_roots,
+        } => {
+            ensure!(
+                resolved.starts_with(root),
+                "target parent resolves outside workspace"
+            );
+            ensure_unprotected(protected_roots, resolved, target)
+        }
+    }
+}
+
+/// Creates the missing directories above `target`, refusing before the first
+/// one if the path no longer stays inside the boundary.
+///
+/// A swap between a check and its `mkdir` is still possible: closing that needs
+/// `openat`-relative creation.
+fn create_parent_dirs(boundary: &TargetBoundary, target: &Path) -> Result<()> {
+    let parent = target.parent().context("target has no parent")?;
+    let mut ancestor = parent;
+    let mut missing = Vec::new();
+    while !ancestor.exists() {
+        missing.push(
+            ancestor
+                .file_name()
+                .context("target has no existing ancestor")?,
+        );
+        ancestor = ancestor
+            .parent()
+            .context("target has no existing ancestor")?;
+    }
+    let canonicalize = |path: &Path| {
+        fs::canonicalize(path)
+            .with_context(|| format!("unable to resolve target parent {}", path.display()))
+    };
+    // The whole destination first, so a refusal below creates nothing above it.
+    let mut destination = canonicalize(ancestor)?;
+    destination.extend(missing.iter().rev());
+    destination.push(target.file_name().context("target has no file name")?);
+    ensure_within_boundary(boundary, &destination, target)?;
+
+    let mut current = ancestor.to_path_buf();
+    for name in missing.iter().rev() {
+        current = canonicalize(&current)?.join(name);
+        ensure_within_boundary(boundary, &current, target)?;
+        match fs::create_dir(&current) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("unable to create directory {}", current.display()));
+            }
+        }
     }
     Ok(())
 }
@@ -934,6 +1001,31 @@ pub(crate) mod tests {
         assert!(error.to_string().contains("protected path"), "{error}");
         assert!(!secret.join("file").exists());
         let error = stage(&target, b"after", None, false, &boundary, None).unwrap_err();
+        assert!(error.to_string().contains("protected path"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_refuses_a_swapped_parent_before_creating_the_temporary() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = TempDir::new().unwrap();
+        let workspace = fs::canonicalize(root.path()).unwrap();
+        let directory = workspace.join("dir");
+        let secret = workspace.join("secret");
+        fs::create_dir(&secret).unwrap();
+        let boundary = ExecutionContext::with_test_policy(workspace.clone())
+            .with_protected_roots(vec![secret.clone()])
+            .write_boundary();
+        std::os::unix::fs::symlink(&secret, &directory).unwrap();
+        // Unwritable, so creating a temporary there first would fail with an OS
+        // error in place of the refusal.
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let target = directory.join("file");
+        let error = stage(&target, b"after", None, false, &boundary, None).unwrap_err();
+
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(error.to_string().contains("protected path"), "{error}");
     }
 

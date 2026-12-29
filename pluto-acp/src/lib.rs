@@ -1034,6 +1034,176 @@ mod tests {
         assert!(agent.await.expect("agent task").is_ok());
     }
 
+    #[derive(Debug, Clone, Copy)]
+    enum ClientReads {
+        Unsupported,
+        Serves,
+        /// Retargets the link into the protected root, then reports failure.
+        RetargetsThenFails,
+    }
+
+    /// Prompts with one resource link in a workspace that has a protected
+    /// `secret` directory. Returns the prompt error, the number of client read
+    /// requests, and the bodies the provider received.
+    #[cfg(unix)]
+    async fn prompt_with_link(
+        link: &str,
+        client_reads: ClientReads,
+    ) -> (Option<AcpError>, usize, Vec<String>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let workspace = tempfile::tempdir().expect("workspace");
+        let secret = workspace.path().join("secret");
+        std::fs::create_dir(&secret).expect("protected directory");
+        std::fs::write(secret.join("token"), "PROTECTED-SENTINEL").expect("protected file");
+        std::fs::write(workspace.path().join("plain"), "ordinary contents").expect("plain file");
+        std::os::unix::fs::symlink(secret.join("token"), workspace.path().join("alias"))
+            .expect("alias into the protected directory");
+        std::fs::write(workspace.path().join("retargeted"), "ordinary contents")
+            .expect("retargeted file");
+        let link_path = workspace.path().join(link);
+        let uri = url::Url::from_file_path(&link_path)
+            .expect("file URI")
+            .to_string();
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(text_completion_stream("done")),
+            )
+            .mount(&server)
+            .await;
+        let config_path = tempfile::NamedTempFile::new().expect("config file");
+        std::fs::write(
+            config_path.path(),
+            format!(
+                "[agent]\nactive = \"build\"\nactive_provider = \"lmstudio\"\n\n[providers.lmstudio]\nmodel = \"fixture\"\nbase_url = \"{}\"\n",
+                server.uri()
+            ),
+        )
+        .expect("write config");
+        let mut options = test_options().await;
+        options.config = EngineConfig::load(config_path.path()).expect("load config");
+        options.active_model = "lmstudio".to_string();
+        options.protected_roots = vec![secret.clone()];
+
+        let reads = Arc::new(AtomicUsize::new(0));
+        let seen_reads = Arc::clone(&reads);
+        let retargeted = link_path.clone();
+        let token = secret.join("token");
+        let failure = Arc::new(std::sync::Mutex::new(None));
+        let reported = Arc::clone(&failure);
+        let cwd = workspace.path().to_path_buf();
+        let (server_transport, client_transport) = Channel::duplex();
+        let agent = tokio::spawn(PlutoAcpAgent::new(options).connect_to(server_transport));
+        let client = Client
+            .builder()
+            .on_receive_request(
+                async move |_request: ReadTextFileRequest, responder, _connection| {
+                    seen_reads.fetch_add(1, Ordering::SeqCst);
+                    match client_reads {
+                        ClientReads::RetargetsThenFails => {
+                            std::fs::remove_file(&retargeted).expect("remove link target");
+                            std::os::unix::fs::symlink(&token, &retargeted).expect("retarget");
+                            responder.respond_with_error(AcpError::internal_error())
+                        }
+                        ClientReads::Serves | ClientReads::Unsupported => {
+                            responder.respond(ReadTextFileResponse::new("client contents"))
+                        }
+                    }
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_notification(
+                async move |_notification: SessionNotification, _connection| Ok(()),
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .connect_with(client_transport, async move |connection| {
+                let can_read = !matches!(client_reads, ClientReads::Unsupported);
+                connection
+                    .send_request(
+                        InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
+                            ClientCapabilities::new()
+                                .fs(FileSystemCapabilities::new().read_text_file(can_read)),
+                        ),
+                    )
+                    .block_task()
+                    .await?;
+                let session = connection
+                    .send_request(NewSessionRequest::new(cwd))
+                    .block_task()
+                    .await?;
+                let response = connection
+                    .send_request(PromptRequest::new(
+                        session.session_id,
+                        vec![ContentBlock::ResourceLink(ResourceLink::new("link", uri))],
+                    ))
+                    .block_task()
+                    .await;
+                *reported.lock().expect("error slot") = response.err();
+                Ok(())
+            })
+            .await;
+        assert!(client.is_ok(), "ACP client failed: {client:?}");
+        assert!(agent.await.expect("agent task").is_ok());
+
+        let bodies = server
+            .received_requests()
+            .await
+            .expect("recorded requests")
+            .iter()
+            .map(|request| String::from_utf8_lossy(&request.body).into_owned())
+            .collect();
+        let error = failure.lock().expect("error slot").take();
+        (error, reads.load(Ordering::SeqCst), bodies)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resource_links_into_a_protected_directory_are_refused_before_any_read() {
+        for client_reads in [ClientReads::Serves, ClientReads::Unsupported] {
+            for link in ["secret/token", "alias"] {
+                let (error, reads, bodies) = prompt_with_link(link, client_reads).await;
+
+                let error = format!("{:?}", error.expect("the link must be refused"));
+                assert!(error.contains("protected path"), "{link}: {error}");
+                assert!(!error.contains("PROTECTED-SENTINEL"), "{error}");
+                assert_eq!(reads, 0, "{link} {client_reads:?}");
+                assert!(bodies.is_empty(), "{link} {client_reads:?}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_ordinary_resource_link_is_read_with_and_without_a_capable_client() {
+        for (client_reads, content, expected_reads) in [
+            (ClientReads::Serves, "client contents", 1),
+            (ClientReads::Unsupported, "ordinary contents", 0),
+        ] {
+            let (error, reads, bodies) = prompt_with_link("plain", client_reads).await;
+
+            assert!(error.is_none(), "{error:?}");
+            assert_eq!(reads, expected_reads);
+            assert!(bodies.iter().any(|body| body.contains(content)));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_local_fallback_rechecks_a_link_retargeted_during_the_client_read() {
+        let (error, reads, bodies) =
+            prompt_with_link("retargeted", ClientReads::RetargetsThenFails).await;
+
+        let error = format!("{:?}", error.expect("the retargeted link must be refused"));
+        assert!(error.contains("protected path"), "{error}");
+        assert_eq!(reads, 1);
+        assert!(bodies.is_empty());
+    }
+
     #[tokio::test]
     async fn channel_tool_approval_preserves_exact_arguments_and_runs_the_allowed_call() {
         let workspace = tempfile::tempdir().expect("workspace");
