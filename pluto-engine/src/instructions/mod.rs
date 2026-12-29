@@ -4,7 +4,7 @@
 mod attach;
 mod nested;
 #[cfg(test)]
-mod runner_tests;
+pub(crate) mod runner_tests;
 mod source;
 #[cfg(test)]
 mod tests;

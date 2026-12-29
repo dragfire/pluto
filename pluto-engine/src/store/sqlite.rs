@@ -5541,9 +5541,18 @@ mod tests {
         use super::super::SqliteStore;
         use crate::history::{Message, Role};
         use crate::providers::{ToolCall, ToolCallId};
-        use crate::store::{HistoryEntry, HistoryStore, MessageId, ToolOutcome};
+        use crate::store::{
+            HistoryEntry, HistoryStore, MessageId, ToolOutcome, assert_extends, msg_bytes,
+        };
 
         const SESSION: &str = "checkpoint-session";
+
+        fn say(text: &str) -> Message {
+            Message {
+                role: Role::Assistant,
+                ..user(text)
+            }
+        }
 
         fn user(text: &str) -> Message {
             Message {
@@ -5763,6 +5772,63 @@ mod tests {
             let compacted = store.load_compacted(SESSION).await.unwrap();
             assert_eq!(compacted.pinned.len(), 1, "{:?}", compacted.pinned);
             assert_eq!(compacted.pinned[0].content, "the original task");
+        }
+
+        #[tokio::test]
+        async fn one_checkpoint_keeps_its_pins_until_a_newer_prompt_reaches_the_tail() {
+            let directory = tempfile::tempdir().unwrap();
+            let database = directory.path().join("history.db");
+            let store = seeded(database.to_str().unwrap()).await;
+            store
+                .save_messages(SESSION, &[user("second instruction"), say("working")])
+                .await
+                .unwrap();
+            let boundary = store
+                .checkpoint_boundary(SESSION, 0)
+                .await
+                .unwrap()
+                .unwrap();
+            store
+                .save_checkpoint(SESSION, boundary, "SUMMARY")
+                .await
+                .unwrap();
+            store
+                .save_messages(SESSION, &[say("still working")])
+                .await
+                .unwrap();
+            let load = async || store.load_compacted(SESSION).await.unwrap();
+
+            let before = load().await;
+            let pinned: Vec<&str> = before.pinned.iter().map(|m| m.content.as_str()).collect();
+            assert_eq!(pinned, ["the original task", "second instruction"]);
+
+            store
+                .save_messages(SESSION, &[say("no new prompt")])
+                .await
+                .unwrap();
+            let appended = load().await;
+            assert_eq!(appended.checkpoint, before.checkpoint);
+            assert_extends(
+                &before.clone().into_messages(),
+                &appended.clone().into_messages(),
+                "an append without a prompt",
+            );
+
+            store
+                .save_messages(SESSION, &[user("third instruction")])
+                .await
+                .unwrap();
+            let shrunk = load().await;
+            assert_eq!(shrunk.checkpoint, before.checkpoint);
+            assert_eq!(shrunk.pinned, before.pinned[..1]);
+            let mut expected = appended.into_messages();
+            expected.remove(1);
+            assert_extends(&expected, &shrunk.clone().into_messages(), "after the pin");
+
+            assert_eq!(
+                msg_bytes(&load().await.into_messages()),
+                msg_bytes(&shrunk.into_messages())
+            );
         }
 
         /// A boundary inside a tool-call group opens the tail with a result

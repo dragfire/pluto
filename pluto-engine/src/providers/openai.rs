@@ -1505,6 +1505,130 @@ mod tests {
         }
     }
 
+    fn wire(history: &[Message]) -> Vec<serde_json::Value> {
+        let payload = provider().request_payload(history, &[], LlmRequestOptions::default());
+        payload["messages"].as_array().unwrap().clone()
+    }
+
+    #[track_caller]
+    fn assert_wire_extends(previous: &[serde_json::Value], next: &[serde_json::Value]) {
+        assert!(next.len() >= previous.len());
+        for (index, (before, after)) in previous.iter().zip(next).enumerate() {
+            assert_eq!(
+                serde_json::to_string(before).unwrap(),
+                serde_json::to_string(after).unwrap(),
+                "wire message {index} changed"
+            );
+        }
+    }
+
+    fn tool_round(id: &str, output: &str, reasoning: Option<&str>) -> [Message; 2] {
+        let mut call = message(Role::Assistant, "", reasoning);
+        call.tool_calls = vec![crate::providers::ToolCall {
+            id: id.into(),
+            name: "read_file".to_string(),
+            args: "{}".into(),
+        }];
+        let mut result = message(Role::Tool, output, None);
+        result.tool_call_id = Some(id.to_string());
+        [call, result]
+    }
+
+    #[test]
+    fn without_reasoning_appending_leaves_earlier_wire_messages_alone() {
+        let mut history = vec![
+            message(Role::System, "rules", None),
+            message(Role::User, "task", None),
+            message(Role::Assistant, "bare", None),
+        ];
+        let before = wire(&history);
+
+        history.extend(tool_round("c1", &"large output ".repeat(5_000), None));
+        history.push(message(Role::User, "more", None));
+        let after = wire(&history);
+
+        assert_wire_extends(&before, &after);
+        assert!(after.iter().all(|m| m.get("reasoning").is_none()));
+    }
+
+    #[test]
+    fn with_reasoning_appending_leaves_earlier_wire_messages_alone() {
+        let mut history = vec![
+            message(Role::User, "task", None),
+            message(Role::Assistant, "thought", Some("r1")),
+            message(Role::Assistant, "bare", None),
+        ];
+        let before = wire(&history);
+        assert_eq!(before[2]["reasoning"], "");
+
+        history.extend(tool_round("c1", &"large output ".repeat(5_000), None));
+        history.extend(tool_round("c2", "small", Some("r2")));
+        history.push(message(Role::Assistant, "bare again", None));
+
+        assert_wire_extends(&before, &wire(&history));
+    }
+
+    #[test]
+    fn the_first_reasoning_rewrites_earlier_bare_assistant_messages_once() {
+        let mut history = vec![
+            message(Role::User, "task", None),
+            message(Role::Assistant, "bare", None),
+        ];
+        let before = wire(&history);
+        assert!(before[1].get("reasoning").is_none());
+
+        history.push(message(Role::User, "follow up", None));
+        history.push(message(Role::Assistant, "thought", Some("r")));
+        let transition = wire(&history);
+
+        assert_eq!(transition[0], before[0]);
+        let mut expected = before[1].clone();
+        expected["reasoning"] = "".into();
+        expected["reasoning_content"] = "".into();
+        assert_eq!(transition[1], expected);
+
+        history.extend(tool_round("c1", "output", None));
+        history.push(message(Role::User, "next", None));
+        history.push(message(Role::Assistant, "bare", None));
+        assert_wire_extends(&transition, &wire(&history));
+    }
+
+    /// Existing behavior: the keys follow the window, so a trim or compaction
+    /// that removes every reasoning message also removes the empty ones.
+    #[test]
+    fn a_window_that_loses_all_reasoning_drops_the_empty_reasoning_keys() {
+        let kept = [
+            message(Role::User, "task", None),
+            message(Role::Assistant, "bare", None),
+        ];
+        let mut history = kept.to_vec();
+        history.push(message(Role::Assistant, "thought", Some("r")));
+        let thinking = wire(&history);
+        history.pop();
+        let trimmed = wire(&history);
+
+        assert_eq!(thinking[1]["reasoning"], "");
+        assert!(trimmed[1].get("reasoning").is_none());
+        assert!(trimmed[1].get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn the_tools_field_does_not_depend_on_the_history() {
+        let tools = crate::tools::build_registry().schemas();
+        let tools_bytes = |history: &[Message]| {
+            let payload = provider().request_payload(history, &tools, LlmRequestOptions::default());
+            assert!(payload["tools"].is_array());
+            serde_json::to_vec(&payload["tools"]).unwrap()
+        };
+        let mut history = vec![message(Role::User, "task", None)];
+        let short = tools_bytes(&history);
+
+        history.extend(tool_round("c1", "output", Some("r")));
+
+        assert_eq!(tools_bytes(&history), short);
+        assert_eq!(short, serde_json::to_vec(&tools).unwrap());
+    }
+
     /// Providers are configured by their completions endpoint; the catalog is
     /// its sibling, whatever host it lives on.
     #[test]

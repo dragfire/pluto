@@ -24,7 +24,7 @@ use crate::tools::ExecutionContext;
 const SESSION: &str = "nested-session";
 
 /// One scripted model response.
-enum Step {
+pub(crate) enum Step {
     Calls(Vec<(&'static str, Value)>),
     Text,
 }
@@ -33,6 +33,8 @@ enum Step {
 struct Script {
     steps: Mutex<VecDeque<Vec<ToolCall>>>,
     requests: Mutex<Vec<Vec<Message>>>,
+    /// The serialized `tools` argument of each recorded request.
+    tools: Mutex<Vec<Vec<u8>>>,
 }
 
 impl crate::registry::Named for Script {
@@ -55,6 +57,10 @@ impl crate::providers::LlmProvider for Script {
             Vec::new()
         } else {
             self.requests.lock().unwrap().push(history.to_vec());
+            self.tools
+                .lock()
+                .unwrap()
+                .push(serde_json::to_vec(tools).unwrap());
             self.steps.lock().unwrap().pop_front().unwrap_or_default()
         };
         Ok(Box::pin(stream! {
@@ -73,13 +79,13 @@ impl crate::providers::LlmProvider for Script {
     }
 }
 
-struct Workspace {
+pub(crate) struct Workspace {
     _directory: tempfile::TempDir,
-    root: PathBuf,
+    pub(crate) root: PathBuf,
 }
 
 impl Workspace {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let directory = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(directory.path()).unwrap().join("ws");
         std::fs::create_dir(&root).unwrap();
@@ -89,18 +95,18 @@ impl Workspace {
         }
     }
 
-    fn path(&self, relative: &str) -> PathBuf {
+    pub(crate) fn path(&self, relative: &str) -> PathBuf {
         self.root.join(relative)
     }
 
-    fn write(&self, relative: &str, content: impl AsRef<[u8]>) -> &Self {
+    pub(crate) fn write(&self, relative: &str, content: impl AsRef<[u8]>) -> &Self {
         let path = self.path(relative);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, content).unwrap();
         self
     }
 
-    fn read(&self, relative: &str) -> (&'static str, Value) {
+    pub(crate) fn read(&self, relative: &str) -> (&'static str, Value) {
         ("read_file", json!({ "absolute_path": self.path(relative) }))
     }
 
@@ -117,7 +123,7 @@ impl Workspace {
         }
     }
 
-    fn snapshot(&self, limits: &InstructionsConfig) -> Arc<SessionPromptSnapshot> {
+    pub(crate) fn snapshot(&self, limits: &InstructionsConfig) -> Arc<SessionPromptSnapshot> {
         let loaded = load(&self.roots(), limits);
         Arc::new(SessionPromptSnapshot {
             instructions_block: loaded.block,
@@ -125,23 +131,34 @@ impl Workspace {
         })
     }
 
-    fn context(&self) -> ExecutionContext {
+    pub(crate) fn context(&self) -> ExecutionContext {
         ExecutionContext::with_test_policy(self.root.clone())
             .with_protected_roots(vec![self.path("protected")])
     }
 }
 
-struct Harness {
+pub(crate) struct Harness {
     runner: Arc<AgentRunner>,
     events: mpsc::Receiver<AgentEvent>,
     script: Arc<Script>,
-    history: Arc<History>,
-    seen_events: Vec<AgentEvent>,
+    pub(crate) history: Arc<History>,
+    pub(crate) seen_events: Vec<AgentEvent>,
     running: tokio::task::JoinHandle<crate::agent::Result<()>>,
 }
 
 impl Harness {
-    async fn new(
+    pub(crate) async fn new(
+        context: ExecutionContext,
+        snapshot: Arc<SessionPromptSnapshot>,
+        budget: Option<usize>,
+        compaction: CompactionMode,
+    ) -> Self {
+        let history = Arc::new(History::in_memory().await.unwrap());
+        Self::with_history(history, context, snapshot, budget, compaction).await
+    }
+
+    pub(crate) async fn with_history(
+        history: Arc<History>,
         context: ExecutionContext,
         snapshot: Arc<SessionPromptSnapshot>,
         budget: Option<usize>,
@@ -150,7 +167,6 @@ impl Harness {
         let script = Arc::new(Script::default());
         let mut providers: LlmProviderRegistry = crate::registry::Registry::new();
         providers.register("script", script.clone());
-        let history = Arc::new(History::in_memory().await.unwrap());
         let (event_tx, events) = mpsc::channel(1_024);
         let (input_tx, input_rx) = mpsc::channel(256);
         let runner = AgentRunner::new(
@@ -184,7 +200,7 @@ impl Harness {
         }
     }
 
-    async fn plain(workspace: &Workspace) -> Self {
+    pub(crate) async fn plain(workspace: &Workspace) -> Self {
         Self::new(
             workspace.context(),
             workspace.snapshot(&InstructionsConfig::default()),
@@ -194,7 +210,7 @@ impl Harness {
         .await
     }
 
-    async fn turn(&mut self, steps: Vec<Step>) {
+    pub(crate) async fn turn(&mut self, steps: Vec<Step>) {
         {
             let mut queue = self.script.steps.lock().unwrap();
             let base = self.script.requests.lock().unwrap().len();
@@ -232,7 +248,7 @@ impl Harness {
     }
 
     /// One response holding `calls`, then the end of the turn.
-    async fn call(&mut self, calls: Vec<(&'static str, Value)>) -> Vec<String> {
+    pub(crate) async fn call(&mut self, calls: Vec<(&'static str, Value)>) -> Vec<String> {
         let before = self.results().await.len();
         self.turn(vec![Step::Calls(calls), Step::Text]).await;
         self.results().await.split_off(before)
@@ -264,11 +280,15 @@ impl Harness {
             .collect()
     }
 
-    fn requests(&self) -> Vec<Vec<Message>> {
+    pub(crate) fn requests(&self) -> Vec<Vec<Message>> {
         self.script.requests.lock().unwrap().clone()
     }
 
-    async fn shutdown(self) {
+    pub(crate) fn tool_payloads(&self) -> Vec<Vec<u8>> {
+        self.script.tools.lock().unwrap().clone()
+    }
+
+    pub(crate) async fn shutdown(self) {
         self.runner.shutdown().await.unwrap();
         self.running.await.unwrap().unwrap();
     }

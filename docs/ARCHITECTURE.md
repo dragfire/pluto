@@ -686,6 +686,32 @@ replace old tool results with a stub or omit old messages. For every elided tool
 (`tools/context.rs`, `ReadLedger`) cannot claim "unchanged since you read it"
 for a result the active request no longer contains.
 
+### Prompt-cache prefix
+
+A provider cache reuses a request only up to the first byte that differs. With
+no trim or compaction, each request repeats the previous one's messages, apart
+from the plan tail, and sends the same `tools` bytes. The system message comes
+from the startup snapshot, tool schemas are sorted by name and key, and history
+is read back from rows that are only appended to.
+
+Expected to change the prefix:
+
+| Cause | First difference |
+| --- | --- |
+| Agent switch, new runtime generation | system message or `tools` |
+| Compaction | the checkpoint or its pins |
+| First new prompt in the tail, same checkpoint | the dropped second pin |
+| First message with reasoning in the window | earlier bare assistant messages gain empty reasoning keys, once |
+| Last reasoning message leaves the window | those keys disappear |
+| Trim | see below |
+
+A trim is recomputed from the whole history on each request. While eliding tool
+results reaches its target, the rewrite happens once per `budget / 2` bytes of
+growth and the prefix holds between. After that stops being enough, newly
+elidable results reduce how much must be dropped, so the window start moves
+back and most requests differ from the second message on. Caching then covers
+little more than the system message and the opening task.
+
 ## Persistence
 
 `pluto-engine/src/history.rs` is the public session boundary. The CLI chooses the history path and owns its lifetime, but it cannot name the backend, inspect raw agent state, or perform interruption finalization. `History::resume` resolves the requested session, reconciles stale active work, and returns its typed transcript as one operation. The private `store/` module contains the `sqlx`-backed SQLite implementation. Schema v4 stores `HistoryEntry::Message`, `ToolCancelled`, and `TurnInterrupted` with a typed `InterruptionCause`; context checkpoints are additional summary rows with their covered-through message id, never destructive rewrites. Schema v6 binds each session to the `WorkspaceKey` — a canonicalized directory path — it was born in, first write wins. The store is global to the machine, so `SessionSelector::LatestIn` takes that key and scopes "latest" to one workspace; two checkouts of one project, including a git worktree and the clone it came from, are two workspaces on path alone, and nothing here consults git. Sessions recorded before v6 have no workspace and remain eligible only when the current workspace has none of its own. Resuming a session by id across workspaces stays allowed and is reported through `ResumedSession::workspace`: the process working directory remains authoritative for tools and the system prompt, and the frontend warns rather than relocating the agent. Cancellation finalization is one transaction: it inserts results only for unresolved calls, appends one interruption, and writes `Idle`. ACP uses the same operation for `session/load`: transcript updates are replayed, but no provider or tool work is restarted implicitly.

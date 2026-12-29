@@ -6158,7 +6158,7 @@ mod retained_lifecycle_tests {
             TokenUsage, ToolCall,
         },
         registry::{Named, Registry},
-        store::WorkspaceKey,
+        store::{WorkspaceKey, assert_extends},
         tools::{ExecutionContext, ExecutionGrant, Tool, ToolOutput, ToolRegistry},
     };
     use async_stream::stream;
@@ -6867,6 +6867,60 @@ mod retained_lifecycle_tests {
         assert!(requests[1].iter().any(|message| {
             message.role == Role::User && message.content == "verify the first answer"
         }));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_childs_requests_append_across_its_tool_round_and_a_follow_up() {
+        let (release, released) = std_mpsc::channel();
+        release.send(()).unwrap();
+        let mut tools = ToolRegistry::new();
+        tools.add(Arc::new(TrackedMutationTool {
+            started: Arc::new(Notify::new()),
+            release: Arc::new(Mutex::new(released)),
+            relative_path: "out.txt".to_string(),
+        }));
+        let mut harness = harness(
+            "child-prefix-root",
+            ProviderMode::MutationThenComplete,
+            tools,
+            None,
+        )
+        .await;
+        let first = harness
+            .supervisor
+            .spawn_child(spawn_request(harness.occurrence.clone(), harness.operation))
+            .await
+            .expect("first child registers");
+        wait_for_terminal(&mut harness.events, &first.id).await;
+        let occurrence = append_delegate_occurrences(&harness.history, "child-prefix-root", 1)
+            .await
+            .remove(0);
+        let second = harness
+            .supervisor
+            .spawn_child(SpawnRequest {
+                occurrence,
+                operation_id: Some(harness.operation),
+                target: SpawnTarget::Continue(first.id.clone()),
+                prompt: "verify the first answer".to_string(),
+                title: None,
+            })
+            .await
+            .expect("finished child conversation continues");
+        wait_for_terminal(&mut harness.events, &second.id).await;
+
+        let requests = harness
+            .factory
+            .provider
+            .request_histories
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0][0].role, Role::System);
+        assert!(requests[1].iter().any(|message| message.role == Role::Tool));
+        for (index, pair) in requests.windows(2).enumerate() {
+            assert_extends(&pair[0], &pair[1], &format!("child request {}", index + 1));
+            assert!(pair[1].len() > pair[0].len());
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

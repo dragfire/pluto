@@ -123,6 +123,37 @@ impl From<sqlx::migrate::MigrateError> for HistoryError {
 
 pub type Result<T> = std::result::Result<T, HistoryError>;
 
+/// The serialized form of a message run, for byte comparisons.
+#[cfg(test)]
+pub(crate) fn msg_bytes(messages: &[Message]) -> Vec<u8> {
+    serde_json::to_vec(messages).expect("messages serialize")
+}
+
+/// The index of the first message of `previous` that `next` does not repeat
+/// byte for byte, or `None` when `next` starts with all of `previous`.
+#[cfg(test)]
+pub(crate) fn first_divergence(previous: &[Message], next: &[Message]) -> Option<usize> {
+    previous.iter().enumerate().find_map(|(index, message)| {
+        let same = next.get(index).is_some_and(|other| {
+            msg_bytes(std::slice::from_ref(message)) == msg_bytes(std::slice::from_ref(other))
+        });
+        (!same).then_some(index)
+    })
+}
+
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn assert_extends(previous: &[Message], next: &[Message], context: &str) {
+    if let Some(index) = first_divergence(previous, next) {
+        panic!(
+            "{context}: message {index} of {} is not repeated\n  sent before: {:?}\n  sent now:    {:?}",
+            previous.len(),
+            previous[index],
+            next.get(index),
+        );
+    }
+}
+
 /// Both encodings are renamed together on purpose. `sqlx` was lowercasing while
 /// serde defaulted to the variant names, so rows written through one path could
 /// not be read through the other: a store that predates this holds `"User"` and
