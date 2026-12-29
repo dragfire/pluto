@@ -135,7 +135,7 @@ impl AgentRunner {
     }
 
     /// Resolve a selection without applying it, rejecting one whose requests
-    /// could not fit its model window.
+    /// could not fit its model window unless the active one is oversized too.
     ///
     /// Separate from [`apply`] so a caller can reject a bad target at the moment
     /// the user asks, rather than at some later boundary where the error has no
@@ -147,7 +147,7 @@ impl AgentRunner {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         let active = self.resolve_with_snapshot(selection, &snapshot)?;
-        self.check_request_budget(active.spec.as_ref())?;
+        self.check_switch(active.spec.as_ref())?;
         Ok(active)
     }
 

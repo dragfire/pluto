@@ -144,10 +144,22 @@ impl AgentRunner {
         })
     }
 
-    /// Reject an agent whose first request, before any plan, could not fit.
-    pub(super) fn check_request_budget(&self, spec: &dyn Agent) -> Result<()> {
-        self.request_frame(spec, None, self.compaction_mode())?;
-        Ok(())
+    /// Reject a switch from a selection that fits to one whose first request,
+    /// before any plan, could not.
+    ///
+    /// Agent and model change one at a time. When the active pair is already
+    /// oversized, the only way to a pair that fits may pass through another
+    /// that does not, so that step is allowed; the check before each request
+    /// still stops it from being sent.
+    pub(super) fn check_switch(&self, target: &dyn Agent) -> Result<()> {
+        match self.request_frame(target, None, self.compaction_mode()) {
+            Ok(_) => Ok(()),
+            Err(FrameError::Oversized(reason)) if self.active_request_overflow()?.is_some() => {
+                tracing::warn!(%reason, "switching between selections that do not fit");
+                Ok(())
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Why the active selection's first request cannot fit, if it cannot.

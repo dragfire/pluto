@@ -1570,11 +1570,18 @@ mod tests {
         assert!(server.received_requests().await.unwrap().is_empty());
 
         runner.request_model_switch("smaller").await.unwrap();
-        let rejected = next(switch_end).await;
+        let accepted = next(switch_end).await;
         assert!(
-            matches!(rejected, AgentEvent::ModelSwitchRejected { .. }),
-            "{rejected:?}"
+            matches!(accepted, AgentEvent::ModelSwitchAccepted { .. }),
+            "{accepted:?}"
         );
+        runner.prompt("still too big".to_string()).await.unwrap();
+        let refused = next(turn_end).await;
+        assert!(
+            matches!(&refused, AgentEvent::Error(error) if error.contains("3000 tokens")),
+            "{refused:?}"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
 
         runner.request_model_switch("big").await.unwrap();
         let accepted = next(switch_end).await;

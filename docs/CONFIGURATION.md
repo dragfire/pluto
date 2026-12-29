@@ -157,7 +157,9 @@ budget fails when less than 4 KiB would remain for history. An explicit
 `max_history_bytes` fails in that case too, and when it exceeds the estimated
 cap (the automatic budget for the same request); it is never reduced to fit.
 The same check, without a plan, rejects a `/model` or `/agent` switch, leaving
-the current selection in place. A subagent that does not fit fails on its own.
+the current selection in place. If the current selection does not fit either,
+the switch is allowed, so you can change the agent and model one after the
+other. A subagent that does not fit fails on its own.
 
 At startup the TUI and `pluto acp` still open an oversized selection and show a
 warning; prompts are refused until it fits. In the TUI, change it with `/model`

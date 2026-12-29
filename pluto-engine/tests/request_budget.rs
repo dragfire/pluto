@@ -458,6 +458,41 @@ async fn a_rejected_agent_switch_keeps_the_old_agent_usable() {
     harness.stop().await;
 }
 
+/// `huge` fits no model and `medium` does not fit `small`, so every single
+/// change from `(huge, small)` lands on another pair that does not fit.
+#[tokio::test]
+async fn an_oversized_selection_can_be_left_one_change_at_a_time() {
+    let mut harness = Harness::start(
+        SizedAgent {
+            name: "huge",
+            prompt_bytes: 600_000,
+            window: 8_000,
+            explicit: None,
+        }
+        .arc(),
+    )
+    .await;
+    harness.runner.set_model("small").await.unwrap();
+
+    harness.runner.request_agent_switch("medium").await.unwrap();
+    harness
+        .wait_for(|event| match event {
+            AgentEvent::AgentSwitchAccepted { .. } => Some(()),
+            AgentEvent::AgentSwitchRejected { reason, .. } => panic!("{reason}"),
+            _ => None,
+        })
+        .await;
+    harness.turn("too big").await.unwrap_err();
+    assert!(harness.requests().is_empty());
+
+    harness.runner.set_model("large").await.unwrap();
+    harness.turn("go").await.unwrap();
+    assert_eq!(harness.requests().len(), 1);
+
+    harness.runner.set_agent("huge").await.unwrap_err();
+    harness.stop().await;
+}
+
 /// The queued switch fitted when it was requested, and a model switch made it
 /// oversized before the turn ended.
 #[tokio::test]
