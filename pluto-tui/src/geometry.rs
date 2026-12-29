@@ -66,13 +66,12 @@ impl Rect {
 /// shell's surviving output plus the transcript rows the band will hold — and
 /// places it below them. That number is not accumulated here.
 ///
-/// It used to be: a running total of every row ever appended, clamped at the
-/// bottom. The total only equals the rows above the block while none of them has
-/// left, and rows leave in three ways that the total does not see — an eviction,
-/// a replay with no band to land in, a shrink. Once it over-states, the block
-/// sits below a row nothing occupies, and the next append's scroll banks that
-/// blank into native history. The driver holds the rows that are actually there
-/// (`ShellRows` and `TranscriptPlacement`), so it is the one that says.
+/// Do not keep a running total of appended rows: rows leave by eviction, by a
+/// replay with no band to land in, and by a shrink, none of which the total
+/// sees. An over-count puts the block below a row nothing occupies, and the
+/// next append's scroll banks that blank into native history. The driver holds
+/// the rows that are actually there (`ShellRows` and `TranscriptPlacement`),
+/// so it is the one that says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InlineViewport {
     area: Rect,

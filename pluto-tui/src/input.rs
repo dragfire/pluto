@@ -41,8 +41,7 @@ pub fn translate_key(event: KeyEvent) -> Option<Key> {
         // Enumerated rather than caught by `_`: `KeyCode` is not
         // `#[non_exhaustive]`, so a crossterm upgrade that adds a key fails to
         // compile here and has to be classified. Under a catch-all it would
-        // instead become silently unreachable, which is the defect this
-        // adapter was written to remove.
+        // instead become silently unreachable.
         KeyCode::Null
         | KeyCode::CapsLock
         | KeyCode::ScrollLock

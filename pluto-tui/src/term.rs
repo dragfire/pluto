@@ -43,10 +43,7 @@ pub enum TermOp {
 /// It is a **cache of tmux's behaviour, not an authority on a terminal's.**
 /// Every gate that cannot spawn a terminal runs on this, so where it disagrees
 /// with the terminal Pluto ships into it does not weaken those gates — it
-/// inverts them, certifying the defect they were written for. That has happened
-/// twice: the home-cell display erase was modelled as blanking cells until
-/// `0224c1b`, and a scroll region with a non-zero top was modelled as
-/// discarding its top row until `tmux_terminal_conformance` measured otherwise.
+/// inverts them, certifying the defect they were written for.
 ///
 /// A behaviour asserted here about a real terminal needs a measurement beside
 /// it, in `pluto-cli/tests/tmux_terminal_conformance.rs`, which crosses every
@@ -73,11 +70,10 @@ pub struct VirtualTerminal {
 
 /// One screen cell: a base character and whatever combines onto it.
 ///
-/// A `char` per cell was not enough. A combining mark is zero columns wide and
-/// belongs to the character before it, so storing one per cell made `e` +
-/// U+0301 occupy two columns — this emulator disagreed with `vt100`, and with
-/// the width helpers used by the layout it was meant to check, about ordinary
-/// decomposed text.
+/// A `char` per cell is not enough. A combining mark is zero columns wide and
+/// belongs to the character before it, so storing one per cell would make `e` +
+/// U+0301 occupy two columns, disagreeing with `vt100` and with the width
+/// helpers used by the layout this emulator checks.
 ///
 /// `marks` is an empty `String` in almost every cell and does not allocate
 /// until something is pushed onto it.
@@ -231,15 +227,9 @@ impl VirtualTerminal {
             // `[2,5)` and of `[0,3)` each left `history_size` at 1 holding the
             // row that left.
             //
-            // This condition used to be `top == 0`, which is what
-            // `alacritty_terminal` does (`grid::scroll_up` pushes only when
-            // `region.start == 0`) and what `docs/plans/done/
-            // TERMINAL_RENDERING_CONFIDENCE.md` recorded — from a measurement
-            // that only covered `top == 0`, where the two rules agree. The
-            // driver issues no region with a non-zero top, so nothing it does
-            // changes; what changed is that the model no longer certifies
-            // "scroll from row one to discard a row without banking it", which
-            // is a repair this work considered and the model would have approved.
+            // Do not narrow this to `top == 0` (`alacritty_terminal`'s rule):
+            // the model would then certify "scroll from row one to discard a
+            // row without banking it", which tmux does not do.
             self.scrollback.push(removed);
             self.cursor.1 = bottom.saturating_sub(1);
         } else {
@@ -476,11 +466,10 @@ mod tests {
     use crate::backend::{Backend, ClearMode, TerminalCommand};
     use crate::render::{Region, RenderLine};
 
-    /// R21. This emulator is used as an oracle for geometry, so where it
-    /// disagrees with a real terminal it certifies the wrong answer. It stored
-    /// one scalar per cell and advanced by `width.max(1)`, so a combining mark
-    /// took a column of its own: `e` + U+0301 left the cursor at column 3
-    /// where `vt100` leaves it at 2, and where `str_width` says 1.
+    /// This emulator is used as an oracle for geometry, so where it disagrees
+    /// with a real terminal it certifies the wrong answer. A combining mark
+    /// must not take a column of its own: advancing by `width.max(1)` would
+    /// leave the cursor past where `vt100` and `str_width` put it.
     ///
     /// Checked against `vt100` rather than against a number written here —
     /// an independent emulator is the only thing that makes this an oracle
@@ -493,9 +482,9 @@ mod tests {
             ("界\u{301}x", "a mark on a double-width base"),
             ("plain", "no marks at all"),
             ("界界", "double-width only"),
-            // F07. Every case above puts a base before the mark, so all of
-            // them take the walk-back branch and none reaches the one where
-            // there is nothing to combine with. That branch invented a column.
+            // Every case above puts a base before the mark, so all of them take
+            // the walk-back branch. These reach the one where there is nothing
+            // to combine with, which must not invent a column.
             ("\u{301}x", "a leading mark"),
             ("\u{301}\u{300}x", "two leading marks"),
             ("\u{301}", "a leading mark and nothing else"),
@@ -564,7 +553,7 @@ mod tests {
         }
     }
 
-    /// F07. A mark with nothing before it is discarded, and the text after it
+    /// A mark with nothing before it is discarded, and the text after it
     /// starts at column zero.
     ///
     /// Keeping the mark in a cell of its own — on the grounds that losing text

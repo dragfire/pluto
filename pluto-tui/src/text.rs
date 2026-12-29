@@ -270,9 +270,8 @@ impl WrapState {
     /// `UnicodeWidthStr::width` of the same text, because an emoji presentation
     /// sequence is two columns while its base and its variation selector
     /// measure 1 and 0 separately. The frame measures the finished string, so
-    /// a wrapper that measured characters produced rows one column wider than
-    /// the budget it was given — found by the repaint sweep once combining and
-    /// emoji cases were generated.
+    /// a wrapper that measured characters would produce rows one column wider
+    /// than the budget it was given.
     fn push(&mut self, cluster: &str, break_mode: BreakMode) {
         let character_width = UnicodeWidthStr::width(cluster);
         if self.current_width + character_width > self.width {
@@ -329,11 +328,9 @@ pub fn truncate_plain(text: &str, max_width: usize) -> String {
     if UnicodeWidthStr::width(text) <= max_width {
         return text.to_string();
     }
-    // A zero-column region gets nothing, not an ellipsis. `saturating_sub`
-    // reserved the ellipsis's column out of a budget of zero and then appended
-    // it anyway, so `truncate_plain("a", 0)` was one column wide — and a
-    // caller doing saturating layout arithmetic wrote it past an exhausted
-    // region.
+    // A zero-column region gets nothing, not an ellipsis: `saturating_sub`
+    // below cannot reserve a column out of a budget of zero, and a caller would
+    // write it past an exhausted region.
     if max_width == 0 {
         return String::new();
     }
@@ -571,10 +568,8 @@ mod tests {
     use crossterm::style::Color;
     use unicode_width::UnicodeWidthStr;
 
-    /// R24. `truncate_plain` reserved the ellipsis's column with
-    /// `saturating_sub` and then appended it regardless, so a zero-column
-    /// region still received one column of output — and a caller doing
-    /// saturating layout arithmetic wrote past a region it had exhausted.
+    /// A zero-column region must receive no output: a caller doing saturating
+    /// layout arithmetic would write it past a region it has exhausted.
     ///
     /// Asserted as one contract over all three helpers, at every narrow
     /// budget, over text the width helpers disagree about if measured per
@@ -614,8 +609,8 @@ mod tests {
         }
     }
 
-    /// The specific case the finding names, kept as its own assertion so a
-    /// failure says which one it was.
+    /// The narrowest case, kept as its own assertion so a failure says which one
+    /// it was.
     #[test]
     fn a_zero_width_budget_produces_no_output() {
         assert_eq!(truncate_plain("a", 0), "");

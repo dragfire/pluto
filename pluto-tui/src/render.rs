@@ -497,12 +497,11 @@ mod tests {
         }
     }
 
-    /// R22. `39` and `49` are standalone "use the terminal default"
-    /// parameters, not operands of the `38;`/`48;` extended-colour
-    /// introducers. Encoding a reset through the introducer produced
-    /// `\x1b[38;39m`, which is not a colour — a terminal that cannot parse it
-    /// keeps whatever colour was set before, so a span asking for the default
-    /// inherited the previous one.
+    /// `39` and `49` are standalone "use the terminal default" parameters, not
+    /// operands of the `38;`/`48;` extended-colour introducers. `\x1b[38;39m`
+    /// is not a colour — a terminal that cannot parse it keeps whatever colour
+    /// was set before, so a span asking for the default would inherit the
+    /// previous one.
     #[test]
     fn a_reset_colour_encodes_as_the_standalone_default_parameter() {
         let reset_both = Span::styled(
