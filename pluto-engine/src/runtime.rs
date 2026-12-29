@@ -22,10 +22,15 @@ use crate::agent::{
 use crate::agent::{ResolvedHistoryBudget, ToolFilter};
 use crate::config::CompactionMode;
 use crate::config::{
-    AccessConfig, EngineConfig, ModelCapability, ModelDescriptor, ReasoningEffort,
+    AccessConfig, EngineConfig, InstructionsConfig, ModelCapability, ModelDescriptor,
+    ReasoningEffort,
 };
+use crate::context::SessionPromptSnapshot;
 use crate::credentials::{Credentials, SecretString};
 use crate::history::History;
+use crate::instructions::{
+    self, InstructionFailure, InstructionFailureKind, InstructionRoots, LoadedInstructions,
+};
 use crate::providers::{self, ProviderError, ProviderFailure};
 use crate::tools::subagent::{DelegationCapability, DelegationSupport, SubagentChoice};
 use crate::tools::{
@@ -148,7 +153,7 @@ fn apply_path_policy(
     context: ExecutionContext,
     access: &AccessConfig,
     paths: HostPathPolicy,
-) -> (ExecutionContext, CapabilityReport) {
+) -> (ExecutionContext, CapabilityReport, InstructionRoots) {
     let roots = assemble_configured_read_roots(
         context.workspace_root(),
         &access.extra_read_roots,
@@ -160,11 +165,37 @@ fn apply_path_policy(
     let context = context
         .with_protected_roots(paths.protected_roots)
         .with_read_roots(roots.paths());
-    let report = CapabilityReport {
-        request_budget: None,
-        path_failures: roots.failures,
+    let mut discovery = roots.discovery_paths().into_iter();
+    let instruction_roots = InstructionRoots {
+        // Assembly lists the canonical workspace first.
+        workspace: discovery
+            .next()
+            .unwrap_or_else(|| context.workspace_root().to_path_buf()),
+        extra_roots: discovery.collect(),
+        caches: roots
+            .entries
+            .iter()
+            .filter(|entry| !entry.source.is_discovery_source())
+            .map(|entry| entry.path.clone())
+            .collect(),
+        protected: context.protected_roots().to_vec(),
+        sources: paths.prompt_sources,
     };
-    (context, report)
+    let report = CapabilityReport {
+        path_failures: roots.failures,
+        ..CapabilityReport::default()
+    };
+    (context, report, instruction_roots)
+}
+
+fn prompt_snapshot(
+    loaded: LoadedInstructions,
+    report: &mut CapabilityReport,
+) -> Arc<SessionPromptSnapshot> {
+    report.instructions = loaded.failures;
+    Arc::new(SessionPromptSnapshot {
+        instructions_block: loaded.block,
+    })
 }
 
 impl RuntimeOptions {
@@ -430,6 +461,7 @@ impl ChildRunnerFactory for RuntimeChildFactory {
             child_spec,
         )
         .with_shared_approval_grants(runtime.grants)
+        .with_prompt_snapshot(Arc::clone(root.prompt_snapshot()))
         .with_retry_policy(runtime.retry);
         runner.set_reasoning_effort(runtime.reasoning_effort);
         runner.set_compaction_mode(runtime.compaction_mode);
@@ -558,6 +590,7 @@ pub struct HeadlessOptions {
     retry: crate::config::RetryConfig,
     catalog: Option<Arc<AgentCatalog>>,
     access: AccessConfig,
+    instructions: InstructionsConfig,
     paths: HostPathPolicy,
 }
 
@@ -592,6 +625,7 @@ impl HeadlessOptions {
             retry: crate::config::RetryConfig::default(),
             catalog: None,
             access: AccessConfig::default(),
+            instructions: InstructionsConfig::default(),
             paths: HostPathPolicy::default(),
         }
     }
@@ -599,6 +633,12 @@ impl HeadlessOptions {
     /// The `[access]` section of the configuration.
     pub fn with_access(mut self, access: AccessConfig) -> Self {
         self.access = access;
+        self
+    }
+
+    /// The `[instructions]` section of the configuration.
+    pub fn with_instructions(mut self, instructions: InstructionsConfig) -> Self {
+        self.instructions = instructions;
         self
     }
 
@@ -812,10 +852,14 @@ pub fn build_headless(options: HeadlessOptions) -> Result<RuntimeParts> {
         Some(context_tokens),
         context_tokens,
     );
-    let (execution_context, capability_report) = apply_path_policy(
+    let (execution_context, mut capability_report, instruction_roots) = apply_path_policy(
         ExecutionContext::with_policy(options.workspace, policy),
         &options.access,
         options.paths,
+    );
+    let prompt_snapshot = prompt_snapshot(
+        instructions::load(&instruction_roots, &options.instructions),
+        &mut capability_report,
     );
     install_background_observer(&execution_context, event_tx.clone());
     let runner = Arc::new(
@@ -829,6 +873,7 @@ pub fn build_headless(options: HeadlessOptions) -> Result<RuntimeParts> {
             spec,
         )
         .with_retry_policy(options.retry)
+        .with_prompt_snapshot(prompt_snapshot)
         .with_spec_resolver(resolver),
     );
     factory.attach_root(&runner);
@@ -946,11 +991,27 @@ pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<Run
     ));
     let supervisor = SubagentSupervisor::new(Arc::clone(&history), factory.clone())?;
     tools::subagent::register_tools(&mut tools, supervisor.host(), delegation_capability);
-    let (execution_context, mut capability_report) = apply_path_policy(
+    let (execution_context, mut capability_report, instruction_roots) = apply_path_policy(
         ExecutionContext::new(workspace, policy).map_err(RuntimeError::Workspace)?,
         &config.access,
         paths,
     );
+    let limits = config.instructions.clone();
+    let workspace = instruction_roots.workspace.clone();
+    let loaded =
+        tokio::task::spawn_blocking(move || instructions::load(&instruction_roots, &limits))
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "starting without repository instructions");
+                LoadedInstructions {
+                    block: None,
+                    failures: vec![InstructionFailure {
+                        path: workspace,
+                        kind: InstructionFailureKind::LoaderFailed,
+                    }],
+                }
+            });
+    let prompt_snapshot = prompt_snapshot(loaded, &mut capability_report);
     install_background_observer(&execution_context, event_tx.clone());
     let runner = Arc::new(
         AgentRunner::new(
@@ -963,6 +1024,7 @@ pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<Run
             spec,
         )
         .with_spec_resolver(resolver)
+        .with_prompt_snapshot(prompt_snapshot)
         // `[runtime.retry]` is read here as well as by headless runs: it is the
         // interactive session that hits provider faults, and a knob only
         // `pluto run` honored would be a trap.
@@ -2199,6 +2261,279 @@ mod tests {
             message.contains("NOT available in this runtime"),
             "{message}"
         );
+    }
+
+    async fn next_turn_snapshot(
+        events: &mut tokio::sync::mpsc::Receiver<crate::agent::AgentEvent>,
+    ) -> Option<u64> {
+        let mut sized = None;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(event) = events.recv().await {
+                match event {
+                    crate::agent::AgentEvent::ContextSnapshot(snapshot) => {
+                        sized = snapshot.system_prompt_bytes;
+                    }
+                    crate::agent::AgentEvent::PromptTurnComplete { .. } => return,
+                    _ => {}
+                }
+            }
+            panic!("the runtime stopped before the turn completed");
+        })
+        .await
+        .expect("the turn completes");
+        sized
+    }
+
+    async fn chat_bodies(server: &wiremock::MockServer) -> Vec<serde_json::Value> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.url.path() == "/chat/completions")
+            .map(|request| request.body_json().unwrap())
+            .collect()
+    }
+
+    fn system_message(body: &serde_json::Value) -> &str {
+        assert_eq!(body["messages"][0]["role"], "system");
+        body["messages"][0]["content"].as_str().unwrap()
+    }
+
+    #[tokio::test]
+    async fn instructions_reach_root_and_child_requests_unchanged_until_a_rebuild() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/chat/completions"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(concat!(
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: [DONE]\n\n",
+                    )),
+            )
+            .mount(&server)
+            .await;
+        let base = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(base.path()).unwrap();
+        let workspace = base.join("repo/app");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir(base.join("repo/.git")).unwrap();
+        let ancestor = base.join("repo/AGENTS.md");
+        std::fs::write(&ancestor, "ANCESTOR_RULES").unwrap();
+        std::fs::write(workspace.join("AGENTS.md"), "FIRST_RULES").unwrap();
+        let extra = base.join("reference");
+        for (directory, content) in [
+            (extra.clone(), "EXTRA_RULES"),
+            (base.join(".cargo/registry/src"), "CACHE_RULES"),
+            (workspace.join("protected-state"), "PROTECTED_RULES"),
+        ] {
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(directory.join("AGENTS.md"), content).unwrap();
+        }
+        let config_path = base.join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "[providers.lmstudio]\nmodel = \"fixture\"\nbase_url = \"{}\"\n\n[access]\nextra_read_roots = [{extra:?}]\ndependency_caches = [\"cargo_registry\"]\n",
+                server.uri()
+            ),
+        )
+        .unwrap();
+        let config = crate::config::EngineConfig::load(&config_path).unwrap();
+        let history = Arc::new(crate::history::History::in_memory().await.unwrap());
+        history
+            .register_session(
+                "instructions-session",
+                &crate::store::WorkspaceKey::new(&workspace),
+            )
+            .await
+            .unwrap();
+        let catalog = Arc::new(
+            crate::agent::AgentCatalog::builder()
+                .with_builtins()
+                .build(),
+        );
+        let build = async || {
+            let options = super::RuntimeOptions::new(
+                Arc::clone(&history),
+                workspace.clone(),
+                Arc::clone(&catalog),
+                "build",
+                "lmstudio",
+            )
+            .with_context_limit(Some(32_000))
+            .with_protected_roots(vec![workspace.join("protected-state")])
+            .with_prompt_sources(crate::access::PromptSourcePaths {
+                pluto_home: None,
+                home_dir: Some(base.clone()),
+            });
+            super::build(&config, options).await.unwrap()
+        };
+
+        let mut parts = build().await;
+        let runner = Arc::clone(&parts.runner);
+        let input_rx = parts.input_rx;
+        let running =
+            tokio::spawn(async move { runner.run_loop("instructions-session", input_rx).await });
+        parts.runner.prompt("one".to_string()).await.unwrap();
+        let first_sized = next_turn_snapshot(&mut parts.event_rx).await;
+        std::fs::write(workspace.join("AGENTS.md"), "SECOND_RULES").unwrap();
+        parts.runner.prompt("two".to_string()).await.unwrap();
+        let second_sized = next_turn_snapshot(&mut parts.event_rx).await;
+
+        let factory = RuntimeChildFactory::new(Arc::clone(&history), Arc::clone(&catalog));
+        factory.attach_root(&parts.runner);
+        let request = crate::agent::ChildRunRequest {
+            session_id: "instructions-session".to_string(),
+            id: crate::identity::SubagentId::generate().unwrap(),
+            owner_operation: Some(crate::identity::OperationId::generate().unwrap()),
+            actor_operation: crate::identity::OperationId::generate().unwrap(),
+            prompt: "run once".to_string(),
+            agent: factory.resolve("plan").unwrap(),
+            token_ceiling: None,
+        };
+        let mut actor = factory
+            .start_one_run(
+                request,
+                Arc::new(InertSubagentHost),
+                crate::agent::ChildActivitySink::new(|_| {}),
+            )
+            .await
+            .unwrap();
+        let _events = actor.take_events();
+        tokio::time::timeout(Duration::from_secs(10), actor.join())
+            .await
+            .expect("the child run ends")
+            .unwrap();
+        running.abort();
+
+        let bodies = chat_bodies(&server).await;
+        assert_eq!(bodies.len(), 3);
+        let first = system_message(&bodies[0]);
+        for body in &bodies {
+            let sent = body.to_string();
+            assert_eq!(sent.matches("ANCESTOR_RULES").count(), 1, "{sent}");
+            assert_eq!(sent.matches("FIRST_RULES").count(), 1, "{sent}");
+            assert!(!sent.contains("SECOND_RULES"), "{sent}");
+            assert_eq!(sent.matches("EXTRA_RULES").count(), 1, "{sent}");
+            assert!(!sent.contains("CACHE_RULES"), "{sent}");
+            assert!(!sent.contains("PROTECTED_RULES"), "{sent}");
+            assert!(!sent.contains("protected-state"), "{sent}");
+            assert!(!sent.contains("registry/src/AGENTS.md"), "{sent}");
+        }
+        assert_eq!(system_message(&bodies[1]), first);
+        let child = system_message(&bodies[2]);
+        assert!(child.contains("Active agent: plan\n"), "{child}");
+        let layer_three =
+            |message: &str| message[message.find("Workspace root: ").unwrap()..].to_string();
+        assert_eq!(layer_three(child), layer_three(first));
+        assert!(
+            first.find("external-path approval):").unwrap()
+                < first.find("<repo_instructions path=").unwrap()
+        );
+        let size = Some(crate::context::plain_message_bytes(first) as u64);
+        assert_eq!((first_sized, second_sized), (size, size));
+
+        let read = crate::tools::build_registry();
+        let read = read.get("read_file").expect("read_file is registered");
+        let outcome = async |path: &std::path::Path| {
+            read.execute(
+                &serde_json::json!({ "absolutePath": path }).to_string(),
+                parts.runner.execution_context(),
+                crate::tools::ExecutionGrant::sandboxed(),
+            )
+            .await
+        };
+        outcome(&workspace.join("AGENTS.md")).await.unwrap();
+        let refused = outcome(&ancestor)
+            .await
+            .expect_err("outside the read roots");
+        assert!(!format!("{refused:#}").contains("ANCESTOR_RULES"));
+        assert!(
+            !parts
+                .runner
+                .execution_context()
+                .read_roots()
+                .contains(&base.join("repo"))
+        );
+
+        let mut rebuilt = build().await;
+        let runner = Arc::clone(&rebuilt.runner);
+        let input_rx = rebuilt.input_rx;
+        let running =
+            tokio::spawn(async move { runner.run_loop("instructions-session", input_rx).await });
+        rebuilt.runner.prompt("three".to_string()).await.unwrap();
+        next_turn_snapshot(&mut rebuilt.event_rx).await;
+        running.abort();
+
+        let bodies = chat_bodies(&server).await;
+        let message = system_message(&bodies[3]);
+        assert!(message.contains("SECOND_RULES"), "{message}");
+        assert!(!message.contains("FIRST_RULES"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn oversized_instructions_are_named_with_their_size_and_a_remedy() {
+        let workspace = tempfile::tempdir().unwrap();
+        let history = Arc::new(crate::history::History::in_memory().await.unwrap());
+        let build = |instructions| {
+            super::build_headless(
+                super::HeadlessOptions::new(
+                    Arc::clone(&history),
+                    workspace.path(),
+                    "mock",
+                    "model",
+                    "http://127.0.0.1:9/v1",
+                    "key",
+                    "MOCK_API_KEY",
+                )
+                .without_sandbox()
+                .with_instructions(instructions)
+                .with_model_context(super::ModelContext::for_model(Some(16_000), None)),
+            )
+        };
+        let failure = |instructions| match build(instructions) {
+            Err(super::RuntimeError::Agent(crate::agent::AgentError::Configuration(message))) => {
+                message
+            }
+            other => panic!("expected a configuration error, got {other:?}"),
+        };
+        let defaults = crate::config::InstructionsConfig::default;
+        assert!(
+            build(defaults())
+                .unwrap()
+                .capability_report
+                .instructions
+                .is_empty()
+        );
+
+        std::fs::write(workspace.path().join("AGENTS.md"), "rule\n".repeat(10_000)).unwrap();
+        let message = failure(defaults());
+
+        let bytes: usize = message
+            .split_once("repository instructions ")
+            .and_then(|(_, rest)| rest.split_once(','))
+            .and_then(|(number, _)| number.parse().ok())
+            .unwrap_or_else(|| panic!("no instruction size in {message}"));
+        assert!((50_000..52_000).contains(&bytes), "{message}");
+        assert!(
+            message.contains("shorten the AGENTS.md files, or lower the [instructions] caps"),
+            "{message}"
+        );
+
+        let cut = build(crate::config::InstructionsConfig {
+            max_file_bytes: 100,
+            ..defaults()
+        })
+        .unwrap();
+        assert!(matches!(
+            cut.capability_report.instructions[0].kind,
+            crate::instructions::InstructionFailureKind::Truncated {
+                limit: 100,
+                shown: 100
+            }
+        ));
     }
 
     #[tokio::test]

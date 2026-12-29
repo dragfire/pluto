@@ -595,6 +595,28 @@ Verified against `pluto-cli/src/runtime/event_loop.rs`, `pluto-cli/src/runtime/e
 
 `pluto-cli/src/runtime/headless.rs` obtains the engine runtime through `runtime::build_headless`, uses a JSONL event sink, and reads the prompt from a file. Provider, tool, execution-policy, and runner construction remain inside `pluto-engine`. Because headless mode has no authenticated human interaction channel, it records and denies root and child `ApprovalRequested` events. Event records use `pluto.events/v5`, whose child events retain the shared root sequence while carrying their own session/model and parent scope.
 
+## Context assembly and repository instructions
+
+A request is one system message, the history, and then the active plan as an
+optional trailing system message. `build_system_message` (`context.rs`) joins
+three layers into the system message:
+
+```text
+┌ 1 runtime rules ──── concurrency, untrusted content, instruction
+│                      precedence, path and external-access rules
+├ 2 agent ──────────── prompt, agent name, tool names
+└ 3 workspace ──────── workspace root, read roots, repository instructions
+```
+
+Layer 3's instructions come from `instructions/`, which reads `AGENTS.md`
+files and never looks for `CLAUDE.md`. `build` (on a blocking thread) and
+`build_headless` load them once per runtime generation into a
+`SessionPromptSnapshot`; the root and every child runner share that `Arc`, so
+the bytes do not change until the runtime is rebuilt. The loader reads ancestor
+files itself and adds nothing to the tools' read roots. What it cut or skipped
+is reported in `CapabilityReport::instructions`. Sources, limits, and failure
+behavior are in [CONFIGURATION.md](CONFIGURATION.md#instructions).
+
 ## Request sizing, summarization, and trimming
 
 `spawn_llm_task` (`agent/runner/tasks.rs`) resolves a provenance-aware history

@@ -59,13 +59,16 @@ impl AgentRunner {
     ) -> std::result::Result<RequestFrame, FrameError> {
         let view = FilteredToolView::new(&self.tools, &spec.allowed_tools());
         let schemas = view.schemas();
+        let instructions = self.prompt_snapshot.instructions_block.as_deref();
         let system_message = build_system_message(
             spec.system_prompt(),
             self.execution_context.workspace_root(),
             self.execution_context.read_roots(),
             &snapshot_of(spec.name(), &view),
+            instructions,
             PromptExternalAccess::from(self.execution_context.external_access()),
         );
+        let instruction_bytes = instructions.map_or(0, str::len);
         let system_bytes = plain_message_bytes(&system_message);
         let schema_bytes = serde_json::to_vec(&schemas)
             .map_err(FrameError::UnsizedSchemas)?
@@ -77,12 +80,17 @@ impl AgentRunner {
 
         let (context_tokens, max_output_tokens) = spec.automatic_budget_inputs();
         let overflow = |reason: String, remedy: String| {
+            let instruction_remedy = if instruction_bytes > 0 {
+                " Or shorten the AGENTS.md files, or lower the [instructions] caps."
+            } else {
+                ""
+            };
             FrameError::Oversized(format!(
                 "agent '{}' does not fit the estimated model context window of {context_tokens} \
-                 tokens: {reason}. Estimated bytes: base prompt {}, system message \
-                 {system_bytes}, tool schemas {schema_bytes}, plan {plan_bytes}. {remedy} All \
-                 sizes are estimates at {BYTES_PER_TOKEN} bytes per token; the provider's count \
-                 may differ.",
+                 tokens: {reason}. Estimated bytes: base prompt {}, repository instructions \
+                 {instruction_bytes}, system message {system_bytes}, tool schemas {schema_bytes}, \
+                 plan {plan_bytes}. {remedy}{instruction_remedy} All sizes are estimates at \
+                 {BYTES_PER_TOKEN} bytes per token; the provider's count may differ.",
                 spec.name(),
                 spec.system_prompt().len(),
             ))

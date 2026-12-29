@@ -48,6 +48,7 @@ use super::{AgentError, Result};
 use crate::agent::child::ChildActivitySink;
 use crate::agent::child::SubagentRuntimeBridge;
 use crate::config::{CompactionMode, ReasoningEffort, RetryConfig};
+use crate::context::SessionPromptSnapshot;
 use crate::history::{History, Message, Role};
 use crate::providers::{LlmProviderRegistry, ToolCall, ToolCallId};
 use crate::store::{HistoryStore as _, WorkspaceKey};
@@ -95,6 +96,7 @@ pub struct AgentRunner {
     /// Where this runner's grants are scoped, derived once from the execution
     /// context so the store key and the confinement root cannot drift apart.
     workspace: WorkspaceKey,
+    prompt_snapshot: Arc<SessionPromptSnapshot>,
     /// Messages the last trim dropped, so the user is told once per boundary
     /// move rather than once per turn. History is re-trimmed from scratch on
     /// every call, so the same drop reports itself again and again; only a
@@ -224,6 +226,7 @@ impl AgentRunner {
             reasoning_effort: RwLock::new(None),
             grants: SharedApprovalGrants::default(),
             workspace,
+            prompt_snapshot: Arc::default(),
             trim_reported: AtomicUsize::new(0),
             compaction_mode: RwLock::new(CompactionMode::default()),
             compaction_retry: Mutex::new(CompactionRetry::default()),
@@ -233,6 +236,15 @@ impl AgentRunner {
             one_run: None,
             child_activity_sink,
         }
+    }
+
+    pub(crate) fn with_prompt_snapshot(mut self, snapshot: Arc<SessionPromptSnapshot>) -> Self {
+        self.prompt_snapshot = snapshot;
+        self
+    }
+
+    pub(crate) fn prompt_snapshot(&self) -> &Arc<SessionPromptSnapshot> {
+        &self.prompt_snapshot
     }
 
     /// Set the policy for retrying a failed model request. The default retries

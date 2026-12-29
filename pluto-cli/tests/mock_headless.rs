@@ -55,6 +55,39 @@ fn headless_applies_the_path_policy_and_reports_a_bad_root() {
     );
 }
 
+#[test]
+fn headless_sends_repository_instructions_and_warns_about_a_cut_file() {
+    let mock = MockLlm::serving(&[Turn::text("done")]);
+    let run = Headless::new(&mock)
+        .with_home_file(
+            ".pluto/config.toml",
+            "[instructions]\nmax_file_bytes = 64\n",
+        )
+        .with_home_file(".pluto/AGENTS.md", &"global rule\n".repeat(20))
+        .with_file("AGENTS.md", "WORKSPACE_RULE_SENTINEL\n")
+        .run("hello");
+
+    let requests = mock.conversation_requests();
+    let sent = serde_json::to_string(&requests).expect("serialize requests");
+    assert!(sent.contains("WORKSPACE_RULE_SENTINEL"), "{sent}");
+    assert!(sent.contains("global rule"), "{sent}");
+    assert!(
+        run.stderr.contains("pluto run: cut instructions ")
+            && run.stderr.contains(".pluto/AGENTS.md")
+            && run
+                .stderr
+                .contains("64-byte limit set by [instructions] max_file_bytes"),
+        "{}",
+        run.stderr
+    );
+    assert_eq!(
+        run.terminal_status(),
+        Some("completed"),
+        "{}",
+        run.summary()
+    );
+}
+
 /// Nobody is there to change the selection, so the run stops at construction.
 #[test]
 fn an_oversized_selection_stops_the_run_before_any_request() {

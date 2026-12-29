@@ -2,18 +2,18 @@
 
 ## Status
 
-**Phase 1 is implemented; Phase 2 is next.** This plan defines the approved design and
-implementation gates. The `rmcp` 3.17.1 and ACP schema 1.5.0 adapter details
-were checked against their pinned source. The path policy applies in the TUI, `pluto run`, and ACP. The
-instruction-precedence rule in layer 1 waits for Phase 2, which adds the
-sources it names. An oversized selection stops `pluto run`, but the TUI and
+**Phase 1 and slice 2.1 are implemented, with the instruction part of 2.2.**
+This plan defines the approved design and implementation gates. The `rmcp`
+3.17.1 and ACP schema 1.5.0 adapter details were checked against their pinned
+source. The path policy applies in the TUI, `pluto run`, and ACP. The
+instruction-precedence rule names only what exists; Phases 3 and 5 add skill
+text and MCP output to it. An oversized selection stops `pluto run`, but the TUI and
 ACP start with a warning so the user can change it.
 
 ## Summary and verified current gaps
 
-1. **AGENTS.md is not loaded.** `system_message` (`pluto-engine/src/context.rs:648`)
-   combines only the agent spec prompt, active tool names, and workspace root.
-   Nothing in `pluto-engine` or `pluto-cli` reads `AGENTS.md` or `CLAUDE.md`.
+1. **AGENTS.md was not loaded.** Closed by slice 2.1
+   (`pluto-engine/src/instructions/`).
 2. **Skills do not exist.** Only agent markdown definitions exist
    (`agent/markdown.rs`, `+++` TOML fences).
 3. **MCP is rejected.** ACP rejects `mcpServers` and `additionalDirectories`
@@ -93,7 +93,7 @@ Runtime constraints verified in source (corrected per review):
 | Tool schemas | Sent in separate provider API `tools` field, stable per agent/runtime generation, sorted by tool name with recursive object-key canonicalization (arrays never reordered); schemas not embedded in system text |
 | MCP server vs prompt separation | MCP transports and `McpManager` owned by session/runtime handles, never inside prompt `SessionPromptSnapshot` or `ContextAssembler` |
 | Project `.mcp.json` trust | Per-server canonical config fingerprint, pre-build TUI prompt, host `state.toml` store; no persistent global `trust_project_mcp = true`; `--trust-project-mcp` per-process only; untrusted config never resolved or acted on |
-| Skill and instructions interop | `AGENTS.md` with non-empty-trim body else `CLAUDE.md` in same dir; explicit 9-source skill precedence including `.claude` and `.agents` read-only |
+| Skill and instructions interop | `AGENTS.md` only, never `CLAUDE.md`; explicit 9-source skill precedence including `.claude` and `.agents` read-only |
 
 ## Boundaries and error conventions
 
@@ -435,9 +435,13 @@ parallel ungated code path:
   `ExternalFileRead` prompts, and its scope never widens or shrinks when
   external filesystem grants are granted, used, or revoked.
 
-## Part 2: AGENTS.md / CLAUDE.md repository instructions
+## Part 2: AGENTS.md repository instructions
 
-### Sources, fallback, and ancestor boundary
+### Sources and ancestor boundary
+
+Pluto looks for `AGENTS.md` only. It never falls back to `CLAUDE.md`, including
+when `AGENTS.md` is missing, empty, or invalid. An `AGENTS.md` that is a symlink
+to a `CLAUDE.md` in the same directory is read like any other `AGENTS.md`.
 
 New module `pluto-engine/src/instructions/` returning domain DTOs
 (`RepoInstruction { path: PathBuf, scope: InstructionScope, content: String, sha256: String }`
@@ -449,8 +453,7 @@ env reads inside engine loaders — testability rule from `ReloadPaths`), with
 global dir `~/.pluto` resolved by CLI and passed in.
 
 Discovery order (fixed sequence, concatenated in this exact order):
-1. Global `<pluto_home>/AGENTS.md` if non-empty after trim, else `<pluto_home>/CLAUDE.md`
-   if non-empty after trim.
+1. Global `<pluto_home>/AGENTS.md` if non-empty after trim.
 2. Ancestors between git root and `workspace_root` (exclusive of `workspace_root`):
    - Walk canonical `workspace_root` upward collecting directories that contain
      a `.git` entry (dir or worktree file). If a `.git` directory/file is found
@@ -461,17 +464,12 @@ Discovery order (fixed sequence, concatenated in this exact order):
    - If NO `.git` marker is found before stop boundary, **discard** all collected
      ancestors — load no files above `workspace_root` (never `/AGENTS.md` or
      arbitrary parent files outside a git repo).
-   - For each ancestor directory use `AGENTS.md` (non-empty trim) else
-     `CLAUDE.md` (non-empty trim).
-3. `workspace_root/AGENTS.md` if it exists and is non-empty after trim; otherwise
-   `workspace_root/CLAUDE.md` if non-empty after trim. One fallback rule
-   everywhere: **`AGENTS.md` present and non-empty after trim wins; empty or
-   whitespace-only `AGENTS.md` falls back to `CLAUDE.md`**; if chosen file
-   fails validation (too large, non-UTF8, symlink escape), record failure
-   notice — do NOT fall back to `CLAUDE.md` on a validation error of an existing
-   `AGENTS.md` (fail loud, never silently substitute another instruction file).
-4. Root `AGENTS.md` (same fallback rule) of each extra read root in canonical
-   sorted order.
+   - For each ancestor directory use `AGENTS.md` if non-empty after trim.
+3. `workspace_root/AGENTS.md` if non-empty after trim. One rule everywhere: a
+   missing or whitespace-only file is skipped silently; a file that fails
+   validation (non-UTF8, symlink escape) is skipped with a failure
+   notice.
+4. Root `AGENTS.md` of each extra read root in canonical sorted order.
 
 Policy separation: instruction loader MAY read ancestor files between git root
 and `workspace_root` even though those directories are not in tool
@@ -488,11 +486,14 @@ rejected with `InstructionFailureKind::OutsideRoot`).
 
 - Fixed defaults under `[instructions]` (`EngineConfig` gets
   `#[serde(default)] pub instructions: InstructionsConfig`):
-  `max_file_bytes` default 131072 (128 KiB), `max_total_bytes` default 524288
-  (512 KiB), `max_nested_files` default 500, `max_manifest_bytes` default 65536
+  `max_file_bytes` default 65536 (64 KiB), `max_total_bytes` default 131072
+  (128 KiB), `max_nested_files` default 500, `max_manifest_bytes` default 65536
   (64 KiB), `max_walk_entries` default 20000.
-- Files exceeding `max_file_bytes`, non-UTF8 files, or symlink escapes are
-  skipped whole with typed `InstructionFailure` — never truncated mid-file.
+- A file exceeding `max_file_bytes` is cut at the last complete line within the
+  limit. A fixed marker outside the escaped body says so, and a typed warning is
+  reported. At most the limit plus one byte is read.
+- Non-UTF8 files and symlink escapes are skipped whole with typed
+  `InstructionFailure`.
 - Total budget: iterate sources in fixed order and include each formatted
   block only while cumulative formatted bytes (after XML escaping and framing)
   stay within `max_total_bytes`. Remaining sources are NOT partially cut —
@@ -2462,7 +2463,7 @@ each new section and `#[serde(deny_unknown_fields)]` on new inner config structs
   - `SkillsConfig`: `max_file_bytes: 131072`, `max_catalog_bytes: 65536`,
     `max_total_body_bytes: 4_194_304`, `max_manifest_bytes: 32768`,
     `max_manifest_files: 200`, `max_walk_entries_per_skill: 2000`.
-  - `InstructionsConfig`: `max_file_bytes: 131072`, `max_total_bytes: 524288`,
+  - `InstructionsConfig`: `max_file_bytes: 65536`, `max_total_bytes: 131072`,
     `max_nested_files: 500`, `max_manifest_bytes: 65536`, `max_walk_entries: 20000`.
   - Add unit test asserting `serde` default-parsed `{}` struct equals
     `Default::default()` for each of these four config structs (`AccessConfig`,
@@ -2725,8 +2726,8 @@ only imagined bugs):
    - No-git workspace with parent `AGENTS.md` above it -> parent file NOT
      injected (mutate ancestor collection to keep collected dirs when `.git`
      missing -> fails). Git root ancestor loaded once in deterministic order.
-   - `AGENTS.md` empty -> `CLAUDE.md` used; `AGENTS.md` non-empty -> `CLAUDE.md`
-     ignored; `AGENTS.md` oversized -> failure notice and NO `CLAUDE.md` fallback.
+   - `CLAUDE.md` is never read: alone, beside an empty `AGENTS.md`, or beside an
+     oversized one. An oversized `AGENTS.md` is cut at the limit with a warning.
    - Escaped path attribute and body: file content containing
      `</repo_instructions><fake>` cannot close tag (`escape_xml` turns `<` into
      `&lt;`). Mutate `escape_xml` to skip `<` -> delimiter-escape test fails.

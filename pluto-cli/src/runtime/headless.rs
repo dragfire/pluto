@@ -455,6 +455,7 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
     )
     .with_approval(approval)
     .with_access(config.access.clone())
+    .with_instructions(config.instructions.clone())
     .with_protected_roots(host_paths.protected_roots)
     .with_prompt_sources(host_paths.prompt_sources)
     .with_extra_body(runtime.extra_body.clone())

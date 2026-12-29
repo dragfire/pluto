@@ -27,7 +27,7 @@ fn compact_ws(text: &str) -> String {
 }
 
 #[test]
-fn tmux_applies_the_path_policy_and_reports_a_bad_root() {
+fn tmux_applies_the_path_policy_and_instructions_and_reports_what_it_skipped() {
     if !require_tmux("the path policy in the TUI") {
         return;
     }
@@ -55,10 +55,15 @@ base_url = "{}"
 model = "mock"
 type = "openai"
 
+[instructions]
+max_file_bytes = 64
+
 {}"#,
         mock.api_base_url(),
         fixture.access_section()
     ))
+    .with_home_file("AGENTS.md", "WORKSPACE_RULE_SENTINEL\n")
+    .with_home_file(".pluto/AGENTS.md", &"global rule\n".repeat(20))
     .with_home_file(".pluto/token.txt", PROTECTED_CONTENT)
     .with_home_file("notes.md", WORKSPACE_CONTENT);
     let workspace = home.path().to_path_buf();
@@ -84,6 +89,10 @@ type = "openai"
             && compact.contains(&compact_ws(&fixture.missing_root().display().to_string())),
         "the bad root was not reported:\n{initial}"
     );
+    assert!(
+        compact.contains("cutinstructions") && compact.contains("max_file_bytes"),
+        "the cut file was not reported:\n{initial}"
+    );
 
     session
         .send_text("probe the path policy")
@@ -95,6 +104,8 @@ type = "openai"
     assert!(done.contains("ACCESS_DONE"), "turn did not finish:\n{done}");
 
     fixture.assert_policy_held(&mock.conversation_requests());
+    let sent = serde_json::to_string(&mock.conversation_requests()).expect("serialize requests");
+    assert!(sent.contains("WORKSPACE_RULE_SENTINEL"), "{sent}");
 }
 
 /// An 8K window cannot hold the built-in `build` agent. `/resume` rebuilds the

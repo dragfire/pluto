@@ -5,6 +5,7 @@ pub(crate) mod context;
 pub mod credentials;
 pub mod history;
 pub mod identity;
+pub mod instructions;
 #[cfg(test)]
 mod log_capture;
 pub mod models;

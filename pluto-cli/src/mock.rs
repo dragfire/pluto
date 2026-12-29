@@ -884,16 +884,12 @@ mod tests {
     ) {
         let store = Arc::new(History::in_memory().await.unwrap());
         let catalog = Arc::new(AgentCatalog::builder().with_builtins().build());
+        // Outside this repository, whose own AGENTS.md would enter the prompt.
+        let workspace = tempfile::tempdir().unwrap();
         let parts = runtime::build(
             &EngineConfig::default(),
-            RuntimeOptions::new(
-                store,
-                std::env::current_dir().unwrap(),
-                catalog,
-                "build",
-                "unused",
-            )
-            .without_providers(),
+            RuntimeOptions::new(store, workspace.path(), catalog, "build", "unused")
+                .without_providers(),
         )
         .await
         .unwrap();

@@ -81,7 +81,7 @@ optional per-call `timeout_secs` from 1 to 2,592,000 seconds. Omitting
 lifetime rules, not prompt-turn lifetime rules: they survive turn completion
 (`Idle`), `Esc` cancellation, turn faults or budget stops, and the spawning
 subagent finishing or being cancelled. They stop on `bash_kill`, their
-`timeout_secs`, or session/runtime shutdown (TUI quit, `/new` or `/resume`,
+`timeout_secs`, or session/runtime shutdown (TUI quit, `/resume`,
 ACP `Session::shutdown`, or `pluto run` exit), and never reattach after a Pluto
 restart or process crash. Each runtime permits at most 8 active jobs and
 retains 32 unpinned terminal jobs with 256 KiB rings per output stream.
@@ -186,6 +186,10 @@ from both former modes.
 Pass the terminal child ID as `continue_from` to continue its conversation
 with a new prompt. The continuation runs under the current parent turn and
 returns a new run ID for report collection. The previous run keeps its report.
+
+Root and child agents also receive the repository's `AGENTS.md` files after
+their own prompt; `CLAUDE.md` is not used on its own. See
+[`[instructions]`](CONFIGURATION.md#instructions).
 
 The child runtime appends reporting instructions to the child's system prompt;
 it does not change the root prompt or add a catalog setting. A child report uses

@@ -54,6 +54,11 @@ pub enum ConfigError {
         path: PathBuf,
         reason: RetryConfigError,
     },
+    #[error("{path}: [instructions] is invalid: {reason}")]
+    InvalidInstructions {
+        path: PathBuf,
+        reason: InstructionsConfigError,
+    },
 }
 
 pub type Result<T> = std::result::Result<T, ConfigError>;
@@ -99,6 +104,53 @@ pub struct EngineConfig {
     pub model_catalog: ModelCatalogConfig,
     #[serde(default)]
     pub access: AccessConfig,
+    #[serde(default)]
+    pub instructions: InstructionsConfig,
+}
+
+/// Size limits for the `AGENTS.md` files put into the system message.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct InstructionsConfig {
+    pub max_file_bytes: usize,
+    pub max_total_bytes: usize,
+    pub max_nested_files: usize,
+    pub max_manifest_bytes: usize,
+    pub max_walk_entries: usize,
+}
+
+impl Default for InstructionsConfig {
+    fn default() -> Self {
+        Self {
+            max_file_bytes: 64 * 1024,
+            max_total_bytes: 128 * 1024,
+            max_nested_files: 500,
+            max_manifest_bytes: 64 * 1024,
+            max_walk_entries: 20_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum InstructionsConfigError {
+    #[error("{0} must be at least 1")]
+    ZeroCap(&'static str),
+}
+
+impl InstructionsConfig {
+    fn validate(&self) -> std::result::Result<(), InstructionsConfigError> {
+        let caps = [
+            ("max_file_bytes", self.max_file_bytes),
+            ("max_total_bytes", self.max_total_bytes),
+            ("max_nested_files", self.max_nested_files),
+            ("max_manifest_bytes", self.max_manifest_bytes),
+            ("max_walk_entries", self.max_walk_entries),
+        ];
+        match caps.into_iter().find(|(_, value)| *value == 0) {
+            Some((key, _)) => Err(InstructionsConfigError::ZeroCap(key)),
+            None => Ok(()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -1149,9 +1201,13 @@ impl EngineConfig {
         reject_removed_keys(&path, &document)?;
         reject_invalid_retry(&path, &document)?;
         let config: EngineConfig = document.try_into().map_err(|source| ConfigError::Parse {
-            path,
+            path: path.clone(),
             source: RedactedTomlError::shape(&content, &source),
         })?;
+        config
+            .instructions
+            .validate()
+            .map_err(|reason| ConfigError::InvalidInstructions { path, reason })?;
         Ok(config)
     }
 }
@@ -1625,6 +1681,65 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = write_config(dir.path(), body);
         EngineConfig::load(&path).map(|config| config.runtime.expect("runtime section").retry)
+    }
+
+    fn load_instructions(body: &str) -> Result<InstructionsConfig> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write_config(dir.path(), body);
+        EngineConfig::load(&path).map(|config| config.instructions)
+    }
+
+    #[test]
+    fn instruction_caps_default_and_override_one_key_at_a_time() {
+        let defaults = InstructionsConfig {
+            max_file_bytes: 65_536,
+            max_total_bytes: 131_072,
+            max_nested_files: 500,
+            max_manifest_bytes: 65_536,
+            max_walk_entries: 20_000,
+        };
+        assert_eq!(load_instructions("").unwrap(), defaults);
+        assert_eq!(load_instructions("[instructions]\n").unwrap(), defaults);
+        assert_eq!(
+            load_instructions("[instructions]\nmax_total_bytes = 7\n").unwrap(),
+            InstructionsConfig {
+                max_total_bytes: 7,
+                ..defaults
+            }
+        );
+    }
+
+    #[test]
+    fn a_zero_instruction_cap_is_a_typed_error_naming_the_key() {
+        for key in [
+            "max_file_bytes",
+            "max_total_bytes",
+            "max_nested_files",
+            "max_manifest_bytes",
+            "max_walk_entries",
+        ] {
+            let result = load_instructions(&format!("[instructions]\n{key} = 0\n"));
+            assert!(
+                matches!(
+                    result,
+                    Err(ConfigError::InvalidInstructions {
+                        reason: InstructionsConfigError::ZeroCap(named),
+                        ..
+                    }) if named == key
+                ),
+                "{key}: {result:?}"
+            );
+            load_instructions(&format!("[instructions]\n{key} = 1\n")).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_unknown_instruction_key_is_rejected() {
+        let result = load_instructions("[instructions]\nmax_bytes = 1\n");
+        assert!(
+            matches!(result, Err(ConfigError::Parse { .. })),
+            "{result:?}"
+        );
     }
 
     fn millis(retry: &RetryConfig, number: u32, jitter: f64) -> u128 {

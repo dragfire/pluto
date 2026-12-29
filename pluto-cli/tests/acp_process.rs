@@ -167,7 +167,7 @@ type = "openai"
 }
 
 #[test]
-fn acp_applies_the_path_policy_and_reports_a_bad_root() {
+fn acp_applies_the_path_policy_and_instructions_and_reports_what_it_skipped() {
     let fixture = AccessFixture::new();
     let mock = MockLlm::serving(&fixture.turns("."));
     let home = tempfile::tempdir().expect("create isolated home");
@@ -192,12 +192,21 @@ base_url = "{}"
 model = "mock"
 type = "openai"
 
+[instructions]
+max_file_bytes = 64
+
 {}"#,
             mock.api_base_url(),
             fixture.access_section()
         ),
     )
     .expect("write isolated config");
+    std::fs::write(home.path().join("AGENTS.md"), "WORKSPACE_RULE_SENTINEL\n").expect("rules");
+    std::fs::write(
+        home.path().join(".pluto/AGENTS.md"),
+        "global rule\n".repeat(20),
+    )
+    .expect("global rules");
     std::fs::write(home.path().join(".pluto/token.txt"), PROTECTED_CONTENT).expect("token");
     std::fs::write(home.path().join("notes.md"), WORKSPACE_CONTENT).expect("notes");
     let mut child = Command::new(env!("CARGO_BIN_EXE_pluto"))
@@ -246,6 +255,16 @@ type = "openai"
         }),
         "the bad root was not reported: {updates:#?}"
     );
+    assert!(
+        updates.iter().any(|update| {
+            update["params"]["update"]["content"]["text"]
+                .as_str()
+                .is_some_and(|text| {
+                    text.contains("cut instructions ") && text.contains("max_file_bytes")
+                })
+        }),
+        "the cut file was not reported: {updates:#?}"
+    );
 
     write_request(
         &mut stdin,
@@ -260,6 +279,8 @@ type = "openai"
     let prompt = read_response(&mut stdout, 3);
     assert_eq!(prompt["result"]["stopReason"], "end_turn", "{prompt}");
     fixture.assert_policy_held(&mock.conversation_requests());
+    let sent = serde_json::to_string(&mock.conversation_requests()).expect("serialize requests");
+    assert!(sent.contains("WORKSPACE_RULE_SENTINEL"), "{sent}");
 
     drop(stdin);
     let deadline = Instant::now() + EXIT_TIMEOUT;

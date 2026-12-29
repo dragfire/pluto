@@ -6,6 +6,8 @@ use std::str::FromStr;
 
 use thiserror::Error;
 
+use crate::instructions::InstructionFailure;
+
 /// Host-resolved directories for prompt and cache source paths. The engine never
 /// discovers home directories from ambient process state.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -115,6 +117,7 @@ pub struct RequestBudgetFailure {
 pub struct CapabilityReport {
     pub request_budget: Option<RequestBudgetFailure>,
     pub path_failures: Vec<PathSourceFailure>,
+    pub instructions: Vec<InstructionFailure>,
 }
 
 const REPORT_MAX_ITEMS: usize = 20;
@@ -136,8 +139,13 @@ impl CapabilityReport {
             .path_failures
             .iter()
             .map(|failure| format!("skipped read root {failure}"));
+        let instructions = self
+            .instructions
+            .iter()
+            .map(|failure| format!("{} instructions {failure}", failure.kind.outcome()));
         let mut lines = budget
             .chain(paths)
+            .chain(instructions)
             .take(REPORT_MAX_ITEMS)
             .map(|line| {
                 let mut line = line.replace(|c: char| c.is_control(), "?");
@@ -145,7 +153,9 @@ impl CapabilityReport {
                 line
             })
             .collect::<Vec<_>>();
-        let total = self.path_failures.len() + usize::from(self.request_budget.is_some());
+        let total = self.path_failures.len()
+            + self.instructions.len()
+            + usize::from(self.request_budget.is_some());
         let rest = total.saturating_sub(REPORT_MAX_ITEMS);
         if rest > 0 {
             lines.push(format!("and {rest} more"));
@@ -435,8 +445,8 @@ mod tests {
             kind: PathFailureKind::NotADirectory,
         };
         let report = CapabilityReport {
-            request_budget: None,
             path_failures: vec![failure; 25],
+            ..CapabilityReport::default()
         };
 
         let lines = report.warning_lines();
@@ -459,6 +469,7 @@ mod tests {
                 reason: format!("too big\u{1b}{}", "é".repeat(4_000)),
             }),
             path_failures: vec![failure; 20],
+            ..CapabilityReport::default()
         };
 
         let lines = report.warning_lines();
@@ -467,5 +478,32 @@ mod tests {
         assert!(lines[0].starts_with("too big?"), "{}", lines[0]);
         assert_eq!(lines[20], "and 1 more");
         assert!(lines.iter().map(|line| line.len() + 32).sum::<usize>() <= 16 * 1024);
+    }
+
+    #[test]
+    fn instruction_failures_share_the_report_bounds_and_are_counted() {
+        let path_failure = PathSourceFailure {
+            path: "/root".to_string(),
+            source: PathFailureSource::ExtraReadRoot,
+            kind: PathFailureKind::NotADirectory,
+        };
+        let instruction = InstructionFailure {
+            path: PathBuf::from("/w/\u{1b}AGENTS.md"),
+            kind: crate::instructions::InstructionFailureKind::NotUtf8,
+        };
+        let report = CapabilityReport {
+            path_failures: vec![path_failure; 19],
+            instructions: vec![instruction; 4],
+            ..CapabilityReport::default()
+        };
+
+        let lines = report.warning_lines();
+
+        assert_eq!(lines.len(), 21);
+        assert_eq!(
+            lines[19],
+            "skipped instructions /w/?AGENTS.md: not valid UTF-8"
+        );
+        assert_eq!(lines[20], "and 3 more");
     }
 }

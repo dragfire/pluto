@@ -314,6 +314,58 @@ An entry that does not resolve, is not a directory, lies inside a protected
 root, or names an unknown cache is skipped with a warning. The valid entries
 still apply. An unknown key in `[access]` is a configuration error.
 
+## `[instructions]`
+
+Pluto adds `AGENTS.md` files to the system message as project conventions. It
+looks for `AGENTS.md` only: a **`CLAUDE.md` is never used on its own**, not even
+when `AGENTS.md` is missing, empty, or too large. If your text lives in
+`CLAUDE.md`, make `AGENTS.md` a symlink to it in the same directory.
+
+Files are added in this order:
+
+1. `~/.pluto/AGENTS.md`.
+2. From the root of the workspace's git repository down to the workspace's
+   parent, the `AGENTS.md` in each directory. The repository root is the nearest
+   directory holding a `.git` entry. Outside a repository no parent file is
+   read, and nothing above your home directory is read.
+3. The workspace's `AGENTS.md`.
+4. The `AGENTS.md` in each extra read root. Dependency caches are not sources.
+
+Other `AGENTS.md` files below the workspace and the extra roots are listed by
+path only, and the model is told to read one before editing beside it. The
+search honors `.gitignore` (inside a git repository) and `.ignore`, but not your
+global gitignore. It skips hidden entries, `.git`, `node_modules`, `target`,
+protected roots, and dependency caches, and does not follow directory symlinks.
+
+| Key | Meaning | Default |
+|---|---|---|
+| `max_file_bytes` | bytes used from one file | `65536` (64 KiB) |
+| `max_total_bytes` | all injected files, as formatted | `131072` (128 KiB) |
+| `max_nested_files` | paths in the nested list | `500` |
+| `max_manifest_bytes` | size of the nested list; 256 bytes are kept for its summary | `65536` (64 KiB) |
+| `max_walk_entries` | directory entries searched for nested files, across all roots | `20000` |
+
+A file longer than `max_file_bytes` is **cut**: its beginning is used, ending
+at the last complete line within the limit, or at a character boundary when the
+first line alone is longer. A marker after the text tells the model the file was
+cut and how many bytes it sees. Pluto reads at most the limit plus one byte, and
+checks UTF-8 on the kept part only.
+
+A file that does not fit in what is left of `max_total_bytes` is left out whole;
+later files that still fit are added. A file is also skipped when it is not a
+regular file, is not valid UTF-8, resolves outside its own directory or into a
+protected root, or cannot be read. Each cut or skipped file is a startup
+warning and never stops Pluto. An empty or whitespace-only file is skipped
+silently.
+
+The files are read once, when the session's runtime is built. Edits take effect
+after `/resume` or a restart. Instructions count against the model's
+context window like the rest of the system message.
+
+Repository instructions never grant permissions or disable approvals. Reading
+them does not widen what the filesystem tools may access. A zero value or an
+unknown key in `[instructions]` is a configuration error.
+
 ## `[tools]`
 
 Limits and guardrails for the agent's tool calls:
@@ -334,7 +386,7 @@ an optional per-call `timeout_secs` (`1..=2592000` seconds, valid only with
 `run_in_background: true`) ends an individual job with status `timed_out`.
 Background jobs survive turn completion and `Esc` cancellation and stop on
 `bash_kill`, their own `timeout_secs`, or session/runtime shutdown (TUI quit,
-`/new` or `/resume`, ACP session shutdown, or `pluto run` exit). They never
+`/resume`, ACP session shutdown, or `pluto run` exit). They never
 reattach after a Pluto process restart or crash. Each session runtime allows at
 most 8 active jobs (`running` plus `cancelling`) and retains 32 unpinned
 terminal jobs, with a 256 KiB byte ring per output stream.

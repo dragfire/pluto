@@ -221,7 +221,7 @@ subagent that spawned them. They never block on `Esc` and are not killed by the
 | Spawning subagent finishes or is cancelled | Survive; jobs remain visible session-wide |
 | `bash_kill` targets the job | Stop; status becomes `killed` |
 | Per-call `timeout_secs` expires | Stop; status becomes `timed_out` |
-| TUI quit, `/new`, or `/resume` (runtime rebuilt) | Admission closes and all jobs are killed/drained |
+| TUI quit or `/resume` (runtime rebuilt) | Admission closes and all jobs are killed/drained |
 | ACP `Session::shutdown` | Admission closes and all jobs are killed/drained |
 | `pluto run` exit | Headless shutdown kills and drains all jobs before exiting |
 | Pluto process crash or restart | Never reattached or resumed; task IDs are runtime-local |
