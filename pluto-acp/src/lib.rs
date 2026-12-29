@@ -1059,6 +1059,8 @@ mod tests {
         std::fs::write(workspace.path().join("plain"), "ordinary contents").expect("plain file");
         std::os::unix::fs::symlink(secret.join("token"), workspace.path().join("alias"))
             .expect("alias into the protected directory");
+        std::os::unix::fs::symlink(secret.join("absent"), workspace.path().join("dangling"))
+            .expect("dangling link");
         std::fs::write(workspace.path().join("retargeted"), "ordinary contents")
             .expect("retargeted file");
         let link_path = workspace.path().join(link);
@@ -1190,6 +1192,30 @@ mod tests {
             assert_eq!(reads, expected_reads);
             assert!(bodies.iter().any(|body| body.contains(content)));
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dangling_symlink_is_refused_before_any_read() {
+        for client_reads in [ClientReads::Serves, ClientReads::Unsupported] {
+            let (error, reads, bodies) = prompt_with_link("dangling", client_reads).await;
+
+            let error = format!("{:?}", error.expect("the link must be refused"));
+            assert!(error.contains("does not resolve"), "{error}");
+            assert_eq!(reads, 0, "{client_reads:?}");
+            assert!(bodies.is_empty(), "{client_reads:?}");
+        }
+    }
+
+    /// The client may hold an unsaved buffer for a file that is not on disk.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_missing_file_is_still_requested_from_the_client() {
+        let (error, reads, bodies) = prompt_with_link("unsaved", ClientReads::Serves).await;
+
+        assert!(error.is_none(), "{error:?}");
+        assert_eq!(reads, 1);
+        assert!(bodies.iter().any(|body| body.contains("client contents")));
     }
 
     #[cfg(unix)]

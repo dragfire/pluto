@@ -618,6 +618,12 @@ fn resolve_resource_path(workspace: &Path, uri: &str) -> Result<PathBuf, AcpErro
     let resolved = match std::fs::canonicalize(&path) {
         Ok(path) => path,
         Err(_) => {
+            // The client would follow a dangling link to a target nothing checked.
+            if std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_symlink()) {
+                return Err(AcpError::invalid_params().data(format!(
+                    "resource link is a symlink that does not resolve: {uri:?}"
+                )));
+            }
             let parent = path.parent().ok_or_else(|| {
                 AcpError::invalid_params().data(format!(
                     "resource link has no readable parent directory: {uri:?}"
