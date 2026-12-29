@@ -562,7 +562,8 @@ impl ChildView {
                         }
                         HistoryEntry::TurnInterrupted { .. }
                         | HistoryEntry::AgentTransition { .. }
-                        | HistoryEntry::Summary { .. } => None,
+                        | HistoryEntry::Summary { .. }
+                        | HistoryEntry::Attachment { .. } => None,
                     })
                     .collect(),
                 assistant_saved: matches!(
@@ -577,7 +578,8 @@ impl ChildView {
                         HistoryEntry::ToolCancelled { .. }
                         | HistoryEntry::TurnInterrupted { .. }
                         | HistoryEntry::AgentTransition { .. }
-                        | HistoryEntry::Summary { .. } => None,
+                        | HistoryEntry::Summary { .. }
+                        | HistoryEntry::Attachment { .. } => None,
                     })
                     .take_while(|message| message.role != Role::User)
                     .filter(|message| message.role == Role::Assistant)
@@ -673,7 +675,8 @@ impl ChildView {
                 }
                 HistoryEntry::TurnInterrupted { .. }
                 | HistoryEntry::AgentTransition { .. }
-                | HistoryEntry::Summary { .. } => {}
+                | HistoryEntry::Summary { .. }
+                | HistoryEntry::Attachment { .. } => {}
             }
         }
 

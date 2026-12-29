@@ -331,15 +331,31 @@ Files are added in this order:
 3. The workspace's `AGENTS.md`.
 4. The `AGENTS.md` in each extra read root. Dependency caches are not sources.
 
-Other `AGENTS.md` files below the workspace and the extra roots are listed by
-path only, and the model is told to read one before editing beside it. The
-search honors `.gitignore` (inside a git repository) and `.ignore`, but not your
-global gitignore. It skips hidden entries, `.git`, `node_modules`, `target`,
-protected roots, and dependency caches, and does not follow directory symlinks.
+Other `AGENTS.md` files below the workspace and the extra roots are **nested**
+files. The system message lists them by path only. The search honors
+`.gitignore` (inside a git repository) and `.ignore`, but not your global
+gitignore. It skips hidden entries, `.git`, `node_modules`, `target`, protected
+roots, and dependency caches, and does not follow directory symlinks.
+
+When `read_file`, `write_file`, or `edit_file` succeeds on a file, Pluto appends
+the nested files that govern it to the result the model reads: each one from
+below its root down to the file's directory, outermost first. Listing,
+searching, `bash`, and failed calls attach nothing.
+
+- Only files the startup search found are attached, whether or not the list had
+  room to name them. A file created later is not. Its text is read when it is
+  attached, with the same checks as at startup.
+- A file is attached once, and again after the result that carried it is trimmed
+  or compacted away. Reading it whole with `read_file` counts. Each subagent
+  keeps its own record, and a resumed session starts with an empty one.
+- One result carries at most `max_file_bytes` of attached text. A file that does
+  not fit is named, and the model is told to read it. A file that fails a check
+  is named once, without content, and logged. The call still succeeds.
+- The terminal UI and ACP show the tool's own output, not the attached text.
 
 | Key | Meaning | Default |
 |---|---|---|
-| `max_file_bytes` | bytes used from one file | `65536` (64 KiB) |
+| `max_file_bytes` | bytes used from one file, and attached to one tool result | `65536` (64 KiB) |
 | `max_total_bytes` | all injected files, as formatted | `131072` (128 KiB) |
 | `max_nested_files` | paths in the nested list | `500` |
 | `max_manifest_bytes` | size of the nested list; 256 bytes are kept for its summary | `65536` (64 KiB) |
@@ -358,9 +374,9 @@ protected root, or cannot be read. Each cut or skipped file is a startup
 warning and never stops Pluto. An empty or whitespace-only file is skipped
 silently.
 
-The files are read once, when the session's runtime is built. Edits take effect
-after `/resume` or a restart. Instructions count against the model's
-context window like the rest of the system message.
+The files in the system message are read once, when the session's runtime is
+built. Edits to them take effect after `/resume` or a restart. Instructions
+count against the model's context window like the rest of the system message.
 
 Repository instructions never grant permissions or disable approvals. Reading
 them does not widen what the filesystem tools may access. A zero value or an

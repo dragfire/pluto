@@ -617,6 +617,26 @@ files itself and adds nothing to the tools' read roots. What it cut or skipped
 is reported in `CapabilityReport::instructions`. Sources, limits, and failure
 behavior are in [CONFIGURATION.md](CONFIGURATION.md#instructions).
 
+Nested files are attached at one boundary, the runner's tool task, and the tools
+know nothing of them:
+
+```text
+tool ── ToolOutput.files ──► runner ──► NestedInstructions::attach
+                                │              │ claims in Deliveries
+                                ▼              ▼
+               history: tool result row + `attachment` row (one transaction)
+                                │
+              ┌─────────────────┴──────────────────┐
+   flattened into one tool message        skipped by TUI and ACP replay
+        for the provider
+```
+
+`NestedInstructions` is the startup search's result and travels in the shared
+snapshot. `Deliveries` belongs to one runner. A claim is kept only once the rows
+are saved, and is released when trimming or compaction removes the call's
+result. An attachment row stays adjacent to its result, so a checkpoint boundary
+never falls between them.
+
 ## Request sizing, summarization, and trimming
 
 `spawn_llm_task` (`agent/runner/tasks.rs`) resolves a provenance-aware history

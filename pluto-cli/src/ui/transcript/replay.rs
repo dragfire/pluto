@@ -82,6 +82,8 @@ pub(crate) fn restore_entries(
                 blocks.push(LiveContent::Notice(COMPACTION_REPLAY_NOTICE.to_string()));
                 continue;
             }
+            // For the model only.
+            HistoryEntry::Attachment { .. } => continue,
         };
         for call in &message.tool_calls {
             dispatched.insert(call.id.as_str(), (&call.name, call.args.raw()));
@@ -201,6 +203,7 @@ fn restore_compact_entries(
                 flush(&mut activity, &mut blocks);
                 blocks.push(LiveContent::Notice(COMPACTION_REPLAY_NOTICE.to_string()));
             }
+            HistoryEntry::Attachment { .. } => {}
         }
     }
     flush(&mut activity, &mut blocks);
@@ -222,6 +225,23 @@ mod tests {
             reasoning: None,
             tool_status: None,
         })
+    }
+
+    #[test]
+    fn an_attachment_is_never_replayed() {
+        let entries = [
+            user("go"),
+            HistoryEntry::Attachment {
+                tool_call_id: "c".into(),
+                content: "ATTACHED_RULES".to_string(),
+            },
+        ];
+
+        for detail in [ActivityDetail::Verbose, ActivityDetail::Compact] {
+            let blocks = restore_entries(&entries, usize::MAX, detail, None);
+            assert_eq!(blocks.len(), 1, "{blocks:?}");
+            assert!(!format!("{blocks:?}").contains("ATTACHED_RULES"));
+        }
     }
 
     #[test]

@@ -670,6 +670,7 @@ fn restored_transcript_block_count(entries: &[pluto_engine::history::HistoryEntr
             | pluto_engine::history::HistoryEntry::TurnInterrupted { .. }
             | pluto_engine::history::HistoryEntry::AgentTransition { .. }
             | pluto_engine::history::HistoryEntry::Summary { .. } => 1,
+            pluto_engine::history::HistoryEntry::Attachment { .. } => 0,
         })
         .sum()
 }

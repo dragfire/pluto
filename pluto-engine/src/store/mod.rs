@@ -360,6 +360,46 @@ pub enum HistoryEntry {
         covers_through_id: MessageId,
         content: String,
     },
+    /// Text for the model that belongs to the tool result just before it, kept
+    /// apart so replaying a transcript never renders it.
+    Attachment {
+        tool_call_id: ToolCallId,
+        content: String,
+    },
+}
+
+/// Between a tool result and its attachment in the flattened message.
+pub(crate) const ATTACHMENT_SEPARATOR: &str = "\n\n";
+
+/// Entries as provider messages, each attachment folded into its result.
+pub(crate) fn flatten(entries: impl IntoIterator<Item = HistoryEntry>) -> Vec<Message> {
+    let mut messages: Vec<Message> = Vec::new();
+    for entry in entries {
+        match entry {
+            HistoryEntry::Attachment {
+                tool_call_id,
+                content,
+            } => match messages
+                .last_mut()
+                .filter(|message| message.tool_call_id.as_deref() == Some(tool_call_id.as_str()))
+            {
+                Some(result) => {
+                    result.content.push_str(ATTACHMENT_SEPARATOR);
+                    result.content.push_str(&content);
+                }
+                None => tracing::warn!(
+                    tool_call_id = %tool_call_id.as_str(),
+                    "dropping an attachment whose tool result is missing"
+                ),
+            },
+            entry @ (HistoryEntry::Message(_)
+            | HistoryEntry::ToolCancelled { .. }
+            | HistoryEntry::TurnInterrupted { .. }
+            | HistoryEntry::AgentTransition { .. }
+            | HistoryEntry::Summary { .. }) => messages.push(entry.into_message()),
+        }
+    }
+    messages
 }
 
 impl HistoryEntry {
@@ -399,6 +439,18 @@ impl HistoryEntry {
                 role: Role::System,
                 content,
                 tool_call_id: None,
+                tool_calls: Vec::new(),
+                reasoning: None,
+                tool_status: None,
+            },
+            // Only reached alone; `flatten` folds it into its result.
+            Self::Attachment {
+                tool_call_id,
+                content,
+            } => Message {
+                role: Role::Tool,
+                content,
+                tool_call_id: Some(tool_call_id.as_str().to_string()),
                 tool_calls: Vec::new(),
                 reasoning: None,
                 tool_status: None,
@@ -468,7 +520,7 @@ impl CompactedHistory {
                 .into_message(),
             );
         }
-        messages.extend(self.tail.into_iter().map(HistoryEntry::into_message));
+        messages.extend(flatten(self.tail));
         messages
     }
 }
@@ -994,14 +1046,21 @@ pub(crate) trait HistoryStore: Send + Sync {
     /// states everything twice. Callers that want the compacted shape ask for
     /// it by name through [`Self::load_compacted`].
     async fn load_history(&self, session_id: &str) -> Result<Vec<Message>> {
-        Ok(self
-            .load_entries(session_id)
-            .await?
-            .into_iter()
-            .filter(|entry| !entry.is_summary())
-            .map(HistoryEntry::into_message)
-            .collect())
+        let entries = self.load_entries(session_id).await?;
+        Ok(flatten(
+            entries.into_iter().filter(|entry| !entry.is_summary()),
+        ))
     }
+
+    /// Saves a tool result together with the attachment the model reads after
+    /// it, both or neither.
+    async fn save_attached_result(
+        &self,
+        session_id: &str,
+        result: Message,
+        tool_call_id: &ToolCallId,
+        attachment: &str,
+    ) -> Result<()>;
 
     /// The active checkpoint, the prompts pinned out of the span it covers, and
     /// the entries it does not cover.

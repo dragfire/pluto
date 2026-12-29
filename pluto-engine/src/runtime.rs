@@ -195,6 +195,7 @@ fn prompt_snapshot(
     report.instructions = loaded.failures;
     Arc::new(SessionPromptSnapshot {
         instructions_block: loaded.block,
+        nested_instructions: loaded.nested,
     })
 }
 
@@ -1004,6 +1005,7 @@ pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<Run
             .unwrap_or_else(|error| {
                 tracing::warn!(%error, "starting without repository instructions");
                 LoadedInstructions {
+                    nested: Default::default(),
                     block: None,
                     failures: vec![InstructionFailure {
                         path: workspace,

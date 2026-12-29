@@ -625,6 +625,18 @@ impl crate::store::HistoryStore for History {
             .await
     }
 
+    async fn save_attached_result(
+        &self,
+        session_id: &str,
+        result: Message,
+        tool_call_id: &ToolCallId,
+        attachment: &str,
+    ) -> Result<()> {
+        self.store
+            .save_attached_result(session_id, result, tool_call_id, attachment)
+            .await
+    }
+
     async fn save_messages(&self, session_id: &str, messages: &[Message]) -> Result<()> {
         self.store.save_messages(session_id, messages).await
     }

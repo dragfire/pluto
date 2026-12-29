@@ -1305,6 +1305,8 @@ pub(crate) fn history_entry_updates(entry: HistoryEntry) -> Vec<SessionUpdate> {
         HistoryEntry::Summary { .. } => {
             vec![history_text_chunk("[pluto] Context summarized".to_string())]
         }
+        // For the model only.
+        HistoryEntry::Attachment { .. } => Vec::new(),
     }
 }
 
@@ -1359,6 +1361,7 @@ pub(crate) fn identified_history_updates(
                     content,
                 }));
             }
+            HistoryEntry::Attachment { .. } => {}
         }
     }
     updates
@@ -1789,6 +1792,20 @@ mod tests {
         assert!(is_turn_terminal(&AgentEvent::PromptTurnComplete {
             response: String::new(),
         }));
+    }
+
+    #[test]
+    fn replay_never_sends_an_attachment() {
+        let attachment = HistoryEntry::Attachment {
+            tool_call_id: "c".into(),
+            content: "ATTACHED_RULES".to_string(),
+        };
+        assert!(history_entry_updates(attachment.clone()).is_empty());
+        let identified = IdentifiedHistoryEntry {
+            id: EngineMessageId::from(1),
+            entry: attachment,
+        };
+        assert!(identified_history_updates(vec![identified]).is_empty());
     }
 
     #[test]

@@ -23,7 +23,7 @@ use crate::{
         SubagentFinalizationCheckpoint, SubagentMode, SubagentOperationScope, SubagentPage,
         SubagentPageEntry, SubagentRecord, SubagentRecordStatus, SubagentRegistration,
         SubagentRegistrationResult, SubagentTerminalStatus, SubagentTerminalUpdate,
-        SubagentTerminalWrite, ToolOutcome, WorkspaceKey,
+        SubagentTerminalWrite, ToolOutcome, WorkspaceKey, flatten,
     },
     tools::{ApprovalReason, GrantKey, GrantScope, PermissionRule},
 };
@@ -493,6 +493,19 @@ fn decode_entry(session_id: &str, raw: RawEntry) -> Result<(MessageId, HistoryEn
     };
     if entry_kind == "turn_interrupted" {
         return Ok((id, HistoryEntry::TurnInterrupted { cause: cause()? }));
+    }
+    if entry_kind == "attachment" {
+        let call_id = tool_call_id.ok_or_else(|| HistoryError::InvalidEntry {
+            session_id: session_id.to_string(),
+            detail: "attachment entry has no tool_call_id".to_string(),
+        })?;
+        return Ok((
+            id,
+            HistoryEntry::Attachment {
+                tool_call_id: ToolCallId::new(call_id),
+                content,
+            },
+        ));
     }
     if entry_kind == "tool_cancelled" {
         let call_id = tool_call_id.ok_or_else(|| HistoryError::InvalidEntry {
@@ -1751,7 +1764,8 @@ impl HistoryStore for SqliteStore {
                 HistoryEntry::Message(_)
                 | HistoryEntry::ToolCancelled { .. }
                 | HistoryEntry::TurnInterrupted { .. }
-                | HistoryEntry::AgentTransition { .. } => Err(HistoryError::InvalidEntry {
+                | HistoryEntry::AgentTransition { .. }
+                | HistoryEntry::Attachment { .. } => Err(HistoryError::InvalidEntry {
                     session_id: session_id.to_string(),
                     detail: "checkpoint query decoded a non-summary entry".to_string(),
                 }),
@@ -1787,10 +1801,7 @@ impl HistoryStore for SqliteStore {
             .map(|(_, entry)| crate::context::history_entry_bytes(entry))
             .sum();
 
-        let covered: Vec<Message> = covered
-            .into_iter()
-            .map(|(_, entry)| entry.into_message())
-            .collect();
+        let covered = flatten(covered.into_iter().map(|(_, entry)| entry));
         let tail: Vec<HistoryEntry> = tail.into_iter().map(|(_, entry)| entry).collect();
 
         // The same definition the in-request trim uses, applied to the span the
@@ -1895,13 +1906,20 @@ impl HistoryStore for SqliteStore {
                 HistoryEntry::ToolCancelled { tool_call_id, .. } => {
                     pending.remove(tool_call_id.as_str());
                 }
-                HistoryEntry::TurnInterrupted { .. } | HistoryEntry::AgentTransition { .. } => {}
+                HistoryEntry::TurnInterrupted { .. }
+                | HistoryEntry::AgentTransition { .. }
+                | HistoryEntry::Attachment { .. } => {}
                 HistoryEntry::Summary { .. } => continue,
             }
             // Recorded only where no call is outstanding, which is what keeps a
             // boundary from splitting a tool-call group and opening the tail
-            // with a result whose call is gone.
-            if index < ceiling && pending.is_empty() {
+            // with a result whose call is gone. Nor may it part a result from
+            // its attachment.
+            let attachment_follows = matches!(
+                entries.get(index + 1),
+                Some((_, HistoryEntry::Attachment { .. }))
+            );
+            if index < ceiling && pending.is_empty() && !attachment_follows {
                 boundary = Some(*id);
             }
         }
@@ -1911,6 +1929,31 @@ impl HistoryStore for SqliteStore {
     async fn append_message_identified(&self, session_id: &str, msg: Message) -> Result<MessageId> {
         let mut connection = self.pool.acquire().await?;
         append_message_identified_to(&mut connection, session_id, &msg).await
+    }
+
+    async fn save_attached_result(
+        &self,
+        session_id: &str,
+        result: Message,
+        tool_call_id: &ToolCallId,
+        attachment: &str,
+    ) -> Result<()> {
+        // Immediate, so no other writer's row can land between the two.
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        append_message_identified_to(&mut transaction, session_id, &result).await?;
+        sqlx::query(
+            "INSERT INTO messages
+             (session_id, role, content, tool_call_id, entry_kind, created_at_ms)
+             VALUES (?, 'system', ?, ?, 'attachment', ?)",
+        )
+        .bind(session_id)
+        .bind(attachment)
+        .bind(tool_call_id.as_str())
+        .bind(now_unix_millis())
+        .execute(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
+        Ok(())
     }
 
     async fn save_messages(&self, session_id: &str, messages: &[Message]) -> Result<()> {

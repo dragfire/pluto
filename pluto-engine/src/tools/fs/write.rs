@@ -16,7 +16,9 @@ use crate::tools::fs::{
     sha256_bytes, validate_digest,
 };
 use crate::tools::session_changes::{ChangeKind, record_change};
-use crate::tools::{ExecutionContext, Tool, ToolOutput, ToolResultMetadata, schema_json};
+use crate::tools::{
+    ExecutionContext, Tool, ToolOutput, ToolResultMetadata, TouchedFile, schema_json,
+};
 
 #[derive(Clone, Copy, Default, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -119,6 +121,10 @@ impl Tool for WriteFileTool {
             metadata: Some(ToolResultMetadata::single(
                 artifact_path.as_path().display().to_string(),
             )),
+            files: vec![TouchedFile {
+                path: artifact_path.as_path().to_path_buf(),
+                shown_whole: false,
+            }],
         })
     }
 }

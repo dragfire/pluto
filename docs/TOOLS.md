@@ -8,6 +8,11 @@ the shell tools). Custom agents select tools with their
 also allows its companions `bash_output` and `bash_kill`; each companion can
 also be named alone without `"bash"`.
 
+A successful `read_file`, `write_file`, or `edit_file` (including a preview) may
+have nested `AGENTS.md` files appended to the result the model reads. The UI
+shows the tool's own output only. See
+[`[instructions]`](CONFIGURATION.md#instructions).
+
 ## `read_file`
 
 Reads regular UTF-8 files inside the workspace. `absolute_path` is required.

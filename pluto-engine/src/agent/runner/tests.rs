@@ -194,6 +194,31 @@ async fn run_probe_turn(
     (provider.requests.lock().unwrap().clone(), snapshots)
 }
 
+#[test]
+fn a_summary_span_never_parts_a_result_from_its_attachment() {
+    use super::compaction::summarizable_len;
+    let entry = |id: i64, entry| crate::store::IdentifiedHistoryEntry {
+        id: crate::history::MessageId::from(id),
+        entry,
+    };
+    let mut result = probe_message(crate::history::Role::Tool, "body");
+    result.tool_call_id = Some("c".to_string());
+    let span = [
+        selected_user(1, "go"),
+        entry(2, crate::history::HistoryEntry::Message(result)),
+        entry(
+            3,
+            crate::history::HistoryEntry::Attachment {
+                tool_call_id: "c".into(),
+                content: "rules ".repeat(100),
+            },
+        ),
+    ];
+
+    assert_eq!(summarizable_len(&span, 0, usize::MAX), 3);
+    assert_eq!(summarizable_len(&span, 0, 200), 1);
+}
+
 fn selected_user(id: i64, text: &str) -> crate::store::IdentifiedHistoryEntry {
     crate::store::IdentifiedHistoryEntry {
         id: crate::history::MessageId::from(id),

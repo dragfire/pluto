@@ -1,5 +1,4 @@
-//! The list of `AGENTS.md` files below the roots, which the model reads on
-//! demand.
+//! The `AGENTS.md` files below the roots, and their list in the system message.
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -10,7 +9,7 @@ use super::source::{self, Located};
 use super::{InstructionFailure, InstructionFailureKind, InstructionRoots, escape_path};
 use crate::config::InstructionsConfig;
 
-const HEADING: &str = "Nested AGENTS.md files are not included above. Before editing files in a directory that has one, read it with read_file.";
+const HEADING: &str = "Nested AGENTS.md files are not included above. One is attached to a tool result when a file in its directory or below is read or edited. Before creating files there, read it with read_file.";
 /// Held back from the path lines for the lines that say what was left out.
 const SUMMARY_RESERVE_BYTES: usize = 256;
 const SKIPPED_DIRECTORIES: [&str; 3] = [".git", "node_modules", "target"];
@@ -20,7 +19,7 @@ pub(super) fn manifest(
     limits: &InstructionsConfig,
     seen: &mut HashSet<PathBuf>,
     failures: &mut Vec<InstructionFailure>,
-) -> Option<String> {
+) -> (Vec<PathBuf>, Option<String>) {
     let (directories, stopped) = search(roots, limits.max_walk_entries);
     let mut paths = Vec::new();
     for directory in &directories {
@@ -40,10 +39,8 @@ pub(super) fn manifest(
             }
         }
     }
-    if paths.is_empty() && !stopped {
-        return None;
-    }
-    Some(format_manifest(&paths, stopped, limits))
+    let manifest = (!paths.is_empty() || stopped).then(|| format_manifest(&paths, stopped, limits));
+    (paths, manifest)
 }
 
 /// Directories below the roots that hold an `AGENTS.md`, and whether the entry

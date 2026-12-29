@@ -359,6 +359,9 @@ impl ToolResultMetadata {
 pub struct ToolOutput {
     pub content: String,
     pub metadata: Option<ToolResultMetadata>,
+    /// The files a successful call read or changed. Unlike `metadata`, this
+    /// says nothing about the read ledger.
+    pub files: Vec<TouchedFile>,
 }
 
 impl From<String> for ToolOutput {
@@ -366,8 +369,17 @@ impl From<String> for ToolOutput {
         Self {
             content,
             metadata: None,
+            files: Vec::new(),
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TouchedFile {
+    /// Canonical, as the tool resolved it.
+    pub path: std::path::PathBuf,
+    /// The result text shows the whole file.
+    pub shown_whole: bool,
 }
 
 /// The JSON schema a tool advertises for its arguments, derived from `T`.

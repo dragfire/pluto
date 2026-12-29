@@ -16,7 +16,9 @@ use sha2::{Digest, Sha256};
 
 use crate::registry::Named;
 use crate::tools::context::ReadEvidence;
-use crate::tools::{ExecutionContext, Tool, ToolOutput, ToolResultMetadata, schema_json};
+use crate::tools::{
+    ExecutionContext, Tool, ToolOutput, ToolResultMetadata, TouchedFile, schema_json,
+};
 
 /// Advertised in snake_case only. The aliases exist because a model that has
 /// seen camelCase tool schemas elsewhere reaches for them, and an
@@ -125,10 +127,19 @@ impl Tool for ReadFileTool {
                 .await
                 .context("read_file worker failed")??;
 
+        let touched = |shown_whole| {
+            vec![TouchedFile {
+                path: path.as_path().to_path_buf(),
+                shown_whole,
+            }]
+        };
         // A read that never reached EOF establishes nothing: it saw a window
         // and cannot speak for the rest of the file.
         let Some(revision) = outcome.revision else {
-            return Ok(outcome.rendered.into());
+            return Ok(ToolOutput {
+                files: touched(false),
+                ..outcome.rendered.into()
+            });
         };
         // Every branch below touches the ledger, so every one attaches the
         // artifact: a later trim that elides the result must be able to tell
@@ -152,6 +163,7 @@ impl Tool for ReadFileTool {
             return Ok(ToolOutput {
                 content: outcome.rendered,
                 metadata,
+                files: touched(false),
             });
         };
         // `previous.visible` is the load-bearing condition, not `previous`
@@ -178,6 +190,7 @@ impl Tool for ReadFileTool {
                     identity.lines,
                 ),
                 metadata,
+                files: touched(false),
             });
         }
         ctx.note_read(
@@ -189,6 +202,7 @@ impl Tool for ReadFileTool {
         Ok(ToolOutput {
             content: outcome.rendered,
             metadata,
+            files: touched(true),
         })
     }
 }

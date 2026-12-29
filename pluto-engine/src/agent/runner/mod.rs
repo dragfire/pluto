@@ -50,6 +50,7 @@ use crate::agent::child::SubagentRuntimeBridge;
 use crate::config::{CompactionMode, ReasoningEffort, RetryConfig};
 use crate::context::SessionPromptSnapshot;
 use crate::history::{History, Message, Role};
+use crate::instructions::Deliveries;
 use crate::providers::{LlmProviderRegistry, ToolCall, ToolCallId};
 use crate::store::{HistoryStore as _, WorkspaceKey};
 use crate::tools::{ExecutionContext, ToolRegistry};
@@ -97,6 +98,8 @@ pub struct AgentRunner {
     /// context so the store key and the confinement root cannot drift apart.
     workspace: WorkspaceKey,
     prompt_snapshot: Arc<SessionPromptSnapshot>,
+    /// Nested instruction files this runner's history carries.
+    instruction_deliveries: Deliveries,
     /// Messages the last trim dropped, so the user is told once per boundary
     /// move rather than once per turn. History is re-trimmed from scratch on
     /// every call, so the same drop reports itself again and again; only a
@@ -227,6 +230,7 @@ impl AgentRunner {
             grants: SharedApprovalGrants::default(),
             workspace,
             prompt_snapshot: Arc::default(),
+            instruction_deliveries: Deliveries::default(),
             trim_reported: AtomicUsize::new(0),
             compaction_mode: RwLock::new(CompactionMode::default()),
             compaction_retry: Mutex::new(CompactionRetry::default()),
@@ -277,6 +281,13 @@ impl AgentRunner {
     /// ledger through here.
     pub fn execution_context(&self) -> &ExecutionContext {
         &self.execution_context
+    }
+
+    /// The result of `call_id` is no longer in the conversation, so what it
+    /// established stops being answered for.
+    fn forget_call(&self, call_id: &str) {
+        self.execution_context.forget_call(call_id);
+        self.instruction_deliveries.release(call_id);
     }
 
     /// The workspace this runner's persisted grants belong to.

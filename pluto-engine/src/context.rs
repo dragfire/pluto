@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use crate::access::PromptExternalAccess;
 use crate::agent::AgentCapabilitySnapshot;
 use crate::history::{HistoryEntry, Message, Role};
+use crate::instructions::NestedInstructions;
+use crate::store::ATTACHMENT_SEPARATOR;
 
 /// Loads, trims, and frames a session history into a provider-ready prompt.
 #[derive(Debug)]
@@ -318,6 +320,10 @@ pub(crate) fn history_entry_bytes(entry: &HistoryEntry) -> usize {
         HistoryEntry::AgentTransition { transition } => {
             plain_message_bytes(&crate::store::transition_annotation(transition))
         }
+        // Flattened into the result before it, so it costs no message of its own.
+        HistoryEntry::Attachment { content, .. } => {
+            content.len().saturating_add(ATTACHMENT_SEPARATOR.len())
+        }
     }
 }
 
@@ -332,7 +338,7 @@ pub(crate) struct TrimOutcome {
     pub(crate) dropped: usize,
     /// Tool results whose content was replaced by a stub.
     pub(crate) elided: usize,
-    /// `tool_call_id`s of every elided tool result that had one.
+    /// `tool_call_id`s of every elided or dropped tool result that had one.
     ///
     /// Not filtered by tool identity — `trim_history` has no idea what any
     /// tool does, and must not need to. It's on the caller to look each id up
@@ -583,7 +589,16 @@ fn trim_history_with_protected_prefix(
         .map(|index| history[index].clone())
         .collect();
     let dropped = removed_messages - selected_pins.len();
-    history.drain(protected_prefix_len..selected_start);
+    // A dropped result is as gone as an elided one.
+    let mut elided_tool_calls = elided_tool_calls;
+    for message in history.drain(protected_prefix_len..selected_start) {
+        if message.role == Role::Tool
+            && let Some(id) = message.tool_call_id
+            && !elided_tool_calls.contains(&id)
+        {
+            elided_tool_calls.push(id);
+        }
+    }
     // Keep checkpoint and pinned prompts in their existing prefix; any user
     // prompts restored from the removed tail follow it in their original order.
     for (offset, prompt) in selected_pins.into_iter().enumerate() {
@@ -671,6 +686,7 @@ const INSTRUCTION_PRECEDENCE: &str = "Instruction precedence: system rules, the 
 #[derive(Debug, Default)]
 pub(crate) struct SessionPromptSnapshot {
     pub(crate) instructions_block: Option<String>,
+    pub(crate) nested_instructions: NestedInstructions,
 }
 
 /// The one system message of a request: the rules every agent shares, then the
@@ -1438,6 +1454,27 @@ mod tests {
             assert!(stub.content.contains("read_file"), "stub: {}", stub.content);
             assert!(stub.content.contains("elided"), "stub: {}", stub.content);
             assert!(stub.tool_call_id.is_some());
+        }
+
+        #[test]
+        fn a_dropped_result_is_reported_like_an_elided_one() {
+            let mut history = vec![message(Role::User, "task")];
+            for index in 0..40 {
+                history.push(call(&format!("c{index}")));
+                // Shorter than its stub, so it can only be dropped.
+                history.push(result(&format!("c{index}"), "ok"));
+                history.push(message(Role::Assistant, &"thought ".repeat(200)));
+            }
+            let trim = trim_history(&mut history, 16 * 1024);
+
+            assert_eq!(trim.elided, 0);
+            let kept: Vec<_> = history
+                .iter()
+                .filter_map(|message| message.tool_call_id.clone())
+                .collect();
+            assert!(!kept.is_empty() && kept.len() < 40, "{kept:?}");
+            let expected: Vec<_> = (0..40 - kept.len()).map(|i| format!("c{i}")).collect();
+            assert_eq!(trim.elided_tool_calls, expected);
         }
 
         /// The newest results are the working set. Eliding them would send the

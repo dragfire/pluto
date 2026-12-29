@@ -28,8 +28,10 @@ use crate::history::MessageId;
 use crate::history::ToolCallOccurrence;
 use crate::history::{History, Message, Role};
 use crate::identity::OperationId;
-use crate::providers::{ProviderError, ProviderTimeoutPhase, StreamEvent, ToolCall};
+use crate::instructions::Attachment;
+use crate::providers::{ProviderError, ProviderTimeoutPhase, StreamEvent, ToolCall, ToolCallId};
 use crate::store::HistoryStore as _;
+use crate::tools::TouchedFile;
 use std::sync::Mutex;
 /// File-producing tool calls can stream thousands of argument fragments. A
 /// heartbeat keeps the frontend's volatile preparation state fresh without
@@ -232,7 +234,7 @@ impl AgentRunner {
                 // that matters for is a tools-layer question; the runner only
                 // ever hands over an id.
                 for call_id in &prepared.invalidated_calls {
-                    this.execution_context.forget_call(call_id);
+                    this.forget_call(call_id);
                 }
                 // A failed summarization and the trimming that replaced it are
                 // one event for the user: "compaction failed" without "and
@@ -697,8 +699,10 @@ impl AgentRunner {
                         grant,
                     )
                     .await;
+                let mut attachment = None;
                 let (output, status, input) = match result {
                     Ok(output) => {
+                        attachment = this.attachment_for(&id, output.files).await;
                         // Recorded before the content is unpacked below: the
                         // artifact ledger is keyed by call id, not by anything
                         // the runner derives from `call` itself, so a tool that
@@ -733,25 +737,32 @@ impl AgentRunner {
                         )
                     }
                 };
-                this.history_store
-                    .save_message(
-                        &session_id,
-                        Message {
-                            role: Role::Tool,
-                            content: output.clone(),
-                            tool_call_id: Some(id.as_str().to_string()),
-                            tool_calls: Vec::new(),
-                            reasoning: None,
-                            tool_status: Some(status.into()),
-                        },
-                    )
-                    .await
-                    .map_err(|error| {
-                        AgentError::Failure(format!(
-                            "tool result for {} could not be persisted: {error}",
-                            id.as_str()
-                        ))
-                    })?;
+                let message = Message {
+                    role: Role::Tool,
+                    content: output.clone(),
+                    tool_call_id: Some(id.as_str().to_string()),
+                    tool_calls: Vec::new(),
+                    reasoning: None,
+                    tool_status: Some(status.into()),
+                };
+                let text = attachment.as_ref().and_then(|a| a.text.as_deref());
+                match text {
+                    Some(text) => {
+                        this.history_store
+                            .save_attached_result(&session_id, message, &id, text)
+                            .await
+                    }
+                    None => this.history_store.save_message(&session_id, message).await,
+                }
+                .map_err(|error| {
+                    AgentError::Failure(format!(
+                        "tool result for {} could not be persisted: {error}",
+                        id.as_str()
+                    ))
+                })?;
+                if let Some(attachment) = attachment {
+                    attachment.claim.commit();
+                }
                 this.emit(AgentEvent::ToolResult {
                     id: id.as_str().to_string(),
                     name,
@@ -775,6 +786,27 @@ impl AgentRunner {
                     .await?;
             }
             Ok::<(), AgentError>(())
+        })
+    }
+
+    /// Nested instructions for the files a successful call touched. A failure
+    /// here costs the attachment, never the call.
+    async fn attachment_for(&self, id: &ToolCallId, files: Vec<TouchedFile>) -> Option<Attachment> {
+        if files.is_empty() || self.prompt_snapshot.nested_instructions.is_empty() {
+            return None;
+        }
+        let snapshot = Arc::clone(&self.prompt_snapshot);
+        let deliveries = self.instruction_deliveries.clone();
+        let call_id = id.as_str().to_string();
+        tokio::task::spawn_blocking(move || {
+            snapshot
+                .nested_instructions
+                .attach(&files, &call_id, &deliveries)
+        })
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, tool_call_id = %id.as_str(), "could not attach nested instructions");
+            None
         })
     }
 }

@@ -40,7 +40,9 @@ use crate::tools::fs::{
     read_within_limit, revalidate_target, sha256_bytes, stage, validate_digest,
 };
 use crate::tools::session_changes::{ChangeKind, record_change};
-use crate::tools::{ExecutionContext, Tool, ToolOutput, ToolResultMetadata, schema_json};
+use crate::tools::{
+    ExecutionContext, Tool, ToolOutput, ToolResultMetadata, TouchedFile, schema_json,
+};
 use rejection::Rejection;
 use trust::{Trust, Verdict};
 
@@ -120,6 +122,13 @@ impl Tool for EditFileTool {
         // carrying one for a preview makes a trim revoke the caller's earlier
         // `read_file` — the opposite of the documented promise that a preview
         // leaves the following real edit unaffected.
+        let files = requests
+            .iter()
+            .map(|request| TouchedFile {
+                path: request.target.as_path().to_path_buf(),
+                shown_whole: false,
+            })
+            .collect();
         let artifact_paths: Vec<String> = if preview {
             Vec::new()
         } else {
@@ -153,6 +162,7 @@ impl Tool for EditFileTool {
             content: report,
             metadata: (!artifact_paths.is_empty())
                 .then(|| ToolResultMetadata::many(artifact_paths)),
+            files,
         })
     }
 }
