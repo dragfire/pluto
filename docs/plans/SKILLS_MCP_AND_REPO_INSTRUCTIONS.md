@@ -2,8 +2,8 @@
 
 ## Status
 
-**Phases 1 and 2 are implemented; Phase 3 is next.** The skill catalog input of
-slice 2.2 lands with Phase 3.
+**Phases 1 and 2 and slice 3.1 are implemented.** The skill catalog input of
+slice 2.2 lands with slice 3.2.
 This plan defines the approved design and implementation gates. The `rmcp`
 3.17.1 and ACP schema 1.5.0 adapter details were checked against their pinned
 source. The path policy applies in the TUI, `pluto run`, and ACP. The
@@ -1141,8 +1141,11 @@ scanned for `SKILL.md`. Each skill source path is canonicalized at discovery.
 Skill root containment at discovery:
 - Canonical `entry.root` MUST start with canonical source directory.
 - Canonical `SKILL.md` MUST start with canonical `entry.root`.
-- A skill directory symlink or `SKILL.md` symlink escaping either canonical
-  parent is rejected as a per-skill failure (`OutsideRoot`) — never loaded.
+- A skill directory symlink may also lead to a skill directly in another searched
+  source directory. Any other skill directory or `SKILL.md` symlink that escapes its
+  canonical parent is a per-skill failure (`OutsideRoot`).
+- A project's source directory must resolve inside that project. Home sources may
+  resolve anywhere unprotected.
 - Skills are read via the two skill tools below, **not** added to `ExecutionContext.read_roots`.
 
 Source precedence (highest to lowest — first entry wins on duplicate `name`):
@@ -1168,16 +1171,17 @@ is key-sorted, prompt catalog order is deterministic.
 
 ### Frontmatter and fixed validation rules (m3)
 
-Raw frontmatter struct with `#[serde(deny_unknown_fields)]`:
+Unknown keys are ignored, because published skills use many. The known keys:
 - `name: Option<String>` — when omitted, default to parent directory basename.
 - `description: String` — required, trimmed non-empty, <= 1024 bytes after trim.
-- `license: Option<String>` — accepted, validated string, stored/ignored.
+- `license` — ignored.
+- `disable-model-invocation: Option<bool>` — `true` leaves the skill out without a
+  warning. It still holds its name.
 - `allowed-tools: Option<AllowedToolsField>` — untagged serde enum accepting
   either `String` or `Vec<String>` (`#[serde(untagged)] enum AllowedToolsField { One(String), Many(Vec<String>) }`);
   **descriptive only in v1** — never changes
   `ToolFilter`, tool schemas, or permission policy. Document this explicitly.
-- `metadata: Option<BTreeMap<String, String>>` — optional string-to-string map,
-  stored on `SkillEntry` (not rendered into catalog prompt).
+- `metadata` — any value, ignored.
 
 Name validation (`SkillName` newtype with `TryFrom`):
 - Regex-equivalent predicate: 1..=64 ASCII chars, all lowercase `[a-z0-9-]`,

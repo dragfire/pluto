@@ -7,6 +7,7 @@ use std::str::FromStr;
 use thiserror::Error;
 
 use crate::instructions::InstructionFailure;
+use crate::skills::SkillFailure;
 
 /// Host-resolved directories for prompt and cache source paths. The engine never
 /// discovers home directories from ambient process state.
@@ -118,6 +119,7 @@ pub struct CapabilityReport {
     pub request_budget: Option<RequestBudgetFailure>,
     pub path_failures: Vec<PathSourceFailure>,
     pub instructions: Vec<InstructionFailure>,
+    pub skills: Vec<SkillFailure>,
 }
 
 const REPORT_MAX_ITEMS: usize = 20;
@@ -143,9 +145,14 @@ impl CapabilityReport {
             .instructions
             .iter()
             .map(|failure| format!("{} instructions {failure}", failure.kind.outcome()));
+        let skills = self
+            .skills
+            .iter()
+            .map(|failure| format!("{} skill {failure}", failure.kind.outcome()));
         let mut lines = budget
             .chain(paths)
             .chain(instructions)
+            .chain(skills)
             .take(REPORT_MAX_ITEMS)
             .map(|line| {
                 let mut line = line.replace(|c: char| c.is_control(), "?");
@@ -155,6 +162,7 @@ impl CapabilityReport {
             .collect::<Vec<_>>();
         let total = self.path_failures.len()
             + self.instructions.len()
+            + self.skills.len()
             + usize::from(self.request_budget.is_some());
         let rest = total.saturating_sub(REPORT_MAX_ITEMS);
         if rest > 0 {
@@ -478,6 +486,27 @@ mod tests {
         assert!(lines[0].starts_with("too big?"), "{}", lines[0]);
         assert_eq!(lines[20], "and 1 more");
         assert!(lines.iter().map(|line| line.len() + 32).sum::<usize>() <= 16 * 1024);
+    }
+
+    #[test]
+    fn skill_failures_follow_the_others_and_are_counted() {
+        let skill = SkillFailure {
+            path: PathBuf::from("/w/\u{1b}skill"),
+            kind: crate::skills::SkillFailureKind::EmptyBody,
+        };
+        let report = CapabilityReport {
+            skills: vec![skill; 23],
+            ..CapabilityReport::default()
+        };
+
+        let lines = report.warning_lines();
+
+        assert_eq!(lines.len(), 21);
+        assert_eq!(
+            lines[0],
+            "skipped skill /w/?skill: nothing follows the frontmatter"
+        );
+        assert_eq!(lines[20], "and 3 more");
     }
 
     #[test]

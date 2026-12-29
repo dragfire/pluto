@@ -1,5 +1,6 @@
 pub mod access;
 pub mod agent;
+mod bounded_file;
 pub mod config;
 pub(crate) mod context;
 pub mod credentials;
@@ -13,6 +14,7 @@ pub mod persist;
 pub mod providers;
 pub mod registry;
 pub mod runtime;
+pub mod skills;
 mod store;
 pub mod toml_diagnostic;
 pub mod tools;

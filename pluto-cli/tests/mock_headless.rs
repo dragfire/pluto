@@ -65,8 +65,18 @@ fn headless_sends_repository_instructions_and_warns_about_a_cut_file() {
         )
         .with_home_file(".pluto/AGENTS.md", &"global rule\n".repeat(20))
         .with_file("AGENTS.md", "WORKSPACE_RULE_SENTINEL\n")
+        .with_home_file(".pluto/skills/broken/SKILL.md", "SKILL_SENTINEL\n")
         .run("hello");
 
+    assert!(
+        run.stderr.contains("pluto run: skipped skill ")
+            && run
+                .stderr
+                .contains(".pluto/skills/broken/SKILL.md: does not start with")
+            && !run.stderr.contains("SKILL_SENTINEL"),
+        "{}",
+        run.stderr
+    );
     let requests = mock.conversation_requests();
     let sent = serde_json::to_string(&requests).expect("serialize requests");
     assert!(sent.contains("WORKSPACE_RULE_SENTINEL"), "{sent}");

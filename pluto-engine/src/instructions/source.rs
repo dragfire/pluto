@@ -1,10 +1,10 @@
 //! Finding and reading one directory's `AGENTS.md`.
 
-use std::fs::File;
-use std::io::{ErrorKind, Read};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use super::InstructionFailureKind;
+use crate::bounded_file::{self, ReadError};
 
 pub(super) const FILE_NAME: &str = "AGENTS.md";
 
@@ -56,22 +56,10 @@ pub(super) struct Contents {
 /// Reads at most one byte past `max_bytes`. A FIFO or device is refused without
 /// waiting on it.
 pub(super) fn read(target: &Path, max_bytes: usize) -> Result<Contents, InstructionFailureKind> {
-    let unreadable = |error: std::io::Error| InstructionFailureKind::Unreadable(error.kind());
-    let mut options = File::options();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
-    }
-    let file = options.open(target).map_err(unreadable)?;
-    if !file.metadata().map_err(unreadable)?.is_file() {
-        return Err(InstructionFailureKind::NotRegularFile);
-    }
-    let mut bytes = Vec::new();
-    file.take((max_bytes as u64).saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(unreadable)?;
+    let mut bytes = bounded_file::read_prefix(target, max_bytes).map_err(|error| match error {
+        ReadError::NotRegularFile => InstructionFailureKind::NotRegularFile,
+        ReadError::Io(kind) => InstructionFailureKind::Unreadable(kind),
+    })?;
     let cut = bytes.len() > max_bytes;
     if cut {
         bytes.truncate(max_bytes);

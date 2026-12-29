@@ -54,6 +54,7 @@ use crate::context::SessionPromptSnapshot;
 use crate::history::{History, Message, Role};
 use crate::instructions::Deliveries;
 use crate::providers::{LlmProviderRegistry, ToolCall, ToolCallId};
+use crate::skills::SkillCatalog;
 use crate::store::{HistoryStore as _, WorkspaceKey};
 use crate::tools::{ExecutionContext, ToolRegistry};
 /// Smallest history budget an agent may declare.
@@ -251,6 +252,11 @@ impl AgentRunner {
 
     pub(crate) fn prompt_snapshot(&self) -> &Arc<SessionPromptSnapshot> {
         &self.prompt_snapshot
+    }
+
+    /// The skills found when this runtime was built, shared with its children.
+    pub fn skills(&self) -> &Arc<SkillCatalog> {
+        &self.prompt_snapshot.skills
     }
 
     /// Set the policy for retrying a failed model request. The default retries

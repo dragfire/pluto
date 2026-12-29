@@ -7,11 +7,13 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::access::PromptExternalAccess;
 use crate::agent::AgentCapabilitySnapshot;
 use crate::history::{HistoryEntry, Message, Role};
 use crate::instructions::NestedInstructions;
+use crate::skills::SkillCatalog;
 use crate::store::ATTACHMENT_SEPARATOR;
 
 /// Loads, trims, and frames a session history into a provider-ready prompt.
@@ -749,6 +751,7 @@ const INSTRUCTION_PRECEDENCE: &str = "Instruction precedence: system rules, the 
 pub(crate) struct SessionPromptSnapshot {
     pub(crate) instructions_block: Option<String>,
     pub(crate) nested_instructions: NestedInstructions,
+    pub(crate) skills: Arc<SkillCatalog>,
 }
 
 /// The one system message of a request: the rules every agent shares, then the

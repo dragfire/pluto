@@ -637,6 +637,18 @@ are saved, and is released when trimming or compaction removes the call's
 result. An attachment row stays adjacent to its result, so a checkpoint boundary
 never falls between them.
 
+## Skill discovery
+
+`skills/` turns the skill directories into an immutable `SkillCatalog` and a
+list of failures. It takes canonical roots and host-supplied home paths, reads
+no environment, and depends on no tool, policy, or prompt code. `build` (on a
+blocking thread) and `build_headless` load it once per runtime generation. The
+catalog travels in `SessionPromptSnapshot`, so children share it, and is exposed
+as `AgentRunner::skills`. Failures go to `CapabilityReport::skills`. Nothing
+reads the catalog to build a request. `bounded_file.rs` is the shared way both
+loaders open a file they found. Rules and limits are in
+[CONFIGURATION.md](CONFIGURATION.md#skills).
+
 ## Request sizing, summarization, and trimming
 
 `spawn_llm_task` (`agent/runner/tasks.rs`) resolves a provenance-aware history

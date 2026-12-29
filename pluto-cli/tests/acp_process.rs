@@ -207,6 +207,12 @@ max_file_bytes = 64
         "global rule\n".repeat(20),
     )
     .expect("global rules");
+    std::fs::create_dir_all(home.path().join(".pluto/skills/broken")).expect("skill directory");
+    std::fs::write(
+        home.path().join(".pluto/skills/broken/SKILL.md"),
+        "SKILL_SENTINEL\n",
+    )
+    .expect("broken skill");
     std::fs::write(home.path().join(".pluto/token.txt"), PROTECTED_CONTENT).expect("token");
     std::fs::write(home.path().join("notes.md"), WORKSPACE_CONTENT).expect("notes");
     let mut child = Command::new(env!("CARGO_BIN_EXE_pluto"))
@@ -264,6 +270,18 @@ max_file_bytes = 64
                 })
         }),
         "the cut file was not reported: {updates:#?}"
+    );
+    assert!(
+        updates.iter().any(|update| {
+            update["params"]["update"]["content"]["text"]
+                .as_str()
+                .is_some_and(|text| {
+                    text.contains("skipped skill ")
+                        && text.contains("does not start with")
+                        && !text.contains("SKILL_SENTINEL")
+                })
+        }),
+        "the broken skill was not reported: {updates:#?}"
     );
 
     write_request(

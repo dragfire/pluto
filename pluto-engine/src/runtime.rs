@@ -32,6 +32,7 @@ use crate::instructions::{
     self, InstructionFailure, InstructionFailureKind, InstructionRoots, LoadedInstructions,
 };
 use crate::providers::{self, ProviderError, ProviderFailure};
+use crate::skills::{self, LoadedSkills, SkillFailure, SkillFailureKind, SkillRoots};
 use crate::tools::subagent::{DelegationCapability, DelegationSupport, SubagentChoice};
 use crate::tools::{
     self, ApprovalPolicy, ExecutionContext, ExecutionPolicy, ExternalRunnerConfig, ToolRegistry,
@@ -188,14 +189,27 @@ fn apply_path_policy(
     (context, report, instruction_roots)
 }
 
+/// Skills are looked for under the same roots as instructions.
+fn skill_roots(roots: &InstructionRoots) -> SkillRoots {
+    SkillRoots {
+        workspace: roots.workspace.clone(),
+        extra_roots: roots.extra_roots.clone(),
+        protected: roots.protected.clone(),
+        sources: roots.sources.clone(),
+    }
+}
+
 fn prompt_snapshot(
     loaded: LoadedInstructions,
+    skills: LoadedSkills,
     report: &mut CapabilityReport,
 ) -> Arc<SessionPromptSnapshot> {
     report.instructions = loaded.failures;
+    report.skills = skills.failures;
     Arc::new(SessionPromptSnapshot {
         instructions_block: loaded.block,
         nested_instructions: loaded.nested,
+        skills: Arc::new(skills.catalog),
     })
 }
 
@@ -860,6 +874,7 @@ pub fn build_headless(options: HeadlessOptions) -> Result<RuntimeParts> {
     );
     let prompt_snapshot = prompt_snapshot(
         instructions::load(&instruction_roots, &options.instructions),
+        skills::load(&skill_roots(&instruction_roots)),
         &mut capability_report,
     );
     install_background_observer(&execution_context, event_tx.clone());
@@ -999,6 +1014,7 @@ pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<Run
     );
     let limits = config.instructions.clone();
     let workspace = instruction_roots.workspace.clone();
+    let skill_roots = skill_roots(&instruction_roots);
     let loaded =
         tokio::task::spawn_blocking(move || instructions::load(&instruction_roots, &limits))
             .await
@@ -1008,12 +1024,24 @@ pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<Run
                     nested: Default::default(),
                     block: None,
                     failures: vec![InstructionFailure {
-                        path: workspace,
+                        path: workspace.clone(),
                         kind: InstructionFailureKind::LoaderFailed,
                     }],
                 }
             });
-    let prompt_snapshot = prompt_snapshot(loaded, &mut capability_report);
+    let loaded_skills = tokio::task::spawn_blocking(move || skills::load(&skill_roots))
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "starting without skills");
+            LoadedSkills {
+                catalog: Default::default(),
+                failures: vec![SkillFailure {
+                    path: workspace,
+                    kind: SkillFailureKind::LoaderFailed,
+                }],
+            }
+        });
+    let prompt_snapshot = prompt_snapshot(loaded, loaded_skills, &mut capability_report);
     install_background_observer(&execution_context, event_tx.clone());
     let runner = Arc::new(
         AgentRunner::new(
@@ -2473,6 +2501,119 @@ mod tests {
         let message = system_message(&bodies[3]);
         assert!(message.contains("SECOND_RULES"), "{message}");
         assert!(!message.contains("FIRST_RULES"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn skills_are_fixed_at_build_and_change_nothing_that_is_sent() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/chat/completions"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(concat!(
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: [DONE]\n\n",
+                    )),
+            )
+            .mount(&server)
+            .await;
+        let base = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(base.path()).unwrap();
+        let workspace = base.join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let config_path = base.join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "[providers.lmstudio]\nmodel = \"fixture\"\nbase_url = \"{}\"\n",
+                server.uri()
+            ),
+        )
+        .unwrap();
+        let config = crate::config::EngineConfig::load(&config_path).unwrap();
+        let history = Arc::new(crate::history::History::in_memory().await.unwrap());
+        let catalog = Arc::new(
+            crate::agent::AgentCatalog::builder()
+                .with_builtins()
+                .build(),
+        );
+        let run = async |session: &str| {
+            history
+                .register_session(session, &crate::store::WorkspaceKey::new(&workspace))
+                .await
+                .unwrap();
+            let options = super::RuntimeOptions::new(
+                Arc::clone(&history),
+                workspace.clone(),
+                Arc::clone(&catalog),
+                "build",
+                "lmstudio",
+            )
+            .with_context_limit(Some(32_000))
+            .with_protected_roots(vec![base.join("home/.pluto")])
+            .with_prompt_sources(crate::access::PromptSourcePaths {
+                pluto_home: Some(base.join("home/.pluto")),
+                home_dir: Some(base.join("home")),
+            });
+            let mut parts = super::build(&config, options).await.unwrap();
+            let runner = Arc::clone(&parts.runner);
+            let input_rx = parts.input_rx;
+            let session = session.to_string();
+            let running = tokio::spawn(async move { runner.run_loop(&session, input_rx).await });
+            parts.runner.prompt("hello".to_string()).await.unwrap();
+            next_turn_snapshot(&mut parts.event_rx).await;
+            running.abort();
+            (parts.runner, parts.capability_report)
+        };
+        let skill = |directory: &str, contents: &str| {
+            let directory = base.join(directory);
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(directory.join("SKILL.md"), contents).unwrap();
+        };
+        let names = |runner: &crate::agent::AgentRunner| {
+            runner
+                .skills()
+                .entries()
+                .map(|entry| entry.name().to_string())
+                .collect::<Vec<_>>()
+        };
+
+        let (bare, report) = run("bare").await;
+        assert!(report.skills.is_empty());
+        for directory in ["workspace/.claude/skills/first", "home/.pluto/skills/own"] {
+            skill(
+                directory,
+                "---\ndescription: SKILL_SENTINEL\n---\nBODY_SENTINEL",
+            );
+        }
+        skill("workspace/.agents/skills/broken", "BODY_SENTINEL");
+        let (skilled, report) = run("skilled").await;
+
+        assert_eq!(names(&skilled), ["first", "own"]);
+        assert_eq!(report.skills.len(), 1);
+        assert!(
+            report.warning_lines()[0].starts_with("skipped skill "),
+            "{:?}",
+            report.warning_lines()
+        );
+        let bodies = chat_bodies(&server).await;
+        assert_eq!(bodies.len(), 2);
+        for key in ["tools", "messages"] {
+            let sent = |index: usize| bodies[index][key].to_string();
+            assert_eq!(sent(0), sent(1), "{key}");
+        }
+        assert_eq!(
+            bare.execution_context().read_roots(),
+            skilled.execution_context().read_roots()
+        );
+
+        skill(
+            "workspace/.claude/skills/second",
+            "---\ndescription: d\n---\nbody",
+        );
+        assert_eq!(names(&skilled), ["first", "own"]);
+        let (rebuilt, _) = run("rebuilt").await;
+        assert_eq!(names(&rebuilt), ["first", "own", "second"]);
     }
 
     #[tokio::test]

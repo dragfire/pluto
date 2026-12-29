@@ -128,6 +128,7 @@ impl Workspace {
         Arc::new(SessionPromptSnapshot {
             instructions_block: loaded.block,
             nested_instructions: loaded.nested,
+            skills: Default::default(),
         })
     }
 
@@ -751,6 +752,7 @@ async fn a_file_swapped_for_a_link_into_a_protected_path_is_refused() {
         Arc::new(SessionPromptSnapshot {
             instructions_block: loaded.block,
             nested_instructions: loaded.nested,
+            skills: Default::default(),
         }),
         None,
         CompactionMode::Trim,

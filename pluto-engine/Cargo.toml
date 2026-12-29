@@ -43,6 +43,7 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 libc = "0.2"
 similar = { version = "3.1.2", default-features = false, features = ["text", "std"] }
 ignore = "0.4.33"
+yaml_serde = "=0.10.7"
 grep-regex = "0.1.14"
 grep-searcher = "0.1.17"
 

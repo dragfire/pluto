@@ -407,6 +407,59 @@ Repository instructions never grant permissions or disable approvals. Reading
 them does not widen what the filesystem tools may access. A zero value or an
 unknown key in `[instructions]` is a configuration error.
 
+## Skills
+
+**Agents cannot use skills yet.** Pluto finds skills, checks them, and reports
+the broken ones. Nothing puts a skill in the system message or gives the model a
+tool to load it. There is no config section.
+
+A skill is a directory holding a `SKILL.md`: a YAML block between two `---`
+lines, then the instructions. Only direct children of these directories are
+searched. When two skills share a name, the earlier row wins:
+
+| Order | Directory |
+|---|---|
+| 1–3 | `<workspace>/.pluto/skills`, `.agents/skills`, `.claude/skills` |
+| 4–6 | the same three in each extra read root: all `.pluto`, then all `.agents`, then all `.claude`, roots in path order |
+| 7 | `~/.pluto/skills` |
+| 8–9 | `~/.agents/skills`, `~/.claude/skills` |
+
+Dependency caches are not sources, and a missing directory is ignored. A
+shadowed skill is reported with both paths. One skill reached by two routes is
+not a duplicate.
+
+| Frontmatter key | Rule |
+|---|---|
+| `name` | 1 to 64 of `a-z`, `0-9`, `-`, with no leading, trailing, or doubled hyphen. Defaults to the directory name, and may differ from it |
+| `description` | required text, at most 1024 bytes |
+| `allowed-tools` | a string or a list of strings. It grants nothing and is not used |
+| `disable-model-invocation` | `true` leaves the skill out without a warning. It still holds its name |
+
+Other keys, `license` and `metadata` among them, are ignored. The text after the
+block must not be empty. `SKILL.md` must be UTF-8; a byte order mark and CRLF
+line endings are accepted.
+
+A skill directory may be a link, but only to a place inside its own source
+directory or to a skill in another directory of the table. `SKILL.md` must
+resolve inside the skill directory. A project's `skills` directory must resolve
+inside that project; the ones in your home directory may link anywhere. Nothing
+that resolves into a protected root is read, except under `~/.pluto/skills`.
+
+| Limit | Value |
+|---|---|
+| `SKILL.md` | 128 KiB |
+| frontmatter block | 16 KiB |
+| entries searched in one source directory | 1000 |
+| skills | 256 |
+| instruction text of all skills together | 4 MiB |
+| entries walked to list one skill's files | 2000 |
+| files listed for one skill | 200, in at most 32 KiB |
+
+A skill that breaks a rule or a limit is left out with a startup warning naming
+the path and the reason, never the file's text. It does not stop Pluto. Skills
+are read once, when the runtime is built; changes take effect after `/resume` or
+a restart. A skill adds no permission and no read root.
+
 ## `[tools]`
 
 Limits and guardrails for the agent's tool calls:
