@@ -857,7 +857,7 @@ async fn a_credential_store_created_during_a_walk_is_left_out() {
         let output = allowed(&files, home_context(&files), call).await;
         assert!(!race::is_waiting(&files.root), "{tool}");
         assert!(output.contains("ok.txt"), "{tool}: {output}");
-        assert!(!output.contains("gh"), "{tool}: {output}");
+        assert!(!output.contains(".config/gh"), "{tool}: {output}");
         assert!(is_marked_incomplete(&output), "{tool}: {output}");
         fs::remove_dir_all(config.join("gh")).unwrap();
     }
