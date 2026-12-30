@@ -10,12 +10,13 @@ use crate::access::{
     normalize_protected_roots,
 };
 use crate::identity::{SubagentId, WriterId};
-use crate::pinned::FileIdentity;
+use crate::pinned::{EntryKind, FileIdentity};
 
 use super::TouchedFile;
 use super::background::BackgroundCommandManager;
 use super::external::{
-    Anchor, CanonicalTarget, ExternalPath, ExternalReadGrant, ExternalReadScopes, PathAccess,
+    Anchor, CanonicalTarget, ExternalOperation, ExternalPath, ExternalReadGrant,
+    ExternalReadScopes, PathAccess,
 };
 use super::lookup::PathLookups;
 use super::plan::{PlanLedger, PlanLedgerHandle};
@@ -1253,18 +1254,17 @@ impl ExecutionContext {
         access: PathAccess,
         raw: &str,
     ) -> Result<Option<ExternalPath>> {
-        let (existing, missing) = match access {
-            PathAccess::ReadFile | PathAccess::ReadTree => {
-                (self.canonicalize_read_candidate(raw)?, Vec::new())
-            }
-            PathAccess::Edit | PathAccess::Write => self.nearest_existing(raw)?,
+        let operation = ExternalOperation::from(access);
+        let (existing, missing) = match operation {
+            ExternalOperation::Read => (self.canonicalize_read_candidate(raw)?, Vec::new()),
+            ExternalOperation::Write => self.nearest_existing(raw)?,
         };
         let mut path = existing.clone();
         path.extend(&missing);
         self.ensure_unprotected(raw, &path)?;
-        let allowed = match access {
-            PathAccess::ReadFile | PathAccess::ReadTree => self.is_in_read_roots(&path),
-            PathAccess::Edit | PathAccess::Write => path.starts_with(&self.workspace_root),
+        let allowed = match operation {
+            ExternalOperation::Read => self.is_in_read_roots(&path),
+            ExternalOperation::Write => path.starts_with(&self.workspace_root),
         };
         if allowed {
             return Ok(None);
@@ -1290,9 +1290,13 @@ impl ExecutionContext {
                     canonical_dir: path,
                 })
             }
-            PathAccess::ReadFile | PathAccess::ReadTree | PathAccess::Edit | PathAccess::Write => {
-                None
-            }
+            PathAccess::ReadFile
+            | PathAccess::ReadTree
+            | PathAccess::Edit
+            | PathAccess::PreviewEdit
+            | PathAccess::Create
+            | PathAccess::Overwrite
+            | PathAccess::Append => None,
         });
         Ok(Some(ExternalPath {
             canonical,
@@ -1300,7 +1304,7 @@ impl ExecutionContext {
                 path: existing,
                 identity: FileIdentity::of(&found)
                     .context("files outside the workspace cannot be checked on this platform")?,
-                is_file: found.is_file(),
+                kind: EntryKind::from(&found),
             },
             credential,
             scope,
@@ -1325,7 +1329,7 @@ impl ExecutionContext {
         super::race::reached(super::race::Moment::LookUp, &first_missing);
         let obstacle = match std::fs::symlink_metadata(first_missing) {
             Err(error)
-                if error.kind() == std::io::ErrorKind::NotFound && access == PathAccess::Write =>
+                if error.kind() == std::io::ErrorKind::NotFound && access.allows_missing() =>
             {
                 None
             }
@@ -1333,7 +1337,7 @@ impl ExecutionContext {
             // Created since the search for the nearest existing directory, for
             // example by another call for the same folder. The write checks what
             // is there then.
-            Ok(found) if !found.is_symlink() && access == PathAccess::Write => None,
+            Ok(found) if !found.is_symlink() && access.allows_missing() => None,
             Ok(_) => Some("part of it exists but cannot be followed".to_string()),
         };
         if let Some(obstacle) = obstacle {

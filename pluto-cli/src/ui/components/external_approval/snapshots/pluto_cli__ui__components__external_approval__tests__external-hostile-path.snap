@@ -1,0 +1,28 @@
+---
+source: pluto-cli/src/ui/components/external_approval/tests.rs
+expression: "golden(&screen, 80, 40)"
+---
+────────────────────────────────────────────────────────────────────────────────
+
+▸ Approve external file write?
+
+write_file: Adds to the end of 1 file outside the workspace.
+  "/data/аpp/\u{202e}cod.txt\u{202c}/a\u{200b}b/x\r\n\u{1b}[2J▸ 1. Approve onc
+    e\n \u{20}/etc/hosts"
+    asked for: /data/app/doc.txt
+    not ASCII: а U+0430, ▸ U+25B8
+
+Arguments:
+  │ {
+  │   "absolute_path": "/data/app/doc.txt",
+  │   "content": "\u202e\u001b[2J",
+  │   "mode": "append"
+  │ }
+
+▸ 1. Approve once
+     This call only.
+  2. Reject
+  3. Reject with feedback
+
+↑/↓ select · 1/2/3 choose · ↵ confirm
+────────────────────────────────────────────────────────────────────────────────

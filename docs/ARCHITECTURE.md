@@ -258,15 +258,14 @@ ToolRegistry (works out what the call needs again; the grant must be for exactly
 | `McpToolCall` | no | no | once, deny |
 | `ExternalFileRead`, `ExternalFileWrite` | yes | no | once, deny |
 
-No tool returns `McpToolCall`. The external file reasons cannot be raised in any
-runtime a user can start, so no user can allow access to an external file; see
+No tool returns `McpToolCall`. The external file reasons are described in
 "External file requests" below.
 
 - `ApprovalOffer` (`agent/approval.rs`) is built from what the call needs and
   travels on each `ApprovalCall`. The reason alone gives the choices above. An
   external read adds "session" if its request carries a scope and the frontend
-  declared `ReadScopeDisplay::Shown`, which none does. Frontends MUST build
-  their menus from the offer. One answer for
+  declared `ReadScopeDisplay::Shown`, as the TUI and ACP do. Frontends MUST
+  build their menus from the offer. One answer for
   several calls may be only a choice that all of them offer
   (`ApprovalOffer::common`).
 - `PendingApproval` (`agent/runner/approval.rs`) is the open request. Batch,
@@ -296,10 +295,22 @@ another reason when it runs, or no longer needs any, the registry refuses it.
 
 ### External file requests
 
-This path is not available to users. It runs only in
-`ExternalAccessMode::ScopedApprovalInteractive`, which no frontend or
-configuration selects. In `RejectOutsideConfiguredRoots` a tool asks for nothing
-and refuses the path itself.
+This path runs only in `ExternalAccessMode::ScopedApprovalInteractive`. In
+`RejectOutsideConfiguredRoots` a tool asks for nothing and refuses the path
+itself. `ExternalAccessInputs::select` (`access.rs`) is the only place that
+chooses, once per runtime:
+
+| Runtime | `ApprovalPrompts` | Mode |
+|---|---|---|
+| TUI, also after `/resume` and a plan handoff | `Interactive`, scope shown | scoped, if `access.enabled_external_approvals` |
+| ACP session, new or loaded | `Interactive`, scope shown | scoped, if `access.enabled_external_approvals` |
+| Either one with no provider client (`--mock`) | any | rejecting |
+| `pluto run` (`build_headless`) | cannot be declared | rejecting |
+| A builder that declares nothing | `Unavailable`, the default | rejecting |
+
+`--yolo` and `approval = "auto_approve"` are not inputs. The mode lives in the
+`ExecutionContext`: children inherit it, a model or agent switch keeps it, and
+the model's instructions are written from it.
 
 ```text
 read_file, list_directory, search_files, edit_file, write_file
@@ -390,6 +401,26 @@ directory, or a folder above it.
 | `list_directory`, `search_files` on a folder | that folder and everything below it |
 | `search_files` on a file | that file |
 | `edit_file`, `write_file` | none |
+
+**What the user sees.** `ExternalFilesView` is a copy of the request for
+display: the action, each target, and the session scope. The engine writes the
+sentences about them (`agent/approval_text.rs`), so the TUI and ACP say the
+same. `visible.rs` makes text from the model safe to show: control characters,
+bidirectional overrides, invisible characters, and right-to-left letters are
+escaped, and a path with a space or a quote is quoted. A note under the path
+names its other non-ASCII characters.
+
+- TUI (`ui/components/external_approval.rs`): used if any call of the request is
+  for external files. The layout gives it a row budget. It fits itself to that
+  budget by leaving out arguments first and paths last, it always keeps the
+  choices, and it says what is missing.
+- ACP (`pluto-acp/src/external_files.rs`): the protocol defines the title and
+  the option names as text for the user, so the action, the paths, and the
+  coverage of each option are in those. The content and the locations repeat
+  them.
+
+A frontend MUST NOT declare `ReadScopeDisplay::Shown` unless the user sees the
+scope next to the session choice.
 
 **Ledgers.** Read evidence, `/diff`, and trimming use the canonical path, and
 results show it in full. A result for an external file attaches no nested
@@ -660,10 +691,11 @@ There is no broad `SecurityManager`, permission-profile hierarchy, or workspace-
 2. **Path confinement** (`tools/context.rs`, `tools/reach.rs`) — enforced for
    every filesystem tool. A tool gets the files it acts on from the
    `FileAuthority` of its grant, never from its arguments alone. Without an
-   external grant, which no user can give, a path with `..` is refused, the rest
-   is canonicalized, and the result must lie in the workspace or, for a read, in
-   a configured read root. A protected root is refused under every name for it,
-   such as a macOS firmlink or a bind mount.
+   external grant, which only the user's own answer gives, a path with `..` is
+   refused, the rest is canonicalized, and the result must lie in the workspace
+   or, for a read, in a configured read root or an approved session read scope. A
+   protected root is refused under every name for it, such as a macOS firmlink or
+   a bind mount.
 3. **Shell sandbox selection** (`tools/bash.rs`, `tools/sandbox.rs`,
    `tools/context.rs`) — `bash` defaults to `execution = "sandboxed"`. A
    configured `[tools.sandbox_runner]` external runner wins and receives a
@@ -685,7 +717,8 @@ There is no broad `SecurityManager`, permission-profile hierarchy, or workspace-
    declare `ExecutionRequirement::Sandboxed`, never spawn processes, and
    never request host approval.
 
-Net posture: filesystem tools are confined to the workspace; shell calls use
+Net posture: filesystem tools are confined to the workspace, the read roots, and
+the external files that the user approves in the TUI or ACP; shell calls use
 a configured external runner or a probed platform sandbox when one is
 available; unapproved unconfined execution never runs silently; host shell
 authority requires an approval grant (interactive approval in the TUI/ACP,

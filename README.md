@@ -70,11 +70,12 @@ menu selection instead.
 
 Use Pluto in a workspace you trust. Prompts and relevant source context are sent
 to the selected model provider, and session history is stored under `~/.pluto/`.
-Tools can read and change workspace files. Bash uses an available sandbox when
-possible; sandboxed commands can still access the network. When no sandbox is
-available, Pluto asks before running a command on the host. `/yolo` toggles
-automatic approval of permission requests; enable it only when you trust the
-requested operations.
+Tools can read and change workspace files. Pluto asks before its file tools touch
+[files outside the workspace](docs/TOOLS.md#files-outside-the-workspace), also
+with `/yolo`. Bash uses an available sandbox when possible; sandboxed commands
+can still access the network. When no sandbox is available, Pluto asks before
+running a command on the host. `/yolo` toggles automatic approval of other
+permission requests; enable it only when you trust the requested operations.
 
 ## Other interfaces
 

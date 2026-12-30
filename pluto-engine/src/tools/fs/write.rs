@@ -29,6 +29,16 @@ enum WriteMode {
     Append,
 }
 
+impl From<WriteMode> for PathAccess {
+    fn from(mode: WriteMode) -> Self {
+        match mode {
+            WriteMode::Overwrite => Self::Overwrite,
+            WriteMode::Create => Self::Create,
+            WriteMode::Append => Self::Append,
+        }
+    }
+}
+
 /// Advertised in snake_case only; see [`super::read::ReadFileArgs`] for why the
 /// camelCase aliases and `deny_unknown_fields` travel together. `content` has
 /// no `text` alias on purpose: that is a guess at a different tool's schema
@@ -100,12 +110,10 @@ impl Tool for WriteFileTool {
         raw_args: &str,
         ctx: &ExecutionContext,
     ) -> crate::tools::Result<ExecutionRequirement> {
-        external_requirement(ctx, PathAccess::Write, || {
+        external_requirement(ctx, || {
             let args = WriteFileArgs::parse(raw_args)?;
-            Ok(vec![(
-                PathArgument::Named("absolute_path"),
-                args.absolute_path,
-            )])
+            let path = (PathArgument::Named("absolute_path"), args.absolute_path);
+            Ok((args.mode.into(), vec![path]))
         })
     }
 

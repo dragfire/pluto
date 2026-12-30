@@ -13,7 +13,7 @@ mod mock_llm;
 #[path = "support/access.rs"]
 mod access;
 
-use access::{AccessFixture, PROTECTED_CONTENT, WORKSPACE_CONTENT};
+use access::{AccessFixture, PROTECTED_CONTENT, WORKSPACE_CONTENT, read_refusal, write_refusal};
 use mock_llm::{Fault, Headless, MockLlm, Turn};
 use serde_json::json;
 
@@ -39,7 +39,7 @@ fn headless_applies_the_path_policy_and_reports_a_bad_root() {
         .with_file("notes.md", WORKSPACE_CONTENT)
         .run("probe the path policy");
 
-    fixture.assert_policy_held(&mock.conversation_requests());
+    fixture.assert_policy_held(&mock.conversation_requests(), run.workspace());
     let missing = fixture.missing_root().display().to_string();
     assert!(
         run.stderr.contains("pluto run: skipped read root") && run.stderr.contains(&missing),
@@ -52,6 +52,99 @@ fn headless_applies_the_path_policy_and_reports_a_bad_root() {
         "{}",
         run.summary()
     );
+}
+
+/// `pluto run` has nobody to ask, whatever the flags and the config say.
+#[test]
+fn headless_never_asks_for_external_files() {
+    let outside = tempfile::tempdir().expect("outside folder");
+    let folder = outside.path().canonicalize().expect("canonical folder");
+    std::fs::write(folder.join("file.txt"), "OUTSIDE-CONTENT").expect("outside file");
+    let (read, new) = (folder.join("file.txt"), folder.join("new.txt"));
+    let child_task = |turn: Turn| turn.when_user_contains_once("CHILD_TASK");
+    let read_call =
+        |id: &str| Turn::text("").calling("read_file", id, json!({"absolute_path": read}));
+    for (config, flags) in [
+        ("", &[][..]),
+        ("", &["--yolo"]),
+        ("[access]\nenabled_external_approvals = true\n", &["--yolo"]),
+        ("[access]\nenabled_external_approvals = false\n", &[]),
+    ] {
+        let case = format!("{config:?} {flags:?}");
+        let mock = MockLlm::serving_in_order(&[
+            read_call("read"),
+            Turn::text("").calling("list_directory", "list", json!({"absolute_path": folder})),
+            Turn::text("").calling(
+                "search_files",
+                "search",
+                json!({"pattern": "OUTSIDE", "path": folder}),
+            ),
+            Turn::text("").calling(
+                "write_file",
+                "write",
+                json!({"absolute_path": new, "content": "x"}),
+            ),
+            Turn::text("").calling(
+                "delegate",
+                "delegate",
+                json!({"agent": "build", "prompt": "CHILD_TASK"}),
+            ),
+            Turn::text("").calling_raw(
+                "subagent_result",
+                "collect",
+                r#"{"mode":"all","ids":["{{subagent_id:delegate}}"]}"#,
+            ),
+            child_task(read_call("child-read")),
+            child_task(Turn::text("CHILD_DONE")),
+            Turn::text("ROOT_DONE"),
+        ]);
+        let mut headless = Headless::new(&mock).with_home_file(".pluto/config.toml", config);
+        for flag in flags {
+            headless = headless.arg(*flag);
+        }
+        let run = headless.run("use the outside folder");
+
+        assert_eq!(run.exit_code, 0, "{case}: {}", run.summary());
+        assert_eq!(run.terminal_status(), Some("completed"), "{case}");
+        assert!(
+            !run.kinds().iter().any(|kind| kind.contains("approval")),
+            "{case}: {}",
+            run.summary()
+        );
+        let workspace = run.workspace().canonicalize().expect("workspace");
+        let results = run.tool_results();
+        for (name, expected) in [
+            ("read_file", read_refusal(&read, &workspace)),
+            ("list_directory", read_refusal(&folder, &workspace)),
+            ("search_files", read_refusal(&folder, &workspace)),
+            ("write_file", write_refusal(&new, &workspace)),
+        ] {
+            let result = results
+                .iter()
+                .find(|result| result.name == name)
+                .unwrap_or_else(|| panic!("{case}: no {name}: {}", run.summary()));
+            assert_eq!(result.output, expected, "{case}");
+            assert_eq!(result.status, "error", "{case}");
+        }
+        let requests = mock.conversation_requests();
+        let sent = serde_json::to_string(&requests).expect("serialize requests");
+        assert!(!sent.contains("OUTSIDE-CONTENT"), "{case}: {sent}");
+        assert!(!new.exists(), "{case}");
+        let child = requests
+            .iter()
+            .flat_map(|request| request["messages"].as_array())
+            .flatten()
+            .find(|message| message["tool_call_id"] == "child-read")
+            .unwrap_or_else(|| panic!("{case}: the child read nothing: {sent}"));
+        assert_eq!(child["content"], read_refusal(&read, &workspace), "{case}");
+        for request in &requests {
+            let system = request["messages"][0]["content"].as_str().expect("system");
+            assert!(
+                system.contains("approval prompts are NOT available in this runtime."),
+                "{case}: {system}"
+            );
+        }
+    }
 }
 
 #[test]

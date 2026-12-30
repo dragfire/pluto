@@ -11,7 +11,8 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 
 use crate::access::{
-    CapabilityReport, PromptSourcePaths, RequestBudgetFailure, assemble_configured_read_roots,
+    ApprovalPrompts, CapabilityReport, ExternalAccessInputs, PromptSourcePaths,
+    RequestBudgetFailure, assemble_configured_read_roots,
 };
 use crate::agent::subagent::{SubagentRuntimeHandle, SubagentSupervisor};
 use crate::agent::{
@@ -126,7 +127,6 @@ pub struct RuntimeOptions {
     active_model: String,
     context_limit: Option<u32>,
     auto_approve: bool,
-    offline: bool,
     /// The merged catalog this runtime selects from — synced entries overlaid
     /// with the configured ones. Supplied by the host rather than derived
     /// here, because reading the cache means knowing where it lives, and the
@@ -140,13 +140,15 @@ pub struct RuntimeOptions {
     paths: HostPathPolicy,
 }
 
-/// Path inputs only the host knows: the engine never discovers a home
-/// directory itself.
+/// Path inputs only the host knows, and whether anyone can approve more of
+/// them. The engine never discovers a home directory itself.
 #[derive(Debug, Default)]
 struct HostPathPolicy {
     protected_roots: Vec<PathBuf>,
     extra_read_roots: Vec<PathBuf>,
     prompt_sources: PromptSourcePaths,
+    prompts: ApprovalPrompts,
+    offline: bool,
 }
 
 /// Fix the path policy before any runner or child can see the context.
@@ -155,6 +157,15 @@ fn apply_path_policy(
     access: &AccessConfig,
     paths: HostPathPolicy,
 ) -> (ExecutionContext, CapabilityReport, InstructionRoots) {
+    let (mode, read_scope) = ExternalAccessInputs {
+        prompts: paths.prompts,
+        enabled: access.enabled_external_approvals,
+        offline: paths.offline,
+    }
+    .select();
+    let context = context
+        .with_external_access(mode)
+        .with_read_scope_display(read_scope);
     let roots = assemble_configured_read_roots(
         context.workspace_root(),
         &access.extra_read_roots,
@@ -233,7 +244,6 @@ impl RuntimeOptions {
             active_model: active_model.into(),
             context_limit: None,
             auto_approve: false,
-            offline: false,
             models: BTreeMap::new(),
             credentials: Credentials::default(),
             compaction_mode: CompactionMode::default(),
@@ -258,6 +268,13 @@ impl RuntimeOptions {
 
     pub fn with_prompt_sources(mut self, sources: PromptSourcePaths) -> Self {
         self.paths.prompt_sources = sources;
+        self
+    }
+
+    /// Declare that a user answers this runtime's approval requests. Without
+    /// it, files outside the configured roots are refused and never asked for.
+    pub fn with_approval_prompts(mut self, prompts: ApprovalPrompts) -> Self {
+        self.paths.prompts = prompts;
         self
     }
 
@@ -299,7 +316,7 @@ impl RuntimeOptions {
 
     /// Builds runner wiring without live providers for deterministic fixture playback.
     pub fn without_providers(mut self) -> Self {
-        self.offline = true;
+        self.paths.offline = true;
         self
     }
 }
@@ -594,6 +611,8 @@ fn child_tools(
 }
 
 /// Non-interactive runtime inputs that are not sourced from the model catalog.
+///
+/// It cannot declare [`ApprovalPrompts`], because nobody can answer one here.
 #[derive(Debug)]
 pub struct HeadlessOptions {
     history: Arc<History>,
@@ -938,13 +957,13 @@ pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<Run
         active_model,
         context_limit,
         auto_approve,
-        offline,
         models,
         credentials,
         compaction_mode,
         delegation_capability,
         paths,
     } = options;
+    let offline = paths.offline;
 
     // A declared provider that cannot be built does not stop the runtime being
     // constructed: the failures travel to the host on `RuntimeParts`, which is
@@ -1350,7 +1369,7 @@ mod tests {
         DEFAULT_CONTEXT_TOKENS, ProviderReadiness, RuntimeChildFactory, child_tools,
         choose_context_tokens, providers,
     };
-    use crate::access::{ExternalAccessMode, PromptSourcePaths};
+    use crate::access::{ApprovalPrompts, ExternalAccessMode, PromptSourcePaths, ReadScopeDisplay};
     use crate::agent::child::ChildRunnerFactory;
     use crate::agent::{Agent, AgentSpec, PromptTurnBudget, ToolFilter};
     use crate::credentials::SecretString;
@@ -1522,6 +1541,112 @@ mod tests {
             let args = serde_json::json!({"absolute_path": folder}).to_string();
             let requirement = ListDirectoryTool.execution_requirement(&args, &context);
             assert_eq!(requirement.is_ok(), knows_home, "{requirement:?}");
+        }
+    }
+
+    const REJECTS: (ExternalAccessMode, ReadScopeDisplay) = (
+        ExternalAccessMode::RejectOutsideConfiguredRoots,
+        ReadScopeDisplay::NotShown,
+    );
+
+    fn assert_mode(
+        runner: &crate::agent::AgentRunner,
+        expected: (ExternalAccessMode, ReadScopeDisplay),
+        case: &str,
+    ) {
+        let root = runner.execution_context();
+        let child = root.child(crate::identity::SubagentId::generate().unwrap());
+        for context in [root, &child] {
+            let mode = (context.external_access(), context.read_scope_display());
+            assert_eq!(mode, expected, "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_live_prompt_with_approvals_on_may_ask_for_external_files() {
+        let workspace = tempfile::tempdir().unwrap();
+        let history = Arc::new(crate::history::History::in_memory().await.unwrap());
+        let catalog = Arc::new(
+            crate::agent::AgentCatalog::builder()
+                .with_builtins()
+                .build(),
+        );
+        let interactive = |read_scope| ApprovalPrompts::Interactive { read_scope };
+        let scoped = |read_scope| (ExternalAccessMode::ScopedApprovalInteractive, read_scope);
+        // What the host declares, and the mode if nothing else forbids it.
+        let hosts = [
+            (None, REJECTS),
+            (Some(ApprovalPrompts::Unavailable), REJECTS),
+            (
+                Some(interactive(ReadScopeDisplay::NotShown)),
+                scoped(ReadScopeDisplay::NotShown),
+            ),
+            (
+                Some(interactive(ReadScopeDisplay::Shown)),
+                scoped(ReadScopeDisplay::Shown),
+            ),
+        ];
+        for (prompts, allowed) in hosts {
+            for (enabled, offline) in [(true, false), (false, false), (true, true), (false, true)] {
+                for auto_approve in [false, true] {
+                    let mut config = crate::config::EngineConfig::default();
+                    config.access.enabled_external_approvals = enabled;
+                    let mut options = super::RuntimeOptions::new(
+                        Arc::clone(&history),
+                        workspace.path(),
+                        Arc::clone(&catalog),
+                        "build",
+                        "unused",
+                    )
+                    .with_auto_approve(auto_approve);
+                    if let Some(prompts) = prompts {
+                        options = options.with_approval_prompts(prompts);
+                    }
+                    if offline {
+                        options = options.without_providers();
+                    }
+                    let expected = if enabled && !offline {
+                        allowed
+                    } else {
+                        REJECTS
+                    };
+                    let case = format!(
+                        "{prompts:?} enabled {enabled} offline {offline} auto {auto_approve}"
+                    );
+                    let parts = super::build(&config, options).await.unwrap();
+                    assert_mode(&parts.runner, expected, &case);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_headless_runtime_never_asks_for_external_files() {
+        let workspace = tempfile::tempdir().unwrap();
+        let history = Arc::new(crate::history::History::in_memory().await.unwrap());
+        for enabled_external_approvals in [true, false] {
+            for approval in [
+                crate::tools::ApprovalPolicy::Ask,
+                crate::tools::ApprovalPolicy::AutoApprove,
+            ] {
+                let options = super::HeadlessOptions::new(
+                    Arc::clone(&history),
+                    workspace.path(),
+                    "mock",
+                    "model",
+                    "http://127.0.0.1:9/v1",
+                    "key",
+                    "MOCK_API_KEY",
+                )
+                .with_approval(approval)
+                .with_access(crate::config::AccessConfig {
+                    enabled_external_approvals,
+                    ..crate::config::AccessConfig::default()
+                });
+                let parts = super::build_headless(options).unwrap();
+                let case = format!("enabled {enabled_external_approvals}, {approval:?}");
+                assert_mode(&parts.runner, REJECTS, &case);
+            }
         }
     }
 
@@ -2374,6 +2499,138 @@ mod tests {
     fn system_message(body: &serde_json::Value) -> &str {
         assert_eq!(body["messages"][0]["role"], "system");
         body["messages"][0]["content"].as_str().unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_model_is_told_the_mode_of_its_runtime_through_every_switch() {
+        let answer = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        for enabled in [true, false] {
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::path("/chat/completions"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .insert_header("content-type", "text/event-stream")
+                        .set_body_string(answer),
+                )
+                .mount(&server)
+                .await;
+            let workspace = tempfile::tempdir().unwrap();
+            let config_path = workspace.path().join("config.toml");
+            std::fs::write(
+                &config_path,
+                format!(
+                    "[providers.lmstudio]\nmodel = \"first\"\nbase_url = \"{}\"\n\n\
+                     [models.\"lmstudio/second\"]\nprovider = \"lmstudio\"\nmodel = \"second\"\n\
+                     supports_tools = true\n\n\
+                     [access]\nenabled_external_approvals = {enabled}\n",
+                    server.uri()
+                ),
+            )
+            .unwrap();
+            let config = crate::config::EngineConfig::load(&config_path).unwrap();
+            let history = Arc::new(crate::history::History::in_memory().await.unwrap());
+            history
+                .register_session(
+                    "mode-session",
+                    &crate::store::WorkspaceKey::new(workspace.path()),
+                )
+                .await
+                .unwrap();
+            let catalog = Arc::new(
+                crate::agent::AgentCatalog::builder()
+                    .with_builtins()
+                    .build(),
+            );
+            let options = super::RuntimeOptions::new(
+                Arc::clone(&history),
+                workspace.path().to_path_buf(),
+                Arc::clone(&catalog),
+                "build",
+                "lmstudio",
+            )
+            .with_models(config.model_descriptors())
+            .with_context_limit(Some(32_000))
+            .with_approval_prompts(ApprovalPrompts::Interactive {
+                read_scope: ReadScopeDisplay::Shown,
+            });
+            let mut parts = super::build(&config, options).await.unwrap();
+            let runner = Arc::clone(&parts.runner);
+            let input_rx = parts.input_rx;
+            let running =
+                tokio::spawn(async move { runner.run_loop("mode-session", input_rx).await });
+
+            parts.runner.prompt("one".to_string()).await.unwrap();
+            next_turn_snapshot(&mut parts.event_rx).await;
+            parts.runner.set_agent("plan").await.unwrap();
+            parts.runner.set_model("lmstudio/second").await.unwrap();
+            parts.runner.prompt("two".to_string()).await.unwrap();
+            next_turn_snapshot(&mut parts.event_rx).await;
+            let reload = super::reload_providers(
+                &config,
+                Arc::clone(&catalog),
+                config.model_descriptors(),
+                &crate::credentials::Credentials::default(),
+                Some(32_000),
+                32_000,
+            )
+            .await;
+            parts.runner.reload_providers(
+                reload.registry,
+                reload.resolver,
+                reload.credential_environment,
+            );
+            parts.runner.set_agent("build").await.unwrap();
+            parts.runner.prompt("three".to_string()).await.unwrap();
+            next_turn_snapshot(&mut parts.event_rx).await;
+
+            let factory = RuntimeChildFactory::new(Arc::clone(&history), Arc::clone(&catalog));
+            factory.attach_root(&parts.runner);
+            let request = crate::agent::ChildRunRequest {
+                session_id: "mode-session".to_string(),
+                id: crate::identity::SubagentId::generate().unwrap(),
+                owner_operation: Some(crate::identity::OperationId::generate().unwrap()),
+                actor_operation: crate::identity::OperationId::generate().unwrap(),
+                prompt: "run once".to_string(),
+                agent: factory.resolve("plan").unwrap(),
+                token_ceiling: None,
+            };
+            let mut actor = factory
+                .start_one_run(
+                    request,
+                    Arc::new(InertSubagentHost),
+                    crate::agent::ChildActivitySink::new(|_| {}),
+                )
+                .await
+                .unwrap();
+            let _events = actor.take_events();
+            tokio::time::timeout(Duration::from_secs(10), actor.join())
+                .await
+                .expect("the child run ends")
+                .unwrap();
+            running.abort();
+
+            let expected = if enabled {
+                (
+                    ExternalAccessMode::ScopedApprovalInteractive,
+                    ReadScopeDisplay::Shown,
+                )
+            } else {
+                REJECTS
+            };
+            assert_mode(&parts.runner, expected, &format!("enabled {enabled}"));
+            let bodies = chat_bodies(&server).await;
+            let models: Vec<_> = bodies.iter().map(|body| &body["model"]).collect();
+            assert_eq!(models, ["first", "second", "second", "second"]);
+            for body in &bodies {
+                let system = system_message(body);
+                let may_ask = system.contains("can request explicit scoped user approval");
+                let may_not_ask = system.contains("approval prompts are NOT available");
+                assert_eq!((may_ask, may_not_ask), (enabled, !enabled), "{system}");
+            }
+        }
     }
 
     #[tokio::test]

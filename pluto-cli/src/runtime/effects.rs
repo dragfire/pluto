@@ -12,6 +12,7 @@ use pluto_engine::tools::subagent::{ApprovalRouteOutcome, SubagentError};
 use pluto_engine::tools::{ApprovalPolicy, BACKGROUND_DETAIL_OUTPUT_LINES, BackgroundUiSnapshot};
 use tokio::sync::mpsc::error::TrySendError;
 
+use super::approval_keys::ApprovalKeys;
 use super::renderer::ActiveRenderer;
 use super::session::TaskRegistrar;
 use crate::config::{CliConfig, StatusLinePreferences};
@@ -791,6 +792,7 @@ pub(super) struct HostState {
     /// persists preferences. Not a persistence backend: `ui/` still names no store,
     /// and conversation persistence still goes through the runner alone.
     pub(super) cli_state: CliState,
+    pub(super) approval_keys: ApprovalKeys,
 }
 
 impl HostState {
@@ -803,6 +805,7 @@ impl HostState {
             renderer,
             active_theme,
             cli_state,
+            approval_keys: ApprovalKeys::default(),
         }
     }
 }

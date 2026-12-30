@@ -5,6 +5,7 @@ use std::sync::Arc;
 use agent_client_protocol::schema::v1::ClientCapabilities;
 use agent_client_protocol::{ConnectionTo, Error as AcpError};
 use futures::future::join_all;
+use pluto_engine::access::{ApprovalPrompts, ReadScopeDisplay};
 pub(crate) use pluto_engine::history::SubagentPageEntry as SubagentReplayEntry;
 use pluto_engine::history::{
     IdentifiedHistoryEntry, MAX_SUBAGENT_PAGE_SIZE, SessionSelector, WorkspaceKey,
@@ -319,6 +320,10 @@ impl AcpState {
         .with_credentials(self.options.credentials.clone())
         .with_protected_roots(self.options.protected_roots.clone())
         .with_prompt_sources(self.options.prompt_sources.clone())
+        // The option names carry the scope: see `external_files`.
+        .with_approval_prompts(ApprovalPrompts::Interactive {
+            read_scope: ReadScopeDisplay::Shown,
+        })
         .with_delegation_capability(DelegationCapability {
             approvals: DelegationSupport::Full,
         });
@@ -348,12 +353,11 @@ fn duplicate_session_error(session_id: &str) -> AcpError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pluto_engine::access::ExternalAccessMode;
 
-    #[tokio::test]
-    async fn runtime_enables_full_approval_mediation_but_omits_detached_mode() {
-        let workspace = tempfile::tempdir().expect("workspace");
-        let state = AcpState::new(AcpServeOptions {
-            config: pluto_engine::config::EngineConfig::default(),
+    async fn state(config: pluto_engine::config::EngineConfig, auto_approve: bool) -> AcpState {
+        AcpState::new(AcpServeOptions {
+            config,
             catalog: Arc::new(
                 pluto_engine::agent::AgentCatalog::builder()
                     .with_builtins()
@@ -367,13 +371,43 @@ mod tests {
             active_agent: "build".to_string(),
             active_model: String::new(),
             context_limit: Some(32_000),
-            auto_approve: false,
+            auto_approve,
             models: std::collections::BTreeMap::new(),
             credentials: pluto_engine::credentials::Credentials::default(),
             protected_roots: Vec::new(),
             prompt_sources: Default::default(),
-        });
+        })
+    }
 
+    #[tokio::test]
+    async fn the_config_alone_decides_whether_a_session_asks_for_external_files() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        for (enabled, auto_approve) in [(true, true), (true, false), (false, true), (false, false)]
+        {
+            let mut config = pluto_engine::config::EngineConfig::default();
+            config.access.enabled_external_approvals = enabled;
+            let runtime = state(config, auto_approve)
+                .await
+                .build_runtime(workspace.path().to_path_buf())
+                .await
+                .expect("ACP runtime");
+            let expected = if enabled {
+                ExternalAccessMode::ScopedApprovalInteractive
+            } else {
+                ExternalAccessMode::RejectOutsideConfiguredRoots
+            };
+            assert_eq!(
+                runtime.runner.execution_context().external_access(),
+                expected,
+                "enabled {enabled}, auto_approve {auto_approve}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn runtime_enables_full_approval_mediation_but_omits_detached_mode() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let state = state(pluto_engine::config::EngineConfig::default(), false).await;
         let runtime = state
             .build_runtime(workspace.path().to_path_buf())
             .await

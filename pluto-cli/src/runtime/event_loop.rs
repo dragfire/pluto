@@ -594,14 +594,17 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
                             std::time::Instant::now(),
                         );
                     }
+                    continue;
                 }
                 LoopTimer::None if needs_draw && !host.renderer.resize_pending() => {
                     let (width, height) = state.size();
                     host.renderer
                         .render(&mut state, width, height, FrameRequest::Update)?;
                 }
-                LoopTimer::None | LoopTimer::Preview | LoopTimer::Reflow => {}
+                LoopTimer::None | LoopTimer::Preview | LoopTimer::Reflow => continue,
             }
+            host.approval_keys
+                .drawn(state.screen().modals(), std::time::Instant::now());
         }
         Ok::<(), anyhow::Error>(())
     }
@@ -1115,6 +1118,13 @@ async fn handle_terminal_event(
 ) -> Result<(bool, ExecutionOutcome)> {
     match translate_terminal_event(event) {
         Some(TerminalEvent::Input(input)) => {
+            let modals = state.screen().modals();
+            if host
+                .approval_keys
+                .holds_back(&input, modals, std::time::Instant::now())
+            {
+                return Ok((false, ExecutionOutcome::Continue));
+            }
             let effects = state.reduce(*input);
             execute_effects(effects, PromptDispatch::SubmitToRunner, state, deps, host)
                 .await
@@ -1363,6 +1373,9 @@ fn sandbox_notice(auto_approve: bool, has_runner: bool) -> Option<&'static str> 
          Each one will ask for approval.",
     )
 }
+
+#[cfg(test)]
+mod external_approval_tests;
 
 #[cfg(test)]
 mod tests {

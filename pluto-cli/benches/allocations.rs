@@ -48,6 +48,7 @@ fn main() {
         (Workload::AgentPicker, "agent-picker"),
         (Workload::PlanHandoff, "plan-handoff"),
         (Workload::Approval, "approval"),
+        (Workload::ExternalApproval, "external-approval"),
         (Workload::LongCommand, "long-command"),
         (Workload::BackgroundJobDetail, "background-job-detail"),
         (Workload::WrappedComposer, "wrapped-composer"),

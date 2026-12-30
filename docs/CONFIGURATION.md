@@ -317,18 +317,26 @@ controls the indicator's position.
 
 ## `[access]`
 
-What the filesystem tools may read outside the workspace:
+What the filesystem tools may read outside the workspace without asking, and
+whether they may ask for more:
 
 | Key | Values | Default |
 |---|---|---|
 | `extra_read_roots` | directory paths | `[]` |
 | `dependency_caches` | `"cargo_registry"` (`~/.cargo/registry/src`) | `[]` |
-| `enabled_external_approvals` | `true`, `false` | `true`; has no effect yet |
+| `enabled_external_approvals` | `true`, `false` | `true` |
 
 Extra roots and dependency caches are **read-only**: `read_file`,
 `list_directory`, and `search_files` accept paths in them, and `write_file` and
-`edit_file` stay limited to the workspace. These keys do not change what `bash`
-can reach.
+`edit_file` treat them as outside the workspace. These keys do not change what
+`bash` can reach.
+
+With `enabled_external_approvals = true`, the TUI and ACP sessions ask before a
+filesystem tool touches any other file outside the workspace, also with
+`--yolo` or `approval = "auto_approve"`. With `false`, the tools refuse such a
+path and nobody is asked. `pluto run` never asks and always refuses, whatever
+this key says. What an answer covers is in
+[TOOLS.md](TOOLS.md#files-outside-the-workspace).
 
 A relative `extra_read_roots` entry resolves against the workspace. `~` is not
 expanded. Protected roots (`~/.pluto` and `~/.visor`) always win: an entry
@@ -513,6 +521,9 @@ Limits and guardrails for the agent's tool calls:
 | `command_timeout_secs` | per foreground command (and background runner stdin handshake) | `120` |
 | `sandbox` | `auto`, `off` | `auto` (sandbox when the platform offers one) |
 | `approval` | `ask`, `auto_approve` | `ask` |
+
+`auto_approve` does not answer for files outside the workspace; see
+[`[access]`](#access).
 
 `command_timeout_secs` bounds foreground `bash` commands and, for background
 jobs started with `bash` `run_in_background: true`, only the external-runner

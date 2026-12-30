@@ -22,8 +22,8 @@ use crate::tools::fs::{EditFileTool, ListDirectoryTool, ReadFileTool, WriteFileT
 use crate::tools::search::SearchFilesTool;
 use crate::tools::{
     ApprovalPolicy, ApprovalReason, ExecutionContext, ExecutionGrant, ExecutionPolicy,
-    ExecutionRequirement, ExternalOperation, GrantKey, HostApprovalReason, Tool, ToolOutput,
-    ToolRegistry,
+    ExecutionRequirement, ExternalAction, ExternalOperation, GrantKey, HostApprovalReason, Tool,
+    ToolOutput, ToolRegistry,
 };
 
 pub(super) const MISMATCH: &str = "is not what was approved";
@@ -391,8 +391,64 @@ fn assert_asks_for(request: &Request, operation: ExternalOperation, targets: &[S
     let waiting = &request.calls[0];
     assert_eq!(waiting.reason, ApprovalReason::from(operation), "{case}");
     let view = waiting.external_files().unwrap();
-    assert_eq!(view.operation, operation, "{case}");
+    assert_eq!(view.operation(), operation, "{case}");
     assert_eq!(shown(view), targets, "{case}");
+}
+
+#[tokio::test]
+async fn a_request_says_what_the_call_would_do_with_what_is_there() {
+    let files = Files::new();
+    fs::create_dir(files.path("home/.ssh")).unwrap();
+    fs::write(files.path("home/.ssh/key"), "key\n").unwrap();
+    let write_as = |mode: &str, path: &str| {
+        call(
+            "c",
+            "write_file",
+            json!({"absolute_path": files.text(path), "content": "x", "mode": mode}),
+        )
+    };
+    let preview = call(
+        "c",
+        "edit_file",
+        json!({"absolute_path": files.text("outside/a.txt"), "edits": edits(), "preview": true}),
+    );
+    use ExternalAction::{Append, Create, Edit, PreviewEdit, ReadFile, ReadFolder, Replace};
+    let (a, dir) = ("outside/a.txt", "outside/dir");
+    for (call, action, missing_folders, is_credential) in [
+        (read("c", &files.text(a)), ReadFile, 0, false),
+        (read("c", &files.text("home/.ssh/key")), ReadFile, 0, true),
+        // Refused by the tool, which reads files only.
+        (read("c", &files.text(dir)), ReadFile, 0, false),
+        (list("c", &files.text(dir)), ReadFolder, 0, false),
+        (list("c", &files.text(a)), ReadFile, 0, false),
+        (list("c", &files.text("home")), ReadFolder, 0, false),
+        (list("c", &files.text("home/.ssh")), ReadFolder, 0, true),
+        (search("c", "a", &files.text(dir)), ReadFolder, 0, false),
+        (search("c", "a", &files.text(a)), ReadFile, 0, false),
+        (write("c", &files.text(a)), Replace, 0, false),
+        (write("c", &files.text("outside/new")), Create, 0, false),
+        (write("c", &files.text("outside/x/y/new")), Create, 2, false),
+        (write_as("overwrite", a), Replace, 0, false),
+        (write_as("create", a), Create, 0, false),
+        (write_as("create", "outside/x/new"), Create, 1, false),
+        (write_as("append", a), Append, 0, false),
+        (write_as("append", "outside/new"), Append, 0, false),
+        (write_as("create", "home/.ssh/x/new"), Create, 1, true),
+        (edit("c", &files.text(a)), Edit, 0, false),
+        (preview, PreviewEdit, 0, false),
+    ] {
+        let case = described(&call);
+        let mut session = files.session(Route::Batch, vec![vec![call]]).await;
+        let request = session.request().await;
+        let view = request.calls[0].external_files().unwrap();
+        assert_eq!(view.action, action, "{case}");
+        assert_eq!(view.targets[0].missing_folders, missing_folders, "{case}");
+        assert_eq!(view.targets[0].is_credential, is_credential, "{case}");
+        session
+            .answer(Route::Batch, &request, ApprovalDecision::Deny)
+            .await;
+        session.finish().await;
+    }
 }
 
 /// Why an allowed call can still fail: the tool refuses what is there, or a

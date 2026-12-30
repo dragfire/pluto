@@ -241,9 +241,14 @@ fn compose_live_tail(
     let mut child_session_body = None;
     let front_is_overlay = match screen.modals().top() {
         Some(Modal::Approval(_)) => {
-            ApprovalView::render_with_cement_boundary(
+            let boundary = hints.cement_before_front_surface
+                || matches!(ctx.lines.last(), Some(line) if line.region == Region::Cement);
+            let approval_rows = (term_height.max(1) as usize)
+                .saturating_sub(tail_without_spacer.lines.len() + usize::from(boundary));
+            ApprovalView::render_limited(
                 &mut front,
                 hints.cement_before_front_surface,
+                approval_rows,
             );
             true
         }

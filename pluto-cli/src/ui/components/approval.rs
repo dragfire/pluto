@@ -2,56 +2,66 @@
 
 use serde_json::Value;
 
-use crate::ui::components::{RegionView, ViewContext};
-use crate::ui::modal::approval::ApprovalState;
+use crate::ui::components::ViewContext;
+use crate::ui::components::external_approval::render_external_approval;
+use crate::ui::modal::approval::{ApprovalAction, ApprovalState};
 use crate::ui::screen::subagents::clean_display;
 use pluto_tui::render::{Attributes, Region, RenderLine, Span};
 use pluto_tui::text::{styled, truncate_plain, wrap_styled};
+use pluto_tui::theme::Theme;
 
 #[derive(Debug)]
 pub struct ApprovalView;
 
-impl RegionView for ApprovalView {
-    fn render(&self, ctx: &mut ViewContext) {
-        let cement_before_approval =
-            matches!(ctx.lines.last(), Some(line) if line.region == Region::Cement);
-        Self::render_with_cement_boundary(ctx, cement_before_approval);
-    }
-}
-
 impl ApprovalView {
-    pub(crate) fn render_with_cement_boundary(ctx: &mut ViewContext, cement_before_approval: bool) {
+    /// `rows` is the room for the prompt, without the blank row that separates
+    /// it from the transcript.
+    pub(crate) fn render_limited(ctx: &mut ViewContext, cement_before_approval: bool, rows: usize) {
         let Some(approval) = ctx.env.screen.modals().approval() else {
             return;
         };
-        render_approval(approval, ctx, cement_before_approval);
+        if cement_before_approval {
+            ctx.push_plain(Region::Palette, "", None);
+        }
+        if approval
+            .calls()
+            .iter()
+            .any(|call| call.external_files().is_some())
+        {
+            render_external_approval(approval, ctx, rows);
+        } else {
+            render_approval(approval, ctx);
+        }
     }
 }
 
-fn render_approval(approval: &ApprovalState, ctx: &mut ViewContext, cement_before_approval: bool) {
+/// Which child asked, or `None` for the root agent.
+pub(super) fn requester_line(
+    approval: &ApprovalState,
+    ctx: &ViewContext,
+    width: u16,
+) -> Option<RenderLine> {
+    let id = approval.subagent_id()?;
+    let requester = ctx
+        .env
+        .screen
+        .child(id)
+        .map(|child| clean_display(&child.snapshot.agent, 48))
+        .unwrap_or_else(|| "child".to_string());
+    let text = format!("Approval requested by {requester} · {id}");
+    Some(palette_line(vec![styled(
+        &truncate_plain(&text, width as usize),
+        ctx.theme.muted,
+    )]))
+}
+
+fn render_approval(approval: &ApprovalState, ctx: &mut ViewContext) {
     let width = ctx.width.max(1);
-    if cement_before_approval {
-        ctx.push_plain(Region::Palette, "", None);
-    }
     ctx.push_line(rule(width, ctx.theme.status));
     ctx.push_plain(Region::Palette, "", None);
 
-    if let Some(id) = approval.subagent_id() {
-        let child = ctx.env.screen.child(id);
-        let requester = child
-            .map(|child| clean_display(&child.snapshot.agent, 48))
-            .unwrap_or_else(|| "child".to_string());
-        ctx.push(
-            Region::Palette,
-            vec![styled(
-                &truncate_plain(
-                    &format!("Approval requested by {requester} · {id}"),
-                    width as usize,
-                ),
-                ctx.theme.muted,
-            )],
-            None,
-        );
+    if let Some(line) = requester_line(approval, ctx, width) {
+        ctx.push_line(line);
     }
 
     let heading = if approval.calls().len() == 1 {
@@ -85,13 +95,7 @@ fn render_approval(approval: &ApprovalState, ctx: &mut ViewContext, cement_befor
             );
         }
         if details.background {
-            push_wrapped(
-                ctx,
-                vec![styled(
-                    "Runs in background: survives turn completion and Esc; stopped when this Pluto session closes.",
-                    ctx.theme.status,
-                )],
-            );
+            push_wrapped(ctx, vec![styled(BACKGROUND_NOTICE, ctx.theme.status)]);
         }
         push_wrapped(
             ctx,
@@ -115,50 +119,52 @@ fn render_approval(approval: &ApprovalState, ctx: &mut ViewContext, cement_befor
     ctx.push_plain(Region::Palette, "", None);
     for (index, action) in approval.actions().iter().enumerate() {
         let selected = index == approval.selected();
-        let marker = if selected { "▸" } else { " " };
-        let row = truncate_plain(
-            &format!("{marker} {}. {}", index + 1, action.label()),
-            width as usize,
-        );
-        ctx.push_line(RenderLine {
-            region: Region::Palette,
-            spans: vec![styled(
-                &row,
-                if selected {
-                    ctx.theme.status
-                } else {
-                    ctx.theme.foreground
-                },
-            )],
-            cement_id: None,
-            attributes: if selected {
-                Attributes {
-                    reverse: true,
-                    ..Default::default()
-                }
-            } else {
-                Attributes::default()
-            },
-        });
+        ctx.push_line(action_row(index, *action, selected, width, ctx.theme));
     }
 
     ctx.push_plain(Region::Palette, "", None);
+    ctx.push_line(key_hint(approval, width));
+    ctx.push_line(rule(width, ctx.theme.status));
+}
+
+pub(super) fn action_row(
+    index: usize,
+    action: ApprovalAction,
+    selected: bool,
+    width: u16,
+    theme: &Theme,
+) -> RenderLine {
+    let marker = if selected { "▸" } else { " " };
+    let row = truncate_plain(
+        &format!("{marker} {}. {}", index + 1, action.label()),
+        width as usize,
+    );
+    let color = if selected {
+        theme.status
+    } else {
+        theme.foreground
+    };
+    RenderLine {
+        attributes: Attributes {
+            reverse: selected,
+            ..Default::default()
+        },
+        ..palette_line(vec![styled(&row, color)])
+    }
+}
+
+pub(super) fn key_hint(approval: &ApprovalState, width: u16) -> RenderLine {
     // Built from the action list rather than written out, so the digits the
     // hint offers cannot come to disagree with the rows above it.
     let digits = (1..=approval.actions().len())
         .map(|number| number.to_string())
         .collect::<Vec<_>>()
         .join("/");
-    ctx.push_plain(
-        Region::Palette,
-        // 41 columns at five actions, so it must be bounded on narrow panes.
-        truncate_plain(
-            &format!("↑/↓ select · {digits} choose · ↵ confirm"),
-            width as usize,
-        ),
-        None,
-    );
-    ctx.push_line(rule(width, ctx.theme.status));
+    // 41 columns at five actions, so it must be bounded on narrow panes.
+    palette_line(vec![Span::plain(truncate_plain(
+        &format!("↑/↓ select · {digits} choose · ↵ confirm"),
+        width as usize,
+    ))])
 }
 
 fn push_wrapped(ctx: &mut ViewContext, spans: Vec<Span>) {
@@ -167,22 +173,29 @@ fn push_wrapped(ctx: &mut ViewContext, spans: Vec<Span>) {
     }
 }
 
-fn rule(width: u16, color: crossterm::style::Color) -> RenderLine {
+pub(super) fn rule(width: u16, color: crossterm::style::Color) -> RenderLine {
+    palette_line(vec![styled(&"─".repeat(width as usize), color)])
+}
+
+pub(super) fn palette_line(spans: Vec<Span>) -> RenderLine {
     RenderLine {
         region: Region::Palette,
-        spans: vec![styled(&"─".repeat(width as usize), color)],
+        spans,
         cement_id: None,
         attributes: Attributes::default(),
     }
 }
 
-struct CommandDetails {
-    command: String,
-    cwd: Option<String>,
-    background: bool,
+pub(super) const BACKGROUND_NOTICE: &str =
+    "Runs in background: survives turn completion and Esc; stopped when this Pluto session closes.";
+
+pub(super) struct CommandDetails {
+    pub(super) command: String,
+    pub(super) cwd: Option<String>,
+    pub(super) background: bool,
 }
 
-fn command_details(name: &str, args: &str) -> CommandDetails {
+pub(super) fn command_details(name: &str, args: &str) -> CommandDetails {
     let parsed = serde_json::from_str::<Value>(args).ok();
     let command = parsed
         .as_ref()

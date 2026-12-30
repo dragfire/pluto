@@ -6,8 +6,8 @@ use super::protocol::ApprovalDecision;
 use crate::access::ReadScopeDisplay;
 use crate::providers::ToolCall;
 use crate::tools::{
-    ApprovalReason, CanonicalTarget, ExecutionRequirement, ExternalFilesystemRequest,
-    ExternalOperation, ExternalReadGrant, PathArgument,
+    ApprovalReason, CanonicalTarget, ExecutionRequirement, ExternalAction,
+    ExternalFilesystemRequest, ExternalOperation, ExternalReadGrant, PathArgument,
 };
 
 /// The answers the user may give, in menu order.
@@ -30,28 +30,17 @@ impl ApprovalOffer {
         Self(choices)
     }
 
-    /// `None` if the call needs no approval.
-    ///
     /// An external read may also be allowed for the session, but only if the
-    /// request says what that would cover and the user gets to see it.
-    fn for_requirement(
-        requirement: &ExecutionRequirement,
-        display: ReadScopeDisplay,
-    ) -> Option<Self> {
-        let offers_scope = match requirement {
-            ExecutionRequirement::ExternalFilesystem(request) => {
-                display == ReadScopeDisplay::Shown && request.session_scope().is_some()
-            }
-            ExecutionRequirement::Sandboxed | ExecutionRequirement::HostApproval(_) => false,
-        };
-        if offers_scope {
-            return Some(Self(vec![
+    /// user is told what that covers.
+    fn for_external_files(files: &ExternalFilesView) -> Self {
+        match files.session_scope {
+            Some(_) => Self(vec![
                 ApprovalDecision::AllowOnce,
                 ApprovalDecision::AllowSession,
                 ApprovalDecision::Deny,
-            ]));
+            ]),
+            None => Self::for_reason(files.reason()),
         }
-        requirement.approval_reason().map(Self::for_reason)
     }
 
     /// What one answer covering all of `calls` may be: only a choice that
@@ -82,11 +71,12 @@ impl ApprovalOffer {
 /// keeps and moves into the grant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternalFilesView {
-    pub operation: ExternalOperation,
+    pub action: ExternalAction,
     /// In argument order. Paths that need no approval are not listed.
     pub targets: Vec<ExternalFileView>,
-    /// What [`ApprovalDecision::AllowSession`] would cover, if the call offers
-    /// it. A frontend that shows this declares [`ReadScopeDisplay::Shown`].
+    /// What [`ApprovalDecision::AllowSession`] would cover. The call offers it
+    /// only if this is there. A frontend that shows this declares
+    /// [`ReadScopeDisplay::Shown`].
     pub session_scope: Option<ExternalReadGrant>,
 }
 
@@ -98,12 +88,16 @@ pub struct ExternalFileView {
     /// Where it leads once every link is followed.
     pub path: PathBuf,
     pub exists: bool,
+    /// How many folders on the way to `path` are missing too.
+    pub missing_folders: usize,
+    /// The path is a credential store or lies in one.
+    pub is_credential: bool,
 }
 
 impl ExternalFilesView {
-    fn new(request: &ExternalFilesystemRequest, offer: &ApprovalOffer) -> Self {
+    fn new(request: &ExternalFilesystemRequest, display: ReadScopeDisplay) -> Self {
         Self {
-            operation: request.operation(),
+            action: request.action(),
             targets: request
                 .targets()
                 .iter()
@@ -115,13 +109,23 @@ impl ExternalFilesView {
                         CanonicalTarget::Existing(_) => true,
                         CanonicalTarget::New { .. } => false,
                     },
+                    missing_folders: target.missing_folders(),
+                    is_credential: target.is_credential(),
                 })
                 .collect(),
-            session_scope: request
-                .session_scope()
-                .filter(|_| offer.allows(ApprovalDecision::AllowSession))
-                .cloned(),
+            session_scope: match display {
+                ReadScopeDisplay::Shown => request.session_scope().cloned(),
+                ReadScopeDisplay::NotShown => None,
+            },
         }
+    }
+
+    pub fn operation(&self) -> ExternalOperation {
+        self.action.into()
+    }
+
+    fn reason(&self) -> ApprovalReason {
+        self.operation().into()
     }
 }
 
@@ -155,29 +159,39 @@ impl ApprovalCall {
         }
     }
 
+    /// A call that needs approval for `files`.
+    ///
+    /// Like every other `ApprovalCall`, it only shows a request. The runner
+    /// checks an answer against the request it kept.
+    pub fn for_external_files(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        args: impl Into<String>,
+        files: ExternalFilesView,
+    ) -> Self {
+        let mut call = Self::new(id, name, args, files.reason());
+        call.offer = ApprovalOffer::for_external_files(&files);
+        call.external_files = Some(files);
+        call
+    }
+
     /// How `call` is shown while it waits, or `None` if it needs no approval.
     pub(super) fn for_requirement(
         call: &ToolCall,
         requirement: &ExecutionRequirement,
         display: ReadScopeDisplay,
     ) -> Option<Self> {
-        let offer = ApprovalOffer::for_requirement(requirement, display)?;
-        let external_files = match requirement {
-            ExecutionRequirement::Sandboxed | ExecutionRequirement::HostApproval(_) => None,
-            ExecutionRequirement::ExternalFilesystem(request) => {
-                Some(ExternalFilesView::new(request, &offer))
+        let (id, name, args) = (call.id.as_str(), call.name.as_str(), call.args.raw());
+        match requirement {
+            ExecutionRequirement::Sandboxed => None,
+            ExecutionRequirement::HostApproval(reason) => {
+                Some(Self::new(id, name, args, (*reason).into()))
             }
-        };
-        Some(Self {
-            offer,
-            external_files,
-            ..Self::new(
-                call.id.as_str(),
-                call.name.as_str(),
-                call.args.raw(),
-                requirement.approval_reason()?,
-            )
-        })
+            ExecutionRequirement::ExternalFilesystem(request) => {
+                let files = ExternalFilesView::new(request, display);
+                Some(Self::for_external_files(id, name, args, files))
+            }
+        }
     }
 
     pub fn offer(&self) -> &ApprovalOffer {

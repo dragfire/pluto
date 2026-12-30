@@ -75,6 +75,18 @@ pub(crate) enum EntryKind {
     Other,
 }
 
+impl From<&Metadata> for EntryKind {
+    fn from(metadata: &Metadata) -> Self {
+        if metadata.is_file() {
+            Self::File
+        } else if metadata.is_dir() {
+            Self::Directory
+        } else {
+            Self::Other
+        }
+    }
+}
+
 /// One name in a directory, as it is without following a link.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct EntryStat {

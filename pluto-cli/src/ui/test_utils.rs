@@ -137,6 +137,11 @@ pub enum Step {
     /// exercises only the slash palette incidentally through typed `/` input,
     /// leaving the other four shared-picker branches outside its search space.
     OpenPicker(PickerSurface),
+    /// Ask for external files with more details than most panes hold (no-op
+    /// while a request is open).
+    AskForExternalFiles,
+    /// Answer the open approval request, if there is one.
+    AnswerApproval,
     /// Open the full session view on the selected child. A no-op until
     /// `ExpandChild` has spawned and selected one.
     OpenChildSession,
@@ -242,6 +247,8 @@ pub fn step_strategy() -> impl Strategy<Value = Step> {
         Just(Step::OpenPicker(PickerSurface::Agent)).boxed(),
         Just(Step::OpenPicker(PickerSurface::Session)).boxed(),
         Just(Step::OpenPicker(PickerSurface::Permissions)).boxed(),
+        Just(Step::AskForExternalFiles).boxed(),
+        Just(Step::AnswerApproval).boxed(),
         Just(Step::OpenChildSession).boxed(),
         Just(Step::ChildOutput).boxed(),
         prop_oneof![
@@ -627,6 +634,13 @@ pub fn apply(screen: &mut Screen, step: &Step, seq: usize, fixture: &mut Fixture
         Step::OpenPicker(surface) => open_picker(screen, *surface),
         // The transcript load is a runtime effect; the sweep keeps the live
         // child transcript, which is the case root cement can race.
+        Step::AskForExternalFiles if screen.modals().approval().is_some() => {}
+        Step::AskForExternalFiles => screen.on_event(AgentEvent::ApprovalRequested {
+            issuing_message_id: pluto_engine::history::MessageId::from(1),
+            request_id: format!("external-{seq}"),
+            calls: crate::ui::profile::external_approval_calls(),
+        }),
+        Step::AnswerApproval => drop(screen.confirm_approval()),
         Step::OpenChildSession => drop(screen.open_child_session()),
         Step::ChildOutput if !fixture.child_spawned => {}
         Step::ChildOutput => {

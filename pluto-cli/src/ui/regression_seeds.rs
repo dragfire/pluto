@@ -5843,6 +5843,39 @@ fn progress_beside_unresolved_compact_rail_renders_each_tool_result_once() {
     }
 }
 
+/// In a pane a few columns wide, the mark for the cut part of a path takes as
+/// many rows as the path did. Drawing has to end there all the same.
+#[test]
+fn an_external_request_draws_in_a_pane_narrower_than_its_cut_mark() {
+    let (done, drawn) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for (width, height) in (3..=16).flat_map(|width| [(width, 8), (width, 12), (width, 20)]) {
+            let mut screen = Screen::new();
+            screen.on_event(AgentEvent::ApprovalRequested {
+                issuing_message_id: MessageId::from(1),
+                request_id: "external".into(),
+                calls: crate::ui::profile::external_approval_calls(),
+            });
+            let frame = view::layout(&screen, width, height, &Theme::dark());
+            done.send((width, height, frame.lines.len())).unwrap();
+        }
+    });
+    let mut frames = 0;
+    loop {
+        match drawn.recv_timeout(Duration::from_secs(20)) {
+            Ok((width, height, rows)) => {
+                assert!(rows > 0, "nothing drawn at {width}x{height}");
+                frames += 1;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                panic!("drawing did not end after {frames} frames")
+            }
+        }
+    }
+    assert_eq!(frames, 42);
+}
+
 /// Opening, refreshing, and closing the `/bg` background job view while a compact
 /// tool rail has unresolved calls must never settle or cement that live rail,
 /// and a late snapshot after `Esc` must never reopen the overlay.

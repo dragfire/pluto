@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use dotenvy::dotenv;
+use pluto_engine::access::{ApprovalPrompts, ReadScopeDisplay};
 use pluto_engine::agent::{AgentCatalog, AgentSource};
 use pluto_engine::config::EngineConfig;
 use pluto_engine::history::{History, SessionSelector, SubagentRecord, WorkspaceKey};
@@ -250,7 +251,12 @@ pub async fn run() -> Result<()> {
         .with_models(model_descriptors.clone())
         .with_credentials(pluto_engine::credentials::load(layout.credentials()))
         .with_protected_roots(host_paths.protected_roots.clone())
-        .with_prompt_sources(host_paths.prompt_sources.clone());
+        .with_prompt_sources(host_paths.prompt_sources.clone())
+        // `ui::components::external_approval` shows what a session answer
+        // covers.
+        .with_approval_prompts(ApprovalPrompts::Interactive {
+            read_scope: ReadScopeDisplay::Shown,
+        });
         runtime_options =
             runtime_options.with_delegation_capability(
                 pluto_engine::tools::subagent::DelegationCapability::full(),

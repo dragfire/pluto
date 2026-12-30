@@ -6,6 +6,7 @@
 //! exclusively for ACP JSON-RPC frames.
 
 mod event_map;
+mod external_files;
 mod session;
 mod state;
 

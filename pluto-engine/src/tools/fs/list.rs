@@ -97,12 +97,13 @@ impl Tool for ListDirectoryTool {
         raw_args: &str,
         ctx: &ExecutionContext,
     ) -> crate::tools::Result<ExecutionRequirement> {
-        external_requirement(ctx, PathAccess::ReadTree, || {
+        external_requirement(ctx, || {
             let args = ListDirectoryArgs::parse(raw_args)?;
-            Ok(vec![(
+            let path = (
                 PathArgument::Named("absolute_path"),
                 args.path().to_string(),
-            )])
+            );
+            Ok((PathAccess::ReadTree, vec![path]))
         })
     }
 

@@ -5,10 +5,11 @@
 //! resulting decision with transcript and engine effects.
 
 use crate::ui::transcript::LiveContent;
-use pluto_engine::agent::{ApprovalCall, ApprovalDecision, ApprovalOffer};
+use pluto_engine::agent::{ApprovalCall, ApprovalDecision, ApprovalOffer, ExternalFilesView};
 use pluto_engine::history::MessageId;
 use pluto_engine::identity::SubagentId;
 use pluto_engine::providers::ToolCallId;
+use pluto_engine::visible::{visible_json, visible_text};
 
 /// The closed set of actions shown while a tool call awaits approval.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,12 +51,40 @@ pub(crate) enum ApprovalSource {
     Subagent(SubagentId),
 }
 
+/// The arguments of one call, cut to a size that a prompt can show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ArgumentPreview {
+    pub(crate) text: String,
+    /// How much of the whole text `text` leaves out at its end.
+    pub(crate) missing_bytes: usize,
+}
+
+impl ArgumentPreview {
+    const MAX_BYTES: usize = 4096;
+
+    fn new(args: &str) -> Self {
+        let mut text = match serde_json::from_str(args) {
+            Ok(value) => visible_json(&value),
+            Err(_) => visible_text(args),
+        };
+        let whole = text.len();
+        text.truncate(text.floor_char_boundary(Self::MAX_BYTES));
+        Self {
+            missing_bytes: whole - text.len(),
+            text,
+        }
+    }
+}
+
 /// The immutable request details plus the current list selection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovalState {
     source: ApprovalSource,
     request_id: String,
     calls: Vec<ApprovalCall>,
+    /// One for each of `calls`. Made once, because the arguments of a write
+    /// can be a whole file and the prompt is drawn many times.
+    previews: Vec<Option<ArgumentPreview>>,
     actions: Vec<ApprovalAction>,
     selected: usize,
 }
@@ -71,10 +100,18 @@ impl ApprovalState {
             .flat_map(ApprovalAction::for_choice)
             .copied()
             .collect();
+        let previews = calls
+            .iter()
+            .map(|call| {
+                call.external_files()
+                    .map(|_| ArgumentPreview::new(&call.args))
+            })
+            .collect();
         Self {
             source,
             request_id,
             calls,
+            previews,
             actions,
             selected: 0,
         }
@@ -93,6 +130,14 @@ impl ApprovalState {
 
     pub fn calls(&self) -> &[ApprovalCall] {
         &self.calls
+    }
+
+    /// Each call on files outside the workspace, with its arguments.
+    pub(crate) fn previews(&self) -> impl Iterator<Item = (&ApprovalCall, &ArgumentPreview)> {
+        self.calls
+            .iter()
+            .zip(&self.previews)
+            .filter_map(|(call, preview)| Some((call, preview.as_ref()?)))
     }
 
     /// The menu rows, in the order the engine offers the choices.
@@ -176,8 +221,26 @@ pub(crate) fn rejected_approval(calls: &[ApprovalCall]) -> LiveContent {
     };
     LiveContent::ApprovalRejected {
         name: call.name.clone(),
-        args: call.args.clone(),
+        args: match call.external_files() {
+            Some(files) => rejected_files(&call.name, files),
+            None => call.args.clone(),
+        },
     }
+}
+
+/// The files and not the arguments, which can hold the whole text of a file.
+fn rejected_files(tool: &str, files: &ExternalFilesView) -> String {
+    let mut line = tool.to_string();
+    if let Some(first) = files.targets.first() {
+        line.push(' ');
+        line.push_str(&first.shown_path());
+    }
+    match files.targets.len().saturating_sub(1) {
+        0 => {}
+        1 => line.push_str(" and 1 more file"),
+        more => line.push_str(&format!(" and {more} more files")),
+    }
+    line
 }
 
 /// A confirmed action that the reducer can turn into an external effect.

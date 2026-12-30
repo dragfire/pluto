@@ -11,8 +11,8 @@ use agent_client_protocol::schema::v1::{
 use agent_client_protocol::{ConnectionTo, Error as AcpError, RequestCancellation};
 use futures::future::join_all;
 use pluto_engine::agent::{
-    AgentError, AgentRunner, ApprovalCall, ApprovalDecision, ApprovalOffer, SUBAGENT_DRAIN_TIMEOUT,
-    SUBAGENT_JOIN_TIMEOUT,
+    AgentError, AgentRunner, ApprovalCall, ApprovalDecision, ExternalFilesView,
+    SUBAGENT_DRAIN_TIMEOUT, SUBAGENT_JOIN_TIMEOUT,
 };
 use pluto_engine::history::MessageId;
 use pluto_engine::identity::SubagentId;
@@ -24,6 +24,9 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::event_map::EventForwarder;
+use crate::external_files::{
+    ALLOW_ONCE_NAME, ALLOW_SESSION_NAME, ExternalCallFields, once_name, session_name,
+};
 
 /// Matches the TUI/headless graceful-shutdown bound. A forwarder parked on a
 /// client permission response must not hang server exit forever.
@@ -376,19 +379,23 @@ impl SessionRuntime {
         request_cancellation: Option<RequestCancellation>,
     ) -> Option<ApprovalDecision> {
         let input = parse_tool_args(&call.args);
-        let title = format!("{} ({})", call.name, call.reason);
-        let tool_call = ToolCallUpdate::new(
-            AcpToolCallId::new(acp_call_id),
-            ToolCallUpdateFields::new()
-                .title(title)
-                .status(ToolCallStatus::Pending)
-                .raw_input(input),
-        )
-        .meta(Some(meta));
+        let fields = ToolCallUpdateFields::new()
+            .status(ToolCallStatus::Pending)
+            .raw_input(input);
+        let fields = match ExternalCallFields::of(call) {
+            Some(external) => fields
+                .title(external.title)
+                .kind(external.kind)
+                .content(external.content)
+                .locations(external.locations),
+            None => fields.title(format!("{} ({})", call.name, call.reason)),
+        };
+        let tool_call =
+            ToolCallUpdate::new(AcpToolCallId::new(acp_call_id), fields).meta(Some(meta));
         let request = RequestPermissionRequest::new(
             SessionId::new(self.session_id.clone()),
             tool_call,
-            permission_options(call.offer()),
+            permission_options(call),
         );
         let sent = self.connection.send_request(request);
         let request_id = sent.id().clone();
@@ -686,26 +693,38 @@ fn permission_decision(outcome: RequestPermissionOutcome) -> ApprovalDecision {
     }
 }
 
-fn permission_options(offer: &ApprovalOffer) -> Vec<PermissionOption> {
-    offer.choices().map(permission_option).collect()
+fn permission_options(call: &ApprovalCall) -> Vec<PermissionOption> {
+    call.offer()
+        .choices()
+        .map(|choice| permission_option(choice, call.external_files()))
+        .collect()
 }
 
-fn permission_option(choice: ApprovalDecision) -> PermissionOption {
+fn permission_option(
+    choice: ApprovalDecision,
+    files: Option<&ExternalFilesView>,
+) -> PermissionOption {
     // Both reusable choices are `AllowAlways` to ACP; the ids keep their
     // process and workspace lifetimes apart when the result is decoded.
     let (id, name, kind) = match choice {
-        ApprovalDecision::AllowOnce => (ALLOW_ONCE, "Allow once", PermissionOptionKind::AllowOnce),
+        ApprovalDecision::AllowOnce => (
+            ALLOW_ONCE,
+            files.map_or_else(|| ALLOW_ONCE_NAME.to_string(), once_name),
+            PermissionOptionKind::AllowOnce,
+        ),
         ApprovalDecision::AllowSession => (
             ALLOW_SESSION,
-            "Allow for this session",
+            files
+                .and_then(session_name)
+                .unwrap_or_else(|| ALLOW_SESSION_NAME.to_string()),
             PermissionOptionKind::AllowAlways,
         ),
         ApprovalDecision::AllowWorkspace => (
             ALLOW_WORKSPACE,
-            "Allow for this project (8h)",
+            "Allow for this project (8h)".to_string(),
             PermissionOptionKind::AllowAlways,
         ),
-        ApprovalDecision::Deny => (DENY, "Deny", PermissionOptionKind::RejectOnce),
+        ApprovalDecision::Deny => (DENY, "Deny".to_string(), PermissionOptionKind::RejectOnce),
     };
     PermissionOption::new(id, name, kind)
 }

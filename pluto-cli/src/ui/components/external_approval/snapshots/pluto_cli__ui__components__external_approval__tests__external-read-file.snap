@@ -1,0 +1,28 @@
+---
+source: pluto-cli/src/ui/components/external_approval/tests.rs
+expression: "golden(&screen, 80, 40)"
+---
+────────────────────────────────────────────────────────────────────────────────
+
+▸ Approve external file read?
+
+read_file: Reads 1 file outside the workspace.
+  /private/etc/hosts
+    asked for: /etc/hosts
+
+Arguments:
+  │ {
+  │   "absolute_path": "/etc/hosts",
+  │   "start_line": 1
+  │ }
+
+  1. Approve once
+     This call only.
+▸ 2. Approve for this session
+     Every read of /private/etc/hosts. Includes child agents. Lasts until the
+     session closes.
+  3. Reject
+  4. Reject with feedback
+
+↑/↓ select · 1/2/3/4 choose · ↵ confirm
+────────────────────────────────────────────────────────────────────────────────

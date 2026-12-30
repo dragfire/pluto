@@ -859,6 +859,18 @@ impl TmuxSession {
         }
     }
 
+    /// Answers the approval prompt that a capture has just shown. A prompt drops
+    /// keys for its first half second, and nothing on the screen tells when
+    /// that is over.
+    pub fn answer_approval(&self, text: &str) -> Result<(), String> {
+        self.wait_until_approval_takes_keys();
+        self.send_text(text)
+    }
+
+    pub fn wait_until_approval_takes_keys(&self) {
+        std::thread::sleep(Duration::from_millis(550));
+    }
+
     pub fn send_text(&self, text: &str) -> Result<(), String> {
         self.run_checked(&["send-keys", "-t", &self.pane, "-l", text])
             .map(|_| ())

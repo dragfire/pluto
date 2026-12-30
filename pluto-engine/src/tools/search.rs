@@ -105,9 +105,10 @@ impl Tool for SearchFilesTool {
         raw_args: &str,
         ctx: &ExecutionContext,
     ) -> crate::tools::Result<ExecutionRequirement> {
-        external_requirement(ctx, PathAccess::ReadTree, || {
+        external_requirement(ctx, || {
             let args = SearchFilesArgs::parse(raw_args)?;
-            Ok(vec![(PathArgument::Named("path"), args.path().to_string())])
+            let path = (PathArgument::Named("path"), args.path().to_string());
+            Ok((PathAccess::ReadTree, vec![path]))
         })
     }
 

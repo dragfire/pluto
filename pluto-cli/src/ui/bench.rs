@@ -317,6 +317,9 @@ pub enum Workload {
     /// and Escape routing back to the editable composer.
     PlanHandoff,
     Approval,
+    /// The prompt for external files, which fits itself to the pane on every
+    /// frame, with more arguments than there is room for.
+    ExternalApproval,
     /// A `list_directory` result: the summary-carrying path, where every frame
     /// scans the output for the `--- summary ---` separator to find where the
     /// body ends (`toolview::summary_body`, called per cemented item by the
@@ -1018,6 +1021,13 @@ impl RenderCase {
                     )],
                 });
             }
+            Workload::ExternalApproval => {
+                screen.on_event(AgentEvent::ApprovalRequested {
+                    issuing_message_id: pluto_engine::history::MessageId::from(1),
+                    request_id: "benchmark-external-approval".into(),
+                    calls: crate::ui::profile::external_approval_calls(),
+                });
+            }
             Workload::AutoApproveStatus => {
                 screen.set_auto_approve(true);
                 screen.set_model("provider/model".into());
@@ -1338,7 +1348,10 @@ pub fn new_end_to_end(mut case: RenderCase) -> usize {
             previous_overlay = next;
         }
     }
-    if case.workload == Workload::Approval {
+    if matches!(
+        case.workload,
+        Workload::Approval | Workload::ExternalApproval
+    ) {
         let mut previous_approval = frame.clone();
         for key in [
             crate::ui::contract::Key::Down,
@@ -2252,15 +2265,17 @@ mod tests {
     }
 
     #[test]
-    fn approval_workload_exercises_focused_palette_redraws() {
+    fn approval_workloads_exercise_focused_palette_redraws() {
         let registry = benchmark_registry();
-        let rows = new_end_to_end(RenderCase::new(
-            Workload::Approval,
-            UiLayout::Transcript,
-            Size::new(120, 40),
-            Arc::clone(&registry),
-        ));
-        assert!(rows > 0);
+        for workload in [Workload::Approval, Workload::ExternalApproval] {
+            let rows = new_end_to_end(RenderCase::new(
+                workload,
+                UiLayout::Transcript,
+                Size::new(120, 40),
+                Arc::clone(&registry),
+            ));
+            assert!(rows > 0);
+        }
     }
 
     #[test]

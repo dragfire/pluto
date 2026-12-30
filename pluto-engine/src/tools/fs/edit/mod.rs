@@ -90,12 +90,19 @@ impl Tool for EditFileTool {
         raw_args: &str,
         ctx: &ExecutionContext,
     ) -> crate::tools::Result<ExecutionRequirement> {
-        external_requirement(ctx, PathAccess::Edit, || {
-            let files = EditRequest::parse(raw_args)?.files;
-            Ok(files
+        external_requirement(ctx, || {
+            let request = EditRequest::parse(raw_args)?;
+            let access = if request.preview {
+                PathAccess::PreviewEdit
+            } else {
+                PathAccess::Edit
+            };
+            let paths = request
+                .files
                 .into_iter()
                 .map(|(argument, file)| (argument, file.absolute_path))
-                .collect())
+                .collect();
+            Ok((access, paths))
         })
     }
 

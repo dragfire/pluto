@@ -15,6 +15,7 @@ use crate::providers::ProviderError;
 use crate::tools::ToolError;
 
 mod approval;
+mod approval_text;
 mod budget;
 mod cache_usage;
 mod catalog;

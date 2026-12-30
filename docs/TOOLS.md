@@ -16,7 +16,8 @@ shows the tool's own output only. See
 
 ## `read_file`
 
-Reads regular UTF-8 files inside the workspace. `absolute_path` is required.
+Reads regular UTF-8 files. For a file outside the workspace, see
+[Files outside the workspace](#files-outside-the-workspace). `absolute_path` is required.
 Optional `start_line` and `end_line` are positive, one-based and inclusive;
 `include_line_numbers`, `include_metadata`, and `force` default to `false`.
 
@@ -36,7 +37,7 @@ the rest of the file.
 
 ## `list_directory`
 
-Lists directory entries inside the workspace. `absolute_path` is optional and
+Lists directory entries. `absolute_path` is optional and
 defaults to the workspace root; `max_depth` defaults to `1` and is capped at
 `8`; `include_ignored` defaults to `false`.
 
@@ -49,7 +50,7 @@ prefer this over `bash("ls")` — shell listings never collapse in the transcrip
 
 ## `write_file`
 
-Atomically mutates a regular UTF-8 file inside the workspace.
+Atomically mutates a regular UTF-8 file.
 
 | Field | Type | Default |
 |---|---|---|
@@ -107,6 +108,59 @@ neither holds does it fall back to a plain not-found — which says the anchor i
 simply wrong, without hedging about the file having moved, because the
 freshness gate has already proven it has not. Prefer the smallest unique
 `old_text`; large multi-line anchors are the usual cause of a drift miss.
+
+## Files outside the workspace
+
+`read_file`, `list_directory`, and `search_files` read the workspace and the
+[configured read roots](CONFIGURATION.md#access). `write_file` and `edit_file`
+write in the workspace. For any other path they ask the user first:
+
+| Where Pluto runs | `enabled_external_approvals = true` (default) | `false` |
+|---|---|---|
+| TUI | asks, also with `--yolo` or `auto_approve` | refuses |
+| `pluto acp` | asks, also with `--yolo` or `auto_approve` | refuses |
+| `pluto run` | refuses, also with `--yolo` or `auto_approve` | refuses |
+
+Child agents follow the session they belong to. A refusal is a tool error, and
+the turn continues.
+
+The request shows each file or folder by its real path, with links resolved,
+and the path the model wrote if that differs. It says whether the call reads,
+creates, replaces, appends, or edits. A path with a space is quoted. Characters
+that are invisible or change the reading order are escaped, and other characters
+outside ASCII are named. In a small terminal some details are left out, and the
+prompt says what is missing.
+
+Every approval prompt in the TUI ignores keys for its first half second, so that
+text you were typing does not answer it. `Esc` and `Ctrl+C` always work.
+
+| Answer | Covers |
+|---|---|
+| Once | this call, for exactly the paths shown |
+| For this session (reads only) | this call, and every later read of that file, or of that folder and everything inside it, by any agent of the session until the session closes |
+| Reject | nothing; the model is told, and the turn continues |
+
+- **A folder read covers everything inside the folder**, except credential files
+  such as `~/.ssh` and Pluto's own data (`~/.pluto` and `~/.visor`). The result
+  says that something may be missing. Without a known home directory, folders
+  outside the workspace are refused.
+- **A credential file or folder is read only if the request names it.** The
+  request says that it holds credentials, and the answer covers that call only.
+- **Pluto's own data is always refused**, without a question.
+- **A write is asked for every time.** No session answer covers a write, and an
+  answer for a read allows none.
+- **No session answer is offered** for a credential path, for `/`, or for a
+  folder that contains your home directory.
+- **A session answer is not stored.** It ends with the session, so `/resume` and
+  a restart ask again. `/permissions` does not list it.
+- **The answer is for the file you saw.** If the path leads to another file by
+  the time the call runs, the call is refused.
+- An answer does not change what `bash` can reach.
+
+If the model asks for several calls at once, one answer is for all of them, and
+only answers that every call offers are shown. Paths with `..` are refused.
+Platforms other than Unix refuse all files outside the workspace and the read
+roots.
 
 ## `bash`
 
@@ -629,6 +683,12 @@ offers for that call:
 - `allow_session` — remember the grant for this ACP session;
 - `allow_workspace` — remember the grant for this workspace for 8 hours;
 - `deny` — return a tool error to the model while sibling calls continue.
+
+For [files outside the workspace](#files-outside-the-workspace), the title names
+the tool, the action, and every real path. The name of each option says what the
+option covers, and the content and the locations repeat it at length. A write
+offers `allow_once` and `deny`; a read may also offer `allow_session`.
+Cancelling the turn or closing the connection denies an open request.
 
 Permission responses are scoped to the originating session, the assistant
 message that made the call, the request id, and the call id. Unknown options,

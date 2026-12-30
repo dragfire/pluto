@@ -35,9 +35,9 @@ use crate::tools::external::{PathAccess, external_requirement};
 use crate::tools::subagent::ApprovalRouteOutcome;
 use crate::tools::{
     ALL_APPROVAL_REASONS, ApprovalPolicy, ApprovalReason, CanonicalTarget, ExecutionContext,
-    ExecutionGrant, ExecutionPolicy, ExecutionRequirement, ExternalFilesystemRequest,
-    ExternalOperation, GrantKey, GrantResolution, GrantScope, HostApprovalReason, PathArgument,
-    PermissionRule, Tool, ToolOutput, ToolRegistry,
+    ExecutionGrant, ExecutionPolicy, ExecutionRequirement, ExternalFilesystemRequest, GrantKey,
+    GrantResolution, GrantScope, HostApprovalReason, PathArgument, PermissionRule, Tool,
+    ToolOutput, ToolRegistry,
 };
 
 const WAIT: Duration = Duration::from_secs(8);
@@ -152,15 +152,16 @@ impl Tool for ProbeTool {
         let access = match args.reason {
             None => return Ok(ExecutionRequirement::Sandboxed),
             Some(ApprovalReason::ExternalFileRead) => PathAccess::ReadFile,
-            Some(ApprovalReason::ExternalFileWrite) => PathAccess::Write,
+            Some(ApprovalReason::ExternalFileWrite) => PathAccess::Overwrite,
             Some(reason) => {
                 return Ok(ExecutionRequirement::HostApproval(
                     reason.try_into().unwrap(),
                 ));
             }
         };
-        external_requirement(ctx, access, || {
-            Ok(vec![(PathArgument::Named("label"), "/".to_string())])
+        external_requirement(ctx, || {
+            let path = (PathArgument::Named("label"), "/".to_string());
+            Ok((access, vec![path]))
         })
     }
 
@@ -1188,17 +1189,17 @@ async fn a_session_paused_at_an_unknown_reason_does_not_load() {
 }
 
 fn requirement_for(reason: ApprovalReason) -> ExecutionRequirement {
-    let external = |operation| {
+    let external = |access| {
         let target = CanonicalTarget::Existing("/outside/file".into());
         ExecutionRequirement::ExternalFilesystem(ExternalFilesystemRequest::for_test(
-            operation,
+            access,
             vec![(PathArgument::Named("path"), "file", target)],
             None,
         ))
     };
     match reason {
-        ApprovalReason::ExternalFileRead => external(ExternalOperation::Read),
-        ApprovalReason::ExternalFileWrite => external(ExternalOperation::Write),
+        ApprovalReason::ExternalFileRead => external(PathAccess::ReadFile),
+        ApprovalReason::ExternalFileWrite => external(PathAccess::Overwrite),
         _ => ExecutionRequirement::HostApproval(reason.try_into().unwrap()),
     }
 }

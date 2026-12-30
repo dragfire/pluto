@@ -50,8 +50,8 @@ pub use context::{
     MutationSupervisor, TargetBoundary, TargetPath, WorkspacePath,
 };
 pub use external::{
-    CanonicalTarget, ExternalFilesystemRequest, ExternalOperation, ExternalReadGrant,
-    ExternalTarget, PathArgument,
+    CanonicalTarget, ExternalAction, ExternalFilesystemRequest, ExternalOperation,
+    ExternalReadGrant, ExternalTarget, PathArgument,
 };
 pub use grants::{GrantKey, GrantScope, PermissionRule};
 pub use origin::{NamespaceId, NamespaceIdError, ToolOrigin};
@@ -909,6 +909,7 @@ fn build_base_registry() -> ToolRegistry {
 
 #[cfg(test)]
 mod tests {
+    use super::external::PathAccess;
     use super::*;
 
     /// `schema_json` is the only place a tool's argument schema is serialized.
@@ -1335,12 +1336,12 @@ mod tests {
         let file = |name: &str| CanonicalTarget::Existing(format!("/outside/{name}").into());
         let first = || (PathArgument::InFiles(0), "a", file("a"));
         let second = || (PathArgument::InFiles(1), "b", file("b"));
-        let external = |operation, targets| {
+        let external = |access, targets| {
             ExecutionRequirement::ExternalFilesystem(ExternalFilesystemRequest::for_test(
-                operation, targets, None,
+                access, targets, None,
             ))
         };
-        let read = |targets| external(ExternalOperation::Read, targets);
+        let read = |targets| external(PathAccess::ReadFile, targets);
         vec![
             ExecutionRequirement::Sandboxed,
             ExecutionRequirement::HostApproval(HostApprovalReason::ExplicitHostRequest),
@@ -1348,7 +1349,11 @@ mod tests {
             ExecutionRequirement::HostApproval(HostApprovalReason::ExternalNetworkRequest),
             ExecutionRequirement::HostApproval(HostApprovalReason::McpToolCall),
             read(vec![first(), second()]),
-            external(ExternalOperation::Write, vec![first(), second()]),
+            external(PathAccess::ReadTree, vec![first(), second()]),
+            external(PathAccess::Edit, vec![first(), second()]),
+            external(PathAccess::PreviewEdit, vec![first(), second()]),
+            external(PathAccess::Append, vec![first(), second()]),
+            external(PathAccess::Overwrite, vec![first(), second()]),
             read(vec![second(), first()]),
             read(vec![first()]),
             read(vec![first(), second(), second()]),

@@ -103,7 +103,7 @@ max_file_bytes = 64
     });
     assert!(done.contains("ACCESS_DONE"), "turn did not finish:\n{done}");
 
-    fixture.assert_policy_held(&mock.conversation_requests());
+    fixture.assert_policy_held(&mock.conversation_requests(), &workspace);
     let sent = serde_json::to_string(&mock.conversation_requests()).expect("serialize requests");
     assert!(sent.contains("WORKSPACE_RULE_SENTINEL"), "{sent}");
 }
@@ -180,6 +180,154 @@ type = "openai"
         "the body is unfolded:\n{done}"
     );
     eprintln!("{done}");
+}
+
+/// Asks for an external read, allows it for the session, reads again without a
+/// question, is asked for a write, resizes, and denies. The answers do not
+/// come back with the resumed session, so the same read asks again.
+#[test]
+fn tmux_asks_for_external_files_and_keeps_to_the_answer() {
+    if !require_tmux("external file approval in the TUI") {
+        return;
+    }
+    let outside = tempfile::tempdir().expect("outside folder");
+    let file = outside.path().canonicalize().expect("folder").join("a.txt");
+    let new = file.with_file_name("new.txt");
+    std::fs::write(&file, "OUTSIDE-CONTENT").expect("outside file");
+    let read = |id: &str| {
+        Turn::text("").calling(
+            "read_file",
+            id,
+            serde_json::json!({"absolute_path": file, "force": true}),
+        )
+    };
+    let mock = MockLlm::serving_in_order(&[
+        read("first"),
+        read("second"),
+        Turn::text("").calling(
+            "write_file",
+            "write",
+            serde_json::json!({"absolute_path": new, "content": "x"}),
+        ),
+        Turn::text("FLOW_DONE"),
+        read("after-resume"),
+    ]);
+    let home = IsolatedHome::with_config(&format!(
+        r#"default_model = "mock/mock"
+
+[model_catalog]
+auto_refresh = false
+metadata_enrichment = false
+
+[agent]
+active_provider = "mock"
+
+[models."mock/mock"]
+max_context_size = 200000
+supports_tools = true
+model = "mock"
+provider = "mock"
+
+[providers.mock]
+api_key_env = "PLUTO_TEST_API_KEY"
+base_url = "{}"
+model = "mock"
+type = "openai"
+"#,
+        mock.api_base_url()
+    ));
+    let workspace = home.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace");
+    let session = TmuxSession::start(
+        home,
+        LaunchSpec {
+            binary: Path::new(env!("CARGO_BIN_EXE_pluto")),
+            args: vec!["--yolo".to_string()],
+            workspace: &workspace,
+            width: 100,
+            height: 40,
+            linger_after_exit: false,
+        },
+    )
+    .expect("launch Pluto in tmux");
+    let expect = |what: &str, settled: &dyn Fn(&str) -> bool| {
+        let pane = session.capture_until(TIMEOUT, settled);
+        assert!(
+            settled(&pane),
+            "{what}:\n{pane}\n{:#?}",
+            mock.conversation_requests().last()
+        );
+        pane
+    };
+    let result = |id: &str| {
+        mock.conversation_requests()
+            .iter()
+            .filter_map(|request| request["messages"].as_array())
+            .flatten()
+            .find(|message| message["role"] == "tool" && message["tool_call_id"] == id)
+            .map(|message| message["content"].to_string())
+    };
+    const READ: &str = "Approve external file read?";
+    const WRITE: &str = "Approve external file write?";
+    let shows = |pane: &str, path: &Path| compact_ws(pane).contains(&path.display().to_string());
+
+    expect("no composer", &|p| p.contains("│ ❯"));
+    session
+        .send_text("use the outside folder")
+        .expect("send prompt");
+    session.send_enter().expect("send enter");
+    let asked = expect("the read did not ask", &|p| {
+        p.contains(READ) && p.contains("Approve for this session") && p.contains("Reject")
+    });
+    assert!(shows(&asked, &file), "no path:\n{asked}");
+    assert!(asked.contains("until the session closes"), "{asked}");
+    assert_eq!(mock.conversation_requests().len(), 1);
+    assert_eq!(result("first"), None);
+
+    session.answer_approval("2").expect("allow for the session");
+    let asked = expect("the write did not ask", &|p| {
+        p.contains(WRITE) && p.contains("Reject") && !p.contains(READ)
+    });
+    assert!(shows(&asked, &new), "no path:\n{asked}");
+    assert!(!asked.contains("Approve for this session"), "{asked}");
+    for id in ["first", "second"] {
+        let result = result(id).unwrap_or_else(|| panic!("no result for {id}"));
+        assert!(result.contains("OUTSIDE-CONTENT"), "{result}");
+    }
+
+    session.resize(60, 16).expect("shrink the pane");
+    let short = expect("the prompt does not fit the small pane", &|p| {
+        p.lines().all(|line| line.chars().count() <= 60)
+            && p.contains(WRITE)
+            && p.contains("Approve once")
+            && p.contains("Reject")
+    });
+    assert!(shows(&short, &new), "no path:\n{short}");
+    session.answer_approval("n").expect("deny");
+    let done = expect("the turn did not finish", &|p| {
+        p.contains("FLOW_DONE") && p.contains("│ ❯") && !p.contains("Thinking")
+    });
+    assert!(!done.contains(WRITE), "{done}");
+    assert!(!new.exists());
+    let denied = result("write").expect("a result of the write");
+    assert!(denied.contains("denied"), "{denied}");
+
+    session.resize(100, 40).expect("grow the pane");
+    session.send_text("/resume").expect("type /resume");
+    session.send_enter().expect("send enter");
+    expect("the resume picker did not open", &|p| {
+        p.contains("Resume a past session") && p.contains("use the outside folder")
+    });
+    session.send_enter().expect("choose the session");
+    expect("the session was not resumed", &|p| {
+        !p.contains("Resume a past session") && p.contains("FLOW_DONE") && p.contains("│ ❯")
+    });
+    session.send_text("read it again").expect("send prompt");
+    session.send_enter().expect("send enter");
+    expect("the read did not ask in the resumed session", &|p| {
+        p.contains(READ) && p.contains("Reject")
+    });
+    assert_eq!(result("after-resume"), None);
 }
 
 /// An 8K window cannot hold the built-in `build` agent. `/resume` rebuilds the

@@ -1608,7 +1608,7 @@ async fn escape_during_real_bash_kills_the_process_tree_and_restores_idle() {
         approval.contains("Run this command?"),
         "approval did not appear:\n{approval}"
     );
-    session.send_text("1").unwrap();
+    session.answer_approval("1").unwrap();
     let pid = wait_for_pid(&pid_path, &session).await;
 
     session.send_escape().unwrap();
@@ -1658,7 +1658,7 @@ async fn cancelled_bash_turn_resumes_idle_without_restarting_the_command() {
         approval.contains("Run this command?"),
         "approval did not appear:\n{approval}"
     );
-    first.send_text("1").unwrap();
+    first.answer_approval("1").unwrap();
     let pid = wait_for_pid(&pid_path, &first).await;
     first.send_escape().unwrap();
     let cancelled = first.capture_until(TIMEOUT, |pane| {
@@ -1872,6 +1872,7 @@ async fn escape_at_approval_rejects_the_call_and_allows_the_turn_to_finish() {
         !covered_baseline_markers.is_empty(),
         "approval did not cover any baseline marker that was visible before the request; baseline={baseline:?}; open={approval:?}"
     );
+    session.wait_until_approval_takes_keys();
     session.send_down().unwrap();
     let moved_down = session
         .capture_state_when_stable(TIMEOUT, |state| {
@@ -2826,7 +2827,7 @@ async fn root_approval_preempts_two_child_approvals_and_finished_children_resume
         root_modal.contains("ROOT_APPROVAL_PIN") && !root_modal.contains("CHILD_ONE_APPROVAL_PIN"),
         "root approval did not preempt the visible child approval:\n{root_modal}"
     );
-    first.send_text("1").unwrap();
+    first.answer_approval("1").unwrap();
     let first_child_restored = first.capture_until(TIMEOUT, |pane| {
         pane.contains("Run this command?")
             && pane.contains("CHILD_ONE_APPROVAL_PIN")
@@ -4134,7 +4135,7 @@ async fn child_approval_can_complete_while_root_waits_for_spawned_child() {
         pluto_engine::agent::AgentState::AwaitingChildren,
         "the child's approval changed the root's wait state"
     );
-    session.send_text("1").unwrap();
+    session.answer_approval("1").unwrap();
     wait_for_mock_server_log_count(&mock, "file_gate_started", 2, &session).await;
     let approved_wait = session.capture_until(TIMEOUT, |pane| {
         pane.contains("Waiting for subagents")

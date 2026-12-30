@@ -20,3 +20,4 @@ pub mod skills;
 mod store;
 pub mod toml_diagnostic;
 pub mod tools;
+pub mod visible;

@@ -123,12 +123,10 @@ impl Tool for ReadFileTool {
         raw_args: &str,
         ctx: &ExecutionContext,
     ) -> crate::tools::Result<ExecutionRequirement> {
-        external_requirement(ctx, PathAccess::ReadFile, || {
+        external_requirement(ctx, || {
             let args = ReadFileArgs::parse(raw_args)?;
-            Ok(vec![(
-                PathArgument::Named("absolute_path"),
-                args.absolute_path,
-            )])
+            let path = (PathArgument::Named("absolute_path"), args.absolute_path);
+            Ok((PathAccess::ReadFile, vec![path]))
         })
     }
 

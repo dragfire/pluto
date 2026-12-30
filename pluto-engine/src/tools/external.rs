@@ -11,7 +11,7 @@ use std::sync::{Arc, RwLock};
 
 use super::{ApprovalReason, ExecutionContext, ExecutionRequirement, Result};
 use crate::access::ExternalAccessMode;
-use crate::pinned::FileIdentity;
+use crate::pinned::{EntryKind, FileIdentity};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExternalOperation {
@@ -34,17 +34,64 @@ pub(crate) enum PathAccess {
     ReadFile,
     /// Reads a folder and everything below it, or one file.
     ReadTree,
-    /// Writes a file that must already exist.
+    /// Changes part of a file that must already exist.
     Edit,
-    /// Writes a file, creating it if needed.
-    Write,
+    /// Works out an edit and leaves the file as it is.
+    PreviewEdit,
+    /// Writes a file that must not exist yet.
+    Create,
+    /// Writes a whole file, creating it if needed.
+    Overwrite,
+    /// Adds to the end of a file.
+    Append,
+}
+
+impl PathAccess {
+    /// Whether the path may lead to something that is not there yet.
+    pub(super) fn allows_missing(self) -> bool {
+        match self {
+            Self::Create | Self::Overwrite | Self::Append => true,
+            Self::ReadFile | Self::ReadTree | Self::Edit | Self::PreviewEdit => false,
+        }
+    }
 }
 
 impl From<PathAccess> for ExternalOperation {
     fn from(access: PathAccess) -> Self {
         match access {
             PathAccess::ReadFile | PathAccess::ReadTree => Self::Read,
-            PathAccess::Edit | PathAccess::Write => Self::Write,
+            PathAccess::Edit
+            | PathAccess::PreviewEdit
+            | PathAccess::Create
+            | PathAccess::Overwrite
+            | PathAccess::Append => Self::Write,
+        }
+    }
+}
+
+/// What a call does with the external files it names, as the user is told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalAction {
+    ReadFile,
+    /// Reads a folder and everything below it.
+    ReadFolder,
+    Create,
+    Replace,
+    Append,
+    Edit,
+    /// Reads a file to work out an edit, and changes nothing.
+    PreviewEdit,
+}
+
+impl From<ExternalAction> for ExternalOperation {
+    fn from(action: ExternalAction) -> Self {
+        match action {
+            ExternalAction::ReadFile | ExternalAction::ReadFolder => Self::Read,
+            ExternalAction::Create
+            | ExternalAction::Replace
+            | ExternalAction::Append
+            | ExternalAction::Edit
+            | ExternalAction::PreviewEdit => Self::Write,
         }
     }
 }
@@ -96,7 +143,7 @@ impl CanonicalTarget {
 pub(super) struct Anchor {
     pub(super) path: PathBuf,
     pub(super) identity: FileIdentity,
-    pub(super) is_file: bool,
+    pub(super) kind: EntryKind,
 }
 
 /// One external path, looked up.
@@ -156,19 +203,35 @@ impl ExternalTarget {
     pub(super) fn anchor(&self) -> &Anchor {
         &self.anchor
     }
+
+    /// Whether the path is a credential store or lies in one.
+    pub fn is_credential(&self) -> bool {
+        self.credential
+    }
+
+    /// How many folders on the way to the target are not there yet.
+    pub fn missing_folders(&self) -> usize {
+        match &self.canonical {
+            CanonicalTarget::Existing(_) => 0,
+            CanonicalTarget::New { parent, .. } => parent
+                .components()
+                .count()
+                .saturating_sub(self.anchor.path.components().count()),
+        }
+    }
 }
 
 /// Every external path of one call, in argument order.
 ///
 /// Paths the call may use without approval are not listed. In a mixed call,
 /// [`ExternalTarget::argument`] tells which paths are. Two requests are equal
-/// only if they name the same operation and the same targets for the same
-/// arguments in the same order.
+/// only if they use the same targets in the same way, for the same arguments in
+/// the same order.
 ///
 /// Not `Clone`: the request the user was asked about moves into the grant.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ExternalFilesystemRequest {
-    operation: ExternalOperation,
+    access: PathAccess,
     /// Never empty.
     targets: Vec<ExternalTarget>,
     scope: Option<ExternalReadGrant>,
@@ -176,7 +239,40 @@ pub struct ExternalFilesystemRequest {
 
 impl ExternalFilesystemRequest {
     pub fn operation(&self) -> ExternalOperation {
-        self.operation
+        self.access.into()
+    }
+
+    /// What the call does with the targets, given what is there now.
+    pub fn action(&self) -> ExternalAction {
+        match self.access {
+            PathAccess::ReadFile => ExternalAction::ReadFile,
+            PathAccess::ReadTree => {
+                let names_folder = self
+                    .targets
+                    .iter()
+                    .any(|target| target.anchor.kind == EntryKind::Directory);
+                if names_folder {
+                    ExternalAction::ReadFolder
+                } else {
+                    ExternalAction::ReadFile
+                }
+            }
+            PathAccess::Edit => ExternalAction::Edit,
+            PathAccess::PreviewEdit => ExternalAction::PreviewEdit,
+            PathAccess::Create => ExternalAction::Create,
+            PathAccess::Overwrite => {
+                let replaces = self
+                    .targets
+                    .iter()
+                    .any(|target| matches!(target.canonical, CanonicalTarget::Existing(_)));
+                if replaces {
+                    ExternalAction::Replace
+                } else {
+                    ExternalAction::Create
+                }
+            }
+            PathAccess::Append => ExternalAction::Append,
+        }
     }
 
     pub fn targets(&self) -> &[ExternalTarget] {
@@ -190,14 +286,14 @@ impl ExternalFilesystemRequest {
     }
 
     pub fn approval_reason(&self) -> ApprovalReason {
-        self.operation.into()
+        self.operation().into()
     }
 
     /// Targets that are not on disk. Such a request equals only another one
     /// made here.
     #[cfg(test)]
     pub(crate) fn for_test(
-        operation: ExternalOperation,
+        access: PathAccess,
         targets: Vec<(PathArgument, &str, CanonicalTarget)>,
         scope: Option<ExternalReadGrant>,
     ) -> Self {
@@ -210,13 +306,13 @@ impl ExternalFilesystemRequest {
                 anchor: Anchor {
                     path: PathBuf::from("/"),
                     identity: FileIdentity::at(std::path::Path::new("/")).unwrap(),
-                    is_file: false,
+                    kind: EntryKind::Directory,
                 },
                 credential: false,
             })
             .collect();
         Self {
-            operation,
+            access,
             targets,
             scope,
         }
@@ -242,7 +338,7 @@ impl ExternalReadGrant {
             return false;
         }
         match self {
-            Self::File { canonical } => target.anchor.is_file && path == canonical,
+            Self::File { canonical } => target.anchor.kind == EntryKind::File && path == canonical,
             Self::DirSubtree { canonical_dir } => path.starts_with(canonical_dir),
         }
     }
@@ -276,7 +372,7 @@ impl ExternalReadScopes {
             .0
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match request.operation {
+        match request.operation() {
             ExternalOperation::Read => request
                 .targets
                 .iter()
@@ -285,6 +381,9 @@ impl ExternalReadScopes {
         }
     }
 }
+
+/// How a call uses its paths, and the paths by argument.
+pub(crate) type CallPaths = (PathAccess, Vec<(PathArgument, String)>);
 
 /// What a filesystem call needs before it may use `paths`.
 ///
@@ -298,8 +397,7 @@ impl ExternalReadScopes {
 /// made in one place and not by each tool.
 pub(crate) fn external_requirement(
     ctx: &ExecutionContext,
-    access: PathAccess,
-    paths: impl FnOnce() -> Result<Vec<(PathArgument, String)>>,
+    paths: impl FnOnce() -> Result<CallPaths>,
 ) -> Result<ExecutionRequirement> {
     match ctx.external_access() {
         ExternalAccessMode::RejectOutsideConfiguredRoots => {
@@ -309,7 +407,8 @@ pub(crate) fn external_requirement(
     }
     let mut targets = Vec::new();
     let mut scopes = Vec::new();
-    for (argument, raw) in paths()? {
+    let (access, paths) = paths()?;
+    for (argument, raw) in paths {
         if let Some(path) = ctx.resolve_external(access, &raw)? {
             let ExternalPath {
                 canonical,
@@ -338,7 +437,7 @@ pub(crate) fn external_requirement(
     };
     Ok(ExecutionRequirement::ExternalFilesystem(
         ExternalFilesystemRequest {
-            operation: access.into(),
+            access,
             targets,
             scope,
         },

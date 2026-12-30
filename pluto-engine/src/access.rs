@@ -32,6 +32,42 @@ pub enum ReadScopeDisplay {
     Shown,
 }
 
+/// Whether a user can answer while a call waits. The host declares it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ApprovalPrompts {
+    /// Nobody can be asked, whatever `--yolo` or `tools.approval` say.
+    #[default]
+    Unavailable,
+    Interactive {
+        read_scope: ReadScopeDisplay,
+    },
+}
+
+/// What decides whether external files may be asked for.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ExternalAccessInputs {
+    pub(crate) prompts: ApprovalPrompts,
+    /// `access.enabled_external_approvals`.
+    pub(crate) enabled: bool,
+    /// The runtime plays back a script instead of running tools.
+    pub(crate) offline: bool,
+}
+
+impl ExternalAccessInputs {
+    /// The only place that chooses the mode of a runtime.
+    pub(crate) fn select(self) -> (ExternalAccessMode, ReadScopeDisplay) {
+        match self.prompts {
+            ApprovalPrompts::Interactive { read_scope } if self.enabled && !self.offline => {
+                (ExternalAccessMode::ScopedApprovalInteractive, read_scope)
+            }
+            ApprovalPrompts::Interactive { .. } | ApprovalPrompts::Unavailable => (
+                ExternalAccessMode::RejectOutsideConfiguredRoots,
+                ReadScopeDisplay::NotShown,
+            ),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromptExternalAccess {
     ConfiguredRootsOnly,
