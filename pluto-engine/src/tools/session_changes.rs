@@ -17,6 +17,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::fs;
+use std::io::{self, Read};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use sha2::{Digest, Sha256};
@@ -24,7 +25,9 @@ use thiserror::Error;
 
 use super::context::TargetPath;
 use super::diff::{FileDiff, MAX_DIFF_INPUT_BYTES, unified_diff};
+use crate::bounded_file::ReadError;
 use crate::identity::WriterId;
+use crate::pinned;
 
 /// Guard against unbounded ledger growth in a very long session.
 const MAX_TRACKED_PATHS: usize = 1024;
@@ -72,6 +75,9 @@ pub enum Baseline {
 pub(in crate::tools) struct TrackedFile {
     kind: ChangeKind,
     label: String,
+    /// Outside the workspace, where nothing says that what is at the path now
+    /// may be opened.
+    external: bool,
     baseline: Baseline,
     writers: BTreeSet<WriterId>,
     /// The digest of the file as the session's last tracked write left it. A
@@ -206,6 +212,7 @@ pub fn record_change(
         TrackedFile {
             kind,
             label,
+            external: !target.as_path().starts_with(workspace_root),
             baseline,
             writers: BTreeSet::from([writer.clone()]),
             post_digest,
@@ -247,7 +254,7 @@ pub enum DiffOutcome {
     /// The path is diffable and the current content has not moved outside the
     /// session — a real `/diff` block.
     Rendered {
-        /// Workspace-relative display path.
+        /// Relative to the workspace, or absolute for a file outside it.
         path: String,
         /// Whether the session created or merely modified the file.
         operation: ChangeKind,
@@ -256,7 +263,7 @@ pub enum DiffOutcome {
     },
     /// The path could not be rendered, for a specific [`DiffError`].
     Error {
-        /// The display path the error names — workspace-relative when it
+        /// The display path the error names: as in [`Self::Rendered`] when it
         /// resolves, the caller's spelling for `NotTracked`.
         path: String,
         error: DiffError,
@@ -330,7 +337,12 @@ fn render_tracked(path: &std::path::Path, tracked: &TrackedFile) -> DiffOutcome 
             error: DiffError::TooLarge,
         };
     }
-    let bytes = match fs::read(path) {
+    let bytes = if tracked.external {
+        read_external(path)
+    } else {
+        fs::read(path)
+    };
+    let bytes = match bytes {
         Ok(bytes) => bytes,
         Err(_) => {
             let error = if path.exists() {
@@ -368,9 +380,22 @@ fn render_tracked(path: &std::path::Path, tracked: &TrackedFile) -> DiffOutcome 
     }
 }
 
+/// Follows no link and does not wait on a FIFO. The caller compares the content
+/// with what the session wrote before it shows any of it.
+fn read_external(path: &std::path::Path) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    match pinned::open_file(path) {
+        Ok(mut file) => file.read_to_end(&mut bytes)?,
+        Err(ReadError::NotRegularFile) => return Err(io::ErrorKind::InvalidInput.into()),
+        Err(ReadError::Io(kind)) => return Err(kind.into()),
+    };
+    Ok(bytes)
+}
+
 fn sha256_string(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;

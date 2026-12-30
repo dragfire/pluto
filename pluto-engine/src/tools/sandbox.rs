@@ -77,6 +77,11 @@ const DENIED_HOME_PATHS: &[&str] = &[
     ".gradle/gradle.properties",
 ];
 
+/// The credential stores below `home`, whether they exist or not.
+pub(crate) fn credential_paths(home: &Path) -> impl Iterator<Item = PathBuf> {
+    DENIED_HOME_PATHS.iter().map(|path| home.join(path))
+}
+
 /// Paths a command may read but must not modify, relative to the home
 /// directory.
 ///

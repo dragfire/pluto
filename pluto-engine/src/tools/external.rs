@@ -2,14 +2,16 @@
 //!
 //! A request names files and gives no access to them. Access is the
 //! [`ExecutionGrant`](super::ExecutionGrant) the runner makes by moving the
-//! request the user approved into it.
+//! request the user approved into it, or a session read scope the user allowed.
 
 use std::ffi::OsString;
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 
 use super::{ApprovalReason, ExecutionContext, ExecutionRequirement, Result};
 use crate::access::ExternalAccessMode;
+use crate::pinned::FileIdentity;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExternalOperation {
@@ -29,7 +31,9 @@ impl From<ExternalOperation> for ApprovalReason {
 /// How a tool uses the paths it is given.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PathAccess {
-    Read,
+    ReadFile,
+    /// Reads a folder and everything below it, or one file.
+    ReadTree,
     /// Writes a file that must already exist.
     Edit,
     /// Writes a file, creating it if needed.
@@ -39,7 +43,7 @@ pub(crate) enum PathAccess {
 impl From<PathAccess> for ExternalOperation {
     fn from(access: PathAccess) -> Self {
         match access {
-            PathAccess::Read => Self::Read,
+            PathAccess::ReadFile | PathAccess::ReadTree => Self::Read,
             PathAccess::Edit | PathAccess::Write => Self::Write,
         }
     }
@@ -86,12 +90,54 @@ impl CanonicalTarget {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+/// The nearest thing that existed on the way to a target when it was looked up:
+/// the target itself, or the directory above everything that is missing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Anchor {
+    pub(super) path: PathBuf,
+    pub(super) identity: FileIdentity,
+    pub(super) is_file: bool,
+}
+
+/// One external path, looked up.
+#[derive(Debug)]
+pub(super) struct ExternalPath {
+    pub(super) canonical: CanonicalTarget,
+    pub(super) anchor: Anchor,
+    /// The path is a credential store or lies in one.
+    pub(super) credential: bool,
+    pub(super) scope: Option<ExternalReadGrant>,
+}
+
+#[derive(Debug)]
 pub struct ExternalTarget {
     argument: PathArgument,
     raw: String,
     canonical: CanonicalTarget,
+    anchor: Anchor,
+    credential: bool,
 }
+
+/// Equal if approval of one is approval of the other: the same argument leads
+/// to the same path, and what exists there is the same file or folder.
+///
+/// For a path where nothing exists yet the anchors may differ, because another
+/// approved call can create a missing folder in between. The write itself
+/// checks the approved anchor.
+impl PartialEq for ExternalTarget {
+    fn eq(&self, other: &Self) -> bool {
+        let same_file = match self.canonical {
+            CanonicalTarget::Existing(_) => self.anchor == other.anchor,
+            CanonicalTarget::New { .. } => true,
+        };
+        same_file
+            && self.argument == other.argument
+            && self.raw == other.raw
+            && self.canonical == other.canonical
+    }
+}
+
+impl Eq for ExternalTarget {}
 
 impl ExternalTarget {
     pub fn argument(&self) -> PathArgument {
@@ -105,6 +151,10 @@ impl ExternalTarget {
 
     pub fn canonical(&self) -> &CanonicalTarget {
         &self.canonical
+    }
+
+    pub(super) fn anchor(&self) -> &Anchor {
+        &self.anchor
     }
 }
 
@@ -121,6 +171,7 @@ pub struct ExternalFilesystemRequest {
     operation: ExternalOperation,
     /// Never empty.
     targets: Vec<ExternalTarget>,
+    scope: Option<ExternalReadGrant>,
 }
 
 impl ExternalFilesystemRequest {
@@ -132,14 +183,23 @@ impl ExternalFilesystemRequest {
         &self.targets
     }
 
+    /// What allowing this read for the session would cover, if the user may be
+    /// offered that.
+    pub fn session_scope(&self) -> Option<&ExternalReadGrant> {
+        self.scope.as_ref()
+    }
+
     pub fn approval_reason(&self) -> ApprovalReason {
         self.operation.into()
     }
 
+    /// Targets that are not on disk. Such a request equals only another one
+    /// made here.
     #[cfg(test)]
     pub(crate) fn for_test(
         operation: ExternalOperation,
         targets: Vec<(PathArgument, &str, CanonicalTarget)>,
+        scope: Option<ExternalReadGrant>,
     ) -> Self {
         let targets = targets
             .into_iter()
@@ -147,9 +207,82 @@ impl ExternalFilesystemRequest {
                 argument,
                 raw: raw.to_string(),
                 canonical,
+                anchor: Anchor {
+                    path: PathBuf::from("/"),
+                    identity: FileIdentity::at(std::path::Path::new("/")).unwrap(),
+                    is_file: false,
+                },
+                credential: false,
             })
             .collect();
-        Self { operation, targets }
+        Self {
+            operation,
+            targets,
+            scope,
+        }
+    }
+}
+
+/// What the user may allow to be read for the rest of the session.
+///
+/// Holds canonical paths. It never covers a write, a protected path, or a
+/// credential store, whatever it names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExternalReadGrant {
+    File { canonical: PathBuf },
+    DirSubtree { canonical_dir: PathBuf },
+}
+
+impl ExternalReadGrant {
+    fn covers(&self, target: &ExternalTarget) -> bool {
+        let CanonicalTarget::Existing(path) = &target.canonical else {
+            return false;
+        };
+        if target.credential {
+            return false;
+        }
+        match self {
+            Self::File { canonical } => target.anchor.is_file && path == canonical,
+            Self::DirSubtree { canonical_dir } => path.starts_with(canonical_dir),
+        }
+    }
+}
+
+/// The external reads the user allowed for this session, shared with child
+/// agents. They are kept in memory only and never shown to the model.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ExternalReadScopes(Arc<RwLock<Vec<ExternalReadGrant>>>);
+
+impl ExternalReadScopes {
+    /// Records the scope that `request` carries, which is the one the user saw.
+    pub(crate) fn allow(&self, request: &ExternalFilesystemRequest) {
+        let Some(scope) = request.session_scope() else {
+            tracing::warn!("a session answer came for a request that carries no scope");
+            return;
+        };
+        let mut scopes = self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !scopes.contains(scope) {
+            scopes.push(scope.clone());
+        }
+    }
+
+    /// Whether every target of `request`, which must be a fresh lookup, may be
+    /// read without asking.
+    pub(crate) fn cover(&self, request: &ExternalFilesystemRequest) -> bool {
+        let scopes = self
+            .0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match request.operation {
+            ExternalOperation::Read => request
+                .targets
+                .iter()
+                .all(|target| scopes.iter().any(|scope| scope.covers(target))),
+            ExternalOperation::Write => false,
+        }
     }
 }
 
@@ -158,7 +291,11 @@ impl ExternalFilesystemRequest {
 /// Where nobody can be asked, this costs nothing: `paths` is not called, and
 /// the tool itself refuses external paths. Otherwise each path is resolved
 /// once, and an external one takes a few more metadata lookups per component
-/// to rule out protected directories. No file is opened and nothing is created.
+/// and per protected or credential path. No file is opened and nothing is
+/// created.
+///
+/// A path that a session scope covers is still named, so that the decision is
+/// made in one place and not by each tool.
 pub(crate) fn external_requirement(
     ctx: &ExecutionContext,
     access: PathAccess,
@@ -171,22 +308,39 @@ pub(crate) fn external_requirement(
         ExternalAccessMode::ScopedApprovalInteractive => {}
     }
     let mut targets = Vec::new();
+    let mut scopes = Vec::new();
     for (argument, raw) in paths()? {
-        if let Some(canonical) = ctx.resolve_external(access, &raw)? {
+        if let Some(path) = ctx.resolve_external(access, &raw)? {
+            let ExternalPath {
+                canonical,
+                anchor,
+                credential,
+                scope,
+            } = path;
+            scopes.push(scope);
             targets.push(ExternalTarget {
                 argument,
                 raw,
                 canonical,
+                anchor,
+                credential,
             });
         }
     }
     if targets.is_empty() {
         return Ok(ExecutionRequirement::Sandboxed);
     }
+    // One answer records one scope, so only a call with one target carries one.
+    let scope = if scopes.len() == 1 {
+        scopes.pop().flatten()
+    } else {
+        None
+    };
     Ok(ExecutionRequirement::ExternalFilesystem(
         ExternalFilesystemRequest {
             operation: access.into(),
             targets,
+            scope,
         },
     ))
 }

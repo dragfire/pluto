@@ -23,6 +23,10 @@ mod children_wait_tests;
 #[cfg(test)]
 mod external_access_tests;
 #[cfg(test)]
+mod external_files_tests;
+#[cfg(test)]
+mod external_scope_tests;
+#[cfg(test)]
 mod tests;
 
 use std::collections::HashSet;

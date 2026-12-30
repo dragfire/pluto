@@ -60,7 +60,7 @@ pub(crate) fn open_beneath(root: &Path, relative: &Path) -> Result<File, ReadErr
     regular(File::open(root.join(relative)).map_err(io)?)
 }
 
-fn regular(file: File) -> Result<File, ReadError> {
+pub(crate) fn regular(file: File) -> Result<File, ReadError> {
     if file.metadata().map_err(io)?.is_file() {
         Ok(file)
     } else {

@@ -38,12 +38,11 @@ use crate::tools::context::{ReadEvidence, ReadLedgerHandle, TargetBoundary, Targ
 use crate::tools::external::{PathAccess, external_requirement};
 use crate::tools::fs::{
     MutationEnv, check_expected_digest_preflight, commit_all, mutation_lock, mutation_report,
-    read_within_limit, revalidate_target, sha256_bytes, stage,
+    open_existing, read_within_limit, revalidate_target, sha256_bytes, stage,
 };
 use crate::tools::session_changes::{ChangeKind, record_change};
 use crate::tools::{
-    ExecutionContext, ExecutionRequirement, Tool, ToolOutput, ToolResultMetadata, TouchedFile,
-    schema_json,
+    ExecutionContext, ExecutionRequirement, Tool, ToolOutput, ToolResultMetadata, schema_json,
 };
 use rejection::Rejection;
 use trust::{Trust, Verdict};
@@ -106,21 +105,22 @@ impl Tool for EditFileTool {
         ctx: &ExecutionContext,
         grant: crate::tools::ExecutionGrant,
     ) -> crate::tools::Result<ToolOutput> {
-        grant.refuse_external()?;
+        let authority = grant.into_file_authority();
         let EditRequest {
             files,
             preview,
             expected_sha256,
         } = EditRequest::parse(raw_args)?;
         let mut requests = Vec::with_capacity(files.len());
-        for (_, file) in files {
+        for (argument, file) in files {
+            let (target, boundary) = authority.write_target(ctx, argument, &file.absolute_path)?;
             requests.push(FileRequest {
-                target: ctx.resolve_authorized_write_target(&file.absolute_path)?.0,
+                target,
+                boundary,
                 edits: file.edits,
             });
         }
         let workspace = ctx.workspace_root().to_path_buf();
-        let boundary = ctx.write_boundary();
         let env = MutationEnv::from_context(ctx);
         // Every file this call will refresh the ledger for, not just the first.
         // No one path can stand for a batch, and recording only one left the
@@ -134,10 +134,7 @@ impl Tool for EditFileTool {
         // leaves the following real edit unaffected.
         let files = requests
             .iter()
-            .map(|request| TouchedFile {
-                path: request.target.as_path().to_path_buf(),
-                shown_whole: false,
-            })
+            .filter_map(|request| request.boundary.touched(&request.target))
             .collect();
         let artifact_paths: Vec<String> = if preview {
             Vec::new()
@@ -153,7 +150,6 @@ impl Tool for EditFileTool {
                 edit_batch(
                     requests,
                     workspace,
-                    boundary,
                     expected_sha256,
                     preview,
                     env.with_cancel_token(cancel),
@@ -181,6 +177,7 @@ impl Tool for EditFileTool {
 #[derive(Debug)]
 struct FileRequest {
     target: TargetPath,
+    boundary: TargetBoundary,
     edits: Vec<TextEdit>,
 }
 
@@ -188,6 +185,7 @@ struct FileRequest {
 /// the commit phase and the report both need.
 struct FilePlan {
     target: TargetPath,
+    boundary: TargetBoundary,
     permissions: fs::Permissions,
     /// The bytes the spans were resolved against. Guards the rename and is the
     /// pre-image the change ledger records against.
@@ -205,7 +203,6 @@ struct FilePlan {
 fn edit_batch(
     requests: Vec<FileRequest>,
     workspace: PathBuf,
-    boundary: TargetBoundary,
     expected_sha256: Option<String>,
     preview: bool,
     env: MutationEnv,
@@ -260,7 +257,6 @@ fn edit_batch(
         // belong to the one file in a single-file batch.
         plans.push(plan_file(
             request,
-            &boundary,
             expected_sha256.as_deref(),
             limit,
             &ledger,
@@ -293,7 +289,7 @@ fn edit_batch(
             plan.output.as_bytes(),
             Some(plan.permissions.clone()),
             false,
-            &boundary,
+            &plan.boundary,
             Some(&plan.found),
         )?);
     }
@@ -356,19 +352,19 @@ fn edit_batch(
 
 fn plan_file(
     request: FileRequest,
-    boundary: &TargetBoundary,
     expected_sha256: Option<&str>,
     limit: usize,
     ledger: &ReadLedgerHandle,
     single_file: bool,
 ) -> Result<FilePlan> {
-    let FileRequest { target, edits } = request;
-    revalidate_target(boundary, &target)?;
-    let metadata = fs::metadata(&target)?;
-    ensure!(
-        metadata.file_type().is_file(),
-        "edit_file supports regular files only"
-    );
+    let FileRequest {
+        target,
+        boundary,
+        edits,
+    } = request;
+    revalidate_target(&boundary, &target)?;
+    let (file, metadata) =
+        open_existing(&boundary, &target)?.context("edit_file supports regular files only")?;
     // Consulted here, inside the mutation lock, so a sibling edit that already
     // committed is visible rather than judged as an external change. Read
     // before the digest check because that check needs it to tell a mistyped
@@ -380,8 +376,8 @@ fn plan_file(
     // the whole file had been seen; the trust table still allows that case, but
     // as a named state rather than by omission.
     let visible = previous.as_ref().is_some_and(|record| record.visible);
-    check_expected_digest_preflight(&target, expected_sha256, recorded.as_deref())?;
-    let bytes = read_within_limit(&target, limit)?;
+    check_expected_digest_preflight(&boundary, &target, expected_sha256, recorded.as_deref())?;
+    let bytes = read_within_limit(file, limit)?;
     let text = std::str::from_utf8(&bytes).context("edit_file supports UTF-8 text files only")?;
     let found = sha256_bytes(&bytes);
     let known = Trust::from_ledger(recorded, visible);
@@ -620,6 +616,7 @@ fn plan_file(
     // one succeeded cannot be rolled back, and `commit_all` says which landed.
     Ok(FilePlan {
         target,
+        boundary,
         permissions: metadata.permissions(),
         previous: text.to_string(),
         found,

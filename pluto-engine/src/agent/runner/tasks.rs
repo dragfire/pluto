@@ -6,12 +6,15 @@ use std::time::Duration;
 use futures::StreamExt;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use super::AgentRunner;
+use super::approval::PlannedRequirements;
 use super::compaction::CompactionAttempt;
 use super::frame::{HistoryBound, RequestFrame};
 use super::turn::record_source_model_request;
 use super::turn::record_source_response;
+use crate::access::ExternalAccessMode;
 use crate::agent::budget::BudgetKind;
 use crate::agent::budget::SharedTokenCeiling;
 use crate::agent::child::ChildTerminalCause;
@@ -60,6 +63,7 @@ impl AgentRunner {
         let LlmTaskControls {
             model_silence_timeout,
             attempts,
+            requirements,
             token_ceiling,
             source_usage,
         } = controls;
@@ -422,6 +426,18 @@ impl AgentRunner {
                                             .await?;
                                             return Err(error);
                                         }
+                                        if !this.plan_requirements(&calls, &requirements, &cancel_token).await {
+                                            save_assistant_turn(
+                                                this.history_store.as_ref(),
+                                                &session_id,
+                                                assistant_text,
+                                                reasoning_text,
+                                                Vec::new(),
+                                            )
+                                            .await?;
+                                            output.input(AgentInput::LlmCancelled).await?;
+                                            return Ok(());
+                                        }
                                         let produced_text = !assistant_text.is_empty();
                                         let response = assistant_text.clone();
                                         let issuing_message_id = save_assistant_turn(
@@ -544,6 +560,18 @@ impl AgentRunner {
                                                 .await?;
                                                 return Err(error);
                                             }
+                                            if !this.plan_requirements(&calls, &requirements, &cancel_token).await {
+                                                save_assistant_turn(
+                                                    this.history_store.as_ref(),
+                                                    &session_id,
+                                                    assistant_text,
+                                                    reasoning_text,
+                                                    Vec::new(),
+                                                )
+                                                .await?;
+                                                output.input(AgentInput::LlmCancelled).await?;
+                                                return Ok(());
+                                            }
                                             let produced_text = !assistant_text.is_empty();
                                             let response = assistant_text.clone();
                                             let issuing_message_id = save_assistant_turn(
@@ -649,6 +677,35 @@ impl AgentRunner {
             }
             Ok::<(), AgentError>(())
         })
+    }
+
+    /// Looks up what each of `calls` needs, for the actor to decide on. Returns
+    /// `false` as soon as the turn is cancelled, without waiting for a file
+    /// system.
+    ///
+    /// Only where a tool looks up paths for this. Elsewhere the actor asks the
+    /// tools itself, which takes no input or output.
+    async fn plan_requirements(
+        &self,
+        calls: &[ToolCall],
+        requirements: &PlannedRequirements,
+        cancel: &CancellationToken,
+    ) -> bool {
+        match self.execution_context.external_access() {
+            ExternalAccessMode::RejectOutsideConfiguredRoots => return true,
+            ExternalAccessMode::ScopedApprovalInteractive => {}
+        }
+        for call in calls {
+            let requirement = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return false,
+                requirement = self.tools.look_up_requirement(call, &self.execution_context) => {
+                    requirement
+                }
+            };
+            requirements.record(call.id.clone(), requirement);
+        }
+        true
     }
 
     fn provider_error(&self, error: ProviderError) -> AgentError {
@@ -911,6 +968,7 @@ async fn save_assistant_turn(
 pub(super) struct LlmTaskControls {
     pub(super) model_silence_timeout: Duration,
     pub(super) attempts: Arc<AtomicU32>,
+    pub(super) requirements: PlannedRequirements,
     pub(super) token_ceiling: Option<SharedTokenCeiling>,
     pub(super) source_usage: Arc<Mutex<crate::agent::BudgetUsage>>,
 }

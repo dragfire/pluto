@@ -1,6 +1,5 @@
 //! `write_file`: atomic create, overwrite, and append.
 
-use std::fs;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
@@ -13,13 +12,12 @@ use crate::tools::context::{ReadEvidence, TargetBoundary, TargetPath};
 use crate::tools::external::{PathAccess, PathArgument, external_requirement};
 use crate::tools::fs::{
     MutationEnv, atomic_persist, check_expected_digest_preflight, check_overwrite_revision,
-    create_parent_dirs, mutation_lock, mutation_report, read_within_limit, revalidate_target,
-    sha256_bytes, validate_digest,
+    create_parent_dirs, is_occupied, mutation_lock, mutation_report, open_existing,
+    read_within_limit, revalidate_target, sha256_bytes, validate_digest,
 };
 use crate::tools::session_changes::{ChangeKind, record_change};
 use crate::tools::{
-    ExecutionContext, ExecutionRequirement, Tool, ToolOutput, ToolResultMetadata, TouchedFile,
-    schema_json,
+    ExecutionContext, ExecutionRequirement, Tool, ToolOutput, ToolResultMetadata, schema_json,
 };
 
 #[derive(Clone, Copy, Default, Deserialize, JsonSchema)]
@@ -117,10 +115,14 @@ impl Tool for WriteFileTool {
         ctx: &ExecutionContext,
         grant: crate::tools::ExecutionGrant,
     ) -> crate::tools::Result<ToolOutput> {
-        grant.refuse_external()?;
         let args = WriteFileArgs::parse(raw_args)?;
-        let (target, boundary) = ctx.resolve_authorized_write_target(&args.absolute_path)?;
+        let (target, boundary) = grant.into_file_authority().write_target(
+            ctx,
+            PathArgument::Named("absolute_path"),
+            &args.absolute_path,
+        )?;
         let workspace = ctx.workspace_root().to_path_buf();
+        let files = boundary.touched(&target).into_iter().collect();
         let artifact_path = target.clone();
         let env = MutationEnv::from_context(ctx);
         let report = ctx
@@ -145,10 +147,7 @@ impl Tool for WriteFileTool {
             metadata: Some(ToolResultMetadata::single(
                 artifact_path.as_path().display().to_string(),
             )),
-            files: vec![TouchedFile {
-                path: artifact_path.as_path().to_path_buf(),
-                shown_whole: false,
-            }],
+            files,
         })
     }
 }
@@ -183,7 +182,7 @@ fn write_file(
         create_parent_dirs(&boundary, &target)?;
     }
     revalidate_target(&boundary, &target)?;
-    let existing = target.exists();
+    let existing = is_occupied(&boundary, &target);
     match args.mode {
         WriteMode::Create => ensure!(!existing, "create mode requires a path that does not exist"),
         WriteMode::Append => ensure!(existing, "append mode requires an existing file"),
@@ -196,13 +195,10 @@ fn write_file(
     // and overwrite of an absent path have no pre-image to protect.
     let mut commit_pre_image: Option<String> = None;
     let permissions = if existing {
-        let metadata = fs::metadata(&target)?;
-        ensure!(
-            metadata.file_type().is_file(),
-            "write_file supports regular files only"
-        );
+        let (file, metadata) =
+            open_existing(&boundary, &target)?.context("write_file supports regular files only")?;
         // Bounded: a small replacement must not allocate a huge pre-image.
-        let existing_bytes = read_within_limit(&target, limit)?;
+        let existing_bytes = read_within_limit(file, limit)?;
         let pre_image = sha256_bytes(&existing_bytes);
         if matches!(args.mode, WriteMode::Append) {
             commit_pre_image = Some(pre_image.clone());
@@ -213,6 +209,7 @@ fn write_file(
         match args.mode {
             WriteMode::Overwrite => {
                 check_overwrite_revision(
+                    &boundary,
                     &target,
                     args.expected_sha256.as_deref(),
                     known.as_deref(),
@@ -221,6 +218,7 @@ fn write_file(
                 commit_pre_image = Some(pre_image);
             }
             WriteMode::Append => check_expected_digest_preflight(
+                &boundary,
                 &target,
                 args.expected_sha256.as_deref(),
                 known.as_deref(),
@@ -319,6 +317,7 @@ fn write_file(
 mod tests {
     use super::*;
     use crate::tools::fs::tests::{context, execute};
+    use std::fs;
 
     #[tokio::test]
     async fn write_and_edit_refuse_a_protected_target_inside_the_workspace() {

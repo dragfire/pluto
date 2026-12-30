@@ -1,6 +1,5 @@
 //! Requests for external files, made by the real filesystem tools and carried
-//! by the real actor. No tool acts on an approval yet, so an exact match ends
-//! in [`UNSUPPORTED`] and anything else in another error.
+//! by the real actor: what is asked, and which calls an answer reaches.
 
 #![cfg(unix)]
 
@@ -27,25 +26,26 @@ use crate::tools::{
     ToolRegistry,
 };
 
-const UNSUPPORTED: &str = "does not support yet";
-const MISMATCH: &str = "is not what was approved";
-const PROTECTED: &str = "is inside a protected path";
+pub(super) const MISMATCH: &str = "is not what was approved";
+pub(super) const PROTECTED: &str = "is inside a protected path";
 const UNRESOLVED: &str = "Unable to resolve";
 
-const ROUTES: [Route; 3] = [Route::Batch, Route::PerCall, Route::Child];
+pub(super) const ROUTES: [Route; 3] = [Route::Batch, Route::PerCall, Route::Child];
 
 /// `work` is the workspace, `shared` an extra read root, `private` protected,
-/// and `missing/Task` protected but not there yet. `outside` is none of these.
-struct Files {
-    root: PathBuf,
+/// `missing/Task` protected but not there yet, and `home` the home directory.
+/// `outside` is none of these.
+pub(super) struct Files {
+    pub(super) root: PathBuf,
     _dir: TempDir,
 }
 
 impl Files {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(dir.path()).unwrap();
         for (path, text) in [
+            ("home/notes.txt", "notes\n"),
             ("work/in.txt", "inside\n"),
             ("outside/a.txt", "a\n"),
             ("outside/b.txt", "b\n"),
@@ -69,16 +69,16 @@ impl Files {
         files
     }
 
-    fn path(&self, relative: &str) -> PathBuf {
+    pub(super) fn path(&self, relative: &str) -> PathBuf {
         self.root.join(relative)
     }
 
-    fn text(&self, relative: &str) -> String {
+    pub(super) fn text(&self, relative: &str) -> String {
         self.path(relative).to_str().unwrap().to_string()
     }
 
     /// Point `link` at `target`, replacing what is there.
-    fn link(&self, link: &str, target: &str) {
+    pub(super) fn link(&self, link: &str, target: &str) {
         let link = self.path(link);
         if link.is_dir() && !link.is_symlink() {
             fs::remove_dir_all(&link).unwrap();
@@ -88,16 +88,21 @@ impl Files {
         symlink(self.path(target), link).unwrap();
     }
 
-    fn context(&self, mode: ExternalAccessMode, policy: ApprovalPolicy) -> ExecutionContext {
+    pub(super) fn context(
+        &self,
+        mode: ExternalAccessMode,
+        policy: ApprovalPolicy,
+    ) -> ExecutionContext {
         let execution_policy = ExecutionPolicy::default();
         execution_policy.set_approval(policy);
         ExecutionContext::with_policy(self.path("work"), execution_policy)
             .with_read_roots(vec![self.path("shared")])
             .with_protected_roots(vec![self.path("private"), self.path("missing/Task")])
+            .with_home_dir(&self.path("home"))
             .with_external_access(mode)
     }
 
-    async fn session(&self, route: Route, turns: Vec<Vec<ToolCall>>) -> Session {
+    pub(super) async fn session(&self, route: Route, turns: Vec<Vec<ToolCall>>) -> Session {
         self.session_with(
             route,
             ExternalAccessMode::ScopedApprovalInteractive,
@@ -114,29 +119,31 @@ impl Files {
         policy: ApprovalPolicy,
         turns: Vec<Vec<ToolCall>>,
     ) -> Session {
-        let store = tempfile::tempdir_in(self.path("stores")).unwrap().keep();
         let context = self.context(mode, policy);
-        self.session_in(&store, route, context, turns).await
+        self.session_in(&self.new_store(), route, context, turns)
+            .await
     }
 
-    async fn session_in(
+    pub(super) fn new_store(&self) -> PathBuf {
+        tempfile::tempdir_in(self.path("stores")).unwrap().keep()
+    }
+
+    pub(super) async fn session_in(
         &self,
         store: &Path,
         route: Route,
         context: ExecutionContext,
         turns: Vec<Vec<ToolCall>>,
     ) -> Session {
-        let mut tools: ToolRegistry = Registry::new();
-        tools.add(Arc::new(ReadFileTool));
-        tools.add(Arc::new(ListDirectoryTool));
-        tools.add(Arc::new(SearchFilesTool));
-        tools.add(Arc::new(EditFileTool));
-        tools.add(Arc::new(WriteFileTool));
-        Session::launch(route, store, context, tools, &[], turns).await
+        Session::launch(route, store, context, file_tools(), &[], turns).await
     }
 
     /// Everything on disk except the session stores.
-    fn snapshot(&self) -> BTreeMap<PathBuf, String> {
+    pub(super) fn snapshot(&self) -> BTreeMap<PathBuf, String> {
+        Self::snapshot_of(&self.root)
+    }
+
+    pub(super) fn snapshot_of(root: &Path) -> BTreeMap<PathBuf, String> {
         fn visit(dir: &Path, seen: &mut BTreeMap<PathBuf, String>) {
             for entry in fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
@@ -148,19 +155,31 @@ impl Files {
                 } else if path.is_dir() {
                     visit(&path, seen);
                     "directory".to_string()
-                } else {
+                } else if path.is_file() {
                     fs::read_to_string(&path).unwrap()
+                } else {
+                    "special".to_string()
                 };
                 seen.insert(path, content);
             }
         }
         let mut seen = BTreeMap::new();
-        visit(&self.root, &mut seen);
+        visit(root, &mut seen);
         seen
     }
 }
 
-fn call(id: &str, tool: &str, args: Value) -> ToolCall {
+pub(super) fn file_tools() -> ToolRegistry {
+    let mut tools: ToolRegistry = Registry::new();
+    tools.add(Arc::new(ReadFileTool));
+    tools.add(Arc::new(ListDirectoryTool));
+    tools.add(Arc::new(SearchFilesTool));
+    tools.add(Arc::new(EditFileTool));
+    tools.add(Arc::new(WriteFileTool));
+    tools
+}
+
+pub(super) fn call(id: &str, tool: &str, args: Value) -> ToolCall {
     ToolCall {
         id: ToolCallId::from(id),
         name: tool.to_string(),
@@ -168,11 +187,27 @@ fn call(id: &str, tool: &str, args: Value) -> ToolCall {
     }
 }
 
-fn read(id: &str, path: &str) -> ToolCall {
+pub(super) fn read(id: &str, path: &str) -> ToolCall {
     call(id, "read_file", json!({"absolute_path": path}))
 }
 
-fn write(id: &str, path: &str) -> ToolCall {
+pub(super) fn list(id: &str, path: &str) -> ToolCall {
+    call(
+        id,
+        "list_directory",
+        json!({"absolute_path": path, "max_depth": 8, "include_ignored": true}),
+    )
+}
+
+pub(super) fn search(id: &str, pattern: &str, path: &str) -> ToolCall {
+    call(
+        id,
+        "search_files",
+        json!({"pattern": pattern, "path": path, "glob": "**/*"}),
+    )
+}
+
+pub(super) fn write(id: &str, path: &str) -> ToolCall {
     call(
         id,
         "write_file",
@@ -184,7 +219,8 @@ fn edits() -> Value {
     json!([{"old_text": "a", "new_text": "changed"}])
 }
 
-fn edit(id: &str, path: &str) -> ToolCall {
+/// Replaces the first `a` of a file.
+pub(super) fn edit(id: &str, path: &str) -> ToolCall {
     call(
         id,
         "edit_file",
@@ -192,7 +228,7 @@ fn edit(id: &str, path: &str) -> ToolCall {
     )
 }
 
-fn edit_files(id: &str, paths: &[&str]) -> ToolCall {
+pub(super) fn edit_files(id: &str, paths: &[&str]) -> ToolCall {
     let files: Vec<_> = paths
         .iter()
         .map(|path| json!({"absolute_path": path, "edits": edits()}))
@@ -359,23 +395,55 @@ fn assert_asks_for(request: &Request, operation: ExternalOperation, targets: &[S
     assert_eq!(shown(view), targets, "{case}");
 }
 
+/// Why an allowed call can still fail: the tool refuses what is there, or a
+/// change to a file that this session has not read.
+const TOOL_REFUSALS: [&str; 5] = [
+    "supports regular files only",
+    "has not been read in this session",
+    "no revision evidence",
+    "appears twice in files",
+    "the root directory is not a regular file",
+];
+
 #[tokio::test]
-async fn an_external_call_asks_for_its_exact_files_and_is_refused_even_when_allowed() {
-    let files = Files::new();
-    let before = files.snapshot();
-    for (index, (call, operation, targets)) in external_calls(&files).into_iter().enumerate() {
+async fn an_allowed_external_call_asks_for_its_exact_files_and_touches_nothing_else() {
+    for index in 0..external_calls(&Files::new()).len() {
+        let files = Files::new();
+        let (call, operation, targets) = external_calls(&files).swap_remove(index);
         let route = ROUTES[index % ROUTES.len()];
         let case = format!("{} by {route:?}", described(&call));
+        let lists_the_real_root = call.name == "list_directory" && targets[0].1 == "/";
+        let before = files.snapshot();
         let mut session = files.session(route, vec![vec![call]]).await;
         let request = session.request().await;
         assert_asks_for(&request, operation, &targets, &case);
+        if lists_the_real_root {
+            continue;
+        }
         session
             .answer(route, &request, ApprovalDecision::AllowOnce)
             .await;
         session.finish().await;
-        session.assert_refused("c", UNSUPPORTED, &case);
+        if let Err(error) = session.outcome("c") {
+            assert!(
+                TOOL_REFUSALS.iter().any(|refusal| error.contains(refusal)),
+                "{case}: {error}"
+            );
+        }
         session.assert_no_rules(&case);
-        assert_eq!(files.snapshot(), before, "{case}");
+
+        let after = files.snapshot();
+        for path in before.keys().chain(after.keys()) {
+            let is_named = targets.iter().any(|(_, _, target, exists)| {
+                path == target || (!exists && target.starts_with(path))
+            });
+            let may_change = operation == ExternalOperation::Write && is_named;
+            assert!(
+                may_change || before.get(path) == after.get(path),
+                "{case} changed {}",
+                path.display()
+            );
+        }
     }
 }
 
@@ -446,20 +514,24 @@ async fn paths_that_need_no_approval_do_not_ask() {
     let mut session = files
         .session(
             Route::Batch,
-            vec![vec![
-                read("workspace", "in.txt"),
-                read("shared", &files.text("shared/lib.txt")),
-                call("list", "list_directory", json!({})),
-                call("search", "search_files", json!({"pattern": "inside"})),
-                write("new", "made/new.txt"),
-                call(
+            vec![
+                vec![
+                    read("workspace", "in.txt"),
+                    read("shared", &files.text("shared/lib.txt")),
+                    call("list", "list_directory", json!({})),
+                    call("search", "search_files", json!({"pattern": "inside"})),
+                    write("new", "made/new.txt"),
+                ],
+                // The calls of one response run at the same time, and this one
+                // needs the read to be finished.
+                vec![call(
                     "edit",
                     "edit_file",
                     json!({"absolute_path": "in.txt", "edits": [
                         {"old_text": "inside", "new_text": "edited"}
                     ]}),
-                ),
-            ]],
+                )],
+            ],
         )
         .await;
     session.finish().await;
@@ -629,16 +701,100 @@ async fn a_macos_alias_of_a_path_is_shown_as_the_real_path() {
     }
 }
 
+/// The other name of `path` that a macOS firmlink gives it.
+#[cfg(target_os = "macos")]
+fn second_name(path: &Path) -> PathBuf {
+    Path::new("/System/Volumes/Data").join(path.strip_prefix("/").unwrap())
+}
+
+/// Reading a configured root needs no approval, so nothing else would stop
+/// these calls.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_protected_folder_is_refused_under_its_second_name_in_every_mode() {
+    let files = Files::new();
+    fs::create_dir(files.path("shared/state")).unwrap();
+    fs::write(files.path("shared/state/key"), "protected needle").unwrap();
+    fs::write(files.path("shared/lib.txt"), "open needle").unwrap();
+    let shared = second_name(&files.path("shared"));
+    let text = |path: &str| shared.join(path).to_str().unwrap().to_string();
+    let root = shared.to_str().unwrap();
+    let before = files.snapshot();
+    for mode in [
+        ExternalAccessMode::RejectOutsideConfiguredRoots,
+        ExternalAccessMode::ScopedApprovalInteractive,
+    ] {
+        let context = files
+            .context(mode, ApprovalPolicy::AutoApprove)
+            .with_read_roots(vec![shared.clone()])
+            .with_protected_roots(vec![
+                files.path("shared/state"),
+                files.path("work/.missing"),
+            ]);
+        let calls = vec![
+            read("key", &text("state/key")),
+            list("state", &text("state")),
+            search("in_state", "needle", &text("state")),
+            write("missing", ".MISSING/new.txt"),
+            read("open", &text("lib.txt")),
+            list("list", root),
+            search("search", "needle", root),
+        ];
+        let mut session = files
+            .session_in(&files.new_store(), Route::Batch, context, vec![calls])
+            .await;
+        session.finish().await;
+        let case = format!("{mode:?}");
+        for id in ["key", "state", "in_state", "missing"] {
+            session.assert_refused(id, PROTECTED, &case);
+        }
+        assert_eq!(session.outcome("open"), Ok("open needle"), "{case}");
+        for id in ["list", "search"] {
+            let output = session.outcome(id).unwrap();
+            assert!(output.contains("lib.txt"), "{case}: {output}");
+            assert!(!output.contains("state"), "{case}: {output}");
+        }
+    }
+    assert_eq!(files.snapshot(), before);
+}
+
 #[tokio::test]
 async fn a_change_between_prompt_and_execution_is_refused() {
     type Issue = fn(&Files) -> ToolCall;
     type Change = fn(&Files);
     let cases: Vec<(&str, Issue, Change, &str)> = vec![
         (
-            "nothing changed",
-            |_| read("c", "link"),
-            |_| {},
-            UNSUPPORTED,
+            "another file takes the name of the file to read",
+            |files| read("c", &files.text("outside/a.txt")),
+            |files| fs::rename(files.path("outside/b.txt"), files.path("outside/a.txt")).unwrap(),
+            MISMATCH,
+        ),
+        (
+            "another file takes the name of the file to write",
+            |files| write("c", &files.text("outside/a.txt")),
+            |files| fs::rename(files.path("outside/b.txt"), files.path("outside/a.txt")).unwrap(),
+            MISMATCH,
+        ),
+        (
+            "another folder takes the name of the folder to list",
+            |files| list("c", &files.text("outside/dir")),
+            |files| {
+                fs::rename(files.path("outside/dir"), files.path("outside/old")).unwrap();
+                fs::rename(files.path("outside/dir2"), files.path("outside/dir")).unwrap();
+            },
+            MISMATCH,
+        ),
+        (
+            "the folder to search becomes a link",
+            |files| search("c", "nested", &files.text("outside/dir")),
+            |files| files.link("outside/dir", "outside/dir2"),
+            MISMATCH,
+        ),
+        (
+            "the folder to search becomes a link to a protected folder",
+            |files| search("c", "secret", &files.text("outside/dir")),
+            |files| files.link("outside/dir", "private"),
+            PROTECTED,
         ),
         (
             "a link leads to another file",
@@ -761,7 +917,7 @@ async fn an_answer_covers_only_its_own_call_and_only_once() {
         }
 
         let again = session.request().await;
-        session.assert_refused("a", UNSUPPORTED, &case);
+        assert_eq!(session.outcome("a"), Ok("a\n"), "{case}");
         session.assert_refused("b", DENIED, &case);
         assert_eq!(session.result("inside"), None, "{case}");
         session.answer(route, &again, ApprovalDecision::Deny).await;

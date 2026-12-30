@@ -18,13 +18,14 @@ use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use grep_regex::RegexMatcherBuilder;
 use grep_searcher::{BinaryDetection, MmapChoice, Searcher, SearcherBuilder, Sink, SinkMatch};
-use ignore::WalkBuilder;
 use ignore::overrides::OverrideBuilder;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::registry::Named;
 use crate::tools::external::{PathAccess, PathArgument, external_requirement};
+use crate::tools::reach::ReadTarget;
+use crate::tools::walk::{LEFT_OUT_NOTE, WalkOptions};
 use crate::tools::{ExecutionContext, ExecutionRequirement, Tool, ToolOutput, schema_json};
 
 #[derive(Deserialize, JsonSchema)]
@@ -104,7 +105,7 @@ impl Tool for SearchFilesTool {
         raw_args: &str,
         ctx: &ExecutionContext,
     ) -> crate::tools::Result<ExecutionRequirement> {
-        external_requirement(ctx, PathAccess::Read, || {
+        external_requirement(ctx, PathAccess::ReadTree, || {
             let args = SearchFilesArgs::parse(raw_args)?;
             Ok(vec![(PathArgument::Named("path"), args.path().to_string())])
         })
@@ -116,22 +117,17 @@ impl Tool for SearchFilesTool {
         ctx: &ExecutionContext,
         grant: crate::tools::ExecutionGrant,
     ) -> crate::tools::Result<ToolOutput> {
-        grant.refuse_external()?;
         let args = SearchFilesArgs::parse(raw_args)?;
-        let root = ctx.resolve_configured_read_target(args.path())?;
+        let target = grant.into_file_authority().read_target(
+            ctx,
+            PathArgument::Named("path"),
+            args.path(),
+        )?;
         let workspace_root = ctx.workspace_root().to_path_buf();
-        let protected_roots = ctx.protected_roots().to_vec();
         let output_limit = ctx.policy().max_output_bytes();
         let file_limit = ctx.policy().max_file_bytes();
         let output = tokio::task::spawn_blocking(move || {
-            search_files(
-                root,
-                args,
-                output_limit,
-                file_limit,
-                workspace_root,
-                protected_roots,
-            )
+            search_files(&target, args, output_limit, file_limit, workspace_root)
         })
         .await
         .context("search_files worker failed")??;
@@ -163,6 +159,8 @@ struct SearchResult {
     truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     next_after: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    left_out: Option<&'static str>,
 }
 
 /// A position in the sorted walk, used as the resume cursor.
@@ -203,13 +201,13 @@ impl Cursor {
 }
 
 fn search_files(
-    root: PathBuf,
+    target: &ReadTarget,
     args: SearchFilesArgs,
     output_limit: usize,
     file_limit: usize,
     workspace_root: PathBuf,
-    protected_roots: Vec<PathBuf>,
 ) -> Result<String> {
+    let root = target.as_path();
     let matcher = RegexMatcherBuilder::new()
         .case_insensitive(args.case_insensitive)
         .fixed_strings(args.fixed_strings)
@@ -219,28 +217,25 @@ fn search_files(
         .with_context(|| format!("invalid regular expression: {}", args.pattern))?;
     let resume = args.after.as_deref().map(Cursor::parse).transpose()?;
 
-    let mut builder = WalkBuilder::new(&root);
-    builder.sort_by_file_path(Path::cmp);
-    builder.filter_entry(move |entry| {
-        !protected_roots
-            .iter()
-            .any(|root| entry.path().starts_with(root))
-    });
-    if let Some(glob) = &args.glob {
-        let mut overrides = OverrideBuilder::new(&root);
-        overrides
-            .add(glob)
-            .with_context(|| format!("invalid glob: {glob}"))?;
-        builder.overrides(
-            overrides
-                .build()
-                .with_context(|| format!("invalid glob: {glob}"))?,
-        );
-    }
+    let globs = args
+        .glob
+        .as_ref()
+        .map(|glob| {
+            OverrideBuilder::new(root)
+                .add(glob)
+                .and_then(|globs| globs.build())
+                .with_context(|| format!("invalid glob: {glob}"))
+        })
+        .transpose()?;
+    let mut walk = target.walk(WalkOptions {
+        max_depth: None,
+        include_ignored: false,
+        globs,
+    })?;
 
     // Reserved up front so the envelope can never be the thing that overflows
     // the budget; sized with the widest counts this search could report.
-    let reserve = envelope_reserve(file_limit)?;
+    let reserve = envelope_reserve(file_limit, target.may_leave_out())?;
     let mut accumulator = SearchAccumulator::new(output_limit, reserve, resume.as_ref());
     let mut files_searched = 0usize;
     let mut searcher = SearcherBuilder::new()
@@ -252,21 +247,18 @@ fn search_files(
         .memory_map(MmapChoice::never())
         .build();
 
-    'walk: for entry in builder.build() {
+    'walk: for entry in walk.by_ref() {
         let entry = entry?;
-        if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+        if !entry.is_file() {
             continue;
         }
         let path = entry.path();
         // Generated bundles and vendored blobs are the usual occupants of the
         // large end of a tree, and searching them is rarely what was meant.
-        if entry
-            .metadata()
-            .is_ok_and(|data| data.len() > file_limit as u64)
-        {
+        if entry.size().is_some_and(|size| size > file_limit as u64) {
             continue;
         }
-        let display = relative(path, &root, &workspace_root);
+        let display = relative(path, root, &workspace_root);
         if let Some(resume) = &resume
             && resume.covers(&display, usize::MAX)
             && display != resume.path
@@ -276,7 +268,10 @@ fn search_files(
         files_searched += 1;
 
         let mut sink = MatchSink::new(&display, args.files_only, &mut accumulator);
-        if let Err(error) = searcher.search_path(&matcher, path, &mut sink) {
+        let searched = entry
+            .open()
+            .and_then(|file| searcher.search_file(&matcher, &file, &mut sink));
+        if let Err(error) = searched {
             match error.kind() {
                 io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied => {
                     sink.rollback_file();
@@ -308,6 +303,7 @@ fn search_files(
         binary_files_skipped: accumulator.binary_files_skipped,
         truncated: accumulator.truncated,
         next_after: accumulator.next_after,
+        left_out: walk.left_out().then_some(LEFT_OUT_NOTE),
     })?)
 }
 
@@ -324,7 +320,7 @@ pub fn benchmark_search_files(
     let root: PathBuf = root.into();
     let workspace_root = root.clone();
     search_files(
-        root,
+        &ReadTarget::for_benchmark(root),
         SearchFilesArgs {
             pattern: pattern.into(),
             glob: None,
@@ -338,7 +334,6 @@ pub fn benchmark_search_files(
         output_limit,
         file_limit,
         workspace_root,
-        Vec::new(),
     )
 }
 
@@ -519,7 +514,7 @@ const CURSOR_OVERHEAD: usize = 40;
 /// the path it names and is charged at the point of truncation. Sized with
 /// counts no search can exceed: a match needs at least a byte, so `file_limit`
 /// bounds every count's decimal width.
-fn envelope_reserve(file_limit: usize) -> Result<usize> {
+fn envelope_reserve(file_limit: usize, may_leave_out: bool) -> Result<usize> {
     let widest = serde_json::to_string(&SearchResult {
         matches: Vec::new(),
         files_matched: file_limit,
@@ -527,6 +522,7 @@ fn envelope_reserve(file_limit: usize) -> Result<usize> {
         binary_files_skipped: file_limit,
         truncated: true,
         next_after: None,
+        left_out: may_leave_out.then_some(LEFT_OUT_NOTE),
     })?;
     Ok(widest.len())
 }
@@ -949,7 +945,7 @@ mod tests {
 
     #[test]
     fn dense_match_sink_stops_at_the_output_budget() {
-        let reserve = envelope_reserve(1024 * 1024).unwrap();
+        let reserve = envelope_reserve(1024 * 1024, false).unwrap();
         let mut accumulator = SearchAccumulator::new(512, reserve, None);
         let mut accepted = 0;
         for line in 1..=1_000_000 {

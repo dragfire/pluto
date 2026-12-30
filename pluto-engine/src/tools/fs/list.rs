@@ -15,12 +15,13 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
-use ignore::WalkBuilder;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::registry::Named;
 use crate::tools::external::{PathAccess, PathArgument, external_requirement};
+use crate::tools::reach::ReadTarget;
+use crate::tools::walk::{LEFT_OUT_NOTE, WalkOptions};
 use crate::tools::{ExecutionContext, ExecutionRequirement, Tool, ToolOutput, schema_json};
 
 /// Depth ceiling. Beyond this a listing stops being a listing — it is a
@@ -96,7 +97,7 @@ impl Tool for ListDirectoryTool {
         raw_args: &str,
         ctx: &ExecutionContext,
     ) -> crate::tools::Result<ExecutionRequirement> {
-        external_requirement(ctx, PathAccess::Read, || {
+        external_requirement(ctx, PathAccess::ReadTree, || {
             let args = ListDirectoryArgs::parse(raw_args)?;
             Ok(vec![(
                 PathArgument::Named("absolute_path"),
@@ -111,22 +112,16 @@ impl Tool for ListDirectoryTool {
         ctx: &ExecutionContext,
         grant: crate::tools::ExecutionGrant,
     ) -> crate::tools::Result<ToolOutput> {
-        grant.refuse_external()?;
         let args = ListDirectoryArgs::parse(raw_args)?;
-        let depth = args.depth();
-        let root = ctx.resolve_configured_read_target(args.path())?;
+        let target = grant.into_file_authority().read_target(
+            ctx,
+            PathArgument::Named("absolute_path"),
+            args.path(),
+        )?;
         let workspace_root = ctx.workspace_root().to_path_buf();
-        let protected_roots = ctx.protected_roots().to_vec();
         let output_limit = ctx.policy().max_output_bytes();
         let output = tokio::task::spawn_blocking(move || {
-            list_directory(
-                root,
-                args,
-                depth,
-                output_limit,
-                workspace_root,
-                protected_roots,
-            )
+            list_directory(&target, args, output_limit, workspace_root)
         })
         .await
         .context("list_directory worker failed")??;
@@ -148,37 +143,29 @@ struct Listing {
     directories: usize,
     files: usize,
     truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    left_out: Option<&'static str>,
 }
 
 fn list_directory(
-    root: PathBuf,
+    target: &ReadTarget,
     args: ListDirectoryArgs,
-    depth: usize,
     output_limit: usize,
     workspace_root: PathBuf,
-    protected_roots: Vec<PathBuf>,
 ) -> Result<String> {
+    let root = target.as_path();
     ensure!(
-        root.is_dir(),
+        target.is_dir(),
         "list_directory supports directories only; {} is not one",
         root.display()
     );
+    let mut walk = target.walk(WalkOptions {
+        max_depth: Some(args.depth()),
+        include_ignored: args.include_ignored,
+        globs: None,
+    })?;
 
-    let mut builder = WalkBuilder::new(&root);
-    builder.sort_by_file_path(Path::cmp);
-    builder.max_depth(Some(depth));
-    if args.include_ignored {
-        builder.standard_filters(false);
-    } else {
-        builder.hidden(true);
-    }
-    builder.filter_entry(move |entry| {
-        !protected_roots
-            .iter()
-            .any(|root| entry.path().starts_with(root))
-    });
-
-    let reserve = envelope_reserve()?;
+    let reserve = envelope_reserve(target.may_leave_out())?;
     let mut entries = Vec::new();
     // Bytes the serialized `entries` array will occupy, charged per entry as
     // its *escaped* length: a path holding a tab or a quote costs more inside
@@ -188,24 +175,24 @@ fn list_directory(
     let mut files = 0usize;
     let mut truncated = false;
 
-    for entry in builder.build() {
+    for entry in walk.by_ref() {
         let entry = entry?;
-        // The walk yields the root itself at depth 0, which is the thing being
-        // listed rather than an entry in it.
+        // The walk can yield the root itself at depth 0, which is the thing
+        // being listed rather than an entry in it.
         if entry.depth() == 0 {
             continue;
         }
-        let is_dir = entry.file_type().is_some_and(|kind| kind.is_dir());
-        let display = relative(entry.path(), &root, &workspace_root);
+        let is_dir = entry.is_dir();
+        let display = relative(entry.path(), root, &workspace_root);
         let line = if is_dir {
             format!("{display}/")
         } else {
             // A missing size is not worth failing a listing over: the entry
             // exists, which is what was asked. It reads as `-` rather than 0,
             // so an unreadable file is never mistaken for an empty one.
-            match entry.metadata() {
-                Ok(data) => format!("{display}\t{}", data.len()),
-                Err(_) => format!("{display}\t-"),
+            match entry.size() {
+                Some(size) => format!("{display}\t{size}"),
+                None => format!("{display}\t-"),
             }
         };
         // The serialized entry plus the comma that will separate it.
@@ -234,6 +221,7 @@ fn list_directory(
         directories,
         files,
         truncated,
+        left_out: walk.left_out().then_some(LEFT_OUT_NOTE),
     })?)
 }
 
@@ -253,12 +241,13 @@ fn relative(path: &Path, root: &Path, workspace_root: &Path) -> String {
 /// the thing that overflows the budget. `usize::MAX` bounds every count's
 /// decimal width, which is what makes this an upper bound rather than an
 /// estimate.
-fn envelope_reserve() -> Result<usize> {
+fn envelope_reserve(may_leave_out: bool) -> Result<usize> {
     let widest = serde_json::to_string(&Listing {
         entries: Vec::new(),
         directories: usize::MAX,
         files: usize::MAX,
         truncated: true,
+        left_out: may_leave_out.then_some(LEFT_OUT_NOTE),
     })?;
     Ok(widest.len())
 }

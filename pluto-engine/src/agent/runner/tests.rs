@@ -790,6 +790,7 @@ async fn cancellation_while_waiting_for_compaction_ack_stops_before_primary_requ
         super::LlmTaskControls {
             model_silence_timeout: Duration::from_secs(5),
             attempts: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            requirements: Default::default(),
             token_ceiling: None,
             source_usage: Arc::new(std::sync::Mutex::new(crate::agent::BudgetUsage::default())),
         },

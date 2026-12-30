@@ -2,13 +2,22 @@
 //!
 //! One module per tool — [`read`], [`write`], [`edit`], [`list`] — over the common
 //! guarantees that make a mutation safe: a per-path lock, a re-validation of
-//! the target against the workspace immediately before the rename, and the
-//! digest check that turns a stale edit into an error instead of a silent
+//! the target against its [`TargetBoundary`] immediately before the rename, and
+//! the digest check that turns a stale edit into an error instead of a silent
 //! overwrite. Those live here because the invariant is shared, not per-tool.
 //!
-//! # What the path checks do not guarantee
+//! # External files
 //!
-//! Every check here resolves a *pathname* and then acts on that pathname
+//! A file the user approved outside the workspace takes the same path through
+//! these workers. Its boundary opens, creates, and renames through directories
+//! that are held open, and it compares the file with the approved one. One gap
+//! remains, because no rename can be conditional on what it replaces: a file
+//! that another process puts at the target between the last look at it and the
+//! rename right after is overwritten. A file approved as new is never replaced.
+//!
+//! # What the workspace checks do not guarantee
+//!
+//! Every workspace check resolves a *pathname* and then acts on that pathname
 //! later. Between the two, another process can replace a directory in the
 //! path with a symlink, so a name that resolved inside the workspace can name
 //! something else by the time it is opened or renamed over. Re-validating
@@ -61,6 +70,7 @@ use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
 use super::context::TargetBoundary;
+use crate::access::lies_in_any;
 use crate::identity::WriterId;
 use crate::tools::diff;
 
@@ -171,14 +181,17 @@ fn stage<'a>(
     let parent = target.parent().context("target has no parent directory")?;
     // Before the temporary exists, so a swapped parent never receives content.
     revalidate_target(boundary, target)?;
-    let mut temporary = NamedTempFile::new_in(parent)?;
+    let mut temporary = match boundary {
+        TargetBoundary::WorkspaceRoot { .. } => NamedTempFile::new_in(parent)?,
+        TargetBoundary::ExternalFile(file) => file.create_staged()?,
+    };
     temporary.write_all(content)?;
     if let Some(permissions) = permissions {
         temporary.as_file().set_permissions(permissions)?;
     }
     temporary.as_file().sync_all()?;
     revalidate_target(boundary, target)?;
-    check_expected_digest(target, expected_sha256)?;
+    check_expected_digest(boundary, target, expected_sha256)?;
     Ok(Staged {
         target,
         temporary,
@@ -220,40 +233,56 @@ impl Staged<'_> {
     /// sequence an acceptable stand-in for a transaction. The caller reports
     /// what did and did not land; see `commit_all`.
     fn commit(self) -> std::result::Result<(), CommitFailure> {
+        #[cfg(test)]
+        super::race::reached(super::race::Moment::Commit, self.target);
         revalidate_target(&self.boundary, self.target).map_err(CommitFailure::NotApplied)?;
-        check_expected_digest(self.target, self.expected_sha256.as_deref())
+        check_expected_digest(&self.boundary, self.target, self.expected_sha256.as_deref())
             .map_err(CommitFailure::NotApplied)?;
-        let parent = self
-            .target
-            .parent()
-            .context("target has no parent directory")
-            .map_err(CommitFailure::NotApplied)?;
-        if self.create_new {
-            self.temporary
-                .persist_noclobber(self.target)
-                .map_err(|error| CommitFailure::NotApplied(error.into()))?;
-        } else {
-            self.temporary
-                .persist(self.target)
-                .map_err(|error| CommitFailure::NotApplied(error.into()))?;
-        }
-        // Past this point the rename has landed and the target has changed.
-        // Anything that fails from here is a durability problem, never an
-        // "it did not happen" — reporting it as the latter tells the model to
-        // re-read a file it already changed.
-        #[cfg(unix)]
-        File::open(parent)
-            .and_then(|directory| directory.sync_all())
-            .map_err(|error| {
-                CommitFailure::AppliedNotDurable(anyhow::Error::new(error).context(
-                    "the rename landed but the parent directory could not be fsynced; the new \
-                     content is visible but may not survive a power loss",
-                ))
-            })?;
-        #[cfg(not(unix))]
-        let _ = parent;
-        Ok(())
+        // Past the rename the target has changed. Anything that fails from
+        // there is a durability problem, never an "it did not happen" —
+        // reporting it as the latter tells the model to re-read a file it
+        // already changed.
+        let synced = match &self.boundary {
+            TargetBoundary::WorkspaceRoot { .. } => {
+                let parent = self
+                    .target
+                    .parent()
+                    .context("target has no parent directory")
+                    .map_err(CommitFailure::NotApplied)?;
+                if self.create_new {
+                    self.temporary
+                        .persist_noclobber(self.target)
+                        .map_err(|error| CommitFailure::NotApplied(error.into()))?;
+                } else {
+                    self.temporary
+                        .persist(self.target)
+                        .map_err(|error| CommitFailure::NotApplied(error.into()))?;
+                }
+                sync_directory(parent)
+            }
+            TargetBoundary::ExternalFile(file) => file
+                .persist(self.temporary)
+                .map_err(CommitFailure::NotApplied)?
+                .sync(),
+        };
+        synced.map_err(|error| {
+            CommitFailure::AppliedNotDurable(anyhow::Error::new(error).context(
+                "the rename landed but the parent directory could not be fsynced; the new \
+                 content is visible but may not survive a power loss",
+            ))
+        })
     }
+}
+
+#[cfg(unix)]
+fn sync_directory(path: &Path) -> std::io::Result<()> {
+    File::open(path)?.sync_all()
+}
+
+/// A directory cannot be synced on these platforms.
+#[cfg(not(unix))]
+fn sync_directory(_path: &Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 /// Commit a whole batch, naming precisely what landed if one rename fails.
@@ -316,6 +345,40 @@ fn revalidate_target(boundary: &TargetBoundary, target: &Path) -> Result<()> {
             root,
             protected_roots,
         } => revalidate_within_root(root, protected_roots, target),
+        TargetBoundary::ExternalFile(file) => file.revalidate(target).map(drop),
+    }
+}
+
+/// Whether the write replaces something. An external file is held to what the
+/// user was told, whatever is there now.
+fn is_occupied(boundary: &TargetBoundary, target: &Path) -> bool {
+    match boundary {
+        TargetBoundary::WorkspaceRoot { .. } => target.exists(),
+        TargetBoundary::ExternalFile(file) => !file.is_new(),
+    }
+}
+
+/// The file to change, or `None` if it is not a regular one.
+fn open_existing(boundary: &TargetBoundary, target: &Path) -> Result<Option<(File, fs::Metadata)>> {
+    match boundary {
+        TargetBoundary::WorkspaceRoot { .. } => {
+            let metadata = fs::metadata(target)?;
+            if !metadata.is_file() {
+                return Ok(None);
+            }
+            Ok(Some((File::open(target)?, metadata)))
+        }
+        TargetBoundary::ExternalFile(file) => file.open(),
+    }
+}
+
+fn current_digest(boundary: &TargetBoundary, target: &Path) -> Result<String> {
+    match boundary {
+        TargetBoundary::WorkspaceRoot { .. } => sha256_file(target),
+        TargetBoundary::ExternalFile(file) => {
+            let (file, _) = file.open()?.context("the target is not a regular file")?;
+            sha256_reader(file)
+        }
     }
 }
 
@@ -349,36 +412,39 @@ fn revalidate_within_root(
 
 fn ensure_unprotected(protected_roots: &[PathBuf], resolved: &Path, target: &Path) -> Result<()> {
     ensure!(
-        !protected_roots
-            .iter()
-            .any(|root| resolved.starts_with(root)),
+        !lies_in_any(resolved, protected_roots),
         "Permission denied: '{}' is inside a protected path",
         target.display()
     );
     Ok(())
 }
 
-fn ensure_within_boundary(boundary: &TargetBoundary, resolved: &Path, target: &Path) -> Result<()> {
-    match boundary {
-        TargetBoundary::WorkspaceRoot {
-            root,
-            protected_roots,
-        } => {
-            ensure!(
-                resolved.starts_with(root),
-                "target parent resolves outside workspace"
-            );
-            ensure_unprotected(protected_roots, resolved, target)
-        }
-    }
+fn ensure_within_root(
+    root: &Path,
+    protected_roots: &[PathBuf],
+    resolved: &Path,
+    target: &Path,
+) -> Result<()> {
+    ensure!(
+        resolved.starts_with(root),
+        "target parent resolves outside workspace"
+    );
+    ensure_unprotected(protected_roots, resolved, target)
 }
 
 /// Creates the missing directories above `target`, refusing before the first
 /// one if the path no longer stays inside the boundary.
 ///
-/// A swap between a check and its `mkdir` is still possible: closing that needs
-/// `openat`-relative creation.
+/// In the workspace, a swap between a check and its `mkdir` is still possible:
+/// closing that needs `openat`-relative creation.
 fn create_parent_dirs(boundary: &TargetBoundary, target: &Path) -> Result<()> {
+    let (root, protected_roots) = match boundary {
+        TargetBoundary::WorkspaceRoot {
+            root,
+            protected_roots,
+        } => (root, protected_roots),
+        TargetBoundary::ExternalFile(file) => return file.create_parent_dirs(),
+    };
     let parent = target.parent().context("target has no parent")?;
     let mut ancestor = parent;
     let mut missing = Vec::new();
@@ -400,12 +466,12 @@ fn create_parent_dirs(boundary: &TargetBoundary, target: &Path) -> Result<()> {
     let mut destination = canonicalize(ancestor)?;
     destination.extend(missing.iter().rev());
     destination.push(target.file_name().context("target has no file name")?);
-    ensure_within_boundary(boundary, &destination, target)?;
+    ensure_within_root(root, protected_roots, &destination, target)?;
 
     let mut current = ancestor.to_path_buf();
     for name in missing.iter().rev() {
         current = canonicalize(&current)?.join(name);
-        ensure_within_boundary(boundary, &current, target)?;
+        ensure_within_root(root, protected_roots, &current, target)?;
         match fs::create_dir(&current) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -437,9 +503,13 @@ fn validate_digest(digest: Option<&str>) -> Result<()> {
 /// therefore names the window rather than blaming the caller — reaching it
 /// means the file changed after this operation read it, which is exactly the
 /// write that must not be silently discarded.
-fn check_expected_digest(path: &Path, expected: Option<&str>) -> Result<()> {
+fn check_expected_digest(
+    boundary: &TargetBoundary,
+    path: &Path,
+    expected: Option<&str>,
+) -> Result<()> {
     if let Some(expected) = expected {
-        let actual = sha256_file(path)?;
+        let actual = current_digest(boundary, path)?;
         ensure!(
             actual.eq_ignore_ascii_case(expected),
             "SHA-256 conflict on {}: expected {expected}, found {actual}. The file changed \
@@ -465,6 +535,7 @@ fn check_expected_digest(path: &Path, expected: Option<&str>) -> Result<()> {
 /// `known` is the ledger's digest for the path, read under the same mutation
 /// lock as `path` itself, so "unchanged" is a claim about one instant.
 fn check_expected_digest_preflight(
+    boundary: &TargetBoundary,
     path: &Path,
     expected: Option<&str>,
     known: Option<&str>,
@@ -472,7 +543,7 @@ fn check_expected_digest_preflight(
     let Some(expected) = expected else {
         return Ok(());
     };
-    let actual = sha256_file(path)?;
+    let actual = current_digest(boundary, path)?;
     if actual.eq_ignore_ascii_case(expected) {
         return Ok(());
     }
@@ -500,13 +571,14 @@ fn check_expected_digest_preflight(
 /// matching session revision evidence is sufficient; a missing or stale
 /// record must not turn a serialized write into a silent lost update.
 fn check_overwrite_revision(
+    boundary: &TargetBoundary,
     path: &Path,
     expected: Option<&str>,
     known: Option<&str>,
     actual: &str,
 ) -> Result<()> {
     if expected.is_some() {
-        return check_expected_digest_preflight(path, expected, known);
+        return check_expected_digest_preflight(boundary, path, expected, known);
     }
     match known {
         Some(known) if known.eq_ignore_ascii_case(actual) => Ok(()),
@@ -524,7 +596,11 @@ fn check_overwrite_revision(
 }
 
 fn sha256_file(path: &Path) -> Result<String> {
-    let mut reader = BufReader::new(File::open(path)?);
+    sha256_reader(File::open(path)?)
+}
+
+fn sha256_reader(file: File) -> Result<String> {
+    let mut reader = BufReader::new(file);
     let mut hasher = Sha256::new();
     let mut buffer = [0_u8; 64 * 1024];
     loop {
@@ -548,8 +624,7 @@ fn sha256_bytes(bytes: &[u8]) -> String {
 /// and the read, and a mutation tool reads the pre-image of a file it does not
 /// control. The extra byte is what distinguishes "exactly at the limit" from
 /// "over it".
-fn read_within_limit(path: &Path, limit: usize) -> Result<Vec<u8>> {
-    let file = File::open(path)?;
+fn read_within_limit(file: File, limit: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
     ensure!(

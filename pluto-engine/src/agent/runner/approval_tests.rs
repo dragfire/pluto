@@ -16,12 +16,13 @@ use super::approval::{
 };
 use super::turn::TurnState;
 use super::{AgentRunner, Result};
-use crate::access::ExternalAccessMode;
+use crate::access::{ExternalAccessMode, ReadScopeDisplay};
 use crate::agent::child::ChildTerminalCause;
 use crate::agent::{
     AgentEvent, AgentInput, AgentSpec, AgentState, ApprovalCall, ApprovalDecision,
     ChildActivitySink, OneRunActor, PromptTurnBudget, ToolFilter, ToolStatus,
 };
+use crate::context::SessionPromptSnapshot;
 use crate::history::{History, HistoryError, Message, MessageId, SessionSelector};
 use crate::identity::{OperationId, SubagentId};
 use crate::providers::{
@@ -43,7 +44,7 @@ const WAIT: Duration = Duration::from_secs(8);
 const TARGET: &str = "same-target";
 pub(super) const SESSION: &str = "approval-session";
 pub(super) const DENIED: &str = "user denied host execution";
-const REJECTED: &str = "did not match what was offered";
+pub(super) const REJECTED: &str = "did not match what was offered";
 
 const DECISIONS: [ApprovalDecision; 4] = [
     ApprovalDecision::AllowOnce,
@@ -75,8 +76,14 @@ fn is_offered(reason: ApprovalReason, decision: ApprovalDecision) -> bool {
     }
 }
 
+type Requests = Arc<Mutex<Vec<Vec<Message>>>>;
+
 #[derive(Debug)]
-struct Script(Mutex<VecDeque<Vec<ToolCall>>>);
+struct Script {
+    turns: Mutex<VecDeque<Vec<ToolCall>>>,
+    /// What the model was sent each time.
+    requests: Requests,
+}
 
 impl Named for Script {
     fn name(&self) -> &'static str {
@@ -88,11 +95,12 @@ impl Named for Script {
 impl LlmProvider for Script {
     async fn stream(
         &self,
-        _history: &[Message],
+        history: &[Message],
         _tools: &[Value],
         _options: LlmRequestOptions,
     ) -> crate::providers::Result<TokenStream> {
-        let (event, stop_reason) = match self.0.lock().unwrap().pop_front() {
+        self.requests.lock().unwrap().push(history.to_vec());
+        let (event, stop_reason) = match self.turns.lock().unwrap().pop_front() {
             Some(calls) => (StreamEvent::ToolCalls(calls), StopReason::ToolCalls),
             None => (
                 StreamEvent::TextChunk("done".to_string()),
@@ -143,7 +151,7 @@ impl Tool for ProbeTool {
         let args: ProbeArgs = serde_json::from_str(raw_args)?;
         let access = match args.reason {
             None => return Ok(ExecutionRequirement::Sandboxed),
-            Some(ApprovalReason::ExternalFileRead) => PathAccess::Read,
+            Some(ApprovalReason::ExternalFileRead) => PathAccess::ReadFile,
             Some(ApprovalReason::ExternalFileWrite) => PathAccess::Write,
             Some(reason) => {
                 return Ok(ExecutionRequirement::HostApproval(
@@ -211,6 +219,9 @@ pub(super) struct Session {
     events: mpsc::Receiver<AgentEvent>,
     ran: Arc<Mutex<Vec<String>>>,
     results: Vec<(String, ToolStatus, String)>,
+    /// Every event so far, as text.
+    pub(super) seen: String,
+    pub(super) requests: Requests,
     pub(super) root: Option<JoinHandle<Result<()>>>,
     child: Option<OneRunActor>,
     child_end: Option<ChildTerminalCause>,
@@ -238,9 +249,22 @@ impl Session {
         route: Route,
         dir: &Path,
         context: ExecutionContext,
+        tools: ToolRegistry,
+        rules: &[PermissionRule],
+        turns: Vec<Vec<ToolCall>>,
+    ) -> Self {
+        let prompt = Arc::default();
+        Self::launch_with(route, dir, context, tools, rules, turns, prompt).await
+    }
+
+    pub(super) async fn launch_with(
+        route: Route,
+        dir: &Path,
+        context: ExecutionContext,
         mut tools: ToolRegistry,
         rules: &[PermissionRule],
         turns: Vec<Vec<ToolCall>>,
+        prompt: Arc<SessionPromptSnapshot>,
     ) -> Self {
         let store = Arc::new(History::connect(dir.join("pluto.db")).await.unwrap());
         store
@@ -250,7 +274,11 @@ impl Session {
         let ran = Arc::new(Mutex::new(Vec::new()));
         tools.add(Arc::new(ProbeTool(Arc::clone(&ran))));
         let mut providers: LlmProviderRegistry = Registry::new();
-        providers.add(Arc::new(Script(Mutex::new(turns.into()))));
+        let requests = Requests::default();
+        providers.add(Arc::new(Script {
+            turns: Mutex::new(turns.into()),
+            requests: Arc::clone(&requests),
+        }));
         let (event_tx, events) = mpsc::channel(256);
         let (input_tx, input_rx) = mpsc::channel(64);
         let mut runner = AgentRunner::new(
@@ -268,7 +296,8 @@ impl Session {
                 budget: PromptTurnBudget::default(),
                 max_history_bytes: None,
             }),
-        );
+        )
+        .with_prompt_snapshot(prompt);
         for rule in rules {
             runner.grants.add_session(rule.clone());
         }
@@ -283,6 +312,8 @@ impl Session {
                 events,
                 ran,
                 results: Vec::new(),
+                seen: String::new(),
+                requests,
                 root: Some(root),
                 child: None,
                 child_end: None,
@@ -318,6 +349,8 @@ impl Session {
             events: child.take_events().unwrap(),
             ran,
             results: Vec::new(),
+            seen: String::new(),
+            requests,
             root: None,
             child: Some(child),
             child_end: None,
@@ -349,7 +382,9 @@ impl Session {
     pub(super) async fn step(&mut self) -> Step {
         let step = tokio::time::timeout(WAIT, async {
             loop {
-                match self.next_event().await {
+                let event = self.next_event().await;
+                self.seen.push_str(&format!("{event:?}\n"));
+                match event {
                     Some(AgentEvent::ApprovalRequested {
                         issuing_message_id,
                         request_id,
@@ -462,12 +497,20 @@ impl Session {
 
     /// The error text of each call that failed, and `None` for each that ran.
     pub(super) fn result(&self, id: &str) -> Option<&str> {
+        self.outcome(id).err()
+    }
+
+    /// What the call `id` returned: its output, or its error text.
+    pub(super) fn outcome(&self, id: &str) -> std::result::Result<&str, &str> {
         let (_, status, output) = self
             .results
             .iter()
             .find(|(result, ..)| result == id)
             .unwrap_or_else(|| panic!("no result for {id}: {:?}", self.results));
-        (*status == ToolStatus::Err).then_some(output.as_str())
+        match status {
+            ToolStatus::Ok => Ok(output),
+            ToolStatus::Err | ToolStatus::Cancelled => Err(output),
+        }
     }
 
     /// Every error of a call id that several responses reuse.
@@ -510,7 +553,7 @@ async fn database(dir: &Path) -> sqlx::SqlitePool {
 }
 
 /// Counts rows directly, because the listing hides the rows it ignores.
-async fn stored_rows(dir: &Path) -> i64 {
+pub(super) async fn stored_rows(dir: &Path) -> i64 {
     let pool = database(dir).await;
     let rows = sqlx::query_scalar("SELECT COUNT(*) FROM permission_grants")
         .fetch_one(&pool)
@@ -1150,6 +1193,7 @@ fn requirement_for(reason: ApprovalReason) -> ExecutionRequirement {
         ExecutionRequirement::ExternalFilesystem(ExternalFilesystemRequest::for_test(
             operation,
             vec![(PathArgument::Named("path"), "file", target)],
+            None,
         ))
     };
     match reason {
@@ -1163,7 +1207,7 @@ fn open_request(call: &ToolCall, reason: ApprovalReason) -> PendingApproval {
     PendingApproval::new(
         MessageId::from(1),
         ToolCallId::from("request"),
-        vec![WaitingCall::new(call, requirement_for(reason)).unwrap()],
+        vec![WaitingCall::new(call, requirement_for(reason), ReadScopeDisplay::Shown).unwrap()],
     )
 }
 

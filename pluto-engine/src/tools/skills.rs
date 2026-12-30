@@ -125,11 +125,7 @@ fn sandbox_note(
     ctx: &ExecutionContext,
     offered: Offered,
 ) -> Option<&'static str> {
-    let protected = ctx
-        .protected_roots()
-        .iter()
-        .any(|root| entry.root().starts_with(root));
-    if !offered.bash || !protected {
+    if !offered.bash || !ctx.is_protected(entry.root()) {
         return None;
     }
     match ctx.policy().sandbox() {

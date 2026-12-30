@@ -5,13 +5,22 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Duration;
 
-use crate::access::{ExternalAccessMode, lies_under_alias_of, normalize_protected_roots};
+use crate::access::{
+    ExternalAccessMode, ReadScopeDisplay, contains, lies_in_any, normalize_protected_root,
+    normalize_protected_roots,
+};
 use crate::identity::{SubagentId, WriterId};
+use crate::pinned::FileIdentity;
 
+use super::TouchedFile;
 use super::background::BackgroundCommandManager;
-use super::external::{CanonicalTarget, PathAccess};
+use super::external::{
+    Anchor, CanonicalTarget, ExternalPath, ExternalReadGrant, ExternalReadScopes, PathAccess,
+};
+use super::lookup::PathLookups;
 use super::plan::{PlanLedger, PlanLedgerHandle};
-use super::sandbox::{ExternalRunnerConfig, SandboxBackend};
+use super::reach::ApprovedFile;
+use super::sandbox::{ExternalRunnerConfig, SandboxBackend, credential_paths};
 use super::session_changes::{ChangeLedger, ChangeLedgerHandle};
 
 const DEFAULT_MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
@@ -323,6 +332,13 @@ fn resolve_visibility(previous: Option<&ReadRecord>, digest: &str, evidence: Rea
 /// left the rest authorized after a trim elided the result that showed them.
 type ArtifactLedger = Arc<Mutex<HashMap<String, Vec<String>>>>;
 
+/// The user's home directory and the credential stores in it.
+#[derive(Debug, Clone)]
+struct Home {
+    directory: PathBuf,
+    credentials: Vec<PathBuf>,
+}
+
 #[derive(Debug)]
 pub struct ExecutionContext {
     /// Private: holding a `&Path` to the root is not a capability over it, and
@@ -332,7 +348,13 @@ pub struct ExecutionContext {
     policy: ExecutionPolicy,
     read_roots: Vec<PathBuf>,
     protected_roots: Vec<PathBuf>,
+    /// Without it, no external folder is read and no session scope is offered,
+    /// because the credential stores to leave out are unknown.
+    home: Option<Home>,
     external_access: ExternalAccessMode,
+    read_scope_display: ReadScopeDisplay,
+    read_scopes: ExternalReadScopes,
+    lookups: PathLookups,
     read_ledger: ReadLedger,
     artifact_ledger: ArtifactLedger,
     changes: ChangeLedger,
@@ -715,6 +737,15 @@ impl From<WorkspacePath> for TargetPath {
     }
 }
 
+/// The one way to a target outside the workspace.
+impl From<&ApprovedFile> for TargetPath {
+    fn from(file: &ApprovedFile) -> Self {
+        Self {
+            canonical: file.path().to_path_buf(),
+        }
+    }
+}
+
 impl std::ops::Deref for TargetPath {
     type Target = Path;
 
@@ -729,13 +760,29 @@ impl AsRef<Path> for TargetPath {
     }
 }
 
-/// Root boundary enforced when revalidating a write target before rename.
+/// What a write is held to, from the first look at its target to the rename.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TargetBoundary {
     WorkspaceRoot {
         root: PathBuf,
         protected_roots: Vec<PathBuf>,
     },
+    /// Exactly the external file the user approved.
+    ExternalFile(ApprovedFile),
+}
+
+impl TargetBoundary {
+    /// What a result says it changed. An external file is left out, so that no
+    /// instruction file outside the workspace is attached for it.
+    pub(super) fn touched(&self, target: &TargetPath) -> Option<TouchedFile> {
+        match self {
+            Self::WorkspaceRoot { .. } => Some(TouchedFile {
+                path: target.as_path().to_path_buf(),
+                shown_whole: false,
+            }),
+            Self::ExternalFile(_) => None,
+        }
+    }
 }
 
 impl ExecutionContext {
@@ -776,7 +823,11 @@ impl ExecutionContext {
             policy,
             read_roots,
             protected_roots: Vec::new(),
+            home: None,
             external_access: ExternalAccessMode::RejectOutsideConfiguredRoots,
+            read_scope_display: ReadScopeDisplay::default(),
+            read_scopes: ExternalReadScopes::default(),
+            lookups: PathLookups::default(),
             read_ledger: ReadLedger::default(),
             artifact_ledger: ArtifactLedger::default(),
             changes: ChangeLedger::default(),
@@ -790,24 +841,42 @@ impl ExecutionContext {
 
     /// Build an isolated child context for one subagent.
     ///
-    /// A child shares the workspace policy and session change ledger, while
-    /// read visibility, artifacts, plan state, and mutation admission remain
-    /// local to its execution.
+    /// A child shares the workspace policy, the session's external read scopes,
+    /// and its change ledger, while read visibility, artifacts, plan state, and
+    /// mutation admission remain local to its execution.
     pub fn child(&self, id: SubagentId) -> Self {
+        Self {
+            read_ledger: ReadLedger::default(),
+            artifact_ledger: ArtifactLedger::default(),
+            plan: PlanLedger::default(),
+            mutations: MutationSupervisor::default(),
+            writer_id: WriterId::Subagent(id),
+            mutation_progress: None,
+            ..self.same_context()
+        }
+    }
+
+    /// This context again, for a thread that may outlive the borrow. Every
+    /// ledger is the same one, so this is not a context for another agent.
+    pub(super) fn same_context(&self) -> Self {
         Self {
             workspace_root: self.workspace_root.clone(),
             policy: self.policy.clone(),
             read_roots: self.read_roots.clone(),
             protected_roots: self.protected_roots.clone(),
+            home: self.home.clone(),
             external_access: self.external_access,
-            read_ledger: ReadLedger::default(),
-            artifact_ledger: ArtifactLedger::default(),
+            read_scope_display: self.read_scope_display,
+            read_scopes: self.read_scopes.clone(),
+            lookups: self.lookups.clone(),
+            read_ledger: Arc::clone(&self.read_ledger),
+            artifact_ledger: Arc::clone(&self.artifact_ledger),
             changes: Arc::clone(&self.changes),
-            plan: PlanLedger::default(),
-            mutations: MutationSupervisor::default(),
+            plan: Arc::clone(&self.plan),
+            mutations: self.mutations.clone(),
             background: self.background.clone(),
-            writer_id: WriterId::Subagent(id),
-            mutation_progress: None,
+            writer_id: self.writer_id.clone(),
+            mutation_progress: self.mutation_progress.clone(),
         }
     }
 
@@ -854,10 +923,48 @@ impl ExecutionContext {
         self
     }
 
+    /// Tell the context which home directory holds the user's credential
+    /// stores. The engine never looks for it itself.
+    pub fn with_home_dir(mut self, home: &Path) -> Self {
+        let directory = normalize_protected_root(home);
+        let credentials = credential_paths(&directory).collect();
+        self.home = Some(Home {
+            directory,
+            credentials,
+        });
+        self
+    }
+
+    pub fn with_read_scope_display(mut self, display: ReadScopeDisplay) -> Self {
+        self.read_scope_display = display;
+        self
+    }
+
+    pub(crate) fn read_scope_display(&self) -> ReadScopeDisplay {
+        self.read_scope_display
+    }
+
+    /// The external reads allowed for this session.
+    pub(crate) fn read_scopes(&self) -> &ExternalReadScopes {
+        &self.read_scopes
+    }
+
+    pub(super) fn lookups(&self) -> &PathLookups {
+        &self.lookups
+    }
+
+    /// The credential stores in the home directory, if that is known.
+    pub(super) fn credentials(&self) -> &[PathBuf] {
+        self.home
+            .as_ref()
+            .map_or(&[], |home| home.credentials.as_slice())
+    }
+
+    /// Whether `canonical` lies in a protected root under any name. Unless its
+    /// own name says so, that takes one metadata lookup for each component and
+    /// one or two for each root.
     pub fn is_protected(&self, canonical: &Path) -> bool {
-        self.protected_roots
-            .iter()
-            .any(|root| canonical.starts_with(root))
+        lies_in_any(canonical, &self.protected_roots)
     }
 
     /// The supervisor owning this context's file-mutation workers.
@@ -1141,39 +1248,81 @@ impl ExecutionContext {
     /// `None` if it may go there without.
     ///
     /// A protected path is an error, because no approval covers one.
-    pub(crate) fn resolve_external(
+    pub(super) fn resolve_external(
         &self,
         access: PathAccess,
         raw: &str,
-    ) -> Result<Option<CanonicalTarget>> {
-        let (existing, mut missing) = match access {
-            PathAccess::Read => (self.canonicalize_read_candidate(raw)?, Vec::new()),
+    ) -> Result<Option<ExternalPath>> {
+        let (existing, missing) = match access {
+            PathAccess::ReadFile | PathAccess::ReadTree => {
+                (self.canonicalize_read_candidate(raw)?, Vec::new())
+            }
             PathAccess::Edit | PathAccess::Write => self.nearest_existing(raw)?,
         };
         let mut path = existing.clone();
         path.extend(&missing);
         self.ensure_unprotected(raw, &path)?;
         let allowed = match access {
-            PathAccess::Read => self.is_in_read_roots(&path),
+            PathAccess::ReadFile | PathAccess::ReadTree => self.is_in_read_roots(&path),
             PathAccess::Edit | PathAccess::Write => path.starts_with(&self.workspace_root),
         };
         if allowed {
             return Ok(None);
         }
-        if self
-            .protected_roots
-            .iter()
-            .any(|root| lies_under_alias_of(&path, root))
-        {
-            return Err(protected_path_error(raw));
-        }
+        let canonical = self.external_target(access, raw, &existing, missing)?;
+        let found = std::fs::symlink_metadata(&existing)
+            .with_context(|| format!("Unable to look at '{}'", existing.display()))?;
+        let is_folder = access == PathAccess::ReadTree && found.is_dir();
+        anyhow::ensure!(
+            !is_folder || self.home.is_some(),
+            "Permission denied: '{raw}' is a folder outside the workspace, and the credential \
+             files to leave out of it are not known, because there is no home directory"
+        );
+        let credential = lies_in_any(&path, self.credentials());
+        let scope = self.home.as_ref().and_then(|home| match access {
+            _ if credential => None,
+            PathAccess::ReadFile | PathAccess::ReadTree if found.is_file() => {
+                Some(ExternalReadGrant::File { canonical: path })
+            }
+            // `/` contains every home directory.
+            PathAccess::ReadTree if is_folder && !contains(&path, &home.directory) => {
+                Some(ExternalReadGrant::DirSubtree {
+                    canonical_dir: path,
+                })
+            }
+            PathAccess::ReadFile | PathAccess::ReadTree | PathAccess::Edit | PathAccess::Write => {
+                None
+            }
+        });
+        Ok(Some(ExternalPath {
+            canonical,
+            anchor: Anchor {
+                path: existing,
+                identity: FileIdentity::of(&found)
+                    .context("files outside the workspace cannot be checked on this platform")?,
+                is_file: found.is_file(),
+            },
+            credential,
+            scope,
+        }))
+    }
 
+    /// The target below `existing`, or why nothing can be created there.
+    fn external_target(
+        &self,
+        access: PathAccess,
+        raw: &str,
+        existing: &Path,
+        mut missing: Vec<OsString>,
+    ) -> Result<CanonicalTarget> {
         let Some(file_name) = missing.pop() else {
-            return Ok(Some(CanonicalTarget::Existing(existing)));
+            return Ok(CanonicalTarget::Existing(existing.to_path_buf()));
         };
         // `Path::exists` is also false for a dangling link, a name below a
         // regular file, and a directory that may not be searched.
         let first_missing = existing.join(missing.first().unwrap_or(&file_name));
+        #[cfg(test)]
+        super::race::reached(super::race::Moment::LookUp, &first_missing);
         let obstacle = match std::fs::symlink_metadata(first_missing) {
             Err(error)
                 if error.kind() == std::io::ErrorKind::NotFound && access == PathAccess::Write =>
@@ -1181,6 +1330,10 @@ impl ExecutionContext {
                 None
             }
             Err(error) => Some(error.to_string()),
+            // Created since the search for the nearest existing directory, for
+            // example by another call for the same folder. The write checks what
+            // is there then.
+            Ok(found) if !found.is_symlink() && access == PathAccess::Write => None,
             Ok(_) => Some("part of it exists but cannot be followed".to_string()),
         };
         if let Some(obstacle) = obstacle {
@@ -1190,9 +1343,9 @@ impl ExecutionContext {
                 self.workspace_root.display()
             );
         }
-        let mut parent = existing;
+        let mut parent = existing.to_path_buf();
         parent.extend(missing);
-        Ok(Some(CanonicalTarget::New { parent, file_name }))
+        Ok(CanonicalTarget::New { parent, file_name })
     }
 
     fn is_in_read_roots(&self, canonical: &Path) -> bool {

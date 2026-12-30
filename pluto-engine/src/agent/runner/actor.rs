@@ -11,7 +11,8 @@ use tokio_util::task::AbortOnDropHandle;
 
 use super::AgentRunner;
 use super::approval::{
-    AnswerError, CheckedAnswers, PendingApproval, WaitingCall, execution_grant_for_call,
+    AnswerError, CheckedAnswers, PendingApproval, PlannedRequirements, Reuse, WaitingCall,
+    execution_grant_for_call,
 };
 use super::grants::resolve_grant;
 use super::selection::AgentSelection;
@@ -21,6 +22,7 @@ use super::tasks::LlmTaskControls;
 use super::turn::preempts_budget;
 use super::turn::record_source_tool_calls;
 use super::turn::{LlmTask, TurnState, Wake, unresolved_calls};
+use crate::access::ExternalAccessMode;
 use crate::agent::budget::SharedTokenCeiling;
 use crate::agent::budget::{BudgetKind, PromptTurnBudgetTracker};
 use crate::agent::child::ChildTerminalCause;
@@ -43,7 +45,8 @@ use crate::store::HistoryStore as _;
 use crate::tools::background::MAX_NOTICE_BATCH as MAX_BACKGROUND_NOTICE_BATCH;
 use crate::tools::subagent::ApprovalRouteOutcome;
 use crate::tools::{
-    BackgroundCommandManager, FilteredToolView, GrantResolution, GrantScope, PermissionRule,
+    BackgroundCommandManager, ExecutionRequirement, FilteredToolView, GrantResolution, GrantScope,
+    PermissionRule,
 };
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -1421,10 +1424,22 @@ impl AgentRunner {
             // Per call, not per batch: one unusable entry must not discard
             // the usable ones beside it.
             for call in calls {
-                let requirement = match self
-                    .tools
-                    .execution_requirement(call, &self.execution_context)
-                {
+                let requirement = match self.execution_context.external_access() {
+                    ExternalAccessMode::RejectOutsideConfiguredRoots => self
+                        .tools
+                        .execution_requirement(call, &self.execution_context),
+                    // Looked up by the model task: here a file system that
+                    // does not answer would stall every input, also a cancel.
+                    ExternalAccessMode::ScopedApprovalInteractive => {
+                        turn.take_requirement(&call.id)
+                    }
+                };
+                let requirement = match requirement {
+                    Ok(ExecutionRequirement::ExternalFilesystem(request))
+                        if self.execution_context.read_scopes().cover(&request) =>
+                    {
+                        continue;
+                    }
                     Ok(requirement) => requirement,
                     Err(error) => {
                         // The error quotes the model's rejected argument, so
@@ -1466,7 +1481,11 @@ impl AgentRunner {
                     );
                     match resolution {
                         GrantResolution::NeedsAsk(_) => {
-                            waiting.extend(WaitingCall::new(call, requirement));
+                            waiting.extend(WaitingCall::new(
+                                call,
+                                requirement,
+                                self.execution_context.read_scope_display(),
+                            ));
                         }
                         GrantResolution::AutoApproved(_) => {}
                     }
@@ -1590,9 +1609,11 @@ impl AgentRunner {
                 let attempts = Arc::new(AtomicU32::new(0));
                 let token_ceiling = turn.token_ceiling.clone();
                 let source_usage = Arc::clone(&turn.source_usage);
+                let requirements = PlannedRequirements::default();
                 let controls = LlmTaskControls {
                     model_silence_timeout,
                     attempts: Arc::clone(&attempts),
+                    requirements: requirements.clone(),
                     token_ceiling,
                     source_usage,
                 };
@@ -1609,7 +1630,7 @@ impl AgentRunner {
                     None => Some(start()),
                 };
                 if let Some(handle) = handle {
-                    turn.set_llm_task(LlmTask::new(token, handle, attempts));
+                    turn.set_llm_task(LlmTask::new(token, handle, attempts, requirements));
                 } else {
                     self.finish_one_run(turn, ChildTerminalCause::Cancelled, true);
                 }
@@ -2126,8 +2147,13 @@ impl AgentRunner {
             let Some(GrantResolution::NeedsAsk(reason)) = approval_reasons.get(&call.id) else {
                 continue;
             };
-            let Some(scope) = answers.reuse_scope(&call.id, SystemTime::now()) else {
-                continue;
+            let scope = match answers.reuse(&call.id, SystemTime::now()) {
+                None => continue,
+                Some(Reuse::Reads(request)) => {
+                    self.execution_context.read_scopes().allow(request);
+                    continue;
+                }
+                Some(Reuse::Rule(scope)) => scope,
             };
 
             // The call still runs — the user approved it — but nothing is

@@ -12,6 +12,7 @@ mod log_capture;
 mod markup;
 pub mod models;
 pub mod persist;
+pub(crate) mod pinned;
 pub mod providers;
 pub mod registry;
 pub mod runtime;

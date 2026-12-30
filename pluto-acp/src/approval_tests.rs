@@ -119,6 +119,7 @@ struct Answered {
     offered: Vec<String>,
     stop_reason: StopReason,
     executions: usize,
+    new_file: Option<String>,
     tool_result: String,
     stored_grants: usize,
 }
@@ -134,6 +135,7 @@ async fn answer_with(reason: ApprovalReason, option_id: &'static str) -> Answere
     let outside = tempfile::tempdir().unwrap();
     let file = outside.path().join("file.txt");
     std::fs::write(&file, "outside").unwrap();
+    let new_file = outside.path().join("new.txt");
     let executions = Arc::new(AtomicUsize::new(0));
     let mut registry: ToolRegistry = Registry::new();
     registry.add(Arc::new(ReadFileTool));
@@ -151,7 +153,7 @@ async fn answer_with(reason: ApprovalReason, option_id: &'static str) -> Answere
         }
         Err(_) => (
             "write_file",
-            serde_json::json!({"absolute_path": file, "content": "changed"}),
+            serde_json::json!({"absolute_path": new_file, "content": "new"}),
         ),
     };
     let mut providers: LlmProviderRegistry = Registry::new();
@@ -271,6 +273,7 @@ async fn answer_with(reason: ApprovalReason, option_id: &'static str) -> Answere
         offered,
         stop_reason: response.stop_reason,
         executions: executions.load(Ordering::SeqCst),
+        new_file: std::fs::read_to_string(&new_file).ok(),
         tool_result: tool_result.clone(),
         stored_grants: history
             .load_grants(&key, SystemTime::now())
@@ -283,17 +286,17 @@ async fn answer_with(reason: ApprovalReason, option_id: &'static str) -> Answere
 #[tokio::test]
 async fn an_option_gives_only_what_the_client_was_offered() {
     for reason in ALL_APPROVAL_REASONS.iter().copied() {
-        let (expected, external): (&[&str], bool) = match reason {
+        // What the client is offered, and the result of a call that runs.
+        let (expected, result): (&[&str], &str) = match reason {
             ApprovalReason::ExplicitHostRequest
             | ApprovalReason::SandboxUnavailable
             | ApprovalReason::ExternalNetworkRequest => (
                 &["allow_once", "allow_session", "allow_workspace", "deny"],
-                false,
+                "ran",
             ),
-            ApprovalReason::McpToolCall => (&["allow_once", "deny"], false),
-            ApprovalReason::ExternalFileRead | ApprovalReason::ExternalFileWrite => {
-                (&["allow_once", "deny"], true)
-            }
+            ApprovalReason::McpToolCall => (&["allow_once", "deny"], "ran"),
+            ApprovalReason::ExternalFileRead => (&["allow_once", "deny"], "outside"),
+            ApprovalReason::ExternalFileWrite => (&["allow_once", "deny"], "new.txt"),
         };
         for option in [
             "allow_once",
@@ -308,19 +311,22 @@ async fn an_option_gives_only_what_the_client_was_offered() {
             let refusal = match option {
                 "deny" | "allow_forever" => Some("user denied host execution"),
                 _ if !offered => Some("did not match what was offered"),
-                _ if external => Some("does not support yet"),
                 _ => None,
             };
+            let runs = refusal.is_none();
+            let writes = reason == ApprovalReason::ExternalFileWrite;
 
             assert_eq!(answered.offered, expected, "{case}");
             assert_eq!(answered.stop_reason, StopReason::EndTurn, "{case}");
             assert_eq!(
                 answered.executions,
-                usize::from(refusal.is_none()),
+                usize::from(runs && result == "ran"),
                 "{case}"
             );
+            let new_file = (runs && writes).then_some("new");
+            assert_eq!(answered.new_file.as_deref(), new_file, "{case}");
             assert!(
-                answered.tool_result.contains(refusal.unwrap_or("ran")),
+                answered.tool_result.contains(refusal.unwrap_or(result)),
                 "{case}: {}",
                 answered.tool_result
             );

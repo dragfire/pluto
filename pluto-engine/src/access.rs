@@ -23,6 +23,15 @@ pub enum ExternalAccessMode {
     ScopedApprovalInteractive,
 }
 
+/// Whether the frontend shows the user which files a session answer to an
+/// external read would cover. That answer is offered only if it does.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ReadScopeDisplay {
+    #[default]
+    NotShown,
+    Shown,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromptExternalAccess {
     ConfiguredRootsOnly,
@@ -240,7 +249,7 @@ pub(crate) fn normalize_protected_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
         .collect()
 }
 
-fn normalize_protected_root(root: &Path) -> PathBuf {
+pub(crate) fn normalize_protected_root(root: &Path) -> PathBuf {
     let absolute = std::path::absolute(root).unwrap_or_else(|error| {
         tracing::warn!(path = %root.display(), %error, "keeping a protected root as written");
         root.to_path_buf()
@@ -265,23 +274,86 @@ fn normalize_protected_root(root: &Path) -> PathBuf {
     }
 }
 
-/// Whether the canonical `path` lies in `root` under a name that a prefix
-/// comparison misses.
+/// Whether the canonical `path` is one of `roots` or lies in one, under any name.
 ///
 /// Canonicalization keeps macOS firmlinks (`/System/Volumes/Data/Users` is
 /// `/Users`) and bind mounts. It also cannot correct the case of a name that
-/// does not exist yet, so the missing part of `root` is compared without case.
-pub(crate) fn lies_under_alias_of(path: &Path, root: &Path) -> bool {
-    let Some((existing, identity)) = root
+/// does not exist yet, so the missing part of a root is compared without case.
+///
+/// Unless a prefix already decides it, this takes one metadata lookup for each
+/// ancestor of `path` and one or two for each root. No result is kept, because
+/// a root can be created or replaced at any time.
+pub(crate) fn lies_in_any(path: &Path, roots: &[impl AsRef<Path>]) -> bool {
+    if roots.iter().any(|root| path.starts_with(root)) {
+        return true;
+    }
+    if roots.is_empty() {
+        return false;
+    }
+    let ancestors: Vec<(&Path, Identity)> = path
         .ancestors()
-        .find_map(|ancestor| Some((ancestor, directory_identity(ancestor)?)))
-    else {
-        return path.starts_with(root);
-    };
-    let missing = caseless_names_below(root, existing);
-    path.ancestors()
-        .filter(|ancestor| directory_identity(ancestor).as_ref() == Some(&identity))
-        .any(|ancestor| caseless_names_below(path, ancestor).starts_with(&missing))
+        .filter_map(|ancestor| Some((ancestor, identity(ancestor)?)))
+        .collect();
+    roots.iter().any(|root| {
+        let root = root.as_ref();
+        let Some((existing, root_identity)) = root
+            .ancestors()
+            .find_map(|ancestor| Some((ancestor, identity(ancestor)?)))
+        else {
+            return false;
+        };
+        let missing = caseless_names_below(root, existing);
+        ancestors
+            .iter()
+            .filter(|(_, identity)| *identity == root_identity)
+            .any(|(ancestor, _)| caseless_names_below(path, ancestor).starts_with(&missing))
+    })
+}
+
+/// Whether the canonical directory `dir` contains `path` or is it, under any
+/// name.
+///
+/// A folder above a macOS firmlink contains everything behind it, although no
+/// ancestor of the firmlinked name is that folder.
+pub(crate) fn contains(dir: &Path, path: &Path) -> bool {
+    lies_in_any(path, &[dir])
+        || data_volume_name(path).is_some_and(|other_name| lies_in_any(&other_name, &[dir]))
+}
+
+/// The name of `path` on the macOS data volume, if it is there.
+fn data_volume_name(path: &Path) -> Option<PathBuf> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let other_name = Path::new("/System/Volumes/Data").join(path.strip_prefix("/").ok()?);
+    (identity(&other_name)? == identity(path)?).then_some(other_name)
+}
+
+/// Protected directories as a walk meets them.
+///
+/// The walk must not start inside one. A walk only descends through
+/// directories, so comparing each directory is enough to find one under another
+/// name. That is one metadata lookup for each directory.
+#[derive(Debug)]
+pub(crate) struct ProtectedInWalk {
+    roots: Vec<PathBuf>,
+    identities: Vec<Identity>,
+}
+
+impl ProtectedInWalk {
+    pub(crate) fn new(roots: &[PathBuf]) -> Self {
+        Self {
+            roots: roots.to_vec(),
+            identities: roots.iter().filter_map(|root| identity(root)).collect(),
+        }
+    }
+
+    pub(crate) fn hides(&self, path: &Path, is_dir: bool) -> bool {
+        self.roots.iter().any(|root| path.starts_with(root))
+            || (is_dir
+                && !self.identities.is_empty()
+                && identity(path).is_some_and(|identity| self.identities.contains(&identity)))
+    }
 }
 
 fn caseless_names_below(path: &Path, ancestor: &Path) -> Vec<String> {
@@ -295,16 +367,21 @@ fn caseless_names_below(path: &Path, ancestor: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Equal for two paths that name the same directory.
+/// Equal for two paths that lead to the same file or directory.
 #[cfg(unix)]
-fn directory_identity(path: &Path) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
+type Identity = crate::pinned::FileId;
+
+#[cfg(not(unix))]
+type Identity = PathBuf;
+
+#[cfg(unix)]
+fn identity(path: &Path) -> Option<Identity> {
     let metadata = std::fs::metadata(path).ok()?;
-    Some((metadata.dev(), metadata.ino()))
+    Some(crate::pinned::FileId::from(&metadata))
 }
 
 #[cfg(not(unix))]
-fn directory_identity(path: &Path) -> Option<PathBuf> {
+fn identity(path: &Path) -> Option<Identity> {
     std::fs::canonicalize(path).ok()
 }
 
@@ -437,10 +514,7 @@ fn add_root_candidate(
         });
         return;
     }
-    if protected_roots
-        .iter()
-        .any(|root| canonical.starts_with(root))
-    {
+    if lies_in_any(&canonical, protected_roots) {
         failures.push(PathSourceFailure {
             path: display,
             source: failure_source,
@@ -486,6 +560,76 @@ mod tests {
             roots.failures[1].kind,
             PathFailureKind::Unresolvable { .. }
         ));
+    }
+
+    #[test]
+    fn a_root_covers_whole_names_and_missing_ones_in_any_case() {
+        let directory = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(directory.path()).unwrap();
+        let state = base.join("state");
+        std::fs::create_dir(&state).unwrap();
+        let missing = base.join("Task/sKills");
+        for (path, root, covered) in [
+            ("state", &state, true),
+            ("state/a/b", &state, true),
+            ("state2", &state, false),
+            ("state2/a", &state, false),
+            ("", &state, false),
+            ("Task/sKills", &missing, true),
+            ("Task/sKills/new", &missing, true),
+            ("tASK/SkILLS/new", &missing, true),
+            ("Tas\u{212a}/\u{17f}kills/new", &missing, true),
+            ("Task", &missing, false),
+            ("Task/other", &missing, false),
+            ("Task/skills2", &missing, false),
+        ] {
+            let path = base.join(path);
+            assert_eq!(lies_in_any(&path, &[root]), covered, "{}", path.display());
+            assert_eq!(contains(root, &path), covered, "{}", path.display());
+        }
+        assert!(contains(Path::new("/"), &state));
+        assert!(lies_in_any(&state, &[&missing, &state]));
+        assert!(!lies_in_any(&state, &[] as &[PathBuf]));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_root_covers_its_second_name_on_the_data_volume() {
+        let data = Path::new("/System/Volumes/Data");
+        let directory = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(directory.path()).unwrap();
+        let state = base.join("state");
+        let missing = base.join("missing/inner");
+        std::fs::create_dir(&state).unwrap();
+        let second = |path: &Path| data.join(path.strip_prefix("/").unwrap());
+        assert_ne!(std::fs::canonicalize(second(&state)).unwrap(), state);
+
+        for (path, root, covered) in [
+            (second(&state), &state, true),
+            (second(&state.join("a/b")), &state, true),
+            (state.join("a"), &second(&state), true),
+            (second(&base.join("state2")), &state, false),
+            (second(&missing.join("new")), &missing, true),
+            (second(&base.join("MISSING/Inner")), &missing, true),
+            (second(&base.join("missing/other")), &missing, false),
+        ] {
+            assert_eq!(lies_in_any(&path, &[root]), covered, "{}", path.display());
+        }
+        for (folder, covered) in [
+            ("/", true),
+            ("/System", true),
+            ("/System/Volumes", true),
+            ("/System/Volumes/Data", true),
+            ("/System/Volumes/Data/private", true),
+            ("/System/Library", false),
+        ] {
+            assert_eq!(contains(Path::new(folder), &state), covered, "{folder}");
+        }
+
+        let walk = ProtectedInWalk::new(std::slice::from_ref(&state));
+        assert!(walk.hides(&second(&state), true));
+        assert!(!walk.hides(&second(&base), true));
+        assert!(walk.hides(&state.join("a"), false));
     }
 
     #[test]

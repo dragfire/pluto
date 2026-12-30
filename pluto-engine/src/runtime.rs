@@ -166,6 +166,10 @@ fn apply_path_policy(
     let context = context
         .with_protected_roots(paths.protected_roots)
         .with_read_roots(roots.paths());
+    let context = match &paths.prompt_sources.home_dir {
+        Some(home) => context.with_home_dir(home),
+        None => context,
+    };
     let mut discovery = roots.discovery_paths().into_iter();
     let instruction_roots = InstructionRoots {
         // Assembly lists the canonical workspace first.
@@ -1346,10 +1350,12 @@ mod tests {
         DEFAULT_CONTEXT_TOKENS, ProviderReadiness, RuntimeChildFactory, child_tools,
         choose_context_tokens, providers,
     };
+    use crate::access::{ExternalAccessMode, PromptSourcePaths};
     use crate::agent::child::ChildRunnerFactory;
     use crate::agent::{Agent, AgentSpec, PromptTurnBudget, ToolFilter};
     use crate::credentials::SecretString;
     use crate::registry::{Named, Registry};
+    use crate::tools::fs::ListDirectoryTool;
     use crate::tools::{ExecutionContext, ExecutionGrant, Tool, ToolOutput, ToolRegistry};
     use async_trait::async_trait;
     use std::sync::Arc;
@@ -1484,6 +1490,38 @@ mod tests {
                 assert!(message.contains("4000 tokens"), "{message}");
             }
             other => panic!("expected a configuration error, got {other:?}"),
+        }
+    }
+
+    /// No external folder can be read while the credential files to leave out
+    /// are unknown.
+    #[cfg(unix)]
+    #[test]
+    fn the_path_policy_passes_the_home_directory_of_the_host_on() {
+        let directories = tempfile::tempdir().unwrap();
+        let [workspace, home, folder] = ["workspace", "home", "folder"].map(|name| {
+            let path = directories.path().join(name);
+            std::fs::create_dir(&path).unwrap();
+            path
+        });
+        for home_dir in [None, Some(home)] {
+            let knows_home = home_dir.is_some();
+            let (context, _, _) = super::apply_path_policy(
+                ExecutionContext::with_test_policy(workspace.clone()),
+                &crate::config::AccessConfig::default(),
+                super::HostPathPolicy {
+                    prompt_sources: PromptSourcePaths {
+                        pluto_home: None,
+                        home_dir,
+                    },
+                    ..super::HostPathPolicy::default()
+                },
+            );
+            let context =
+                context.with_external_access(ExternalAccessMode::ScopedApprovalInteractive);
+            let args = serde_json::json!({"absolute_path": folder}).to_string();
+            let requirement = ListDirectoryTool.execution_requirement(&args, &context);
+            assert_eq!(requirement.is_ok(), knows_home, "{requirement:?}");
         }
     }
 

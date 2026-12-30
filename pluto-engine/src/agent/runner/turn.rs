@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
 use super::actor::OperationBudgetUsage;
-use super::approval::{AnswerError, PendingApproval};
+use super::approval::{AnswerError, PendingApproval, PlannedRequirements};
 use super::subagent::CompletionNoticeSweep;
 use super::subagent::OperationRecordFailureKey;
 use super::subagent::PendingFinalAnswer;
@@ -28,6 +28,7 @@ use crate::identity::OperationId;
 use crate::identity::RuntimeKey;
 use crate::identity::SubagentId;
 use crate::providers::{TokenUsage, ToolCallId};
+use crate::tools::{ExecutionRequirement, ToolError};
 use std::sync::Mutex;
 use tokio::sync::watch;
 type ToolTasks = HashMap<ToolCallId, AbortOnDropHandle<Result<()>>>;
@@ -40,6 +41,8 @@ pub(super) struct LlmTask {
     /// `AgentInput::LlmFailed` so the protocol, and the persisted fault text,
     /// stay as they were.
     attempts: Arc<AtomicU32>,
+    /// Written before the task reports the calls, and read when they arrive.
+    requirements: PlannedRequirements,
 }
 
 impl LlmTask {
@@ -47,11 +50,13 @@ impl LlmTask {
         cancel: CancellationToken,
         handle: AbortOnDropHandle<Result<()>>,
         attempts: Arc<AtomicU32>,
+        requirements: PlannedRequirements,
     ) -> Self {
         Self {
             cancel,
             handle,
             attempts,
+            requirements,
         }
     }
 }
@@ -368,6 +373,18 @@ impl TurnState {
         self.llm_task
             .as_ref()
             .map_or(0, |task| task.attempts.load(Ordering::Relaxed))
+    }
+
+    /// What the model task found that the call `id` needs. An error if it
+    /// found nothing.
+    pub(super) fn take_requirement(
+        &self,
+        id: &ToolCallId,
+    ) -> std::result::Result<ExecutionRequirement, ToolError> {
+        match &self.llm_task {
+            Some(task) => task.requirements.take(id),
+            None => PlannedRequirements::default().take(id),
+        }
     }
 
     pub(super) fn set_llm_task(&mut self, task: LlmTask) {

@@ -5,16 +5,21 @@ pub mod diff;
 pub(crate) mod external;
 pub mod fs;
 pub mod grants;
+mod lookup;
 #[cfg(test)]
 pub(crate) mod namespace_tests;
 mod origin;
 pub mod plan;
+#[cfg(test)]
+pub(crate) mod race;
+pub(crate) mod reach;
 pub mod sandbox;
 pub mod search;
 pub mod session_changes;
 pub(crate) mod skills;
 pub mod subagent;
 mod view;
+pub(crate) mod walk;
 pub mod web_search;
 
 use std::{collections::BTreeSet, fmt, sync::Arc};
@@ -25,6 +30,7 @@ use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
+use crate::access::ExternalAccessMode;
 use crate::agent::ToolFilter;
 use crate::providers::{ToolCall, ToolCallArgs};
 use crate::registry::{Named, Registry};
@@ -44,11 +50,13 @@ pub use context::{
     MutationSupervisor, TargetBoundary, TargetPath, WorkspacePath,
 };
 pub use external::{
-    CanonicalTarget, ExternalFilesystemRequest, ExternalOperation, ExternalTarget, PathArgument,
+    CanonicalTarget, ExternalFilesystemRequest, ExternalOperation, ExternalReadGrant,
+    ExternalTarget, PathArgument,
 };
 pub use grants::{GrantKey, GrantScope, PermissionRule};
 pub use origin::{NamespaceId, NamespaceIdError, ToolOrigin};
 pub use plan::{PlanItem, PlanReport, PlanStatus};
+pub use reach::ApprovedFile;
 pub use sandbox::{ExternalRunnerConfig, SandboxBackend};
 pub use session_changes::{ChangeKind, ChangeLedgerHandle, DiffError, DiffOutcome};
 pub use subagent::{
@@ -269,16 +277,27 @@ impl ExecutionGrant {
         Self(GrantKind::Sandboxed)
     }
 
-    /// Whether this grant is for exactly what the call needs now.
-    fn authorize(&self, required: &ExecutionRequirement) -> Result<()> {
+    /// What the tool may act on, if this grant is for exactly what the call
+    /// needs now. A read that nobody was asked about because `scopes` cover it
+    /// gets a grant for the files `required` names.
+    fn authorize(
+        self,
+        required: ExecutionRequirement,
+        scopes: &external::ExternalReadScopes,
+    ) -> Result<Self> {
         use ExecutionRequirement as Required;
 
-        match (&self.0, required) {
+        match (self.0, required) {
             (GrantKind::HostDenied, _) => Err(ToolError::HostApprovalDenied),
             (GrantKind::AnswerRejected, _) => Err(ToolError::ApprovalAnswerRejected),
-            (GrantKind::Sandboxed, Required::Sandboxed) => Ok(()),
+            (GrantKind::Sandboxed, Required::Sandboxed) => Ok(Self::sandboxed()),
             (GrantKind::Sandboxed, Required::HostApproval(_)) => {
                 Err(ToolError::HostApprovalRequired)
+            }
+            (GrantKind::Sandboxed, Required::ExternalFilesystem(request))
+                if scopes.cover(&request) =>
+            {
+                Ok(Self::external_filesystem(request))
             }
             (GrantKind::Sandboxed, Required::ExternalFilesystem(request)) => Err(
                 ToolError::ExternalApprovalRequired(request.approval_reason()),
@@ -286,12 +305,12 @@ impl ExecutionGrant {
             (GrantKind::HostApproved(approved), Required::HostApproval(needed))
                 if approved == needed =>
             {
-                Ok(())
+                Ok(Self::host_approved(approved))
             }
             (GrantKind::ExternalFilesystem(approved), Required::ExternalFilesystem(needed))
                 if approved == needed =>
             {
-                Ok(())
+                Ok(Self::external_filesystem(approved))
             }
             (GrantKind::HostApproved(_) | GrantKind::ExternalFilesystem(_), _) => {
                 Err(ToolError::ApprovalMismatch)
@@ -299,17 +318,15 @@ impl ExecutionGrant {
         }
     }
 
-    /// The filesystem tools do not act on an external grant, so they refuse
-    /// one instead of running into their path checks.
-    pub(crate) fn refuse_external(&self) -> Result<()> {
-        match &self.0 {
-            GrantKind::ExternalFilesystem(request) => Err(ToolError::ExternalAccessUnsupported(
-                request.approval_reason(),
-            )),
+    /// The files this grant lets a filesystem tool reach beyond its configured
+    /// roots.
+    pub(crate) fn into_file_authority(self) -> reach::FileAuthority {
+        match self.0 {
+            GrantKind::ExternalFilesystem(request) => reach::FileAuthority::external(request),
             GrantKind::Sandboxed
             | GrantKind::HostApproved(_)
             | GrantKind::HostDenied
-            | GrantKind::AnswerRejected => Ok(()),
+            | GrantKind::AnswerRejected => reach::FileAuthority::default(),
         }
     }
 
@@ -317,8 +334,8 @@ impl ExecutionGrant {
         Self(GrantKind::HostApproved(reason))
     }
 
-    /// Only for a request the user allowed. In production,
-    /// `execution_grant_for_call` is the one caller.
+    /// Only for a request the user allowed. Outside this file,
+    /// `execution_grant_for_call` is the one caller in production.
     pub(crate) fn external_filesystem(request: ExternalFilesystemRequest) -> Self {
         Self(GrantKind::ExternalFilesystem(request))
     }
@@ -371,8 +388,6 @@ pub enum ToolError {
          on changed in between; issue the call again to ask for approval"
     )]
     ApprovalMismatch,
-    #[error("the call {0}, which Pluto does not support yet, even with approval; it was not run")]
-    ExternalAccessUnsupported(ApprovalReason),
 }
 
 impl ToolError {
@@ -388,7 +403,6 @@ impl ToolError {
             Self::ApprovalAnswerRejected => "approval_answer_rejected",
             Self::ExternalApprovalRequired(_) => "external_approval_required",
             Self::ApprovalMismatch => "approval_mismatch",
-            Self::ExternalAccessUnsupported(_) => "external_access_unsupported",
         }
     }
 
@@ -416,8 +430,7 @@ impl ToolError {
             | Self::HostApprovalDenied
             | Self::ApprovalAnswerRejected
             | Self::ExternalApprovalRequired(_)
-            | Self::ApprovalMismatch
-            | Self::ExternalAccessUnsupported(_) => self.to_string(),
+            | Self::ApprovalMismatch => self.to_string(),
         }
     }
 }
@@ -471,8 +484,7 @@ impl ToolError {
             | Self::HostApprovalDenied
             | Self::ApprovalAnswerRejected
             | Self::ExternalApprovalRequired(_)
-            | Self::ApprovalMismatch
-            | Self::ExternalAccessUnsupported(_) => None,
+            | Self::ApprovalMismatch => None,
         }
     }
 }
@@ -763,8 +775,8 @@ impl ToolRegistry {
                 let args = executable_args(call)?;
                 // Built again, because the filesystem may have changed since
                 // the user was asked.
-                let required = tool.execution_requirement(args, ctx)?;
-                grant.authorize(&required)?;
+                let required = self.look_up_requirement(call, ctx).await?;
+                let grant = grant.authorize(required, ctx.read_scopes())?;
                 tool.execute_invocation(args, ctx, grant, &invocation).await
             }
             None => Err(ToolError::UnknownTool(call.name.clone())),
@@ -779,6 +791,33 @@ impl ToolRegistry {
         match self.get(&call.name) {
             Some(tool) => tool.execution_requirement(executable_args(call)?, ctx),
             None => Err(ToolError::UnknownTool(call.name.clone())),
+        }
+    }
+
+    /// [`Self::execution_requirement`], on a thread of its own if it may look
+    /// up paths, so that one on a dead mount holds up this call only. Dropping
+    /// the future abandons the lookup at once.
+    pub(crate) async fn look_up_requirement(
+        &self,
+        call: &ToolCall,
+        ctx: &ExecutionContext,
+    ) -> std::result::Result<ExecutionRequirement, ToolError> {
+        match ctx.external_access() {
+            // No tool looks up a path to say what it needs here.
+            ExternalAccessMode::RejectOutsideConfiguredRoots => {
+                self.execution_requirement(call, ctx)
+            }
+            ExternalAccessMode::ScopedApprovalInteractive => {
+                let Some(tool) = self.get(&call.name) else {
+                    return Err(ToolError::UnknownTool(call.name.clone()));
+                };
+                let args = executable_args(call)?.to_string();
+                let context = ctx.same_context();
+                ctx.lookups()
+                    .run(move || tool.execution_requirement(&args, &context))
+                    .await
+                    .map_err(anyhow::Error::from)?
+            }
         }
     }
 
@@ -1298,7 +1337,7 @@ mod tests {
         let second = || (PathArgument::InFiles(1), "b", file("b"));
         let external = |operation, targets| {
             ExecutionRequirement::ExternalFilesystem(ExternalFilesystemRequest::for_test(
-                operation, targets,
+                operation, targets, None,
             ))
         };
         let read = |targets| external(ExternalOperation::Read, targets);

@@ -4,9 +4,8 @@
 //! window, so its cost tracks what was asked for rather than the file's size.
 //! See [`read_file`] for how the scan decides when it can stop.
 
-use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
-use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
@@ -17,9 +16,9 @@ use sha2::{Digest, Sha256};
 use crate::registry::Named;
 use crate::tools::context::ReadEvidence;
 use crate::tools::external::{PathAccess, PathArgument, external_requirement};
+use crate::tools::reach::ReadTarget;
 use crate::tools::{
-    ExecutionContext, ExecutionRequirement, Tool, ToolOutput, ToolResultMetadata, TouchedFile,
-    schema_json,
+    ExecutionContext, ExecutionRequirement, Tool, ToolOutput, ToolResultMetadata, schema_json,
 };
 
 /// Advertised in snake_case only. The aliases exist because a model that has
@@ -124,7 +123,7 @@ impl Tool for ReadFileTool {
         raw_args: &str,
         ctx: &ExecutionContext,
     ) -> crate::tools::Result<ExecutionRequirement> {
-        external_requirement(ctx, PathAccess::Read, || {
+        external_requirement(ctx, PathAccess::ReadFile, || {
             let args = ReadFileArgs::parse(raw_args)?;
             Ok(vec![(
                 PathArgument::Named("absolute_path"),
@@ -139,24 +138,23 @@ impl Tool for ReadFileTool {
         ctx: &ExecutionContext,
         grant: crate::tools::ExecutionGrant,
     ) -> crate::tools::Result<ToolOutput> {
-        grant.refuse_external()?;
         let args = ReadFileArgs::parse(raw_args)?;
-        let target = ctx.resolve_configured_read_target(&args.absolute_path)?;
+        let target = Arc::new(grant.into_file_authority().read_target(
+            ctx,
+            PathArgument::Named("absolute_path"),
+            &args.absolute_path,
+        )?);
         let output_limit = ctx.policy().max_output_bytes();
         let file_limit = ctx.policy().max_file_bytes();
         let forced = args.force;
-        let path = target.clone();
+        let opened = Arc::clone(&target);
         let outcome =
-            tokio::task::spawn_blocking(move || read_file(target, args, output_limit, file_limit))
+            tokio::task::spawn_blocking(move || read_file(&opened, args, output_limit, file_limit))
                 .await
                 .context("read_file worker failed")??;
 
-        let touched = |shown_whole| {
-            vec![TouchedFile {
-                path: path.as_path().to_path_buf(),
-                shown_whole,
-            }]
-        };
+        let path = target.as_path();
+        let touched = |shown_whole| target.touched(shown_whole);
         // A read that never reached EOF establishes nothing: it saw a window
         // and cannot speak for the rest of the file.
         let Some(revision) = outcome.revision else {
@@ -171,15 +169,13 @@ impl Tool for ReadFileTool {
         // stub the model can no longer see. The revision-only branch needs this
         // as much as the others — an elided ranged read leaves the model
         // without the window it authored anchors from.
-        let metadata = Some(ToolResultMetadata::single(
-            path.as_path().display().to_string(),
-        ));
+        let metadata = Some(ToolResultMetadata::single(path.display().to_string()));
         // Only a complete, unranged read identifies the file well enough to
         // answer a later one. A window says nothing about the rest, but it does
         // pin the revision, which is what a later mutation actually needs.
         let Some(identity) = outcome.whole_file else {
             ctx.note_read(
-                path.as_path(),
+                path,
                 revision.digest,
                 revision.lines,
                 ReadEvidence::RevisionOnly,
@@ -196,7 +192,7 @@ impl Tool for ReadFileTool {
         // session last read it" against that would withhold content the model
         // has never seen.
         if !forced
-            && let Some(previous) = ctx.previous_read(path.as_path())
+            && let Some(previous) = ctx.previous_read(path)
             && previous.visible
             && previous.digest == identity.digest
         {
@@ -209,7 +205,7 @@ impl Tool for ReadFileTool {
                      (sha256 {}, {} lines), so its content is omitted — the earlier read still \
                      stands. Pass force: true to read it again, or use start_line/end_line to \
                      look at a specific region.",
-                    path.as_path().display(),
+                    path.display(),
                     &identity.digest[..12],
                     identity.lines,
                 ),
@@ -217,12 +213,7 @@ impl Tool for ReadFileTool {
                 files: touched(false),
             });
         }
-        ctx.note_read(
-            path.as_path(),
-            identity.digest,
-            identity.lines,
-            ReadEvidence::Whole,
-        );
+        ctx.note_read(path, identity.digest, identity.lines, ReadEvidence::Whole);
         Ok(ToolOutput {
             content: outcome.rendered,
             metadata,
@@ -270,7 +261,7 @@ struct ReadMetadata {
     next_line: Option<usize>,
 }
 
-/// Reads a window of `path`, walking no more of the file than it has to.
+/// Reads a window of `target`, walking no more of the file than it has to.
 ///
 /// `scan_limit` bounds *bytes walked*, not file size: a streaming read holds
 /// only its window, so a file of any size can be read from as long as the
@@ -278,16 +269,14 @@ struct ReadMetadata {
 /// whole-file metadata, and a `start_line` sitting past the limit — are the
 /// ones it refuses, each with the reason.
 fn read_file(
-    path: PathBuf,
+    target: &ReadTarget,
     args: ReadFileArgs,
     output_limit: usize,
     scan_limit: usize,
 ) -> Result<ReadOutcome> {
-    let metadata = fs::metadata(&path)?;
-    ensure!(
-        metadata.file_type().is_file(),
-        "read_file supports regular files only"
-    );
+    let (file, metadata) = target
+        .open()?
+        .context("read_file supports regular files only")?;
     let start = args.start_line.unwrap_or(1);
     // Unbounded when `end_line` is absent; the scan stops at end-of-file. No
     // clamp to `total_lines` is possible here — that is not known until the
@@ -295,8 +284,12 @@ fn read_file(
     let requested_end = args.end_line.unwrap_or(usize::MAX);
     // Reserved once, before the scan, so the footer's decimal widths are bounded
     // rather than known: a file of N bytes holds at most N lines.
-    let file_bytes = usize::try_from(metadata.len())
-        .with_context(|| format!("File {} exceeds the addressable size", path.display()))?;
+    let file_bytes = usize::try_from(metadata.len()).with_context(|| {
+        format!(
+            "File {} exceeds the addressable size",
+            target.as_path().display()
+        )
+    })?;
     let reserve = footer_reserve(file_bytes, start)?;
     // Only when the file cannot fit anyway: reserving unconditionally would
     // shrink every read's window to buy room for advice it will never print.
@@ -306,9 +299,7 @@ fn read_file(
         0
     };
 
-    let mut reader = BufReader::new(
-        File::open(&path).with_context(|| format!("Failed to read file {}", path.display()))?,
-    );
+    let mut reader = BufReader::new(file);
     let mut hasher = Sha256::new();
     let mut raw = Vec::new();
     let mut rendered = String::new();
@@ -539,6 +530,7 @@ mod tests {
     use crate::tools::fs::EditFileTool;
     use crate::tools::fs::tests::{context, execute};
     use crate::tools::fs::{sha256_bytes, sha256_file};
+    use std::fs;
 
     #[test]
     fn description_routes_workspace_reads_through_ledger_tools() {

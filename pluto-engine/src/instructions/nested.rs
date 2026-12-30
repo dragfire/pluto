@@ -7,6 +7,7 @@ use ignore::WalkBuilder;
 
 use super::source::{self, Located};
 use super::{InstructionFailure, InstructionFailureKind, InstructionRoots, escape_path};
+use crate::access::{ProtectedInWalk, lies_in_any};
 use crate::config::InstructionsConfig;
 
 const HEADING: &str = "Nested AGENTS.md files are not included above. One is attached to a tool result when a file in its directory or below is read or edited. Before creating files there, read it with read_file.";
@@ -50,21 +51,22 @@ fn search(roots: &InstructionRoots, max_entries: usize) -> (BTreeSet<PathBuf>, b
     let mut visited = 0;
     let walked = std::iter::once(&roots.workspace)
         .chain(&roots.extra_roots)
-        .filter(|root| !is_within(root, &roots.protected));
+        .filter(|root| !lies_in_any(root, &roots.protected));
     for root in walked {
-        let protected = roots.protected.clone();
+        let protected = ProtectedInWalk::new(&roots.protected);
         let caches = roots.caches.clone();
         let mut builder = WalkBuilder::new(root);
         // The user's global gitignore is ambient state the host did not supply.
         builder.git_global(false);
         builder.sort_by_file_path(Path::cmp);
         builder.filter_entry(move |entry| {
-            let skipped = entry.file_type().is_some_and(|kind| kind.is_dir())
+            let is_dir = entry.file_type().is_some_and(|kind| kind.is_dir());
+            let skipped = is_dir
                 && SKIPPED_DIRECTORIES
                     .iter()
                     .any(|name| entry.file_name() == *name);
             !skipped
-                && !is_within(entry.path(), &protected)
+                && !protected.hides(entry.path(), is_dir)
                 && !caches.iter().any(|cache| entry.path() == cache)
         });
         for result in builder.build() {
@@ -94,10 +96,6 @@ fn search(roots: &InstructionRoots, max_entries: usize) -> (BTreeSet<PathBuf>, b
         }
     }
     (directories, false)
-}
-
-fn is_within(path: &Path, roots: &[PathBuf]) -> bool {
-    roots.iter().any(|root| path.starts_with(root))
 }
 
 fn format_manifest(paths: &[PathBuf], stopped: bool, limits: &InstructionsConfig) -> String {

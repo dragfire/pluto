@@ -4,6 +4,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use super::InstructionFailureKind;
+use crate::access::lies_in_any;
 use crate::bounded_file::{self, ReadError};
 
 pub(super) const FILE_NAME: &str = "AGENTS.md";
@@ -39,7 +40,7 @@ pub(super) fn locate(directory: &Path, protected: &[PathBuf]) -> Located {
     };
     let kind = if !target.starts_with(directory) {
         InstructionFailureKind::OutsideRoot
-    } else if protected.iter().any(|root| target.starts_with(root)) {
+    } else if lies_in_any(&target, protected) {
         InstructionFailureKind::Protected
     } else {
         return Located::Found { path, target };

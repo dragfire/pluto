@@ -259,11 +259,14 @@ ToolRegistry (works out what the call needs again; the grant must be for exactly
 | `ExternalFileRead`, `ExternalFileWrite` | yes | no | once, deny |
 
 No tool returns `McpToolCall`. The external file reasons cannot be raised in any
-runtime a user can start, and Pluto cannot read or write an external file
-through an approval; see "External file requests" below.
+runtime a user can start, so no user can allow access to an external file; see
+"External file requests" below.
 
-- `ApprovalOffer` (`agent/approval.rs`) is built from the reason and travels on
-  each `ApprovalCall`. Frontends MUST build their menus from it. One answer for
+- `ApprovalOffer` (`agent/approval.rs`) is built from what the call needs and
+  travels on each `ApprovalCall`. The reason alone gives the choices above. An
+  external read adds "session" if its request carries a scope and the frontend
+  declared `ReadScopeDisplay::Shown`, which none does. Frontends MUST build
+  their menus from the offer. One answer for
   several calls may be only a choice that all of them offer
   (`ApprovalOffer::common`).
 - `PendingApproval` (`agent/runner/approval.rs`) is the open request. Batch,
@@ -295,21 +298,26 @@ another reason when it runs, or no longer needs any, the registry refuses it.
 
 This path is not available to users. It runs only in
 `ExternalAccessMode::ScopedApprovalInteractive`, which no frontend or
-configuration selects, and it ends in a refusal: the filesystem tools do not
-act on the grant. In `RejectOutsideConfiguredRoots` a tool asks for nothing and
-refuses the path itself.
+configuration selects. In `RejectOutsideConfiguredRoots` a tool asks for nothing
+and refuses the path itself.
 
 ```text
 read_file, list_directory, search_files, edit_file, write_file
       │ execution_requirement ──> external_requirement (tools/external.rs)
       ▼
-ExternalFilesystemRequest { operation, targets }
-      │ moved into
-      ▼
+ExternalFilesystemRequest { operation, targets, scope }
+      │ moved into                         │ covered by a session read scope:
+      ▼                                    │ nobody is asked
 PendingApproval ── copy for display ──> ApprovalCall::external_files
       │ moved out by a checked allow answer
       ▼
 ExecutionGrant ──> ToolRegistry builds the request again; the two must be equal
+      │ into_file_authority
+      ▼
+FileAuthority (tools/reach.rs) ──> ReadTarget, or TargetPath + TargetBoundary
+      │ the only types the file workers accept
+      ▼
+the same workers as for workspace files
 ```
 
 - A request is data, not authority. It is not `Clone`, has no serialization,
@@ -318,6 +326,9 @@ ExecutionGrant ──> ToolRegistry builds the request again; the two must be eq
   each with its argument, the text the model wrote, and the canonical path. A
   file that does not exist yet has its canonical parent and its name. Paths
   that need no approval are not listed; the argument tells which ones are.
+- Each target also holds the identity of what was found there: device, inode,
+  and creation time, or those of the nearest existing directory for a new file.
+  Another file at the same path is therefore another request.
 - Reads are external outside the read roots. Writes are external outside the
   workspace, so a write to an extra read root is external too.
 - Bad arguments, `..`, a path that cannot be resolved, and a protected path are
@@ -329,14 +340,60 @@ ExecutionGrant ──> ToolRegistry builds the request again; the two must be eq
 
 | Grant | Call needs nothing | Call needs host approval | Call needs external files |
 |---|---|---|---|
-| sandboxed | runs | refused | refused |
+| sandboxed | runs | refused | runs if session read scopes cover every target now |
 | host, for a reason | refused | runs if the reason is the same | refused |
-| external files | refused | refused | reaches the tool if the requests are equal |
+| external files | refused | refused | runs if the requests are equal |
 | denied, or answer rejected | refused | refused | refused |
 
-Building a request opens no file and creates nothing. It looks up metadata for
-each path on the actor's own task, so a path on a hung mount delays that
-session.
+Building a request opens no file and creates nothing, but it looks up metadata,
+which never returns on a dead mount. In this mode every requirement is looked up
+on a thread of its own (`tools/lookup.rs`): by the model task before it reports
+the calls, and by the tool task before a call runs. The actor only reads the
+answer (`PlannedRequirements`), and a cancel abandons the lookup at once. A
+session and its children share 8 such threads. If all of them are stuck, a call
+waits 5 seconds and then fails.
+
+**Reaching the file.** An external path is walked from `/` through open
+directories without following a link (`pinned.rs`), and what was opened is
+compared with the identity in the grant. A swapped link, file, or folder is
+refused, and a FIFO or device is never waited for. Files outside the workspace
+cannot be reached this way on platforms other than Unix.
+
+**Writes.** `TargetBoundary::ExternalFile` names the one approved file. The
+temporary file is created, checked, and renamed inside the open directory. The
+identity and the expected content are checked again right before the rename. A
+file approved as new is never replaced, also if it appears at the last moment.
+Missing parents are created one name at a time, only those the path names. All
+files of an `edit_file` call are planned and staged before the first rename. If
+a later rename is refused, the earlier ones stay and the error names them. One
+gap remains: a file that another process puts at an existing target between the
+last check and the rename is replaced.
+
+**Folders.** Approval of a folder read covers everything below it for that call.
+The walk (`tools/walk.rs`) follows no link. It leaves out protected roots and the
+credential paths that the `bash` sandbox hides, also under another name, and the
+result says that something may be missing. Approval of a credential path
+by its own name covers it. Without a known home directory these paths are
+unknown, so no external folder can be read. Ignore files above the approved
+folder are not read.
+
+**Session read scopes.** `ExternalReadGrant` is one file or one folder with
+everything below it. The scope is the one in the approved request, which the
+user saw. It lives in the `ExecutionContext`, is shared with child agents, and
+is never stored or shown to the model. It never covers a write, a protected
+path, or a credential path. None is offered for a credential path, `/`, the home
+directory, or a folder above it.
+
+| Call | Scope it can offer |
+|---|---|
+| `read_file` | that file |
+| `list_directory`, `search_files` on a folder | that folder and everything below it |
+| `search_files` on a file | that file |
+| `edit_file`, `write_file` | none |
+
+**Ledgers.** Read evidence, `/diff`, and trimming use the canonical path, and
+results show it in full. A result for an external file attaches no nested
+`AGENTS.md`.
 
 ### Background shell jobs: session-runtime ownership
 
@@ -600,7 +657,13 @@ operation-owned delegation and host approvals.
 There is no broad `SecurityManager`, permission-profile hierarchy, or workspace-trust mode. The actual gates are:
 
 1. **`ToolFilter`** (`agent/spec.rs`, `pub enum ToolFilter { All, Subset(Vec<ToolPattern>), None }`) — a static, per-`AgentSpec` allowlist checked once, when the model's tool calls arrive. A `ToolPattern` is an exact exposed name, or `mcp__<namespace>__*`, which matches tools whose `Tool::origin` is that namespace and never looks at the name. `ToolFilter::admits` is the one predicate; `FilteredToolView`, dispatch validation, and `child_tools` all use it. No tool declares a namespace yet. It answers "may this agent type call this tool at all," not "should this specific invocation be allowed to touch this path/run this command." Calls outside the filter fault the whole turn (`run_loop`'s `LlmCompleted` handling, which turns a disallowed call into `LlmFailed`).
-2. **`ExecutionContext` path confinement** (`tools/context.rs`) — real and enforced for every filesystem tool. `resolve_existing` and `resolve_write_target` both canonicalize the target (`std::fs::canonicalize`), reject paths containing `..` components before that, and then require the canonical result to `starts_with(&self.workspace_root)` (`ensure_in_workspace`). All four fs tools route through this: `read.rs:87`, `edit.rs:54`, `list.rs:74` call `resolve_existing`; `write.rs:69` calls `resolve_write_target`. This is genuine sandboxing for filesystem access — it is the one place the old document's confidence was earned.
+2. **Path confinement** (`tools/context.rs`, `tools/reach.rs`) — enforced for
+   every filesystem tool. A tool gets the files it acts on from the
+   `FileAuthority` of its grant, never from its arguments alone. Without an
+   external grant, which no user can give, a path with `..` is refused, the rest
+   is canonicalized, and the result must lie in the workspace or, for a read, in
+   a configured read root. A protected root is refused under every name for it,
+   such as a macOS firmlink or a bind mount.
 3. **Shell sandbox selection** (`tools/bash.rs`, `tools/sandbox.rs`,
    `tools/context.rs`) — `bash` defaults to `execution = "sandboxed"`. A
    configured `[tools.sandbox_runner]` external runner wins and receives a

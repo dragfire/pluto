@@ -6,16 +6,19 @@
 //! [`execution_grant_for_call`] require.
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
 use thiserror::Error;
 
+use crate::access::ReadScopeDisplay;
 use crate::agent::approval::{ApprovalCall, ApprovalOffer};
 use crate::agent::protocol::{ApprovalDecision, WORKSPACE_GRANT_TTL};
 use crate::history::MessageId;
 use crate::providers::{ToolCall, ToolCallId};
 use crate::tools::{
-    ExecutionGrant, ExecutionRequirement, GrantResolution, GrantScope, HostApprovalReason,
+    ExecutionGrant, ExecutionRequirement, ExternalFilesystemRequest, GrantResolution, GrantScope,
+    HostApprovalReason, ToolError,
 };
 
 /// Why an answer was ignored. The open request, if any, keeps waiting.
@@ -71,10 +74,14 @@ pub(super) struct WaitingCall {
 
 impl WaitingCall {
     /// `None` if the call needs no approval.
-    pub(super) fn new(call: &ToolCall, requirement: ExecutionRequirement) -> Option<Self> {
+    pub(super) fn new(
+        call: &ToolCall,
+        requirement: ExecutionRequirement,
+        display: ReadScopeDisplay,
+    ) -> Option<Self> {
         Some(Self {
             id: call.id.clone(),
-            shown: ApprovalCall::for_requirement(call, &requirement)?,
+            shown: ApprovalCall::for_requirement(call, &requirement, display)?,
             requirement,
             answer: None,
         })
@@ -252,15 +259,76 @@ impl CheckedAnswers {
         Self(HashMap::new())
     }
 
-    /// How long the user let the approval of `id` be reused, if at all.
-    pub(super) fn reuse_scope(&self, id: &ToolCallId, now: SystemTime) -> Option<GrantScope> {
-        match self.0.get(id)?.answer {
-            CheckedAnswer::AllowSession => Some(GrantScope::Session),
-            CheckedAnswer::AllowWorkspace => Some(GrantScope::Workspace {
+    /// What the user allowed beyond the call `id` itself, if anything.
+    pub(super) fn reuse(&self, id: &ToolCallId, now: SystemTime) -> Option<Reuse<'_>> {
+        let AnsweredCall {
+            answer,
+            requirement,
+        } = self.0.get(id)?;
+        let scope = match answer {
+            CheckedAnswer::AllowSession => GrantScope::Session,
+            CheckedAnswer::AllowWorkspace => GrantScope::Workspace {
                 expires_at: now + WORKSPACE_GRANT_TTL,
-            }),
-            CheckedAnswer::AllowOnce | CheckedAnswer::Denied | CheckedAnswer::Rejected => None,
+            },
+            CheckedAnswer::AllowOnce | CheckedAnswer::Denied | CheckedAnswer::Rejected => {
+                return None;
+            }
+        };
+        match (requirement, scope) {
+            (ExecutionRequirement::ExternalFilesystem(request), GrantScope::Session) => {
+                Some(Reuse::Reads(request))
+            }
+            // Never offered: an external scope is not kept beyond the session.
+            (ExecutionRequirement::ExternalFilesystem(_), GrantScope::Workspace { .. }) => None,
+            (ExecutionRequirement::Sandboxed | ExecutionRequirement::HostApproval(_), scope) => {
+                Some(Reuse::Rule(scope))
+            }
         }
+    }
+}
+
+/// What a lasting answer founds.
+#[derive(Debug)]
+pub(super) enum Reuse<'a> {
+    /// A rule for calls like the approved one.
+    Rule(GrantScope),
+    /// The read scope that this request carried and the user saw.
+    Reads(&'a ExternalFilesystemRequest),
+}
+
+/// What each call of one response needs, looked up by the model task so that
+/// the actor never waits for a file system.
+///
+/// Beside the protocol and not in it, because a request to approve is in
+/// memory only.
+#[derive(Debug, Clone, Default)]
+pub(super) struct PlannedRequirements(
+    Arc<Mutex<HashMap<ToolCallId, Result<ExecutionRequirement, ToolError>>>>,
+);
+
+impl PlannedRequirements {
+    pub(super) fn record(
+        &self,
+        id: ToolCallId,
+        requirement: Result<ExecutionRequirement, ToolError>,
+    ) {
+        self.planned().insert(id, requirement);
+    }
+
+    /// A call that was not looked up fails here, so it is dispatched without
+    /// any authority.
+    pub(super) fn take(&self, id: &ToolCallId) -> Result<ExecutionRequirement, ToolError> {
+        self.planned().remove(id).unwrap_or_else(|| {
+            Err(ToolError::Execution {
+                message: "what the call needs was not looked up".to_string(),
+            })
+        })
+    }
+
+    fn planned(
+        &self,
+    ) -> MutexGuard<'_, HashMap<ToolCallId, Result<ExecutionRequirement, ToolError>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 

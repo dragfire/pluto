@@ -20,6 +20,8 @@ use std::str::FromStr;
 
 use thiserror::Error;
 
+use crate::access::lies_in_any;
+
 pub(crate) use load::{LoadedSkills, SkillRoots, load};
 pub(crate) use prompt::catalog_block;
 
@@ -209,9 +211,11 @@ fn edit_distance(left: &str, right: &str) -> usize {
 }
 
 /// Whether `path` is in a protected root and not under the one exception to it.
+///
+/// A root is meant under every name, but the exception only under its own: a
+/// link there can lead into another protected root.
 fn is_refused(path: &Path, protected: &[PathBuf], allowed: Option<&Path>) -> bool {
-    protected.iter().any(|root| path.starts_with(root))
-        && !allowed.is_some_and(|allowed| path.starts_with(allowed))
+    lies_in_any(path, protected) && !allowed.is_some_and(|allowed| path.starts_with(allowed))
 }
 
 /// Why something that looks like a skill is not in the catalog. No variant
