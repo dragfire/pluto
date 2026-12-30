@@ -43,7 +43,7 @@ use crate::tools::{
 const WAIT: Duration = Duration::from_secs(8);
 const TARGET: &str = "same-target";
 pub(super) const SESSION: &str = "approval-session";
-pub(super) const DENIED: &str = "user denied host execution";
+pub(super) const DENIED: &str = "the user denied this call, so it was not run";
 pub(super) const REJECTED: &str = "did not match what was offered";
 
 const DECISIONS: [ApprovalDecision; 4] = [

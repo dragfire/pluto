@@ -375,7 +375,7 @@ pub enum ToolError {
     },
     #[error("host execution was not approved")]
     HostApprovalRequired,
-    #[error("user denied host execution")]
+    #[error("the user denied this call, so it was not run")]
     HostApprovalDenied,
     #[error(
         "the approval answer did not match what was offered for this call, so the call was not run"

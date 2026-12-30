@@ -4463,7 +4463,7 @@ fn golden_rejection_restores_composer_after_feedback_choice() {
         frame
             .lines
             .iter()
-            .any(|line| line.plain_text().contains("Rejected: Running:"))
+            .any(|line| line.plain_text().contains("Rejected: ls -la"))
     );
     assert!(
         frame

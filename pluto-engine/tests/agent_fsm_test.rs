@@ -1560,7 +1560,7 @@ mod run_loop_integration {
                 match event_rx.recv().await.unwrap() {
                     AgentEvent::ToolResult { output, status, .. } => {
                         assert_eq!(status, pluto_engine::agent::ToolStatus::Err);
-                        assert!(output.contains("user denied host execution"));
+                        assert!(output.contains("the user denied this call"));
                         saw_denied_result = true;
                     }
                     AgentEvent::TextChunk(text) if text == "recovered" => saw_recovery = true,
@@ -1675,7 +1675,7 @@ mod run_loop_integration {
                         id, status, output, ..
                     } if id == "deny-call" => {
                         assert_eq!(status, pluto_engine::agent::ToolStatus::Err);
-                        assert!(output.contains("user denied host execution"));
+                        assert!(output.contains("the user denied this call"));
                         saw_deny = true;
                     }
                     AgentEvent::Error(message) => panic!("mixed approval faulted: {message}"),

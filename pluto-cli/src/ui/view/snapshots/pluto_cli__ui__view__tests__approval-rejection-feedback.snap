@@ -2,7 +2,7 @@
 source: pluto-cli/src/ui/view/tests.rs
 expression: text
 ---
-Rejected: Running: ls -la ~/.config/nvim/
+Rejected: ls -la ~/.config/nvim/
 
 ╭──────────────────────────────────────────────────────────────────────────────╮
 │ ❯                                                                            │

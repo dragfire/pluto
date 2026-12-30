@@ -585,7 +585,7 @@ fn a_rejection_names_the_files_and_not_the_content() {
             .map(|line| line.plain_text())
             .filter(|row| row.contains("Rejected"))
             .collect();
-        assert_eq!(rejected, [format!("Rejected: Running: {expected}")]);
+        assert_eq!(rejected, [format!("Rejected: {expected}")]);
         assert!(
             !frame
                 .lines

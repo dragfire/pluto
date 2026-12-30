@@ -1223,7 +1223,7 @@ fn render_item_with_policy_mode(
                     }
                 });
             rows(themed_wrapped(
-                &format!("Rejected: Running: {command}"),
+                &format!("Rejected: {command}"),
                 width,
                 theme.assistant,
             ))
@@ -3190,7 +3190,7 @@ mod tests {
                     "command": format!("git add -A && git commit -m \"{message}\"")
                 })
                 .to_string(),
-                output: "user denied host execution".into(),
+                output: "the user denied this call".into(),
                 status: Some(ToolStatus::Err),
                 workspace_root: None,
             }],
@@ -3212,7 +3212,7 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .any(|line| line.contains("user denied host execution"))
+                .any(|line| line.contains("the user denied this call"))
         );
         // Receipt, promoted headline, error — and nothing else.
         assert_eq!(lines.len(), 3, "{lines:#?}");

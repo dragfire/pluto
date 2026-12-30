@@ -309,7 +309,7 @@ async fn an_option_gives_only_what_the_client_was_offered() {
             let answered = answer_with(reason, option).await;
             let offered = expected.contains(&option);
             let refusal = match option {
-                "deny" | "allow_forever" => Some("user denied host execution"),
+                "deny" | "allow_forever" => Some("the user denied this call"),
                 _ if !offered => Some("did not match what was offered"),
                 _ => None,
             };

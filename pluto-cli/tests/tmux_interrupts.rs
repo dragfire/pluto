@@ -1944,7 +1944,7 @@ async fn escape_at_approval_rejects_the_call_and_allows_the_turn_to_finish() {
     let followup: serde_json::Value = serde_json::from_slice(&requests[3].body).unwrap();
     let followup = followup.to_string();
     assert!(
-        followup.contains("user denied host execution"),
+        followup.contains("the user denied this call"),
         "the follow-up request omitted the rejected tool result: {followup}"
     );
     let mut followup_markers = vec!["seed approval history".to_string()];
@@ -1957,7 +1957,7 @@ async fn escape_at_approval_rejects_the_call_and_allows_the_turn_to_finish() {
     followup_markers.extend([
         "request a command that I will reject".to_string(),
         command.clone(),
-        "user denied host execution".to_string(),
+        "the user denied this call".to_string(),
     ]);
     assert_ordered_text_markers(&followup, &followup_markers, "provider follow-up");
     let settled = session
@@ -1983,8 +1983,8 @@ async fn escape_at_approval_rejects_the_call_and_allows_the_turn_to_finish() {
     settled_markers.extend(followup_baseline_markers);
     settled_markers.extend([
         "request a command that I will reject".to_string(),
-        "Rejected: Running: printf executed >".to_string(),
-        "user denied host execution".to_string(),
+        "Rejected: printf executed >".to_string(),
+        "the user denied this call".to_string(),
         "rejection acknowledged".to_string(),
     ]);
     assert_ordered_markers(&settled, &settled_markers, "settled rejection");
