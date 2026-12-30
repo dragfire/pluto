@@ -16,6 +16,7 @@ use pluto_engine::agent::{
 };
 use pluto_engine::history::MessageId;
 use pluto_engine::identity::SubagentId;
+use pluto_engine::mcp::McpManager;
 use pluto_engine::providers::ToolCallId;
 use pluto_engine::runtime::RuntimeParts;
 use pluto_engine::tools::subagent::ApprovalRouteOutcome;
@@ -58,6 +59,7 @@ pub struct SessionRuntime {
     workspace: PathBuf,
     runner: Arc<AgentRunner>,
     subagents: Option<pluto_engine::agent::SubagentRuntimeHandle>,
+    mcp: McpManager,
     connection: ConnectionTo<agent_client_protocol::Client>,
     context_tokens: u32,
     client_can_read_files: bool,
@@ -83,6 +85,7 @@ impl SessionRuntime {
             workspace,
             runner: Arc::clone(&parts.runner),
             subagents: parts.subagents,
+            mcp: parts.mcp.manager,
             connection,
             context_tokens: parts.context_tokens,
             client_can_read_files,
@@ -599,6 +602,10 @@ impl SessionRuntime {
         self.forwarder_stop.cancel();
         let forwarder = self.forwarder_handle.lock().await.take();
         join_or_abort("acp-forwarder", forwarder).await;
+
+        // Last, because the actor and its children use their tools. The manager
+        // logs the servers that did not stop.
+        self.mcp.shutdown().await;
     }
 
     async fn cancel_all_child_permissions(&self) {

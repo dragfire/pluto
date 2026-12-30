@@ -11,6 +11,12 @@ pub mod instructions;
 mod log_capture;
 mod markup;
 pub mod mcp;
+#[cfg(all(test, unix))]
+#[path = "../tests/support/mcp_fixture.rs"]
+pub mod mcp_fixture;
+// The fixture is shared with other crates and names this one as they do.
+#[cfg(all(test, unix))]
+extern crate self as pluto_engine;
 pub mod models;
 pub mod persist;
 pub(crate) mod pinned;

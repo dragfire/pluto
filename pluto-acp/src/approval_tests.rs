@@ -196,6 +196,7 @@ async fn answer_with(reason: ApprovalReason, option_id: &'static str) -> Answere
         subagents: None,
         delegation_capability: tools::subagent::DelegationCapability::operation_only(),
         capability_report: Default::default(),
+        mcp: Default::default(),
     })));
 
     let (agent_transport, client_transport) = Channel::duplex();

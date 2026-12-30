@@ -5,9 +5,17 @@
 
 mod config;
 mod discovery;
+mod environment;
 mod failure;
+mod manager;
 mod names;
+#[cfg(unix)]
+mod process;
+#[cfg(not(unix))]
+#[path = "process_unsupported.rs"]
+mod process;
 mod rmcp_client;
+mod secrets;
 #[cfg(test)]
 mod session_tests;
 mod sources;
@@ -27,8 +35,9 @@ pub use discovery::{McpToolList, McpToolSpec, PartialList};
 pub use failure::{
     McpError, McpServerError, McpServerFailure, McpToolError, McpToolFailure, SchemaError,
 };
+pub use manager::{McpManager, McpRuntime, McpRuntimeInput, McpServerSession};
 pub use names::{NamedMcpTool, exposed_tool_name, name_tools};
-pub use rmcp_client::connect_streams;
+pub use rmcp_client::is_library_log;
 pub use sources::{McpServerSet, McpServerSource, merge_sources};
 pub use value::{EnvVarName, ValueError, ValueSource};
 
@@ -56,6 +65,10 @@ pub trait McpConnection: fmt::Debug + Send + Sync {
     /// Whether the connection has ended. It does not come back: every later
     /// call fails at once.
     fn is_closed(&self) -> bool;
+
+    /// Ends the connection and waits until the server can see that. Calls that
+    /// are still running fail. It can be called again.
+    async fn close(&self);
 }
 
 /// What a tool returned. All of it was chosen by the server.

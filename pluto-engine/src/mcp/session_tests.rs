@@ -1,5 +1,6 @@
 //! The real client against a server that is scripted as raw JSON-RPC lines.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
@@ -7,13 +8,17 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines};
 use tokio::time::Instant;
 
 use super::config::server_for_test;
+use super::rmcp_client::connect_streams as connect_with_secrets;
+use super::secrets::KnownSecrets;
 use super::{
-    McpCallResult, McpError, McpResultBlock, McpServerError, McpSession, McpToolError, McpToolSpec,
-    OmittedContent, PartialList, connect_streams,
+    McpCallResult, McpError, McpResultBlock, McpServerConfig, McpServerError, McpSession,
+    McpToolError, McpToolSpec, OmittedContent, PartialList,
 };
 
 const PIPE_BYTES: usize = 1024;
 const SENTINEL: &str = "SENTINEL-SECRET";
+/// A value that the server was given.
+const KNOWN_SECRET: &str = "known-secret-value";
 
 /// The server side. Dropping `output` is how a server goes away.
 struct Server {
@@ -86,6 +91,15 @@ fn initialized(version: &str) -> Value {
 
 fn tool(name: &str) -> Value {
     json!({ "name": name, "description": "d", "inputSchema": { "type": "object" } })
+}
+
+async fn connect_streams(
+    config: &McpServerConfig,
+    reader: DuplexStream,
+    writer: DuplexStream,
+) -> Result<McpSession, McpServerError> {
+    let secrets = Arc::new(KnownSecrets::new([KNOWN_SECRET.into()]));
+    connect_with_secrets(config, secrets, reader, writer).await
 }
 
 /// Connects while `script` plays the server.
@@ -465,6 +479,62 @@ async fn dropping_the_session_closes_the_connection() {
     let (session, mut server) = session().await;
     drop(session);
     assert_eq!(server.next().await, None);
+}
+
+#[tokio::test]
+async fn closing_the_connection_ends_running_calls_and_the_input_of_the_server() {
+    let (session, mut server) = session().await;
+    let (outcome, ()) = tokio::join!(call(&session), async {
+        server.expect("tools/call").await;
+        session.connection.close().await;
+        // The session is still held here.
+        let end = async { while server.next().await.is_some() {} };
+        let limit = Duration::from_secs(20);
+        let ended = tokio::time::timeout(limit, end).await;
+        ended.expect("the input of the server has to end");
+    });
+    assert_eq!(outcome, Err(McpError::ConnectionClosed));
+    assert!(session.connection.is_closed());
+    session.connection.close().await;
+    assert_eq!(call(&session).await, Err(McpError::ConnectionClosed));
+}
+
+#[tokio::test]
+async fn known_secrets_are_hidden_in_what_a_server_says_about_a_failure() {
+    let (session, mut server) = session().await;
+    // The second one starts right before the place where a message is cut.
+    let message = format!("no {KNOWN_SECRET}{}{KNOWN_SECRET}", "x".repeat(1006));
+    let (outcome, ()) = tokio::join!(call(&session), async {
+        let request = server.expect("tools/call").await;
+        let error = json!({ "code": 5, "message": message });
+        server.refuse(&request, error).await;
+    });
+    let shown = outcome.unwrap_err().to_string();
+    assert!(
+        shown.starts_with("the server answered with error 5: no <redacted>xxx"),
+        "{shown}"
+    );
+    assert!(!shown.contains("known"), "{shown}");
+
+    let (failed, _server) = connect("", |mut server| async move {
+        let request = server.expect("initialize").await;
+        server.reply(&request, initialized(KNOWN_SECRET)).await;
+        server
+    })
+    .await;
+    let version = "<redacted>".into();
+    let expected = McpServerError::Handshake(McpError::UnsupportedVersion { version });
+    assert_eq!(failed.unwrap_err(), expected);
+
+    let (session, _server) = connect("", |mut server| async move {
+        server.handshake().await;
+        let nameless = json!({ "name": format!("t-{KNOWN_SECRET}"), "inputSchema": 1 });
+        server.page(json!([nameless]), None).await;
+        server
+    })
+    .await;
+    let failures = session.unwrap().tools.failures;
+    assert_eq!(failures[0].tool(), "t-<redacted>");
 }
 
 #[tokio::test]

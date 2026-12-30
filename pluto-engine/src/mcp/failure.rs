@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use thiserror::Error;
 
-use super::{McpConfigError, McpServerSource, ValueError};
+use super::{McpConfigError, McpServerSource, McpTransportKind, ValueError};
 use crate::tools::NamespaceId;
 use crate::visible::visible_excerpt;
 
@@ -56,8 +56,13 @@ pub enum McpServerError {
     Config(#[from] McpConfigError),
     #[error("the name is used in more than one place, so none of these servers is started")]
     DuplicateKey,
+    #[error("the `{0}` transport is not supported yet")]
+    UnsupportedTransport(McpTransportKind),
     #[error(transparent)]
     Value(#[from] ValueError),
+    /// `reason` comes from the operating system.
+    #[error("its command could not be started: {reason}")]
+    Spawn { reason: String },
     #[error("the session could not be started: {0}")]
     Handshake(McpError),
     #[error("the tools could not be listed: {0}")]

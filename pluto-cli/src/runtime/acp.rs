@@ -94,6 +94,7 @@ pub async fn run(args: &[String]) -> Result<()> {
         credentials,
         protected_roots: host_paths.protected_roots,
         prompt_sources: host_paths.prompt_sources,
+        mcp: Default::default(),
     })
     .await
 }

@@ -15,6 +15,7 @@ use pluto_engine::tools::subagent::{ChildCleanupOutcome, CleanupIncompleteReason
 use tokio::sync::{mpsc, watch};
 
 use super::effects::{EffectDeps, EffectParts, ExecutionOutcome, HostState};
+use super::interrupt::interrupted;
 use super::renderer::{ActiveRenderer, FrameRequest};
 use super::session::RuntimeSession;
 use crate::config::CliConfig;
@@ -36,7 +37,12 @@ use pluto_tui::theme::{Theme, ThemeCatalog};
 
 /// Dependencies for the interactive UI loop.
 pub(super) struct RunAppArgs<'a> {
-    pub(super) runtime_session: RuntimeSession,
+    /// Shut down once the event loop has ended. The caller has to do it if
+    /// [`run_app`] returns an error.
+    pub(super) runtime_session: &'a mut RuntimeSession,
+    /// Whether SIGINT quits like the user does. Set if it no longer ends the
+    /// process.
+    pub(super) quit_on_interrupt: bool,
     pub(super) session_id: &'a str,
     pub(super) db: &'a Arc<History>,
     pub(super) cli_config: &'a CliConfig,
@@ -125,7 +131,8 @@ enum LoopTimer {
 
 pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch>> {
     let RunAppArgs {
-        mut runtime_session,
+        runtime_session,
+        quit_on_interrupt,
         session_id,
         db,
         cli_config,
@@ -333,7 +340,7 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
     ensure_agent_loop(AgentLoopStart {
         state: &state,
         runner: &runner,
-        session: &mut runtime_session,
+        session: runtime_session,
         deferred_input_rx: &mut deferred_input_rx,
         control: &control_tx,
         session_id,
@@ -365,6 +372,7 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
     // through it, the bootstrap) restarts on the chosen session. Declared
     // outside the loop body because the loop's last act reads it back.
     let mut resume_next: Option<SessionLaunch> = None;
+    let mut interrupt = std::pin::pin!(interrupted(quit_on_interrupt));
 
     let result = async {
         let mut resize_frames = tokio::time::interval_at(
@@ -436,7 +444,7 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
                         ensure_agent_loop(AgentLoopStart {
                             state: &state,
                             runner: &runner,
-                            session: &mut runtime_session,
+                            session: runtime_session,
                             deferred_input_rx: &mut deferred_input_rx,
                             control: &control_tx,
                             session_id,
@@ -460,7 +468,7 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
                             state: &mut state,
                             theme_catalog: deps.theme_catalog(),
                             agents: &agent_choices,
-                            session: &mut runtime_session,
+                            session: runtime_session,
                             deferred_input_rx: &mut deferred_input_rx,
                             control: &control_tx,
                             session_id,
@@ -490,6 +498,7 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
                 } => {
                     (false, ExecutionOutcome::Continue, LoopTimer::FollowupRecheck)
                 }
+                () = &mut interrupt => (false, ExecutionOutcome::Quit, LoopTimer::None),
                 else => break,
             };
 

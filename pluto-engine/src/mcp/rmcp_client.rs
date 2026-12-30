@@ -23,10 +23,12 @@ use rmcp::transport::async_rw::AsyncRwTransport;
 use rmcp::transport::{IntoTransport, Transport};
 use serde_json::{Map, Value};
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use super::discovery::{OfferedDefinition, OfferedTool, ToolCollector};
+use super::secrets::KnownSecrets;
 use super::{
     McpCallResult, McpConnection, McpError, McpResultBlock, McpServerConfig, McpServerError,
     McpSession, McpToolList, OmittedContent,
@@ -40,19 +42,31 @@ use crate::visible::visible_excerpt;
 const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_MIME_TYPE_BYTES: usize = 128;
 
+/// Whether a log event with this target comes from the MCP library. It logs
+/// messages as the server sent them, which can hold a secret of the user, so a
+/// host MUST NOT write these events anywhere, whatever log level is configured.
+pub fn is_library_log(target: &str) -> bool {
+    let path = target.strip_prefix("rmcp");
+    path.is_some_and(|path| path.is_empty() || path.starts_with("::"))
+}
+
 /// Starts a session over a pair of streams and lists the tools of the server.
 /// Both together get the startup timeout of the server.
-pub async fn connect_streams(
+///
+/// No error of the server, now or later, holds one of the `secrets`.
+pub(super) async fn connect_streams(
     server: &McpServerConfig,
+    secrets: Arc<KnownSecrets>,
     reader: impl AsyncRead + Send + Unpin + 'static,
     writer: impl AsyncWrite + Send + Unpin + 'static,
 ) -> Result<McpSession, McpServerError> {
     let transport = AsyncRwTransport::new(reader, writer).with_max_line_length(MAX_MESSAGE_BYTES);
-    connect(server, transport).await
+    connect(server, secrets, transport).await
 }
 
 async fn connect<T, E, A>(
     server: &McpServerConfig,
+    secrets: Arc<KnownSecrets>,
     transport: T,
 ) -> Result<McpSession, McpServerError>
 where
@@ -70,15 +84,17 @@ where
     let service = tokio::time::timeout(timeout, serve_client(client_config(), transport))
         .await
         .map_err(|_| McpError::TimedOut { after: timeout })
-        .and_then(|started| started.map_err(handshake_error))
+        .and_then(|started| started.map_err(|error| handshake_error(error, &secrets)))
         .map_err(McpServerError::Handshake)?;
-    let tools = list_tools(service.peer(), server, started)
+    let tools = list_tools(service.peer(), server, &secrets, started)
         .await
         .map_err(McpServerError::ListTools)?;
     let connection = RmcpConnection {
-        service,
+        peer: service.peer().clone(),
+        service: Mutex::new(service),
         closed,
         tool_timeout: server.tool_timeout(),
+        secrets,
     };
     Ok(McpSession {
         connection: Arc::new(connection),
@@ -169,15 +185,16 @@ impl<T: Transport<RoleClient>> Transport<RoleClient> for ToolsOnly<T> {
 async fn list_tools(
     peer: &Peer<RoleClient>,
     server: &McpServerConfig,
+    secrets: &KnownSecrets,
     started: Instant,
 ) -> Result<McpToolList, McpError> {
     let timeout = server.startup_timeout();
-    let mut collector = ToolCollector::new(server);
+    let mut collector = ToolCollector::new(server, secrets);
     let mut cursor = None;
     loop {
         let is_first = cursor.is_none();
         let remaining = timeout.saturating_sub(started.elapsed());
-        let (tools, next_cursor) = match request_page(peer, cursor, remaining).await {
+        let (tools, next_cursor) = match request_page(peer, secrets, cursor, remaining).await {
             Ok(page) => page,
             Err(error) => {
                 let error = match error {
@@ -201,6 +218,7 @@ async fn list_tools(
 /// malformed, and keeps pages in a cache for as long as the server says.
 async fn request_page(
     peer: &Peer<RoleClient>,
+    secrets: &KnownSecrets,
     cursor: Option<String>,
     timeout: Duration,
 ) -> Result<(Vec<OfferedTool>, Option<String>), McpError> {
@@ -209,10 +227,10 @@ async fn request_page(
     let result = peer
         .send_request_with_option(request, PeerRequestOptions::with_timeout(timeout))
         .await
-        .map_err(service_error)?
+        .map_err(|error| service_error(error, secrets))?
         .await_response()
         .await
-        .map_err(service_error)?;
+        .map_err(|error| service_error(error, secrets))?;
     match result {
         ServerResult::ListToolsResult(page) => Ok((
             page.tools.into_iter().map(OfferedTool::from).collect(),
@@ -267,12 +285,15 @@ impl From<Value> for OfferedTool {
 }
 
 struct RmcpConnection {
+    /// For the calls, so that they do not wait for the lock.
+    peer: Peer<RoleClient>,
     /// Dropping it closes the connection.
-    service: RunningService<RoleClient, ClientConfig>,
-    /// Set as soon as the server is gone. `RunningService::is_closed` does not
-    /// report that.
+    service: Mutex<RunningService<RoleClient, ClientConfig>>,
+    /// Set as soon as either side has ended the connection.
+    /// `RunningService::is_closed` does not report that the server is gone.
     closed: Arc<AtomicBool>,
     tool_timeout: Duration,
+    secrets: Arc<KnownSecrets>,
 }
 
 impl fmt::Debug for RmcpConnection {
@@ -298,10 +319,10 @@ impl McpConnection for RmcpConnection {
         // The method of the same name on the service calls the tool again if the
         // server asks for more input. If this future is dropped, it cancels the
         // request.
-        let call = self.service.peer().call_tool(request);
+        let call = self.peer.call_tool(request);
         match tokio::time::timeout(self.tool_timeout, call).await {
             Ok(Ok(result)) => Ok(result.into()),
-            Ok(Err(error)) => Err(service_error(error)),
+            Ok(Err(error)) => Err(service_error(error, &self.secrets)),
             Err(_) => Err(McpError::TimedOut {
                 after: self.tool_timeout,
             }),
@@ -309,7 +330,18 @@ impl McpConnection for RmcpConnection {
     }
 
     fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire) || self.service.peer().is_transport_closed()
+        self.closed.load(Ordering::Acquire) || self.peer.is_transport_closed()
+    }
+
+    async fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        if let Err(error) = self.service.lock().await.close().await {
+            // A panic message could quote the server.
+            tracing::warn!(
+                panicked = error.is_panic(),
+                "the connection to an MCP server did not end cleanly"
+            );
+        }
     }
 }
 
@@ -358,9 +390,9 @@ impl From<ContentBlock> for McpResultBlock {
     }
 }
 
-fn service_error(error: ServiceError) -> McpError {
+fn service_error(error: ServiceError, secrets: &KnownSecrets) -> McpError {
     match error {
-        ServiceError::McpError(error) => McpError::rejected(error.code.0, &error.message),
+        ServiceError::McpError(error) => rejected(&error, secrets),
         ServiceError::TransportSend(_) => McpError::SendFailed,
         ServiceError::TransportClosed => McpError::ConnectionClosed,
         ServiceError::Timeout { timeout } => McpError::TimedOut { after: timeout },
@@ -371,20 +403,22 @@ fn service_error(error: ServiceError) -> McpError {
     }
 }
 
-fn handshake_error(error: ClientInitializeError) -> McpError {
+fn handshake_error(error: ClientInitializeError, secrets: &KnownSecrets) -> McpError {
     match error {
-        ClientInitializeError::JsonRpcError(error) => {
-            McpError::rejected(error.code.0, &error.message)
-        }
+        ClientInitializeError::JsonRpcError(error) => rejected(&error, secrets),
         ClientInitializeError::ConnectionClosed(_) => McpError::ConnectionClosed,
         ClientInitializeError::TransportError { .. } => McpError::SendFailed,
         ClientInitializeError::NoCompatibleProtocolVersion {
             server_supported, ..
-        } => McpError::unsupported_version(
-            server_supported
-                .first()
-                .map_or("unknown", ProtocolVersion::as_str),
-        ),
+        } => {
+            let version = server_supported.first();
+            let version = version.map_or("unknown", ProtocolVersion::as_str);
+            McpError::unsupported_version(&secrets.hide(version))
+        }
         _ => McpError::UnexpectedResponse,
     }
+}
+
+fn rejected(error: &ErrorData, secrets: &KnownSecrets) -> McpError {
+    McpError::rejected(error.code.0, &secrets.hide(&error.message))
 }

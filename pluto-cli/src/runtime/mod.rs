@@ -5,6 +5,7 @@ mod config;
 mod effects;
 pub(crate) mod event_loop;
 mod headless;
+mod interrupt;
 pub mod models;
 pub(crate) mod onboarding;
 pub mod providers;
@@ -12,7 +13,7 @@ mod reload;
 pub(crate) mod renderer;
 mod session;
 
-pub use bootstrap::run as run_tui;
+pub use bootstrap::{run as run_tui, run_with as run_tui_with};
 
 pub async fn run() -> i32 {
     let args = std::env::args().collect::<Vec<_>>();

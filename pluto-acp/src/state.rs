@@ -13,6 +13,7 @@ use pluto_engine::history::{
 use pluto_engine::runtime::{self, RuntimeOptions};
 use pluto_engine::tools::subagent::{DelegationCapability, DelegationSupport};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use crate::AcpServeOptions;
 use crate::session::SessionRuntime;
@@ -71,6 +72,8 @@ pub struct AcpState {
     options: AcpServeOptions,
     sessions: Arc<std::sync::Mutex<HashMap<String, SessionSlot>>>,
     client_capabilities: tokio::sync::Mutex<Option<ClientCapabilities>>,
+    /// The starts that run beside the connection.
+    session_starts: TaskTracker,
     shutdown: CancellationToken,
 }
 
@@ -80,6 +83,7 @@ impl AcpState {
             options,
             sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),
             client_capabilities: tokio::sync::Mutex::new(None),
+            session_starts: TaskTracker::new(),
             shutdown: CancellationToken::new(),
         }
     }
@@ -218,10 +222,9 @@ impl AcpState {
                 .sessions
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // A load that is awaiting history/provider I/O cannot be joined
-            // here, but removing its reservation ensures it cannot publish a
-            // runtime after shutdown. Its caller will shut that runtime down
-            // when `publish_session` rejects it.
+            // Removing the reservation of a session that is still starting
+            // ensures it cannot publish a runtime after shutdown. Its caller
+            // will shut that runtime down when `publish_session` rejects it.
             guard
                 .drain()
                 .filter_map(|(_, slot)| match slot {
@@ -230,15 +233,36 @@ impl AcpState {
                 })
                 .collect()
         };
-        join_all(sessions.into_iter().map(|session| async move {
+        let ready = join_all(sessions.into_iter().map(|session| async move {
             session.shutdown().await;
-        }))
-        .await;
+        }));
+        self.session_starts.close();
+        tokio::join!(ready, self.session_starts.wait());
+    }
+
+    /// Runs the request that starts a session.
+    ///
+    /// With MCP servers that can take as long as their startup timeout. The
+    /// connection handles nothing else until a handler returns, so the start
+    /// then runs beside it.
+    pub(crate) async fn run_session_start(
+        &self,
+        start: impl Future<Output = Result<(), AcpError>> + Send + 'static,
+    ) -> Result<(), AcpError> {
+        if !self.options.mcp.starts_servers() {
+            return start.await;
+        }
+        self.session_starts.spawn(async move {
+            if let Err(error) = start.await {
+                tracing::debug!(%error, "the client did not get the outcome of a session start");
+            }
+        });
+        Ok(())
     }
 
     fn ensure_open(&self) -> Result<(), AcpError> {
         if self.shutdown.is_cancelled() {
-            return Err(AcpError::internal_error().data("ACP server is shutting down"));
+            return Err(shutting_down_error());
         }
         Ok(())
     }
@@ -326,11 +350,13 @@ impl AcpState {
         })
         .with_delegation_capability(DelegationCapability {
             approvals: DelegationSupport::Full,
-        });
+        })
+        .with_mcp(self.options.mcp.clone());
 
-        runtime::build(&self.options.config, options)
-            .await
-            .map_err(internal_error)
+        tokio::select! {
+            parts = runtime::build(&self.options.config, options) => parts.map_err(internal_error),
+            () = self.shutdown.cancelled() => Err(shutting_down_error()),
+        }
     }
 
     async fn client_can_read_files(&self) -> bool {
@@ -344,6 +370,10 @@ impl AcpState {
 
 fn internal_error(error: impl std::fmt::Display) -> AcpError {
     AcpError::internal_error().data(error.to_string())
+}
+
+fn shutting_down_error() -> AcpError {
+    AcpError::internal_error().data("ACP server is shutting down")
 }
 
 fn duplicate_session_error(session_id: &str) -> AcpError {
@@ -376,6 +406,7 @@ mod tests {
             credentials: pluto_engine::credentials::Credentials::default(),
             protected_roots: Vec::new(),
             prompt_sources: Default::default(),
+            mcp: Default::default(),
         })
     }
 

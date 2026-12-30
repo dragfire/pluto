@@ -1,0 +1,524 @@
+//! Real processes, started from `tests/fixtures/mcp_server.sh`.
+
+use std::time::Instant as StdInstant;
+
+use serde_json::Map;
+
+use super::*;
+use crate::mcp::{McpCallResult, McpResultBlock, is_library_log};
+use crate::mcp_fixture::{FixtureProcess, McpFixture, link_shell, runtime_input};
+
+const SECRET: &str = "SECRET-of-the-server";
+const UNRELATED_SECRET: &str = "SECRET-of-the-user";
+const TOKEN: &str = "env = { TOKEN = \"${env:MY_TOKEN}\" }";
+const STUBBORN: &str = "ignore-term ignore-eof grandchild";
+/// So that a wait for the server to end by itself is noticed.
+const LESS_THAN_A_GRACE: Duration = Duration::from_millis(1500);
+
+fn servers(entries: &[String]) -> McpServerSet {
+    runtime_input(&entries.concat()).servers
+}
+
+fn user() -> UserEnvironment {
+    let path = std::env::var("PATH").unwrap();
+    UserEnvironment::from_pairs(&[
+        ("PATH", &path),
+        ("MY_TOKEN", SECRET),
+        ("OTHER_TOKEN", UNRELATED_SECRET),
+    ])
+}
+
+async fn start(entries: &[String]) -> McpRuntime {
+    let workspace = tempfile::tempdir().unwrap();
+    McpRuntime::start_for(servers(entries), workspace.path(), &user()).await
+}
+
+/// One server, which has to start.
+async fn start_one(entry: String) -> McpRuntime {
+    let runtime = start(&[entry]).await;
+    assert_eq!(runtime.failures, []);
+    runtime
+}
+
+/// Why the only server cannot be used.
+async fn failure_of(entry: String) -> McpServerError {
+    let runtime = start(&[entry]).await;
+    assert!(runtime.servers.is_empty() && runtime.manager.servers.is_empty());
+    let [failure] = runtime.failures.as_slice() else {
+        panic!("{:?}", runtime.failures);
+    };
+    failure.reason().clone()
+}
+
+fn names(runtime: &McpRuntime) -> Vec<&str> {
+    runtime.servers.iter().map(|it| it.key.as_str()).collect()
+}
+
+async fn call(runtime: &McpRuntime) -> Result<McpCallResult, McpError> {
+    let connection = &runtime.servers[0].session.connection;
+    connection.call_tool("t", Map::new()).await
+}
+
+/// The server `a` and its background process, both alive.
+fn both(fixture: &McpFixture) -> [FixtureProcess; 2] {
+    let found = ["a.server", "a.grandchild"].map(|role| fixture.wait_for(role, 1).remove(0));
+    for process in &found {
+        assert!(process.is_alive(), "{process:?}");
+    }
+    found
+}
+
+fn assert_gone(processes: &[FixtureProcess]) {
+    for process in processes {
+        assert!(!process.is_alive(), "{process:?} is alive");
+    }
+}
+
+#[tokio::test]
+async fn a_server_runs_in_the_workspace_and_offers_its_tools() {
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::create_dir(workspace.path().join("bin")).unwrap();
+    link_shell(workspace.path(), "serve");
+    link_shell(workspace.path(), "bin/serve");
+    for command in ["/bin/sh", "sh", "./serve", "bin/serve"] {
+        let fixture = McpFixture::new();
+        let entry = fixture.entry_with_command(command, "a", "directory", "");
+        let runtime = McpRuntime::start_for(servers(&[entry]), workspace.path(), &user()).await;
+        assert_eq!(runtime.failures, [], "{command}");
+        let [server] = runtime.servers.as_slice() else {
+            panic!("{command}: {:?}", runtime.servers);
+        };
+        assert_eq!(server.key.as_str(), "a");
+        assert_eq!(server.source, McpServerSource::GlobalConfig);
+        let tools = &server.session.tools.tools;
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].wire_name(), "a");
+        let directory = fixture.wait_for_report("a.directory");
+        let expected = workspace.path().canonicalize().unwrap();
+        assert_eq!(Path::new(directory.trim_end()), expected);
+        assert_eq!(runtime.manager.shutdown().await, []);
+    }
+}
+
+#[tokio::test]
+async fn shutdown_ends_the_server_and_its_background_process() {
+    let fixture = McpFixture::new();
+    let runtime = start_one(fixture.entry("a", "grandchild", "")).await;
+    let processes = both(&fixture);
+
+    assert_eq!(runtime.manager.shutdown().await, []);
+    assert_gone(&processes);
+    // It was asked to end before anything was killed.
+    assert_eq!(fixture.processes("a.ended"), processes[..1]);
+
+    assert_eq!(call(&runtime).await, Err(McpError::ConnectionClosed));
+    let second = StdInstant::now();
+    assert_eq!(runtime.manager.shutdown().await, []);
+    assert!(second.elapsed() < LESS_THAN_A_GRACE);
+}
+
+#[tokio::test]
+async fn a_server_that_ignores_its_input_can_still_end_by_itself_on_sigterm() {
+    let fixture = McpFixture::new();
+    let runtime = start_one(fixture.entry("a", "ignore-eof report-term", "")).await;
+    let server = fixture.wait_for("a.server", 1);
+    assert_eq!(runtime.manager.shutdown().await, []);
+    assert_gone(&server);
+    assert_eq!(fixture.processes("a.terminated"), server);
+}
+
+#[tokio::test]
+async fn servers_that_ignore_their_input_and_sigterm_are_killed_all_at_once() {
+    let fixture = McpFixture::new();
+    let entries = ["a", "b", "c"].map(|name| fixture.entry(name, STUBBORN, ""));
+    let runtime = start(&entries).await;
+    assert_eq!(names(&runtime), ["a", "b", "c"]);
+    let processes: Vec<_> = ["a", "b", "c"]
+        .iter()
+        .flat_map(|name| [format!("{name}.server"), format!("{name}.grandchild")])
+        .flat_map(|role| fixture.wait_for(&role, 1))
+        .collect();
+    assert!(processes.iter().all(FixtureProcess::is_alive));
+
+    let started = StdInstant::now();
+    assert_eq!(runtime.manager.shutdown().await, []);
+    // One after the other would take three times both graces.
+    assert!(started.elapsed() < SHUTDOWN_LIMIT);
+    assert_eq!(processes.len(), 6);
+    assert_gone(&processes);
+}
+
+#[tokio::test]
+async fn a_server_that_did_not_stop_in_time_is_named_and_can_be_stopped_again() {
+    // The kill can take effect before the last look, so this can need a retry.
+    for _ in 0..20 {
+        let fixture = McpFixture::new();
+        let good = fixture.entry("b", "", "");
+        let runtime = start(&[fixture.entry("a", STUBBORN, ""), good]).await;
+        let processes = both(&fixture);
+        let started = StdInstant::now();
+        let running = runtime.manager.shutdown_within(Duration::ZERO).await;
+        assert!(started.elapsed() < LESS_THAN_A_GRACE);
+        assert_eq!(runtime.manager.shutdown().await, []);
+        assert_gone(&processes);
+        if running.iter().any(|server| server.as_str() == "a") {
+            return;
+        }
+    }
+    panic!("the server was never named");
+}
+
+#[tokio::test]
+async fn the_limit_holds_also_while_a_server_uses_its_graces() {
+    let fixture = McpFixture::new();
+    let runtime = start_one(fixture.entry("a", STUBBORN, "")).await;
+    let processes = both(&fixture);
+    let limit = Duration::from_millis(500);
+    let started = StdInstant::now();
+    runtime.manager.shutdown_within(limit).await;
+    assert!(started.elapsed() < LESS_THAN_A_GRACE);
+    processes.iter().for_each(FixtureProcess::wait_for_end);
+}
+
+#[tokio::test]
+async fn dropping_the_manager_kills_everything_without_waiting() {
+    for behavior in ["grandchild", STUBBORN] {
+        let fixture = McpFixture::new();
+        let runtime = start_one(fixture.entry("a", behavior, "")).await;
+        let processes = both(&fixture);
+        let started = StdInstant::now();
+        drop(runtime);
+        assert!(started.elapsed() < LESS_THAN_A_GRACE);
+        processes.iter().for_each(FixtureProcess::wait_for_end);
+    }
+}
+
+#[test]
+fn dropping_the_manager_works_after_the_end_of_the_async_runtime() {
+    let fixture = McpFixture::new();
+    let tokio = tokio::runtime::Runtime::new().unwrap();
+    let runtime = tokio.block_on(start_one(fixture.entry("a", STUBBORN, "")));
+    let processes = both(&fixture);
+    drop(tokio);
+    assert!(processes.iter().all(FixtureProcess::is_alive));
+    drop(runtime);
+    processes.iter().for_each(FixtureProcess::wait_for_end);
+}
+
+#[tokio::test]
+async fn a_dropped_shutdown_leaves_no_process_once_the_manager_is_gone() {
+    let fixture = McpFixture::new();
+    let runtime = start_one(fixture.entry("a", STUBBORN, "")).await;
+    let processes = both(&fixture);
+    let cut = tokio::time::timeout(Duration::from_millis(200), runtime.manager.shutdown());
+    assert!(cut.await.is_err());
+    drop(runtime);
+    processes.iter().for_each(FixtureProcess::wait_for_end);
+}
+
+#[tokio::test]
+async fn a_server_that_never_answers_is_gone_after_its_timeout() {
+    let after = Duration::from_secs(1);
+    for (behavior, expected) in [
+        (
+            "silent grandchild ignore-term ignore-eof",
+            McpServerError::Handshake(McpError::TimedOut { after }),
+        ),
+        (
+            "silent-list grandchild",
+            McpServerError::ListTools(McpError::TimedOut { after }),
+        ),
+    ] {
+        let fixture = McpFixture::new();
+        let entry = fixture.entry("a", behavior, "startup_timeout_secs = 1");
+        assert_eq!(failure_of(entry).await, expected);
+        for role in ["a.server", "a.grandchild"] {
+            assert_gone(&fixture.wait_for(role, 1));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_startup_leaves_no_process() {
+    let fixture = McpFixture::new();
+    // One is still starting and the other one is ready.
+    let entries = [
+        fixture.entry("a", "silent grandchild ignore-term ignore-eof", ""),
+        fixture.entry("b", "grandchild", ""),
+    ];
+    let starting = tokio::spawn(async move { start(&entries).await });
+    let mut processes = both(&fixture).to_vec();
+    processes.extend(fixture.wait_for("b.server", 1));
+    processes.extend(fixture.wait_for("b.grandchild", 1));
+    fixture.wait_for_report("b.listed");
+
+    starting.abort();
+    assert!(starting.await.unwrap_err().is_cancelled());
+    processes.iter().for_each(FixtureProcess::wait_for_end);
+}
+
+#[tokio::test]
+async fn a_server_that_refuses_or_ends_at_once_is_a_failure_without_processes() {
+    let refused = McpError::Rejected {
+        code: -32000,
+        message: "bad token ".into(),
+    };
+    // The background process holds the output open, and it could be the one that
+    // answers: `sh -c "server &"` is such a command.
+    let after = Duration::from_secs(1);
+    for (behavior, background, expected) in [
+        ("exit-at-once", 0, McpError::ConnectionClosed),
+        ("exit-at-once grandchild", 1, McpError::TimedOut { after }),
+        ("refuse grandchild", 1, refused),
+    ] {
+        let fixture = McpFixture::new();
+        let entry = fixture.entry("a", behavior, "startup_timeout_secs = 1");
+        let expected = McpServerError::Handshake(expected);
+        assert_eq!(failure_of(entry).await, expected, "{behavior}");
+        assert_gone(&fixture.wait_for("a.server", 1));
+        assert_gone(&fixture.wait_for("a.grandchild", background));
+    }
+}
+
+#[tokio::test]
+async fn a_missing_command_is_a_failure_that_does_not_quote_it() {
+    let fixture = McpFixture::new();
+    for command in [
+        "no-such-command-SECRET",
+        "./no-such-SECRET",
+        "/no/such-SECRET",
+    ] {
+        let entry = fixture.entry_with_command(command, "a", "", "");
+        let shown = failure_of(entry).await.to_string();
+        assert_eq!(
+            shown,
+            "its command could not be started: No such file or directory (os error 2)"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_http_server_is_not_supported_yet() {
+    let entry = "[mcp.servers.a]\ntransport = \"http\"\nurl = \"http://127.0.0.1:9\"\n";
+    assert_eq!(
+        failure_of(entry.into()).await.to_string(),
+        "the `http` transport is not supported yet"
+    );
+}
+
+#[tokio::test]
+async fn nothing_starts_without_an_enabled_server() {
+    let fixture = McpFixture::new();
+    let workspace = tempfile::tempdir().unwrap();
+    let broken = "[mcp.servers.broken]\ntransport = \"none\"\n".to_string();
+    let input = |enabled, entries: &[String]| McpRuntimeInput {
+        enabled,
+        servers: servers(entries),
+    };
+    let on = fixture.entry("a", "", "");
+    let off = fixture.entry("a", "", "enabled = false");
+    for (input, failures) in [
+        (McpRuntimeInput::default(), 0),
+        (input(false, &[on.clone(), broken.clone()]), 0),
+        (input(true, &[off, broken]), 1),
+    ] {
+        assert!(!input.starts_servers());
+        let runtime = McpRuntime::start(input, workspace.path()).await;
+        assert!(runtime.servers.is_empty() && runtime.manager.servers.is_empty());
+        assert_eq!(runtime.failures.len(), failures);
+        assert_eq!(runtime.manager.shutdown().await, []);
+    }
+    assert_eq!(fixture.processes("a.server"), []);
+    assert!(input(true, &[on]).starts_servers());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_result_does_not_depend_on_which_server_answers_first() {
+    for order in [
+        ["a", "b", "c"],
+        ["a", "c", "b"],
+        ["b", "a", "c"],
+        ["b", "c", "a"],
+        ["c", "a", "b"],
+        ["c", "b", "a"],
+    ] {
+        let fixture = McpFixture::new();
+        let entries = [
+            fixture.entry("c", "wait", ""),
+            fixture.entry("b", "wait refuse", ""),
+            fixture.entry("a", "wait", ""),
+            "[mcp.servers.B-broken]\ntransport = \"none\"\n".to_string(),
+            "[mcp.servers.d]\ntransport = \"none\"\n".to_string(),
+        ];
+        let starting = tokio::spawn(async move { start(&entries).await });
+        let refusing = fixture.wait_for("b.server", 1);
+        for name in ["a", "c"] {
+            fixture.wait_for(&format!("{name}.server"), 1);
+        }
+        for name in order {
+            fixture.release(name);
+            if name == "b" {
+                // It is killed for its answer.
+                refusing[0].wait_for_end();
+            } else {
+                fixture.wait_for_report(&format!("{name}.listed"));
+            }
+        }
+        let runtime = starting.await.unwrap();
+        assert_eq!(names(&runtime), ["a", "c"], "{order:?}");
+        let failed: Vec<_> = runtime.failures.iter().map(|it| it.server()).collect();
+        assert_eq!(failed, ["B-broken", "b", "d"], "{order:?}");
+        assert_eq!(runtime.manager.shutdown().await, []);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_server_has_its_own_startup_timeout() {
+    let fixture = McpFixture::new();
+    let entries = [
+        fixture.entry("a", "silent", "startup_timeout_secs = 1"),
+        fixture.entry("b", "wait", "startup_timeout_secs = 20"),
+    ];
+    let starting = tokio::spawn(async move { start(&entries).await });
+    let [silent] = <[_; 1]>::try_from(fixture.wait_for("a.server", 1)).unwrap();
+    silent.wait_for_end();
+    fixture.release("b");
+    let runtime = starting.await.unwrap();
+    assert_eq!(names(&runtime), ["b"]);
+    assert_eq!(runtime.failures.len(), 1);
+    assert_eq!(runtime.manager.shutdown().await, []);
+}
+
+#[tokio::test]
+async fn a_server_can_write_any_amount_to_its_error_output() {
+    let fixture = McpFixture::new();
+    let behavior = "stderr-burst flood-lines flood-endless";
+    let runtime = start_one(fixture.entry("a", behavior, "tool_timeout_secs = 20")).await;
+    for _ in 0..3 {
+        assert!(call(&runtime).await.is_ok());
+    }
+    assert_eq!(runtime.manager.shutdown().await, []);
+    assert_gone(&fixture.wait_for("a.server", 1));
+}
+
+#[tokio::test]
+async fn a_server_that_crashed_leaves_nothing_after_the_shutdown() {
+    let fixture = McpFixture::new();
+    let runtime = start_one(fixture.entry("a", "grandchild", "")).await;
+    let [server, grandchild] = both(&fixture);
+    server.signal("KILL");
+    server.wait_for_end();
+    assert!(grandchild.is_alive());
+    assert_eq!(runtime.manager.shutdown().await, []);
+    assert_gone(&[grandchild]);
+}
+
+#[tokio::test]
+async fn a_server_gets_its_own_values_and_none_of_the_others() {
+    let fixture = McpFixture::new();
+    let runtime = start_one(fixture.entry("a", "environment", TOKEN)).await;
+    let environment = fixture.wait_for_report("a.environment");
+    assert!(environment.contains(&format!("TOKEN={SECRET}\n")));
+    assert!(!environment.contains(UNRELATED_SECRET), "{environment}");
+    // Nothing of this process either, except for what the shell sets by itself.
+    let mut names: Vec<_> = environment
+        .lines()
+        .map(|line| line.split('=').next().unwrap())
+        .filter(|name| !["PWD", "OLDPWD", "SHLVL", "_"].contains(name))
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["PATH", "TOKEN"]);
+
+    // A result is for the model as the server wrote it.
+    let result = call(&runtime).await.unwrap();
+    let text = format!("token {SECRET}");
+    assert_eq!(result.blocks, [McpResultBlock::Text(text)]);
+    assert_eq!(runtime.manager.shutdown().await, []);
+}
+
+/// The captured text in two parts: what a host logs, and what it leaves out.
+fn split_log(captured: &str) -> (String, String) {
+    let (left_out, logged): (Vec<_>, Vec<_>) = captured.lines().partition(|line| {
+        line.split_whitespace()
+            .any(|word| is_library_log(word.trim_end_matches(':')))
+    });
+    (logged.join("\n"), left_out.join("\n"))
+}
+
+#[test]
+fn no_secret_is_in_an_error_a_log_or_debug_output() {
+    const ARGUMENT: &str = "SECRET-in-the-entry";
+    let mut shown = String::new();
+    let captured = crate::log_capture::capture(|| {
+        let tokio = tokio::runtime::Runtime::new().unwrap();
+        tokio.block_on(async {
+            let fixture = McpFixture::new();
+            let entries = [
+                fixture.entry("a", "stderr-secret", TOKEN),
+                fixture.entry("b", "refuse stderr-secret", TOKEN),
+                fixture.entry("c", "old-version", TOKEN),
+                fixture.entry(
+                    "d",
+                    "refuse",
+                    &format!("env = {{ TOKEN = \"{ARGUMENT}\" }}"),
+                ),
+                fixture.entry("e", "", "env = { TOKEN = \"${env:MISSING}\" }"),
+            ];
+            let set = servers(&entries);
+            let runtime = start(&entries).await;
+            assert_eq!(names(&runtime), ["a"]);
+            // The library logs this result.
+            assert!(call(&runtime).await.is_ok());
+            for failure in &runtime.failures {
+                shown.push_str(&format!("{failure}\n"));
+            }
+            assert_eq!(runtime.manager.shutdown().await, []);
+            shown.push_str(&format!("{runtime:?}{set:?}"));
+        });
+    });
+    for expected in [
+        "`b` (config.toml): the session could not be started: \
+         the server answered with error -32000: bad token <redacted>\n",
+        "the server uses protocol version `<redacted>`, which is not supported\n",
+        "the environment variable `MISSING` is not set\n",
+    ] {
+        assert!(shown.contains(expected), "{shown}");
+    }
+    let (logged, left_out) = split_log(&captured);
+    assert_eq!(logged.matches("token <redacted>\\n").count(), 2, "{logged}");
+    // Without the filter, the library alone would log it.
+    assert!(left_out.contains(SECRET));
+    for text in [shown, logged] {
+        for secret in [SECRET, UNRELATED_SECRET, ARGUMENT] {
+            assert!(!text.contains(secret), "{text}");
+        }
+    }
+}
+
+#[test]
+fn an_argument_counts_as_a_secret_also_after_an_equals_sign() {
+    let entries = [McpFixture::new().entry("a", "--key=in-the-argument", "")];
+    let set = servers(&entries);
+    let McpTransport::Stdio(server) = set.servers[0].1.transport() else {
+        panic!("a stdio server");
+    };
+    let environment = ServerEnvironment::resolve(server, &user()).unwrap();
+    let secrets = known_secrets(server, &environment);
+    assert_eq!(secrets.hide("no in-the-argument"), "no <redacted>");
+    assert_eq!(secrets.hide("no --key=in-the-argument"), "no <redacted>");
+}
+
+#[test]
+fn the_fixture_does_not_take_a_reused_process_id_for_the_same_process() {
+    let fixture = McpFixture::new();
+    let own = std::process::id();
+    let entry = fixture.entry("a", "", "");
+    let mut values = entry.split('"');
+    let reports = values.find(|value| Path::new(value).is_dir()).unwrap();
+    std::fs::write(
+        Path::new(reports).join(format!("a.server.{own}")),
+        format!("{own} Thu Jan 1 00:00:00 1970\n"),
+    )
+    .unwrap();
+    assert!(!fixture.wait_for("a.server", 1)[0].is_alive());
+}

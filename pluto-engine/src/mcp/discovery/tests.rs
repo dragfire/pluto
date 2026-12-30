@@ -1,7 +1,11 @@
+use std::sync::LazyLock;
+
 use serde_json::json;
 
 use super::*;
 use crate::mcp::config::server_for_test as server;
+
+static NO_SECRETS: LazyLock<KnownSecrets> = LazyLock::new(KnownSecrets::default);
 
 fn tool(name: &str, description: &str, input_schema: Value) -> OfferedTool {
     OfferedTool {
@@ -31,7 +35,7 @@ fn wire_names(list: &McpToolList) -> Vec<&str> {
 /// The schema that is kept, or why the tool is left out.
 fn check(schema: Value) -> Result<Value, McpToolError> {
     let server = server("");
-    let mut collector = ToolCollector::new(&server);
+    let mut collector = ToolCollector::new(&server, &NO_SECRETS);
     collector.add_page([tool("t", "", schema)], None);
     let mut list = collector.finish();
     match (list.tools.pop(), list.failures.pop()) {
@@ -44,7 +48,7 @@ fn check(schema: Value) -> Result<Value, McpToolError> {
 #[test]
 fn pages_are_joined_in_order() {
     let server = server("");
-    let mut collector = ToolCollector::new(&server);
+    let mut collector = ToolCollector::new(&server, &NO_SECRETS);
     let next = collector.add_page([plain("b"), plain("a")], Some("1".into()));
     assert_eq!(next.as_deref(), Some("1"));
     // An empty page and an empty cursor are both allowed.
@@ -61,7 +65,7 @@ fn pages_are_joined_in_order() {
 #[test]
 fn a_repeated_cursor_ends_the_list() {
     let server = server("");
-    let mut collector = ToolCollector::new(&server);
+    let mut collector = ToolCollector::new(&server, &NO_SECRETS);
     for (name, cursor) in [("a", "1"), ("b", "2")] {
         assert!(
             collector
@@ -79,7 +83,7 @@ fn a_repeated_cursor_ends_the_list() {
 fn the_page_limit_counts_only_a_list_that_goes_on() {
     let server = server("");
     for has_more in [false, true] {
-        let mut collector = ToolCollector::new(&server);
+        let mut collector = ToolCollector::new(&server, &NO_SECRETS);
         for page in 1..100 {
             let tools = [plain(&page.to_string())];
             assert!(collector.add_page(tools, Some(page.to_string())).is_some());
@@ -98,7 +102,7 @@ fn the_tool_limit_counts_tools_that_are_not_kept() {
     let server = server("enabled_tools = [\"last\", \"over\"]\n");
     let others = || (0..9_999).map(|index| plain(&index.to_string()));
 
-    let mut collector = ToolCollector::new(&server);
+    let mut collector = ToolCollector::new(&server, &NO_SECRETS);
     collector.add_page(others().chain([plain("last")]), None);
     let list = collector.finish();
     assert_eq!(
@@ -106,7 +110,7 @@ fn the_tool_limit_counts_tools_that_are_not_kept() {
         (vec!["last"], None)
     );
 
-    let mut collector = ToolCollector::new(&server);
+    let mut collector = ToolCollector::new(&server, &NO_SECRETS);
     let over = others().chain([plain("last"), plain("over")]);
     assert_eq!(collector.add_page(over, Some("1".into())), None);
     let list = collector.finish();
@@ -131,7 +135,7 @@ fn all_definitions_together_are_limited() {
             schema_of(64 * 1024 - 1024),
         )
     };
-    let mut collector = ToolCollector::new(&server);
+    let mut collector = ToolCollector::new(&server, &NO_SECRETS);
     collector.add_page(('a'..='p').map(entry), Some("1".into()));
     assert_eq!(collector.definition_bytes, limit);
     assert_eq!(collector.add_page([plain("q")], Some("2".into())), None);
@@ -146,7 +150,7 @@ fn all_definitions_together_are_limited() {
 #[test]
 fn a_tool_that_is_not_enabled_takes_no_room() {
     let server = server("enabled_tools = [\"small\"]\n");
-    let mut collector = ToolCollector::new(&server);
+    let mut collector = ToolCollector::new(&server, &NO_SECRETS);
     let large = (0..100).map(|index| tool(&index.to_string(), "", schema_of(60_000)));
     collector.add_page(large.chain([plain("small")]), None);
     let list = collector.finish();
@@ -157,7 +161,7 @@ fn a_tool_that_is_not_enabled_takes_no_room() {
 #[test]
 fn an_enabled_tool_that_is_not_offered_is_a_failure() {
     let server = server("enabled_tools = [\"a\", \"gone\", \"\\u202e\"]\n");
-    let mut collector = ToolCollector::new(&server);
+    let mut collector = ToolCollector::new(&server, &NO_SECRETS);
     collector.add_page([plain("a"), plain("b")], None);
     let list = collector.finish();
     assert_eq!(wire_names(&list), ["a"]);
@@ -178,7 +182,7 @@ fn an_enabled_tool_that_is_not_offered_is_a_failure() {
 #[test]
 fn a_list_that_breaks_off_keeps_what_was_read() {
     let server = server("enabled_tools = [\"a\", \"later\"]\n");
-    let mut collector = ToolCollector::new(&server);
+    let mut collector = ToolCollector::new(&server, &NO_SECRETS);
     collector.add_page([plain("a")], Some("1".into()));
     let list = collector.interrupted(McpError::UnexpectedResponse);
     assert_eq!(wire_names(&list), ["a"]);
@@ -192,7 +196,7 @@ fn a_list_that_breaks_off_keeps_what_was_read() {
 #[test]
 fn a_bad_tool_fails_beside_the_others() {
     let server = server("");
-    let mut collector = ToolCollector::new(&server);
+    let mut collector = ToolCollector::new(&server, &NO_SECRETS);
     let longest = "n".repeat(256);
     let too_long = "n".repeat(257);
     let malformed = OfferedTool {

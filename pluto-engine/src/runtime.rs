@@ -32,6 +32,7 @@ use crate::history::History;
 use crate::instructions::{
     self, InstructionFailure, InstructionFailureKind, InstructionRoots, LoadedInstructions,
 };
+use crate::mcp::{McpRuntime, McpRuntimeInput};
 use crate::providers::{self, ProviderError, ProviderFailure};
 use crate::skills::{self, LoadedSkills, SkillFailure, SkillFailureKind, SkillRoots};
 use crate::tools::subagent::{DelegationCapability, DelegationSupport, SubagentChoice};
@@ -138,6 +139,7 @@ pub struct RuntimeOptions {
     compaction_mode: CompactionMode,
     delegation_capability: DelegationCapability,
     paths: HostPathPolicy,
+    mcp: McpRuntimeInput,
 }
 
 /// Path inputs only the host knows, and whether anyone can approve more of
@@ -251,7 +253,20 @@ impl RuntimeOptions {
                 approvals: DelegationSupport::Unavailable,
             },
             paths: HostPathPolicy::default(),
+            mcp: McpRuntimeInput::default(),
         }
+    }
+
+    /// The MCP servers to start with the runtime. Without it there are none.
+    pub fn with_mcp(mut self, mcp: McpRuntimeInput) -> Self {
+        self.mcp = mcp;
+        self
+    }
+
+    /// Whether [`build`] will start a process of an MCP server. It can then
+    /// take as long as the longest startup timeout.
+    pub fn starts_mcp_servers(&self) -> bool {
+        !self.paths.offline && self.mcp.starts_servers()
     }
 
     /// Roots no filesystem tool may read or write, whatever else allows it.
@@ -390,6 +405,9 @@ pub struct RuntimeParts {
     /// What was asked for and could not be provided. Hosts show it; nothing in
     /// it stops the runtime from working.
     pub capability_report: CapabilityReport,
+    /// The MCP servers of this runtime. The host MUST keep the manager and shut
+    /// it down once the runner and the children have stopped.
+    pub mcp: McpRuntime,
 }
 
 #[derive(Debug)]
@@ -637,6 +655,7 @@ pub struct HeadlessOptions {
     access: AccessConfig,
     instructions: InstructionsConfig,
     paths: HostPathPolicy,
+    mcp: McpRuntimeInput,
 }
 
 impl HeadlessOptions {
@@ -672,7 +691,20 @@ impl HeadlessOptions {
             access: AccessConfig::default(),
             instructions: InstructionsConfig::default(),
             paths: HostPathPolicy::default(),
+            mcp: McpRuntimeInput::default(),
         }
+    }
+
+    /// The MCP servers to start with the runtime. Without it there are none.
+    pub fn with_mcp(mut self, mcp: McpRuntimeInput) -> Self {
+        self.mcp = mcp;
+        self
+    }
+
+    /// Whether [`build_headless`] will start a process of an MCP server. It can
+    /// then take as long as the longest startup timeout.
+    pub fn starts_mcp_servers(&self) -> bool {
+        self.mcp.starts_servers()
     }
 
     /// The `[access]` section of the configuration.
@@ -814,7 +846,8 @@ fn install_background_observer(
         });
 }
 
-pub fn build_headless(options: HeadlessOptions) -> Result<RuntimeParts> {
+/// Dropping the future leaves no MCP server behind.
+pub async fn build_headless(options: HeadlessOptions) -> Result<RuntimeParts> {
     let catalog = options
         .catalog
         .clone()
@@ -909,6 +942,7 @@ pub fn build_headless(options: HeadlessOptions) -> Result<RuntimeParts> {
     );
     tools::skills::register(&mut tools, &prompt_snapshot.skills);
     install_background_observer(&execution_context, event_tx.clone());
+    let mcp = McpRuntime::start(options.mcp, execution_context.workspace_root()).await;
     let runner = Arc::new(
         AgentRunner::new(
             Arc::clone(&options.history),
@@ -923,12 +957,17 @@ pub fn build_headless(options: HeadlessOptions) -> Result<RuntimeParts> {
         .with_prompt_snapshot(prompt_snapshot)
         .with_spec_resolver(resolver),
     );
-    factory.attach_root(&runner);
-    runner
-        .install_subagent_runtime(Arc::new(supervisor.clone()))
-        .map_err(RuntimeError::Agent)?;
-    if let Some(reason) = runner.active_request_overflow()? {
-        return Err(RuntimeError::Agent(AgentError::Configuration(reason)));
+    let ready = (|| {
+        factory.attach_root(&runner);
+        runner.install_subagent_runtime(Arc::new(supervisor.clone()))?;
+        match runner.active_request_overflow()? {
+            Some(reason) => Err(AgentError::Configuration(reason)),
+            None => Ok(()),
+        }
+    })();
+    if let Err(error) = ready {
+        mcp.manager.shutdown().await;
+        return Err(RuntimeError::Agent(error));
     }
     Ok(RuntimeParts {
         runner,
@@ -945,9 +984,11 @@ pub fn build_headless(options: HeadlessOptions) -> Result<RuntimeParts> {
         subagents: Some(supervisor.runtime_handle()),
         delegation_capability,
         capability_report,
+        mcp,
     })
 }
 
+/// Dropping the future leaves no MCP server behind.
 pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<RuntimeParts> {
     let RuntimeOptions {
         history,
@@ -962,6 +1003,7 @@ pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<Run
         compaction_mode,
         delegation_capability,
         paths,
+        mcp,
     } = options;
     let offline = paths.offline;
 
@@ -1075,6 +1117,11 @@ pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<Run
     let prompt_snapshot = prompt_snapshot(loaded, loaded_skills, &mut capability_report);
     tools::skills::register(&mut tools, &prompt_snapshot.skills);
     install_background_observer(&execution_context, event_tx.clone());
+    let mcp = if offline {
+        McpRuntime::default()
+    } else {
+        McpRuntime::start(mcp, execution_context.workspace_root()).await
+    };
     let runner = Arc::new(
         AgentRunner::new(
             Arc::clone(&history),
@@ -1098,16 +1145,21 @@ pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<Run
                 .unwrap_or_default(),
         ),
     );
-    factory.attach_root(&runner);
-    runner
-        .install_subagent_runtime(Arc::new(supervisor.clone()))
-        .map_err(RuntimeError::Agent)?;
-    runner.set_compaction_mode(compaction_mode);
+    let overflow = (|| {
+        factory.attach_root(&runner);
+        runner.install_subagent_runtime(Arc::new(supervisor.clone()))?;
+        runner.set_compaction_mode(compaction_mode);
+        runner.active_request_overflow()
+    })();
     // An interactive host starts anyway: the user can change the selection, and
     // each request is checked again before it is sent.
-    capability_report.request_budget = runner
-        .active_request_overflow()?
-        .map(|reason| RequestBudgetFailure { reason });
+    capability_report.request_budget = match overflow {
+        Ok(overflow) => overflow.map(|reason| RequestBudgetFailure { reason }),
+        Err(error) => {
+            mcp.manager.shutdown().await;
+            return Err(RuntimeError::Agent(error));
+        }
+    };
     let reasoning_effort = default_reasoning_effort(config, &models, &active_model);
     runner.set_reasoning_effort(reasoning_effort);
 
@@ -1125,6 +1177,7 @@ pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<Run
             .then(|| supervisor.runtime_handle()),
         delegation_capability,
         capability_report,
+        mcp,
     })
 }
 
@@ -1643,7 +1696,7 @@ mod tests {
                     enabled_external_approvals,
                     ..crate::config::AccessConfig::default()
                 });
-                let parts = super::build_headless(options).unwrap();
+                let parts = super::build_headless(options).await.unwrap();
                 let case = format!("enabled {enabled_external_approvals}, {approval:?}");
                 assert_mode(&parts.runner, REJECTS, &case);
             }
@@ -1670,8 +1723,111 @@ mod tests {
             )
         };
 
-        assert_oversized(build(4_000));
-        build(200_000).unwrap();
+        assert_oversized(build(4_000).await);
+        build(200_000).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    mod mcp {
+        use super::super::*;
+        use crate::mcp_fixture::{FixtureProcess, McpFixture, runtime_input as input};
+
+        async fn headless(window: u32, mcp: McpRuntimeInput) -> Result<RuntimeParts> {
+            let workspace = tempfile::tempdir().unwrap();
+            let history = Arc::new(History::in_memory().await.unwrap());
+            let url = "http://127.0.0.1:9/v1";
+            let options =
+                HeadlessOptions::new(history, workspace.path(), "mock", "model", url, "key", "K")
+                    .without_sandbox()
+                    .with_model_context(ModelContext::for_model(Some(window), None))
+                    .with_mcp(mcp);
+            build_headless(options).await
+        }
+
+        async fn interactive(
+            mcp: McpRuntimeInput,
+            change: impl FnOnce(RuntimeOptions) -> RuntimeOptions,
+        ) -> Result<RuntimeParts> {
+            let workspace = tempfile::tempdir().unwrap();
+            let history = Arc::new(History::in_memory().await.unwrap());
+            let catalog = Arc::new(AgentCatalog::builder().with_builtins().build());
+            let options = RuntimeOptions::new(history, workspace.path(), catalog, "build", "x/y");
+            build(&EngineConfig::default(), change(options.with_mcp(mcp))).await
+        }
+
+        fn both(fixture: &McpFixture) -> Vec<FixtureProcess> {
+            let mut processes = fixture.wait_for("a.server", 1);
+            processes.extend(fixture.wait_for("a.grandchild", 1));
+            processes
+        }
+
+        #[tokio::test]
+        async fn both_builders_start_the_servers_and_hand_them_over() {
+            for is_headless in [true, false] {
+                let fixture = McpFixture::new();
+                let entry = fixture.entry("a", "grandchild", "");
+                let mcp = input(&format!("{entry}[mcp.servers.b]\ntransport = \"none\"\n"));
+                let parts = if is_headless {
+                    headless(200_000, mcp).await.unwrap()
+                } else {
+                    interactive(mcp, |options| options).await.unwrap()
+                };
+                let processes = both(&fixture);
+                let runtime = parts.mcp;
+                assert_eq!(runtime.servers[0].key.as_str(), "a");
+                assert_eq!(runtime.servers[0].session.tools.tools.len(), 1);
+                assert_eq!(runtime.failures[0].server(), "b");
+                // The runner still lives: it does not own the servers.
+                assert!(processes.iter().all(FixtureProcess::is_alive));
+                assert_eq!(runtime.manager.shutdown().await, []);
+                assert!(!processes.iter().any(FixtureProcess::is_alive));
+            }
+        }
+
+        #[tokio::test]
+        async fn an_offline_runtime_starts_no_server() {
+            let fixture = McpFixture::new();
+            let mcp = input(&fixture.entry("a", "", ""));
+            let offline = |options: RuntimeOptions| {
+                assert!(options.starts_mcp_servers());
+                let options = options.without_providers();
+                assert!(!options.starts_mcp_servers());
+                options
+            };
+            let parts = interactive(mcp, offline).await.unwrap();
+            assert!(parts.mcp.servers.is_empty() && parts.mcp.failures.is_empty());
+            assert_eq!(fixture.processes("a.server"), []);
+        }
+
+        #[tokio::test]
+        async fn an_error_after_the_start_shuts_the_servers_down() {
+            let fixture = McpFixture::new();
+            let mcp = input(&fixture.entry("a", "grandchild", ""));
+            super::assert_oversized(headless(4_000, mcp).await);
+            let processes = both(&fixture);
+            assert!(!processes.iter().any(FixtureProcess::is_alive));
+            // Dropping the servers would end them too, but without asking.
+            assert_eq!(fixture.processes("a.ended"), processes[..1]);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_cancelled_build_leaves_no_process() {
+            for is_headless in [true, false] {
+                let fixture = McpFixture::new();
+                let mcp = input(&fixture.entry("a", "silent grandchild ignore-term", ""));
+                let building = tokio::spawn(async move {
+                    if is_headless {
+                        headless(200_000, mcp).await
+                    } else {
+                        interactive(mcp, |options| options).await
+                    }
+                });
+                let processes = both(&fixture);
+                building.abort();
+                assert!(building.await.unwrap_err().is_cancelled());
+                processes.iter().for_each(FixtureProcess::wait_for_end);
+            }
+        }
     }
 
     #[tokio::test]
@@ -3040,7 +3196,7 @@ mod tests {
                 .with_model_context(super::ModelContext::for_model(Some(16_000), None)),
             )
         };
-        let failure = |instructions| match build(instructions) {
+        let failure = async |instructions| match build(instructions).await {
             Err(super::RuntimeError::Agent(crate::agent::AgentError::Configuration(message))) => {
                 message
             }
@@ -3049,6 +3205,7 @@ mod tests {
         let defaults = crate::config::InstructionsConfig::default;
         assert!(
             build(defaults())
+                .await
                 .unwrap()
                 .capability_report
                 .instructions
@@ -3056,7 +3213,7 @@ mod tests {
         );
 
         std::fs::write(workspace.path().join("AGENTS.md"), "rule\n".repeat(10_000)).unwrap();
-        let message = failure(defaults());
+        let message = failure(defaults()).await;
 
         let bytes: usize = message
             .split_once("repository instructions ")
@@ -3073,6 +3230,7 @@ mod tests {
             max_file_bytes: 100,
             ..defaults()
         })
+        .await
         .unwrap();
         assert!(matches!(
             cut.capability_report.instructions[0].kind,

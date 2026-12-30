@@ -8,13 +8,16 @@ use pluto_engine::access::{ApprovalPrompts, ReadScopeDisplay};
 use pluto_engine::agent::{AgentCatalog, AgentSource};
 use pluto_engine::config::EngineConfig;
 use pluto_engine::history::{History, SessionSelector, SubagentRecord, WorkspaceKey};
+use pluto_engine::mcp::{McpRuntimeInput, is_library_log};
 use pluto_engine::runtime::{self, RuntimeOptions};
 use tracing_appender::non_blocking::WorkerGuard;
+use tracing_subscriber::filter::{EnvFilter, filter_fn};
 use tracing_subscriber::fmt::format::FmtSpan;
-use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::layer::{Layer, SubscriberExt};
 use tracing_subscriber::util::SubscriberInitExt;
 
 use super::event_loop::{RunAppArgs, run_app};
+use super::interrupt::interrupted;
 use super::session;
 use crate::config::{
     CliConfig, ResumeTarget, agent_arg, agent_file_arg, ensure_config_file, resume_arg,
@@ -37,7 +40,12 @@ use pluto_tui::theme::{Theme, ThemeCatalog};
 
 pub async fn run() -> Result<()> {
     dotenv().ok();
-    let args = env::args().skip(1).collect::<Vec<_>>();
+    run_with(env::args().skip(1).collect(), McpRuntimeInput::default()).await
+}
+
+/// The interactive host with these arguments. Each session in it starts these
+/// MCP servers for itself.
+pub async fn run_with(args: Vec<String>, mcp: McpRuntimeInput) -> Result<()> {
     if args
         .iter()
         .any(|arg| arg == "--profile-renderers" || arg == "--profile-resize")
@@ -264,7 +272,18 @@ pub async fn run() -> Result<()> {
         if mock_mode.is_some() {
             runtime_options = runtime_options.without_providers();
         }
-        let runtime_parts = runtime::build(&config, runtime_options).await?;
+        // Before the build, so that an error leaves no MCP server to stop.
+        let credentials = pluto_engine::credentials::load(layout.credentials());
+        let refresh_service =
+            super::models::refresh_service(&config, layout.models(), &credentials)?;
+        runtime_options = runtime_options.with_mcp(mcp.clone());
+        let starts_mcp_servers = runtime_options.starts_mcp_servers();
+        let runtime_parts = tokio::select! {
+            parts = runtime::build(&config, runtime_options) => parts?,
+            () = interrupted(starts_mcp_servers) => {
+                anyhow::bail!("interrupted while the MCP servers were starting")
+            }
+        };
         let provider_state = super::onboarding::ProviderState::classify(&config, &runtime_parts);
         // The pickers select from what can be dialed, not from what the config
         // mentions: an entry whose provider failed to build is a choice that
@@ -284,9 +303,6 @@ pub async fn run() -> Result<()> {
                 credentials: layout.credentials(),
             },
         );
-        let credentials = pluto_engine::credentials::load(layout.credentials());
-        let refresh_service =
-            super::models::refresh_service(&config, layout.models(), &credentials)?;
         let configured_provider_names = config
             .providers
             .iter()
@@ -295,7 +311,7 @@ pub async fn run() -> Result<()> {
         let reasoning_effort = runtime_parts.reasoning_effort;
         let auto_approve = runtime_parts.auto_approve;
         let capability_report = runtime_parts.capability_report.clone();
-        let runtime_session = session::RuntimeSession::new(runtime_parts);
+        let mut runtime_session = session::RuntimeSession::new(runtime_parts);
         // One startup refresh per process is enough. It is started by the
         // event loop after the terminal bridge exists, so its report can be
         // applied to this session as well as persisted for the next launch.
@@ -306,7 +322,8 @@ pub async fn run() -> Result<()> {
         first_iteration = false;
 
         let next = run_app(RunAppArgs {
-            runtime_session,
+            runtime_session: &mut runtime_session,
+            quit_on_interrupt: starts_mcp_servers,
             session_id: &session_id,
             db: &db,
             cli_config: &cli_config,
@@ -339,9 +356,13 @@ pub async fn run() -> Result<()> {
             layout: layout.clone(),
             ascii_glyphs,
         })
-        .await?;
+        .await;
+        if next.is_err() {
+            // An error before the event loop skips the shutdown in `run_app`.
+            runtime_session.shutdown().await;
+        }
 
-        match next {
+        match next? {
             Some(SessionLaunch::Resume { session_id }) => {
                 resume_pending = Some(ResumeTarget::Id(session_id));
                 fresh_pending = None;
@@ -743,9 +764,16 @@ pub(super) fn init_tracing(
     tracing_subscriber::registry()
         .with(file_layer)
         .with(console_layer)
-        .with(tracing_subscriber::EnvFilter::new(filter))
+        .with(log_filter(filter))
         .init();
     Ok(guard)
+}
+
+/// What the user configured, except that nothing makes the MCP library log.
+/// A directive cannot say that: the user's own can be more specific.
+fn log_filter<S: tracing::Subscriber>(directives: &str) -> impl Layer<S> {
+    let allowed = filter_fn(|metadata| !is_library_log(metadata.target()));
+    EnvFilter::new(directives).and_then(allowed)
 }
 
 #[cfg(test)]

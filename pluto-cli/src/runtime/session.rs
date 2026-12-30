@@ -4,9 +4,10 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use pluto_engine::agent::{AgentEvent, AgentInput, AgentRunner, SubagentRuntimeHandle};
 use pluto_engine::agent::{SUBAGENT_DRAIN_TIMEOUT, SUBAGENT_JOIN_TIMEOUT, SupervisorDrainReport};
+use pluto_engine::mcp::McpManager;
 use pluto_engine::runtime::RuntimeParts;
 use pluto_engine::tools::subagent::{ChildCleanupOutcome, CleanupReport};
-use pluto_engine::tools::{BackgroundDrain, MutationDrain};
+use pluto_engine::tools::{BackgroundDrain, MutationDrain, NamespaceId};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
@@ -71,6 +72,8 @@ pub struct ShutdownReport {
     pub mutations: MutationDrain,
     /// Whether all session background commands finished after shutdown closed admission.
     pub background: BackgroundDrain,
+    /// The MCP servers that did not stop in time.
+    pub running_mcp_servers: Vec<NamespaceId>,
 }
 
 impl Default for ShutdownReport {
@@ -81,6 +84,7 @@ impl Default for ShutdownReport {
             retained_children: None,
             mutations: MutationDrain::Settled,
             background: BackgroundDrain::Settled,
+            running_mcp_servers: Vec::new(),
         }
     }
 }
@@ -92,6 +96,7 @@ impl ShutdownReport {
     /// observed — the interesting case worth logging or asserting on.
     pub fn all_clean(&self) -> bool {
         self.background == BackgroundDrain::Settled
+            && self.running_mcp_servers.is_empty()
             && self.mutations == MutationDrain::Settled
             && self.child_cleanup.as_ref().is_none_or(|report| {
                 report
@@ -129,6 +134,7 @@ impl ShutdownReport {
 pub struct RuntimeSession {
     runner: Arc<AgentRunner>,
     subagents: Option<SubagentRuntimeHandle>,
+    mcp: McpManager,
     event_rx: Option<mpsc::Receiver<AgentEvent>>,
     input_rx: Option<mpsc::Receiver<AgentInput>>,
     cancel_tx: watch::Sender<bool>,
@@ -171,6 +177,7 @@ impl RuntimeSession {
         Self {
             runner: parts.runner,
             subagents: parts.subagents,
+            mcp: parts.mcp.manager,
             event_rx: Some(parts.event_rx),
             input_rx: Some(parts.input_rx),
             cancel_tx: watch::Sender::new(false),
@@ -307,7 +314,15 @@ impl RuntimeSession {
         if report.background != BackgroundDrain::Settled {
             tracing::warn!("background commands did not drain before shutdown returned");
         }
+        report.running_mcp_servers = self.shutdown_mcp().await;
         report
+    }
+
+    /// Ends the MCP servers and returns those that did not stop, which are also
+    /// logged. Call it on its own only where something else than
+    /// [`Self::shutdown`] has stopped the actor, which uses their tools.
+    pub async fn shutdown_mcp(&self) -> Vec<NamespaceId> {
+        self.mcp.shutdown().await
     }
 }
 
@@ -430,6 +445,7 @@ mod tests {
                 approvals: pluto_engine::tools::subagent::DelegationSupport::Unavailable,
             },
             capability_report: Default::default(),
+            mcp: Default::default(),
         })
     }
 

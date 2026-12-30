@@ -2089,6 +2089,7 @@ mod tests {
                 credentials: Credentials::default(),
                 protected_roots: Vec::new(),
                 prompt_sources: Default::default(),
+                mcp: Default::default(),
             };
             let state = Arc::new(crate::AcpState::new(options));
             let (server_transport, client_transport) = Channel::duplex();

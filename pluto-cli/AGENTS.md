@@ -70,9 +70,10 @@ Scoped rules for this crate. The repo-wide rules in ../AGENTS.md still apply.
 ## Real-terminal integration gate
 - Real terminal tests live in `pluto-cli/tests/tmux_interrupts.rs`,
   `tmux_resize_reflow.rs`, `tmux_task_panel.rs`, `tmux_plan_handoff.rs`,
-  `tmux_terminal_conformance.rs`, `tmux_background.rs`, and `tmux_access.rs`;
+  `tmux_terminal_conformance.rs`, `tmux_background.rs`, `tmux_access.rs`, and
+  `tmux_mcp.rs`;
   reusable process and terminal setup belongs in
-  `pluto-cli/tests/support/mod.rs`. These seven
+  `pluto-cli/tests/support/mod.rs`. These eight
   are the only `pluto-cli` integration targets `cargo xtask fast` does not
   run — they are about 31 of the 32 seconds the rest of that directory costs.
   `xtask`'s `CLI_TERMINAL_TESTS` names them, and the gate fails if a new `tests/*.rs`

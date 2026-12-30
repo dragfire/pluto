@@ -1,11 +1,13 @@
 //! What is kept of the tools that a server lists.
 
 use std::collections::{BTreeSet, HashSet};
+use std::fmt;
 
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+use super::secrets::KnownSecrets;
 use super::{McpError, McpServerConfig, McpToolError, McpToolFailure, SchemaError};
 use crate::tools::NamespaceId;
 
@@ -22,11 +24,21 @@ const MAX_DEFINITION_BYTES: usize = 1024 * 1024;
 
 /// A tool that a server offers, within the limits and with a schema that model
 /// providers accept.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct McpToolSpec {
     wire_name: String,
     description: String,
     input_schema: Value,
+}
+
+/// Without the long texts of the server, which can quote a secret it was given.
+impl fmt::Debug for McpToolSpec {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("McpToolSpec")
+            .field("wire_name", &self.wire_name)
+            .finish_non_exhaustive()
+    }
 }
 
 impl McpToolSpec {
@@ -94,6 +106,7 @@ pub(super) struct OfferedDefinition {
 /// Reads a list page by page and stops at the first limit.
 pub(super) struct ToolCollector<'a> {
     server: &'a NamespaceId,
+    secrets: &'a KnownSecrets,
     enabled: Option<&'a BTreeSet<String>>,
     not_offered: BTreeSet<&'a str>,
     list: McpToolList,
@@ -105,10 +118,11 @@ pub(super) struct ToolCollector<'a> {
 }
 
 impl<'a> ToolCollector<'a> {
-    pub fn new(server: &'a McpServerConfig) -> Self {
+    pub fn new(server: &'a McpServerConfig, secrets: &'a KnownSecrets) -> Self {
         let enabled = server.enabled_tools();
         Self {
             server: server.key(),
+            secrets,
             enabled,
             not_offered: enabled.into_iter().flatten().map(String::as_str).collect(),
             list: McpToolList {
@@ -153,6 +167,7 @@ impl<'a> ToolCollector<'a> {
                     self.list.tools.push(spec);
                 }
                 Err((name, reason)) => {
+                    let name = self.secrets.hide(&name);
                     self.list
                         .failures
                         .push(McpToolFailure::new(self.server.clone(), &name, reason))

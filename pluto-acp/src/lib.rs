@@ -28,6 +28,7 @@ use pluto_engine::agent::AgentCatalog;
 use pluto_engine::config::{EngineConfig, ModelDescriptor};
 use pluto_engine::credentials::Credentials;
 use pluto_engine::history::History;
+use pluto_engine::mcp::McpRuntimeInput;
 
 pub use session::TurnEnd;
 pub use state::AcpState;
@@ -57,6 +58,8 @@ pub struct AcpServeOptions {
     /// them because neither this library nor the engine looks for a home.
     pub protected_roots: Vec<PathBuf>,
     pub prompt_sources: PromptSourcePaths,
+    /// The MCP servers that each session starts for itself.
+    pub mcp: McpRuntimeInput,
 }
 
 /// Serve ACP over the process stdio transport until stdin closes.
@@ -64,7 +67,7 @@ pub struct AcpServeOptions {
 /// Standard output is owned by the ACP transport. Callers must direct all
 /// logging and diagnostics to stderr or files before invoking this function.
 pub async fn serve(options: AcpServeOptions) -> anyhow::Result<()> {
-    build_agent(Arc::new(AcpState::new(options)))
+    PlutoAcpAgent::new(options)
         .connect_to(agent_client_protocol::Stdio::new())
         .await?;
     Ok(())
@@ -87,9 +90,11 @@ impl PlutoAcpAgent {
 
 impl ConnectTo<Client> for PlutoAcpAgent {
     async fn connect_to(self, client: impl ConnectTo<Agent>) -> AcpResult<()> {
-        build_agent(Arc::new(AcpState::new(self.options)))
-            .connect_to(client)
-            .await
+        let state = Arc::new(AcpState::new(self.options));
+        let outcome = build_agent(Arc::clone(&state)).connect_to(client).await;
+        // `on_close` does not run if the transport fails.
+        state.shutdown().await;
+        outcome
     }
 }
 
@@ -179,16 +184,20 @@ async fn new_session(
     reject_unsupported_session_fields(request.mcp_servers, request.additional_directories)?;
     let session_id = uuid::Uuid::new_v4().to_string();
 
-    match state
-        .create_session(session_id.clone(), cwd, connection)
-        .await
-    {
-        Ok(session) => {
-            tracing::info!(session_id = %session.session_id(), "created ACP session");
-            responder.respond(NewSessionResponse::new(SessionId::new(session_id)))
+    let starter = Arc::clone(&state);
+    let start = async move {
+        match starter
+            .create_session(session_id.clone(), cwd, connection)
+            .await
+        {
+            Ok(session) => {
+                tracing::info!(session_id = %session.session_id(), "created ACP session");
+                responder.respond(NewSessionResponse::new(SessionId::new(session_id)))
+            }
+            Err(error) => responder.respond_with_error(error),
         }
-        Err(error) => responder.respond_with_error(error),
-    }
+    };
+    state.run_session_start(start).await
 }
 
 async fn load_session(
@@ -201,28 +210,32 @@ async fn load_session(
     reject_unsupported_session_fields(request.mcp_servers, request.additional_directories)?;
     let session_id = request.session_id.to_string();
 
-    match state
-        .load_session(session_id.clone(), cwd, connection.clone())
-        .await
-    {
-        Ok((session, replay)) => {
-            for update in event_map::identified_history_updates(replay.entries) {
-                let notification =
-                    SessionNotification::new(SessionId::new(session_id.clone()), update);
-                connection.send_notification(notification)?;
-            }
-            for entry in replay.subagents {
-                for update in event_map::subagent_replay_updates(entry) {
+    let starter = Arc::clone(&state);
+    let start = async move {
+        match starter
+            .load_session(session_id.clone(), cwd, connection.clone())
+            .await
+        {
+            Ok((session, replay)) => {
+                for update in event_map::identified_history_updates(replay.entries) {
                     let notification =
                         SessionNotification::new(SessionId::new(session_id.clone()), update);
                     connection.send_notification(notification)?;
                 }
+                for entry in replay.subagents {
+                    for update in event_map::subagent_replay_updates(entry) {
+                        let notification =
+                            SessionNotification::new(SessionId::new(session_id.clone()), update);
+                        connection.send_notification(notification)?;
+                    }
+                }
+                tracing::info!(session_id = %session.session_id(), "loaded ACP session");
+                responder.respond(LoadSessionResponse::new())
             }
-            tracing::info!(session_id = %session.session_id(), "loaded ACP session");
-            responder.respond(LoadSessionResponse::new())
+            Err(error) => responder.respond_with_error(error),
         }
-        Err(error) => responder.respond_with_error(error),
-    }
+    };
+    state.run_session_start(start).await
 }
 
 async fn prompt(
@@ -429,6 +442,11 @@ fn unknown_session(session_id: &str) -> AcpError {
 
 #[cfg(test)]
 mod approval_tests;
+#[cfg(all(test, unix))]
+#[path = "../../pluto-engine/tests/support/mcp_fixture.rs"]
+pub mod mcp_fixture;
+#[cfg(all(test, unix))]
+mod mcp_tests;
 
 #[cfg(test)]
 mod tests {
@@ -445,7 +463,7 @@ mod tests {
     use wiremock::matchers::{body_string_contains, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    async fn test_options() -> AcpServeOptions {
+    pub(super) async fn test_options() -> AcpServeOptions {
         AcpServeOptions {
             config: EngineConfig::default(),
             catalog: Arc::new(AgentCatalog::builder().with_builtins().build()),
@@ -458,6 +476,7 @@ mod tests {
             credentials: Credentials::default(),
             protected_roots: Vec::new(),
             prompt_sources: Default::default(),
+            mcp: Default::default(),
         }
     }
 
@@ -720,6 +739,7 @@ mod tests {
             credentials: Credentials::default(),
             protected_roots: Vec::new(),
             prompt_sources: Default::default(),
+            mcp: Default::default(),
         };
 
         let (server_transport, client_transport) = Channel::duplex();
@@ -971,6 +991,7 @@ mod tests {
             credentials: Credentials::default(),
             protected_roots: Vec::new(),
             prompt_sources: Default::default(),
+            mcp: Default::default(),
         };
 
         let (server_transport, client_transport) = Channel::duplex();
@@ -1291,6 +1312,7 @@ mod tests {
             credentials: Credentials::default(),
             protected_roots: Vec::new(),
             prompt_sources: Default::default(),
+            mcp: Default::default(),
         };
 
         let (server_transport, client_transport) = Channel::duplex();
@@ -1519,6 +1541,7 @@ mod tests {
             credentials: Credentials::default(),
             protected_roots: Vec::new(),
             prompt_sources: Default::default(),
+            mcp: Default::default(),
         };
 
         let (server_transport, client_transport) = Channel::duplex();
@@ -1733,6 +1756,7 @@ mod tests {
             credentials: Credentials::default(),
             protected_roots: Vec::new(),
             prompt_sources: Default::default(),
+            mcp: Default::default(),
         };
 
         let (server_transport, client_transport) = Channel::duplex();
@@ -2232,6 +2256,7 @@ mod tests {
             credentials: Credentials::default(),
             protected_roots: Vec::new(),
             prompt_sources: Default::default(),
+            mcp: Default::default(),
         };
 
         let (server_transport, client_transport) = Channel::duplex();
