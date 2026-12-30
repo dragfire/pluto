@@ -13,7 +13,7 @@ use pluto_engine::agent::{
     BudgetKind, BudgetWarning, LlmPhase, PromptTurnBudget, SteerRequest, ToolFilter, resolve_agent,
     transition,
 };
-use pluto_engine::history::{History, Message, Role};
+use pluto_engine::history::{History, Message, MessageId, Role};
 use pluto_engine::providers::{
     LlmProvider, LlmRequestOptions, ProviderError, StreamEvent, TokenStream, TokenUsage, ToolCall,
     ToolCallDraft, ToolCallId,
@@ -489,6 +489,7 @@ mod transition_awaiting_approval {
         let next = transition(
             state(),
             &AgentInput::ApprovalResolved {
+                issuing_message_id: MessageId::from(1),
                 request_id: "host-1".into(),
                 decision: ApprovalDecision::AllowOnce,
             },
@@ -507,6 +508,7 @@ mod transition_awaiting_approval {
         let next = transition(
             original.clone(),
             &AgentInput::ApprovalResolved {
+                issuing_message_id: MessageId::from(1),
                 request_id: "stale".into(),
                 decision: ApprovalDecision::AllowOnce,
             },
@@ -1264,12 +1266,15 @@ mod run_loop_integration {
             .await
             .unwrap();
 
-        let approval = tokio::time::timeout(Duration::from_secs(1), async {
+        let (issuing_message_id, approval) = tokio::time::timeout(Duration::from_secs(1), async {
             loop {
-                if let AgentEvent::ApprovalRequested { request_id, .. } =
-                    event_rx.recv().await.unwrap()
+                if let AgentEvent::ApprovalRequested {
+                    issuing_message_id,
+                    request_id,
+                    ..
+                } = event_rx.recv().await.unwrap()
                 {
-                    break request_id;
+                    break (issuing_message_id, request_id);
                 }
             }
         })
@@ -1278,6 +1283,7 @@ mod run_loop_integration {
         assert!(!marker.exists());
         input_tx
             .send(AgentInput::ApprovalResolved {
+                issuing_message_id,
                 request_id: approval.into(),
                 decision: ApprovalDecision::AllowOnce,
             })
@@ -1405,10 +1411,12 @@ mod run_loop_integration {
             loop {
                 match event_rx.recv().await.unwrap() {
                     AgentEvent::ApprovalRequested {
-                        request_id, calls, ..
+                        issuing_message_id,
+                        request_id,
+                        calls,
                     } => {
                         assert_eq!(calls[0].id, "ask-first");
-                        break request_id;
+                        break (issuing_message_id, request_id);
                     }
                     AgentEvent::Error(message) => panic!("unexpected error: {message}"),
                     _ => {}
@@ -1419,7 +1427,8 @@ mod run_loop_integration {
         .unwrap();
         input_tx
             .send(AgentInput::ApprovalResolved {
-                request_id: first_request.into(),
+                issuing_message_id: first_request.0,
+                request_id: first_request.1.into(),
                 decision: ApprovalDecision::AllowOnce,
             })
             .await
@@ -1521,12 +1530,15 @@ mod run_loop_integration {
             .await
             .unwrap();
 
-        let approval = tokio::time::timeout(Duration::from_secs(1), async {
+        let (issuing_message_id, approval) = tokio::time::timeout(Duration::from_secs(1), async {
             loop {
-                if let AgentEvent::ApprovalRequested { request_id, .. } =
-                    event_rx.recv().await.unwrap()
+                if let AgentEvent::ApprovalRequested {
+                    issuing_message_id,
+                    request_id,
+                    ..
+                } = event_rx.recv().await.unwrap()
                 {
-                    break request_id;
+                    break (issuing_message_id, request_id);
                 }
             }
         })
@@ -1534,6 +1546,7 @@ mod run_loop_integration {
         .unwrap();
         input_tx
             .send(AgentInput::ApprovalResolved {
+                issuing_message_id,
                 request_id: approval.into(),
                 decision: ApprovalDecision::Deny,
             })
@@ -1605,21 +1618,24 @@ mod run_loop_integration {
             .await
             .unwrap();
 
-        let (request_id, calls) = tokio::time::timeout(Duration::from_secs(1), async {
-            loop {
-                match event_rx.recv().await.unwrap() {
-                    AgentEvent::ApprovalRequested {
-                        request_id, calls, ..
-                    } => {
-                        break (request_id, calls);
+        let (issuing_message_id, request_id, calls) =
+            tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    match event_rx.recv().await.unwrap() {
+                        AgentEvent::ApprovalRequested {
+                            issuing_message_id,
+                            request_id,
+                            calls,
+                        } => {
+                            break (issuing_message_id, request_id, calls);
+                        }
+                        AgentEvent::Error(message) => panic!("unexpected error: {message}"),
+                        _ => {}
                     }
-                    AgentEvent::Error(message) => panic!("unexpected error: {message}"),
-                    _ => {}
                 }
-            }
-        })
-        .await
-        .unwrap();
+            })
+            .await
+            .unwrap();
         assert_eq!(calls.len(), 2);
         assert_eq!(
             calls[0].args,
@@ -1629,6 +1645,7 @@ mod run_loop_integration {
 
         input_tx
             .send(AgentInput::ApprovalCallResolved {
+                issuing_message_id,
                 request_id: request_id.clone().into(),
                 call_id: "allow-call".into(),
                 decision: ApprovalDecision::AllowOnce,
@@ -1637,6 +1654,7 @@ mod run_loop_integration {
             .unwrap();
         input_tx
             .send(AgentInput::ApprovalCallResolved {
+                issuing_message_id,
                 request_id: request_id.into(),
                 call_id: "deny-call".into(),
                 decision: ApprovalDecision::Deny,
@@ -2999,19 +3017,25 @@ tools = "maybe"
             .await
             .unwrap();
 
-        let request_id = tokio::time::timeout(Duration::from_secs(1), async {
-            loop {
-                match event_rx.recv().await.unwrap() {
-                    AgentEvent::ApprovalRequested { request_id, .. } => break request_id,
-                    AgentEvent::Error(message) => panic!("unexpected error: {message}"),
-                    _ => {}
+        let (issuing_message_id, request_id) =
+            tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    match event_rx.recv().await.unwrap() {
+                        AgentEvent::ApprovalRequested {
+                            issuing_message_id,
+                            request_id,
+                            ..
+                        } => break (issuing_message_id, request_id),
+                        AgentEvent::Error(message) => panic!("unexpected error: {message}"),
+                        _ => {}
+                    }
                 }
-            }
-        })
-        .await
-        .unwrap();
+            })
+            .await
+            .unwrap();
         input_tx
             .send(AgentInput::ApprovalResolved {
+                issuing_message_id,
                 request_id: request_id.into(),
                 decision: ApprovalDecision::AllowSession,
             })
@@ -3116,19 +3140,25 @@ tools = "maybe"
             .await
             .unwrap();
 
-        let request_id = tokio::time::timeout(Duration::from_secs(1), async {
-            loop {
-                match event_rx.recv().await.unwrap() {
-                    AgentEvent::ApprovalRequested { request_id, .. } => break request_id,
-                    AgentEvent::Error(message) => panic!("unexpected error: {message}"),
-                    _ => {}
+        let (issuing_message_id, request_id) =
+            tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    match event_rx.recv().await.unwrap() {
+                        AgentEvent::ApprovalRequested {
+                            issuing_message_id,
+                            request_id,
+                            ..
+                        } => break (issuing_message_id, request_id),
+                        AgentEvent::Error(message) => panic!("unexpected error: {message}"),
+                        _ => {}
+                    }
                 }
-            }
-        })
-        .await
-        .unwrap();
+            })
+            .await
+            .unwrap();
         input_tx
             .send(AgentInput::ApprovalResolved {
+                issuing_message_id,
                 request_id: request_id.into(),
                 decision,
             })
@@ -3834,19 +3864,24 @@ tools = "maybe"
             .await
             .unwrap();
 
-        let request_id = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                if let AgentEvent::ApprovalRequested { request_id, .. } =
-                    event_rx.recv().await.unwrap()
-                {
-                    break request_id;
+        let (issuing_message_id, request_id) =
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let AgentEvent::ApprovalRequested {
+                        issuing_message_id,
+                        request_id,
+                        ..
+                    } = event_rx.recv().await.unwrap()
+                    {
+                        break (issuing_message_id, request_id);
+                    }
                 }
-            }
-        })
-        .await
-        .expect("approval request timed out");
+            })
+            .await
+            .expect("approval request timed out");
         input_tx
             .send(AgentInput::ApprovalResolved {
+                issuing_message_id,
                 request_id: request_id.into(),
                 decision: ApprovalDecision::AllowOnce,
             })
@@ -4866,17 +4901,22 @@ tools = "maybe"
                 .await
                 .unwrap();
 
-            let request_id = tokio::time::timeout(Duration::from_secs(30), async {
-                loop {
-                    match event_rx.recv().await.unwrap() {
-                        AgentEvent::ApprovalRequested { request_id, .. } => break request_id,
-                        AgentEvent::Error(message) => panic!("unexpected error: {message}"),
-                        _ => {}
+            let (issuing_message_id, request_id) =
+                tokio::time::timeout(Duration::from_secs(30), async {
+                    loop {
+                        match event_rx.recv().await.unwrap() {
+                            AgentEvent::ApprovalRequested {
+                                issuing_message_id,
+                                request_id,
+                                ..
+                            } => break (issuing_message_id, request_id),
+                            AgentEvent::Error(message) => panic!("unexpected error: {message}"),
+                            _ => {}
+                        }
                     }
-                }
-            })
-            .await
-            .expect("the tool must ask for approval");
+                })
+                .await
+                .expect("the tool must ask for approval");
 
             // Twice the whole budget, spent entirely in AwaitingApproval.
             // There is no timer running here at all — that absence is the
@@ -4885,6 +4925,7 @@ tools = "maybe"
 
             input_tx
                 .send(AgentInput::ApprovalResolved {
+                    issuing_message_id,
                     request_id: request_id.into(),
                     decision: ApprovalDecision::AllowOnce,
                 })

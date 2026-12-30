@@ -119,8 +119,9 @@ sandboxed call asks the user to approve running on the host and then runs with
 the user's full privileges. `execution = "host"` always requests that host
 approval path directly.
 
-Host approval pauses the interactive agent until the user allows that exact
-tool-call batch once or denies it. There is no silent sandbox-to-host fallback:
+Host approval pauses the interactive agent until the user answers for that exact
+tool-call batch: allow once, allow for this session, allow for this workspace
+for 8 hours, or deny. There is no silent sandbox-to-host fallback:
 without a host grant the command does not run, and headless mode has no trusted
 approval channel so it denies every host request (`--no-sandbox` forces the
 unavailable-backend path). `sandbox = "off"` disables confinement entirely and
@@ -621,16 +622,20 @@ Tool arguments are `query`, optional `max_results` (1–20), `topic`
 
 `pluto acp` maps each engine approval request to one ACP
 `session/request_permission` request. The request contains the exact tool-call
-id and parsed arguments retained by the engine. The client can select:
+id and parsed arguments retained by the engine, and the options the engine
+offers for that call:
 
 - `allow_once` — authorize only that call;
-- `allow_session` — remember the tool/reason grant for this ACP session;
+- `allow_session` — remember the grant for this ACP session;
+- `allow_workspace` — remember the grant for this workspace for 8 hours;
 - `deny` — return a tool error to the model while sibling calls continue.
 
-Permission responses are scoped to the originating session, request id, and
-call id. Unknown options, cancelled permission requests, and transport errors
-deny the call. ACP sessions do not inherit grants from other sessions or from
-the TUI.
+Permission responses are scoped to the originating session, the assistant
+message that made the call, the request id, and the call id. Unknown options,
+cancelled permission requests, and transport errors deny the call. An option
+that the call was not offered refuses it and remembers nothing. ACP sessions do
+not inherit session grants from other sessions or from the TUI. Workspace grants
+apply to every session in the workspace.
 
 A background `bash` call (`run_in_background: true`) uses the same permission
 flow as a foreground call with the same `execution` mode. The ACP request's raw

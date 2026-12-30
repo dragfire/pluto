@@ -3,6 +3,7 @@
 //! task spawning.
 
 mod actor;
+mod approval;
 mod compaction;
 mod frame;
 mod grants;
@@ -11,6 +12,8 @@ mod subagent;
 mod tasks;
 mod turn;
 
+#[cfg(test)]
+mod approval_tests;
 #[cfg(test)]
 mod background_tests;
 #[cfg(test)]
@@ -52,7 +55,7 @@ use crate::agent::child::ChildActivitySink;
 use crate::agent::child::SubagentRuntimeBridge;
 use crate::config::{CompactionMode, ReasoningEffort, RetryConfig};
 use crate::context::SessionPromptSnapshot;
-use crate::history::{History, Message, Role};
+use crate::history::{History, Message, MessageId, Role};
 use crate::instructions::Deliveries;
 use crate::providers::{LlmProviderRegistry, ToolCall, ToolCallId};
 use crate::skills::{SKILL_TOOL_NAMES, SkillCatalog};
@@ -393,13 +396,17 @@ impl AgentRunner {
         Ok(())
     }
 
+    /// Answer every call of the approval request that
+    /// [`AgentEvent::ApprovalRequested`] announced with these two ids.
     pub async fn resolve_approval(
         &self,
+        issuing_message_id: MessageId,
         request_id: impl Into<ToolCallId>,
         decision: ApprovalDecision,
     ) -> Result<()> {
         self.input_tx
             .send(AgentInput::ApprovalResolved {
+                issuing_message_id,
                 request_id: request_id.into(),
                 decision,
             })
@@ -415,12 +422,14 @@ impl AgentRunner {
     /// a decision and then dispatches each call with its own grant.
     pub async fn resolve_approval_call(
         &self,
+        issuing_message_id: MessageId,
         request_id: impl Into<ToolCallId>,
         call_id: impl Into<ToolCallId>,
         decision: ApprovalDecision,
     ) -> Result<()> {
         self.input_tx
             .send(AgentInput::ApprovalCallResolved {
+                issuing_message_id,
                 request_id: request_id.into(),
                 call_id: call_id.into(),
                 decision,

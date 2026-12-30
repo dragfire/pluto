@@ -622,6 +622,9 @@ pub enum MessageRejectionReason {
 /// The outcome of routing an exact child approval decision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ApprovalRouteOutcome {
+    /// The request is closed. A call given an answer it was not offered was
+    /// refused, and so was every call if the answers did not name exactly the
+    /// waiting ones.
     Applied,
     Withdrawn,
     AlreadyResolved,

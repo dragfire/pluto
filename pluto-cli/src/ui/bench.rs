@@ -1010,13 +1010,12 @@ impl RenderCase {
                 screen.on_event(AgentEvent::ApprovalRequested {
                     issuing_message_id: pluto_engine::history::MessageId::from(1),
                     request_id: "benchmark-approval".into(),
-                    calls: vec![ApprovalCall {
-                        id: "benchmark-approval-call".into(),
-                        name: "bash".into(),
-                        args: r#"{"command":"cargo test -p pluto-cli","cwd":"/workspace/pluto"}"#
-                            .into(),
-                        reason: ApprovalReason::ExplicitHostRequest,
-                    }],
+                    calls: vec![ApprovalCall::new(
+                        "benchmark-approval-call",
+                        "bash",
+                        r#"{"command":"cargo test -p pluto-cli","cwd":"/workspace/pluto"}"#,
+                        ApprovalReason::ExplicitHostRequest,
+                    )],
                 });
             }
             Workload::AutoApproveStatus => {

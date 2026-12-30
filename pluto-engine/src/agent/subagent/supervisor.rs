@@ -4045,26 +4045,14 @@ impl SubagentSupervisor {
         let Some(cell) = self.child(id) else {
             return self.retired_approval_outcome(id).await;
         };
-        let expected = cell
+        // Only the child's actor checks the answers themselves.
+        if !cell
             .pending_approvals
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(request_id)
-            .map(|calls| {
-                calls
-                    .iter()
-                    .map(|call| ToolCallId::from(call.id.as_str()))
-                    .collect::<HashSet<_>>()
-            });
-        let Some(expected) = expected else {
+            .contains_key(request_id)
+        {
             return Ok(ApprovalRouteOutcome::AlreadyResolved);
-        };
-        let provided = decisions
-            .iter()
-            .map(|(call_id, _)| call_id.clone())
-            .collect::<HashSet<_>>();
-        if decisions.len() != provided.len() || provided != expected {
-            return Err(SubagentError::InvalidHostResponse);
         }
         let (reply, response) = oneshot::channel();
         if cell
@@ -5970,12 +5958,12 @@ mod occurrence_replay_tests {
             .send(AgentEvent::ApprovalRequested {
                 request_id: "approval-queued".to_string(),
                 issuing_message_id: crate::history::MessageId::from(1),
-                calls: vec![ApprovalCall {
-                    id: "tool-1".to_string(),
-                    name: "bash".to_string(),
-                    args: "{}".to_string(),
-                    reason: crate::tools::ApprovalReason::ExplicitHostRequest,
-                }],
+                calls: vec![ApprovalCall::new(
+                    "tool-1",
+                    "bash",
+                    "{}",
+                    crate::tools::ApprovalReason::ExplicitHostRequest,
+                )],
             })
             .await
             .expect("child event receiver remains open");

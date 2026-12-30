@@ -14,6 +14,7 @@ use crate::identity::OperationIdGenerationError;
 use crate::providers::ProviderError;
 use crate::tools::ToolError;
 
+mod approval;
 mod budget;
 mod cache_usage;
 mod catalog;
@@ -28,6 +29,7 @@ mod spec;
 pub(crate) mod subagent;
 mod tool_pattern;
 
+pub use approval::{ApprovalCall, ApprovalOffer};
 pub use budget::{
     BudgetKind, BudgetUsage, BudgetWarning, DEFAULT_MAX_ACTIVE_SECS, DEFAULT_MAX_MODEL_REQUESTS,
     DEFAULT_MAX_MODEL_SILENCE_SECS, PromptTurnBudget,
@@ -48,11 +50,10 @@ pub use compaction::{
 };
 pub use fsm::transition;
 pub use protocol::{
-    AgentCapabilitySnapshot, AgentEvent, AgentInput, AgentState, AgentTransition, ApprovalCall,
-    ApprovalDecision, CompactionBudgetDecision, CompactionFailure, ContextBudgetSource,
-    ContextSnapshot, LlmPhase, MAX_PENDING_STEER_BYTES, MAX_PENDING_STEERS, SteerId,
-    SteerRejection, SteerRequest, SubagentContinuationRequest, SubagentSteerAck, ToolBatchCall,
-    ToolStatus, WORKSPACE_GRANT_TTL,
+    AgentCapabilitySnapshot, AgentEvent, AgentInput, AgentState, AgentTransition, ApprovalDecision,
+    CompactionBudgetDecision, CompactionFailure, ContextBudgetSource, ContextSnapshot, LlmPhase,
+    MAX_PENDING_STEER_BYTES, MAX_PENDING_STEERS, SteerId, SteerRejection, SteerRequest,
+    SubagentContinuationRequest, SubagentSteerAck, ToolBatchCall, ToolStatus, WORKSPACE_GRANT_TTL,
 };
 pub use resolve::resolve_agent;
 pub use runner::{AgentRunner, AgentSelection, SpecResolver};

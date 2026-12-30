@@ -214,7 +214,7 @@ the durable history is provider-valid and no cancelled work remains alive.
 
 - `Idle` — no turn in progress.
 - `AwaitingLlm { phase }` — an LLM stream is in flight (`spawn_llm_task`); `phase` is a data field (`Connecting` / `Streaming` / `Reasoning`), not a separate state (all phases share the same protocol transitions).
-- `AwaitingApproval { request_id, calls, approval_reasons }` — the exact tool-call batch is persisted while a frontend asks whether its host-bound calls may run. A stale response with another request id is ignored. The TUI resolves the batch together; ACP resolves each retained call independently, so sibling calls can be allowed, denied, or remembered for the session without changing one another.
+- `AwaitingApproval { request_id, calls, approval_reasons }` — the exact tool-call batch is persisted while a frontend asks whether its host-bound calls may run. An answer that names another request, or a request that has closed, is ignored. The TUI resolves the batch together; ACP resolves each retained call independently, so sibling calls can be allowed, denied, or remembered without changing one another. See "Approval: one offer, one check" below.
 - `ExecutingTools { pending }` — one or more tool calls running concurrently; `pending` is the set of call IDs not yet reported back.
 - `Faulted(String)` — recoverable failure (network error, unknown provider, a tool call outside the agent's `ToolFilter`). A `Prompt` while `Faulted` starts a fresh turn. Budget exhaustion is deliberately *not* here: an operation that used its allowance did not fail, so it persists its partial work and returns to `Idle` with an `AgentEvent::BudgetExhausted` instead (see `agent::budget`).
 
@@ -237,6 +237,56 @@ background shell job spawned by one of those calls is owned by the session's
 
 
 Each `spawn_tool_task` emits `ToolStarted`, calls `ToolRegistry::execute_call` with an unforgeable-in-downstream-crates `ExecutionGrant`, persists the result as a `Role::Tool` message, emits `ToolResult`, and reports `ToolCompleted`/`ToolFailed` back on the input channel. Persistence precedes the result event so cancellation cannot misclassify a completed call. `run_loop` first applies the static `ToolFilter`, then asks each tool for its execution requirement. A batch containing host-bound calls is retained in `AwaitingApproval`; the TUI can resolve it with `ApprovalResolved`, while ACP uses `ApprovalCallResolved` so each exact retained call gets its own grant.
+
+### Approval: one offer, one check
+
+```text
+ApprovalReason ──> ApprovalOffer ──> ApprovalCall ──> TUI / ACP menu
+ (policy)           (choices)         (the event)          │ answer
+                                                           ▼
+ExecutionGrant <── execution_grant_for_call <── CheckedAnswers <── PendingApproval
+      │                                              │
+      ▼                                              └──> PermissionRule (reuse)
+ToolRegistry (checks the grant against the call's reason again)
+```
+
+`ApprovalReason` holds the policy, in two exhaustive methods:
+
+| Reason | Needs the user's own answer | May found a rule | Choices offered |
+|---|---|---|---|
+| `ExplicitHostRequest`, `SandboxUnavailable`, `ExternalNetworkRequest` | no | yes | once, session, workspace, deny |
+| `McpToolCall` | no | no | once, deny |
+| `ExternalFileRead`, `ExternalFileWrite` | yes | no | once, deny |
+
+No tool returns `McpToolCall`, `ExternalFileRead`, or `ExternalFileWrite`. The
+registry refuses a call with either external file reason under every grant, so
+Pluto cannot read or write an external file through an approval.
+
+- `ApprovalOffer` (`agent/approval.rs`) is built from the reason and travels on
+  each `ApprovalCall`. Frontends MUST build their menus from it. One answer for
+  several calls may be only a choice that all of them offer
+  (`ApprovalOffer::common`).
+- `PendingApproval` (`agent/runner/approval.rs`) is the open request. Batch,
+  per-call, and child answers, and a child withdrawal, all go through it before
+  the state machine sees them.
+- `CheckedAnswers` is its only output. Dispatch and rule founding accept nothing
+  else, and no other module can build one.
+
+| Answer | Result |
+|---|---|
+| A choice the call was not offered | that call is refused with a tool error; the turn continues |
+| Child answers that do not name each waiting call exactly once | every call of that request is refused; the child continues |
+| Another request, an unknown call, a second answer, no open request | ignored with a warning; an open prompt keeps waiting |
+
+A request is identified by its `issuing_message_id` and `request_id`, because
+providers may reuse a call id in a later response. The first answer for a call
+is final.
+
+`--yolo` and `approval = "auto_approve"` never answer for a reason that needs
+the user's own answer. Headless mode denies every request.
+
+A session paused at an approval stores the reason. A Pluto that does not know a
+stored reason refuses to load that session and changes nothing in it.
 
 ### Background shell jobs: session-runtime ownership
 
@@ -480,7 +530,7 @@ The root prompt is unchanged. The supervisor extracts the sections the child
 provided and keeps its bounded fallback for partial or unstructured output; it
 does not invent verification results.
 
-Headless emits events v5. Child records share the root recorder's monotonic
+Headless emits events v6. Child records share the root recorder's monotonic
 sequence, use the child's session/model in the common envelope, and pair
 `subagent_id` with `parent_session_id`. `subagent_spawned` carries the exact
 issuing message/call occurrence; `subagent_terminal` carries status, bounded
@@ -512,8 +562,8 @@ There is no broad `SecurityManager`, permission-profile hierarchy, or workspace-
    grant key.
 4. **Host approval and non-approving companions** — `execution = "host"` (and
    unavailable-sandbox calls) enters `AwaitingApproval`. The TUI shows the
-   exact arguments and accepts allow-once or deny; ACP presents one exact-call
-   permission request and also supports an explicitly session-scoped grant.
+   exact arguments of the batch and takes one answer for it; ACP presents one
+   permission request per exact call. Both show the choices the engine offers.
    Denial becomes a tool error so the model can recover, and sibling calls
    continue. Headless mode has no trusted human channel and always denies
    host-bound calls. Host execution still strips provider credentials and,
@@ -594,7 +644,7 @@ Verified against `pluto-cli/src/runtime/event_loop.rs`, `pluto-cli/src/runtime/e
 
 ## Data flow: headless (`pluto run`)
 
-`pluto-cli/src/runtime/headless.rs` obtains the engine runtime through `runtime::build_headless`, uses a JSONL event sink, and reads the prompt from a file. Provider, tool, execution-policy, and runner construction remain inside `pluto-engine`. Because headless mode has no authenticated human interaction channel, it records and denies root and child `ApprovalRequested` events. Event records use `pluto.events/v5`, whose child events retain the shared root sequence while carrying their own session/model and parent scope.
+`pluto-cli/src/runtime/headless.rs` obtains the engine runtime through `runtime::build_headless`, uses a JSONL event sink, and reads the prompt from a file. Provider, tool, execution-policy, and runner construction remain inside `pluto-engine`. Because headless mode has no authenticated human interaction channel, it records and denies root and child `ApprovalRequested` events. Event records use `pluto.events/v6`, whose child events retain the shared root sequence while carrying their own session/model and parent scope.
 
 ## Context assembly and repository instructions
 
@@ -775,8 +825,8 @@ batches and results become `tool_call`/`tool_call_update`; usage becomes
 `usage_update`; notices and budget warnings become visible Pluto message chunks;
 budget exhaustion becomes a bounded ACP stop reason; engine failures become
 JSON-RPC errors. Tool approval requests carry the exact retained call arguments
-and offer allow-once, allow-for-session, and deny. A malformed or unknown
-permission choice fails closed.
+and the options in the call's `ApprovalOffer`. An unknown option denies the
+call, and an option the call was not offered refuses it.
 
 The implementation advertises durable `session/load`, text prompt blocks, and
 file resource links, with no MCP or additional-directory support. Images,
@@ -845,9 +895,9 @@ onboarding. Closing the picker leaves refresh running; quitting aborts its tasks
 ## What this document does not claim
 
 Anything not stated above as verified should not be assumed. In particular:
-there are no remembered approvals, argument-pattern policies, workspace trust
-levels, bundled container backend, or cross-process resume of an in-flight
-operation or background shell job. TUI host approval is allow-once for an
-exact retained batch (ACP also offers per-call and session-scoped choices),
-and isolation is only as strong as the sandbox backend that actually runs
-the command.
+there are no pre-declared argument-pattern policies, workspace trust levels,
+bundled container backend, approval for files outside the workspace, or
+cross-process resume of an in-flight operation or background shell job. A TUI
+answer covers the exact retained batch, while an ACP answer covers one call.
+Isolation is only as strong as the sandbox backend that actually runs the
+command.

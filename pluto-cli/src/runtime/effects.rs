@@ -160,10 +160,13 @@ impl EffectDeps {
                 ExecutionOutcome::Continue
             }
             UiEffect::ResolveApproval {
+                issuing_message_id,
                 request_id,
                 decision,
             } => {
-                self.runner.resolve_approval(request_id, decision).await?;
+                self.runner
+                    .resolve_approval(issuing_message_id, request_id, decision)
+                    .await?;
                 ExecutionOutcome::Continue
             }
             UiEffect::ResolveSubagentApproval {
@@ -935,6 +938,10 @@ fn grant_choice(stored: &pluto_engine::history::StoredGrant) -> GrantChoice {
         ApprovalReason::ExternalNetworkRequest => {
             Some(ApprovalReason::ExternalNetworkRequest.to_string())
         }
+        // The store lists no grant for these reasons, because they found none.
+        reason @ (ApprovalReason::McpToolCall
+        | ApprovalReason::ExternalFileRead
+        | ApprovalReason::ExternalFileWrite) => Some(reason.to_string()),
     };
     GrantChoice::new(
         stored.id.to_string(),

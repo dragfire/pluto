@@ -5,7 +5,8 @@
 //! resulting decision with transcript and engine effects.
 
 use crate::ui::transcript::LiveContent;
-use pluto_engine::agent::{ApprovalCall, ApprovalDecision};
+use pluto_engine::agent::{ApprovalCall, ApprovalDecision, ApprovalOffer};
+use pluto_engine::history::MessageId;
 use pluto_engine::identity::SubagentId;
 use pluto_engine::providers::ToolCallId;
 
@@ -20,45 +21,16 @@ pub enum ApprovalAction {
 }
 
 impl ApprovalAction {
-    pub const COUNT: usize = 5;
-
-    /// Every action, in the order they are offered.
-    ///
-    /// The renderer iterates this rather than listing the variants again:
-    /// a second spelling of the order is a second place to forget a variant,
-    /// and one that would show a shorter menu without failing to compile.
-    pub const ALL: [Self; Self::COUNT] = [
-        Self::AllowOnce,
-        Self::AllowSession,
-        Self::AllowWorkspace,
-        Self::Reject,
-        Self::RejectWithFeedback,
-    ];
-
-    pub fn from_index(index: usize) -> Option<Self> {
-        match index {
-            0 => Some(Self::AllowOnce),
-            1 => Some(Self::AllowSession),
-            2 => Some(Self::AllowWorkspace),
-            3 => Some(Self::Reject),
-            4 => Some(Self::RejectWithFeedback),
-            _ => None,
+    /// The menu rows for one engine choice.
+    fn for_choice(choice: ApprovalDecision) -> &'static [Self] {
+        match choice {
+            ApprovalDecision::AllowOnce => &[Self::AllowOnce],
+            ApprovalDecision::AllowSession => &[Self::AllowSession],
+            ApprovalDecision::AllowWorkspace => &[Self::AllowWorkspace],
+            ApprovalDecision::Deny => &[Self::Reject, Self::RejectWithFeedback],
         }
     }
 
-    pub const fn index(self) -> usize {
-        match self {
-            Self::AllowOnce => 0,
-            Self::AllowSession => 1,
-            Self::AllowWorkspace => 2,
-            Self::Reject => 3,
-            Self::RejectWithFeedback => 4,
-        }
-    }
-
-    /// Ordered least-durable first, so the cheapest answer is the one under
-    /// the cursor when the list opens and the durable one takes a deliberate
-    /// keystroke to reach.
     pub const fn label(self) -> &'static str {
         match self {
             Self::AllowOnce => "Approve once",
@@ -70,40 +42,49 @@ impl ApprovalAction {
     }
 }
 
+/// Who asked, with what the engine needs besides `request_id` to route the
+/// answer back to that one request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ApprovalSource {
+    Root { issuing_message_id: MessageId },
+    Subagent(SubagentId),
+}
+
 /// The immutable request details plus the current list selection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovalState {
-    subagent_id: Option<SubagentId>,
+    source: ApprovalSource,
     request_id: String,
     calls: Vec<ApprovalCall>,
+    actions: Vec<ApprovalAction>,
     selected: usize,
 }
 
 impl ApprovalState {
-    pub(crate) fn new(request_id: String, calls: Vec<ApprovalCall>) -> Self {
-        Self {
-            subagent_id: None,
-            request_id,
-            calls,
-            selected: 0,
-        }
-    }
-
-    pub(crate) fn for_subagent(
-        id: SubagentId,
+    pub(crate) fn new(
+        source: ApprovalSource,
         request_id: String,
         calls: Vec<ApprovalCall>,
     ) -> Self {
+        let actions = ApprovalOffer::common(&calls)
+            .choices()
+            .flat_map(ApprovalAction::for_choice)
+            .copied()
+            .collect();
         Self {
-            subagent_id: Some(id),
+            source,
             request_id,
             calls,
+            actions,
             selected: 0,
         }
     }
 
     pub(crate) fn subagent_id(&self) -> Option<&SubagentId> {
-        self.subagent_id.as_ref()
+        match &self.source {
+            ApprovalSource::Root { .. } => None,
+            ApprovalSource::Subagent(id) => Some(id),
+        }
     }
 
     pub(crate) fn request_id(&self) -> &str {
@@ -114,25 +95,43 @@ impl ApprovalState {
         &self.calls
     }
 
+    /// The menu rows, in the order the engine offers the choices.
+    pub fn actions(&self) -> &[ApprovalAction] {
+        &self.actions
+    }
+
     pub fn selected(&self) -> usize {
         self.selected
     }
 
     pub fn selected_action(&self) -> ApprovalAction {
-        ApprovalAction::from_index(self.selected).unwrap_or(ApprovalAction::AllowOnce)
+        self.actions
+            .get(self.selected)
+            .copied()
+            .unwrap_or(ApprovalAction::Reject)
     }
 
     pub(crate) fn move_selection(&mut self, delta: isize) {
-        self.selected =
-            (self.selected as isize + delta).rem_euclid(ApprovalAction::COUNT as isize) as usize;
+        let rows = self.actions.len().max(1) as isize;
+        self.selected = (self.selected as isize + delta).rem_euclid(rows) as usize;
     }
 
-    pub(crate) fn select(&mut self, index: usize) -> bool {
-        let Some(action) = ApprovalAction::from_index(index) else {
-            return false;
-        };
-        self.selected = action.index();
-        true
+    /// Returns `false`, leaving the selection alone, when there is no such row.
+    pub(crate) fn select_row(&mut self, index: usize) -> bool {
+        let found = index < self.actions.len();
+        if found {
+            self.selected = index;
+        }
+        found
+    }
+
+    /// Returns `false`, leaving the selection alone, when `action` is not
+    /// offered.
+    pub(crate) fn select(&mut self, action: ApprovalAction) -> bool {
+        self.actions
+            .iter()
+            .position(|offered| *offered == action)
+            .is_some_and(|index| self.select_row(index))
     }
 
     /// Resolve the selected action while keeping transcript mutation in the
@@ -154,7 +153,7 @@ impl ApprovalState {
         };
         (
             ApprovalResolution {
-                subagent_id: self.subagent_id,
+                source: self.source,
                 request_id: self.request_id,
                 decision,
                 call_ids: self
@@ -184,7 +183,7 @@ pub(crate) fn rejected_approval(calls: &[ApprovalCall]) -> LiveContent {
 /// A confirmed action that the reducer can turn into an external effect.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ApprovalResolution {
-    pub(crate) subagent_id: Option<SubagentId>,
+    pub(crate) source: ApprovalSource,
     pub(crate) request_id: String,
     pub(crate) decision: ApprovalDecision,
     pub(crate) call_ids: Vec<ToolCallId>,

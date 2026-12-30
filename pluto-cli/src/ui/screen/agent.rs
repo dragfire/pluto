@@ -45,7 +45,9 @@ impl Screen {
                 self.on_tool_call_preparing(name, args_bytes)
             }
             AgentEvent::ApprovalRequested {
-                request_id, calls, ..
+                issuing_message_id,
+                request_id,
+                calls,
             } => {
                 self.transcript.clear_tool_call_preparation();
                 if self.transcript.activity_detail() == ActivityDetail::Verbose {
@@ -57,7 +59,7 @@ impl Screen {
                     self.transcript
                         .cement_and_replace_live(LiveContent::Activity(ActivityState::new()));
                 }
-                self.show_root_approval(request_id, calls);
+                self.show_root_approval(issuing_message_id, request_id, calls);
             }
             AgentEvent::ToolBatch {
                 issuing_message_id,

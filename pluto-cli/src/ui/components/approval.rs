@@ -3,7 +3,7 @@
 use serde_json::Value;
 
 use crate::ui::components::{RegionView, ViewContext};
-use crate::ui::modal::approval::{ApprovalAction, ApprovalState};
+use crate::ui::modal::approval::ApprovalState;
 use crate::ui::screen::subagents::clean_display;
 use pluto_tui::render::{Attributes, Region, RenderLine, Span};
 use pluto_tui::text::{styled, truncate_plain, wrap_styled};
@@ -113,7 +113,7 @@ fn render_approval(approval: &ApprovalState, ctx: &mut ViewContext, cement_befor
     }
 
     ctx.push_plain(Region::Palette, "", None);
-    for (index, action) in ApprovalAction::ALL.into_iter().enumerate() {
+    for (index, action) in approval.actions().iter().enumerate() {
         let selected = index == approval.selected();
         let marker = if selected { "▸" } else { " " };
         let row = truncate_plain(
@@ -145,7 +145,7 @@ fn render_approval(approval: &ApprovalState, ctx: &mut ViewContext, cement_befor
     ctx.push_plain(Region::Palette, "", None);
     // Built from the action list rather than written out, so the digits the
     // hint offers cannot come to disagree with the rows above it.
-    let digits = (1..=ApprovalAction::COUNT)
+    let digits = (1..=approval.actions().len())
         .map(|number| number.to_string())
         .collect::<Vec<_>>()
         .join("/");
@@ -313,13 +313,12 @@ mod tests {
                 pluto_engine::agent::AgentEvent::ApprovalRequested {
                     issuing_message_id: pluto_engine::history::MessageId::from(1),
                     request_id: "req-bg".to_string(),
-                    calls: vec![pluto_engine::agent::ApprovalCall {
-                        id: "call-bg".to_string(),
-                        name: "bash".to_string(),
-                        args: r#"{"command":"cargo run --server","run_in_background":true}"#
-                            .to_string(),
-                        reason: pluto_engine::tools::ApprovalReason::ExplicitHostRequest,
-                    }],
+                    calls: vec![pluto_engine::agent::ApprovalCall::new(
+                        "call-bg",
+                        "bash",
+                        r#"{"command":"cargo run --server","run_in_background":true}"#,
+                        pluto_engine::tools::ApprovalReason::ExplicitHostRequest,
+                    )],
                 },
             ),
         ));

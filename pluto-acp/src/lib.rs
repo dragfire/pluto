@@ -427,6 +427,9 @@ fn unknown_session(session_id: &str) -> AcpError {
 }
 
 #[cfg(test)]
+mod approval_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use agent_client_protocol::schema::ProtocolVersion;

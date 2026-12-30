@@ -25,7 +25,6 @@ use crate::runtime::renderer::{ActiveRenderer, FrameRequest};
 use crate::ui::command::availability::AvailabilityFacts;
 use crate::ui::command::{CommandRegistry, builtin_registry};
 use crate::ui::contract::{Key, PlutoEvent, Reducer, UiEffect, UiEvent};
-use crate::ui::modal::approval::ApprovalAction;
 use crate::ui::screen::Screen;
 use crate::ui::screen::statusline::{StatusLineConfig, UiLayout};
 use crate::ui::state::{ConfigDefaults, UiState};
@@ -862,12 +861,12 @@ pub fn profile_state_band_workload(registry: &CommandRegistry) -> Result<StateBa
     screen.on_event(AgentEvent::ApprovalRequested {
         issuing_message_id: pluto_engine::history::MessageId::from(1),
         request_id: "state-band-profile-approval".into(),
-        calls: vec![ApprovalCall {
-            id: "state-band-profile-call".into(),
-            name: "bash".into(),
-            args: r#"{"command":"cargo test -p pluto-cli","cwd":"/workspace/pluto"}"#.into(),
-            reason: ApprovalReason::ExplicitHostRequest,
-        }],
+        calls: vec![ApprovalCall::new(
+            "state-band-profile-call",
+            "bash",
+            r#"{"command":"cargo test -p pluto-cli","cwd":"/workspace/pluto"}"#,
+            ApprovalReason::ExplicitHostRequest,
+        )],
     });
     render(&screen, &mut previous, &mut metrics)?;
 
@@ -1204,12 +1203,12 @@ pub fn profile_approval_workload(
     screen.on_event(AgentEvent::ApprovalRequested {
         issuing_message_id: pluto_engine::history::MessageId::from(1),
         request_id: "profile-approval".into(),
-        calls: vec![ApprovalCall {
-            id: "profile-approval-call".into(),
-            name: "bash".into(),
-            args: r#"{"command":"cargo test -p pluto-cli","cwd":"/workspace/pluto"}"#.into(),
-            reason: ApprovalReason::ExplicitHostRequest,
-        }],
+        calls: vec![ApprovalCall::new(
+            "profile-approval-call",
+            "bash",
+            r#"{"command":"cargo test -p pluto-cli","cwd":"/workspace/pluto"}"#,
+            ApprovalReason::ExplicitHostRequest,
+        )],
     });
 
     let compiler = FrameCompiler::new(Theme::dark());
@@ -1236,9 +1235,13 @@ pub fn profile_approval_workload(
     };
     // A triangle wave over the whole action list rather than a toggle between
     // the first two rows: the palette's repaint cost depends on which row the
-    // marker leaves and enters. Derived from `COUNT` so it keeps covering the
-    // list as that changes.
-    let span = ApprovalAction::COUNT.saturating_sub(1).max(1);
+    // marker leaves and enters. Read from the open menu so it keeps covering
+    // the list as that changes.
+    let rows = screen
+        .modals()
+        .approval()
+        .map_or(0, |approval| approval.actions().len());
+    let span = rows.saturating_sub(1).max(1);
     for step in 0..navigation_steps {
         if let Some(approval) = screen.modals_mut().approval_mut() {
             approval.move_selection(if step % (2 * span) < span { 1 } else { -1 });

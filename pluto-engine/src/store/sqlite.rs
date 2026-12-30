@@ -2171,6 +2171,14 @@ impl HistoryStore for SqliteStore {
             // would cost them every working grant beside it. Warn rather than
             // discard silently — the row is still there on the next load.
             let decoded = ApprovalReasonDto::decode(&reason).and_then(|reason| {
+                if !reason.may_found_rule() {
+                    return Err(HistoryError::InvalidGrant {
+                        detail: format!(
+                            "approval reason {:?} allows no stored grant",
+                            ApprovalReasonDto::encode(reason)
+                        ),
+                    });
+                }
                 let key = GrantKeyDto::decode(&key_kind, &key_json)?;
                 PermissionRule::from_call(
                     tool.clone(),
@@ -2194,7 +2202,7 @@ impl HistoryStore for SqliteStore {
                     grant_id = id,
                     %tool,
                     %error,
-                    "skipping an undecodable permission grant"
+                    "skipping an unusable permission grant"
                 ),
             }
         }
@@ -2946,12 +2954,18 @@ impl ApprovalReasonDto {
     const EXPLICIT_HOST_REQUEST: &'static str = "explicit_host_request";
     const SANDBOX_UNAVAILABLE: &'static str = "sandbox_unavailable";
     const EXTERNAL_NETWORK_REQUEST: &'static str = "external_network_request";
+    const MCP_TOOL_CALL: &'static str = "mcp_tool_call";
+    const EXTERNAL_FILE_READ: &'static str = "external_file_read";
+    const EXTERNAL_FILE_WRITE: &'static str = "external_file_write";
 
     fn encode(reason: ApprovalReason) -> &'static str {
         match reason {
             ApprovalReason::ExplicitHostRequest => Self::EXPLICIT_HOST_REQUEST,
             ApprovalReason::SandboxUnavailable => Self::SANDBOX_UNAVAILABLE,
             ApprovalReason::ExternalNetworkRequest => Self::EXTERNAL_NETWORK_REQUEST,
+            ApprovalReason::McpToolCall => Self::MCP_TOOL_CALL,
+            ApprovalReason::ExternalFileRead => Self::EXTERNAL_FILE_READ,
+            ApprovalReason::ExternalFileWrite => Self::EXTERNAL_FILE_WRITE,
         }
     }
 
@@ -2960,6 +2974,9 @@ impl ApprovalReasonDto {
             Self::EXPLICIT_HOST_REQUEST => Ok(ApprovalReason::ExplicitHostRequest),
             Self::SANDBOX_UNAVAILABLE => Ok(ApprovalReason::SandboxUnavailable),
             Self::EXTERNAL_NETWORK_REQUEST => Ok(ApprovalReason::ExternalNetworkRequest),
+            Self::MCP_TOOL_CALL => Ok(ApprovalReason::McpToolCall),
+            Self::EXTERNAL_FILE_READ => Ok(ApprovalReason::ExternalFileRead),
+            Self::EXTERNAL_FILE_WRITE => Ok(ApprovalReason::ExternalFileWrite),
             other => Err(HistoryError::InvalidGrant {
                 detail: format!("unknown approval reason {other:?}"),
             }),
@@ -4409,14 +4426,20 @@ mod tests {
     /// every existing grant back into a prompt with no error anywhere.
     #[test]
     fn the_stored_reason_vocabulary_is_stable() {
-        assert_eq!(
-            ApprovalReasonDto::encode(ApprovalReason::SandboxUnavailable),
-            "sandbox_unavailable"
-        );
-        assert_eq!(
-            ApprovalReasonDto::encode(ApprovalReason::ExplicitHostRequest),
-            "explicit_host_request"
-        );
+        for (reason, stored) in [
+            (ApprovalReason::ExplicitHostRequest, "explicit_host_request"),
+            (ApprovalReason::SandboxUnavailable, "sandbox_unavailable"),
+            (
+                ApprovalReason::ExternalNetworkRequest,
+                "external_network_request",
+            ),
+            (ApprovalReason::McpToolCall, "mcp_tool_call"),
+            (ApprovalReason::ExternalFileRead, "external_file_read"),
+            (ApprovalReason::ExternalFileWrite, "external_file_write"),
+        ] {
+            assert_eq!(ApprovalReasonDto::encode(reason), stored);
+            assert_eq!(ApprovalReasonDto::decode(stored).unwrap(), reason);
+        }
         assert!(ApprovalReasonDto::decode("no_such_reason").is_err());
     }
 

@@ -28,6 +28,11 @@ Approving a call for longer than one call records a `PermissionRule`
   which matches nothing, so a tool that gains host approval and forgets to opt
   in degrades to per-call approval.
 
+Only `ExplicitHostRequest`, `SandboxUnavailable`, and `ExternalNetworkRequest`
+may found a rule (`ApprovalReason::may_found_rule`). A rule with any other
+reason is never created and never matches. A stored row with one is skipped with
+a warning, is not listed by `/permissions`, and stays until it expires.
+
 Two durable scopes exist, and they are separate decisions in the approval
 prompt rather than one "remember this" flag:
 

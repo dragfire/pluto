@@ -18,7 +18,7 @@ use pluto_engine::tools::subagent::{
 };
 
 use crate::ui::contract::{TranscriptRequestId, UiEffect};
-use crate::ui::modal::approval::ApprovalState;
+use crate::ui::modal::approval::{ApprovalSource, ApprovalState};
 use crate::ui::transcript::{
     ActivityDetail, LiveContent, RestoredHistory, SavedRequest, Transcript,
 };
@@ -771,8 +771,11 @@ impl SubagentUiState {
                     if self.children.get(&id).is_some_and(ChildView::live)
                         && self.approval_keys.insert((id.clone(), request_id.clone()))
                     {
-                        self.pending_approvals
-                            .push_back(ApprovalState::for_subagent(id, request_id, calls));
+                        self.pending_approvals.push_back(ApprovalState::new(
+                            ApprovalSource::Subagent(id),
+                            request_id,
+                            calls,
+                        ));
                     }
                 }
                 event => {
@@ -1470,6 +1473,7 @@ impl super::Screen {
 
     pub(crate) fn show_root_approval(
         &mut self,
+        issuing_message_id: MessageId,
         request_id: String,
         calls: Vec<pluto_engine::agent::ApprovalCall>,
     ) {
@@ -1478,10 +1482,11 @@ impl super::Screen {
         {
             self.subagents.queue_approval_front(previous);
         }
-        self.modals
-            .set_approval(crate::ui::modal::approval::ApprovalState::new(
-                request_id, calls,
-            ));
+        self.modals.set_approval(ApprovalState::new(
+            ApprovalSource::Root { issuing_message_id },
+            request_id,
+            calls,
+        ));
     }
 
     pub(crate) fn promote_child_approval(&mut self) {

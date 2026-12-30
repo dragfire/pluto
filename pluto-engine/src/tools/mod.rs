@@ -53,7 +53,7 @@ pub use subagent::{
 };
 pub use view::FilteredToolView;
 
-#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, Serialize, Deserialize, strum::VariantArray)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalReason {
     /// The model explicitly requested execution with the host policy.
@@ -63,6 +63,41 @@ pub enum ApprovalReason {
     SandboxUnavailable,
     /// The tool sends model-derived data to an external network service.
     ExternalNetworkRequest,
+    /// The call runs a tool on an MCP server outside Pluto's control.
+    McpToolCall,
+    /// The call reads a file outside the workspace and the configured roots.
+    ExternalFileRead,
+    /// The call writes a file outside the workspace.
+    ExternalFileWrite,
+}
+
+/// Every reason, in declaration order.
+pub const ALL_APPROVAL_REASONS: &[ApprovalReason] =
+    <ApprovalReason as strum::VariantArray>::VARIANTS;
+
+impl ApprovalReason {
+    /// Whether only the user's answer to this exact call can authorize it.
+    ///
+    /// Automatic approval and a generic host grant never do.
+    pub fn requires_explicit_answer(self) -> bool {
+        match self {
+            Self::ExternalFileRead | Self::ExternalFileWrite => true,
+            Self::ExplicitHostRequest
+            | Self::SandboxUnavailable
+            | Self::ExternalNetworkRequest
+            | Self::McpToolCall => false,
+        }
+    }
+
+    /// Whether approving one call may found a [`PermissionRule`] for later ones.
+    pub fn may_found_rule(self) -> bool {
+        match self {
+            Self::ExplicitHostRequest | Self::SandboxUnavailable | Self::ExternalNetworkRequest => {
+                true
+            }
+            Self::McpToolCall | Self::ExternalFileRead | Self::ExternalFileWrite => false,
+        }
+    }
 }
 
 /// How a call that requires host approval got — or did not get — it.
@@ -142,6 +177,9 @@ impl fmt::Display for ApprovalReason {
             Self::ExternalNetworkRequest => {
                 formatter.write_str("sends your query to an outside service")
             }
+            Self::McpToolCall => formatter.write_str("calls a tool on an MCP server"),
+            Self::ExternalFileRead => formatter.write_str("reads a file outside the workspace"),
+            Self::ExternalFileWrite => formatter.write_str("writes a file outside the workspace"),
         }
     }
 }
@@ -171,11 +209,27 @@ enum GrantKind {
     Sandboxed,
     HostApproved,
     HostDenied,
+    AnswerRejected,
 }
 
 impl ExecutionGrant {
     pub fn sandboxed() -> Self {
         Self(GrantKind::Sandboxed)
+    }
+
+    /// Whether this grant lets a call run that needs approval for `reason`.
+    fn authorize(&self, reason: ApprovalReason) -> Result<()> {
+        match &self.0 {
+            GrantKind::HostDenied => Err(ToolError::HostApprovalDenied),
+            GrantKind::AnswerRejected => Err(ToolError::ApprovalAnswerRejected),
+            // No grant kind records which files the user allowed, so none can
+            // stand for external file access.
+            GrantKind::HostApproved | GrantKind::Sandboxed if reason.requires_explicit_answer() => {
+                Err(ToolError::ExternalAccessUnsupported(reason))
+            }
+            GrantKind::HostApproved => Ok(()),
+            GrantKind::Sandboxed => Err(ToolError::HostApprovalRequired),
+        }
     }
 
     pub(crate) fn host_approved() -> Self {
@@ -184,6 +238,11 @@ impl ExecutionGrant {
 
     pub(crate) fn host_denied() -> Self {
         Self(GrantKind::HostDenied)
+    }
+
+    /// The user's answer could not be accepted, which is not a denial.
+    pub(crate) fn answer_rejected() -> Self {
+        Self(GrantKind::AnswerRejected)
     }
 
     pub(crate) fn is_host_approved(&self) -> bool {
@@ -214,6 +273,12 @@ pub enum ToolError {
     HostApprovalRequired,
     #[error("user denied host execution")]
     HostApprovalDenied,
+    #[error(
+        "the approval answer did not match what was offered for this call, so the call was not run"
+    )]
+    ApprovalAnswerRejected,
+    #[error("the call {0}, which Pluto does not support yet, even with approval; it was not run")]
+    ExternalAccessUnsupported(ApprovalReason),
 }
 
 impl ToolError {
@@ -226,6 +291,8 @@ impl ToolError {
             Self::ExecutionWithArtifact { .. } => "execution_with_artifact",
             Self::HostApprovalRequired => "host_approval_required",
             Self::HostApprovalDenied => "host_approval_denied",
+            Self::ApprovalAnswerRejected => "approval_answer_rejected",
+            Self::ExternalAccessUnsupported(_) => "external_access_unsupported",
         }
     }
 
@@ -238,7 +305,7 @@ impl ToolError {
     /// `UnknownTool` carries its name: a tool name is the same class of
     /// lifecycle metadata as the provider and model this log line already
     /// names, and which tool the model asked for is the whole diagnostic
-    /// value of an unknown-tool line. The two approval variants are fixed
+    /// value of an unknown-tool line. The approval variants are fixed
     /// text. The full message still goes to the tool result the model reads
     /// and, with `payload_logging_enabled`, to the log.
     pub fn safe_detail(&self) -> String {
@@ -249,7 +316,10 @@ impl ToolError {
             | Self::ExecutionWithArtifact { message, .. } => {
                 format!("message_bytes={}", message.len())
             }
-            Self::HostApprovalRequired | Self::HostApprovalDenied => self.to_string(),
+            Self::HostApprovalRequired
+            | Self::HostApprovalDenied
+            | Self::ApprovalAnswerRejected
+            | Self::ExternalAccessUnsupported(_) => self.to_string(),
         }
     }
 }
@@ -300,7 +370,9 @@ impl ToolError {
             | Self::InvalidArguments(_)
             | Self::Execution { .. }
             | Self::HostApprovalRequired
-            | Self::HostApprovalDenied => None,
+            | Self::HostApprovalDenied
+            | Self::ApprovalAnswerRejected
+            | Self::ExternalAccessUnsupported(_) => None,
         }
     }
 }
@@ -585,14 +657,8 @@ impl ToolRegistry {
             Some(tool) => {
                 let args = executable_args(call)?;
                 let requirement = tool.execution_requirement(args, ctx)?;
-                if requirement.approval_reason().is_some() {
-                    match &grant.0 {
-                        GrantKind::HostApproved => {}
-                        GrantKind::HostDenied => return Err(ToolError::HostApprovalDenied),
-                        GrantKind::Sandboxed => {
-                            return Err(ToolError::HostApprovalRequired);
-                        }
-                    }
+                if let Some(reason) = requirement.approval_reason() {
+                    grant.authorize(reason)?;
                 }
                 tool.execute_invocation(args, ctx, grant, &invocation).await
             }
@@ -1117,6 +1183,91 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, ToolError::HostApprovalRequired));
+    }
+
+    #[derive(Debug)]
+    struct Guarded {
+        reason: ApprovalReason,
+        executions: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Named for Guarded {
+        fn name(&self) -> &'static str {
+            "guarded"
+        }
+    }
+
+    #[async_trait]
+    impl Tool for Guarded {
+        fn description(&self) -> &'static str {
+            "needs approval for one reason"
+        }
+        fn schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+        fn execution_requirement(
+            &self,
+            _raw_args: &str,
+            _ctx: &ExecutionContext,
+        ) -> Result<ExecutionRequirement> {
+            Ok(ExecutionRequirement::HostApproval(self.reason))
+        }
+        async fn execute(
+            &self,
+            _raw_args: &str,
+            _ctx: &ExecutionContext,
+            _grant: ExecutionGrant,
+        ) -> Result<ToolOutput> {
+            self.executions
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(ToolOutput::from("ran".to_string()))
+        }
+    }
+
+    #[tokio::test]
+    async fn the_registry_runs_no_external_file_call_under_any_grant() {
+        for reason in ALL_APPROVAL_REASONS.iter().copied() {
+            let external = matches!(
+                reason,
+                ApprovalReason::ExternalFileRead | ApprovalReason::ExternalFileWrite
+            );
+            let tool = Arc::new(Guarded {
+                reason,
+                executions: Default::default(),
+            });
+            let mut registry = ToolRegistry::new();
+            registry.add(tool.clone());
+            let workspace = tempfile::tempdir().unwrap();
+            let context = ExecutionContext::with_test_policy(workspace.path().to_path_buf());
+            let call = call_with("guarded", "{}");
+            let run = |grant| registry.execute_call(&call, &context, grant);
+
+            let approved = run(ExecutionGrant::host_approved()).await;
+            let sandboxed = run(ExecutionGrant::sandboxed()).await.unwrap_err();
+            if external {
+                for error in [approved.unwrap_err(), sandboxed] {
+                    assert!(
+                        matches!(error, ToolError::ExternalAccessUnsupported(named) if named == reason),
+                        "{reason:?}: {error:?}"
+                    );
+                }
+            } else {
+                assert_eq!(approved.unwrap().content, "ran", "{reason:?}");
+                assert!(
+                    matches!(sandboxed, ToolError::HostApprovalRequired),
+                    "{reason:?}: {sandboxed:?}"
+                );
+            }
+            let denied = run(ExecutionGrant::host_denied()).await.unwrap_err();
+            assert!(matches!(denied, ToolError::HostApprovalDenied));
+            let rejected = run(ExecutionGrant::answer_rejected()).await.unwrap_err();
+            assert!(matches!(rejected, ToolError::ApprovalAnswerRejected));
+            assert_eq!(
+                counted(&tool.executions),
+                usize::from(!external),
+                "{reason:?}"
+            );
+        }
     }
 
     /// Counts every way a call can reach tool code, so "never executes" is an

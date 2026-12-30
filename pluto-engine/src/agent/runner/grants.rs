@@ -21,7 +21,7 @@ pub(super) fn resolve_grant(
     reason: ApprovalReason,
     key: &GrantKey,
 ) -> GrantResolution {
-    if policy.approval() == ApprovalPolicy::AutoApprove {
+    if policy.approval() == ApprovalPolicy::AutoApprove && !reason.requires_explicit_answer() {
         return GrantResolution::AutoApproved(reason);
     }
     let covered = rules

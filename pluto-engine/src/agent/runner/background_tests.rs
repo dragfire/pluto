@@ -204,11 +204,16 @@ impl Harness {
         let approval_runner = Arc::clone(&runner);
         tokio::spawn(async move {
             while let Some(event) = raw_events.recv().await {
-                if let AgentEvent::ApprovalRequested { request_id, .. } = &event
+                if let AgentEvent::ApprovalRequested {
+                    issuing_message_id,
+                    request_id,
+                    ..
+                } = &event
                     && auto_approve
                 {
                     let _ = approval_runner
                         .resolve_approval(
+                            *issuing_message_id,
                             ToolCallId::from(request_id.as_str()),
                             ApprovalDecision::AllowOnce,
                         )
@@ -551,14 +556,16 @@ async fn host_background_prompts_once_and_companions_skip_approval() {
     .await;
 
     h.runner.prompt("start".to_string()).await.unwrap();
-    let (request_id, first_args) = tokio::time::timeout(EVENT_TIMEOUT, async {
+    let (issuing_message_id, request_id, first_args) = tokio::time::timeout(EVENT_TIMEOUT, async {
         loop {
             let ev = h.events.recv().await.unwrap();
             if let AgentEvent::ApprovalRequested {
-                request_id, calls, ..
+                issuing_message_id,
+                request_id,
+                calls,
             } = ev
             {
-                break (request_id, calls[0].args.clone());
+                break (issuing_message_id, request_id, calls[0].args.clone());
             }
         }
     })
@@ -568,6 +575,7 @@ async fn host_background_prompts_once_and_companions_skip_approval() {
 
     h.runner
         .resolve_approval(
+            issuing_message_id,
             ToolCallId::from(request_id.as_str()),
             ApprovalDecision::AllowOnce,
         )

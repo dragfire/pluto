@@ -1255,11 +1255,13 @@ fn the_approval_palette_fits_every_narrow_pane() {
     use pluto_tui::geometry::inline_content_width;
     use unicode_width::UnicodeWidthStr;
 
-    let call = |id: &str| pluto_engine::agent::ApprovalCall {
-        id: id.to_string(),
-        name: "bash".to_string(),
-        args: r#"{"command":"cargo test --workspace","cwd":"/tmp/a/very/long/path"}"#.to_string(),
-        reason: pluto_engine::tools::ApprovalReason::ExplicitHostRequest,
+    let call = |id: &str| {
+        pluto_engine::agent::ApprovalCall::new(
+            id,
+            "bash",
+            r#"{"command":"cargo test --workspace","cwd":"/tmp/a/very/long/path"}"#,
+            pluto_engine::tools::ApprovalReason::ExplicitHostRequest,
+        )
     };
 
     // Both batch shapes: the heading is the one row whose width depends on
@@ -1276,7 +1278,13 @@ fn the_approval_palette_fits_every_narrow_pane() {
 
         // Every selection, because the marker moves between rows of
         // different lengths and only the selected row carries it.
-        for _ in 0..crate::ui::modal::approval::ApprovalAction::COUNT {
+        let rows = screen
+            .approval()
+            .expect("the prompt is open")
+            .actions()
+            .len();
+        assert_eq!(rows, 5);
+        for _ in 0..rows {
             for terminal_width in 20u16..=80 {
                 let content_width = inline_content_width(terminal_width).expect("at least 20 wide");
                 let frame = view::layout(&screen, content_width, 24, &Theme::dark());
@@ -1294,53 +1302,60 @@ fn the_approval_palette_fits_every_narrow_pane() {
     }
 }
 
-/// The action rows render from the enum, and a literal digit list in the hint
-/// beneath them would drift without failing to compile.
+/// The menu length depends on what the engine offers, and a literal digit list
+/// in the hint beneath it would drift without failing to compile.
 ///
 /// Guards the agreement, not the string: the digits must cover exactly the
-/// rows on offer, whatever that count becomes next.
+/// rows on offer.
 #[test]
 fn the_approval_hint_offers_a_digit_for_every_action_row() {
-    use crate::ui::modal::approval::ApprovalAction;
+    use pluto_engine::tools::ApprovalReason;
 
-    let mut screen = Screen::new();
-    screen.on_event(AgentEvent::ApprovalRequested {
-        issuing_message_id: pluto_engine::history::MessageId::from(1),
-        request_id: "seed".to_string(),
-        calls: vec![pluto_engine::agent::ApprovalCall {
-            id: "call-1".to_string(),
-            name: "bash".to_string(),
-            args: r#"{"command":"ls"}"#.to_string(),
-            reason: pluto_engine::tools::ApprovalReason::ExplicitHostRequest,
-        }],
-    });
+    for (reason, count) in [
+        (ApprovalReason::ExplicitHostRequest, 5),
+        (ApprovalReason::McpToolCall, 3),
+    ] {
+        let mut screen = Screen::new();
+        screen.on_event(AgentEvent::ApprovalRequested {
+            issuing_message_id: pluto_engine::history::MessageId::from(1),
+            request_id: "seed".to_string(),
+            calls: vec![pluto_engine::agent::ApprovalCall::new(
+                "call-1",
+                "bash",
+                r#"{"command":"ls"}"#,
+                reason,
+            )],
+        });
 
-    let frame = view::layout(&screen, 80, 24, &Theme::dark());
-    let rows = frame
-        .lines
-        .iter()
-        .map(|line| line.plain_text())
-        .collect::<Vec<_>>();
-    let hint = rows
-        .iter()
-        .find(|line| line.contains("choose"))
-        .expect("the approval prompt shows a hint line");
+        let frame = view::layout(&screen, 80, 24, &Theme::dark());
+        let rows = frame
+            .lines
+            .iter()
+            .map(|line| line.plain_text())
+            .collect::<Vec<_>>();
+        let hint = rows
+            .iter()
+            .find(|line| line.contains("choose"))
+            .expect("the approval prompt shows a hint line");
+        let actions = screen.approval().expect("the prompt is open").actions();
 
-    for number in 1..=ApprovalAction::COUNT {
+        assert_eq!(actions.len(), count, "{reason:?}");
+        for number in 1..=count {
+            assert!(
+                hint.contains(&number.to_string()),
+                "hint {hint:?} offers no digit for action row {number}"
+            );
+        }
         assert!(
-            hint.contains(&number.to_string()),
-            "hint {hint:?} offers no digit for action row {number}"
+            !hint.contains(&(count + 1).to_string()),
+            "hint {hint:?} offers a digit past the last action row"
         );
-    }
-    assert!(
-        !hint.contains(&(ApprovalAction::COUNT + 1).to_string()),
-        "hint {hint:?} offers a digit past the last action row"
-    );
-    for action in ApprovalAction::ALL {
-        assert!(
-            rows.iter().any(|line| line.contains(action.label())),
-            "no row rendered for {action:?}"
-        );
+        for action in actions {
+            assert!(
+                rows.iter().any(|line| line.contains(action.label())),
+                "no row rendered for {action:?}"
+            );
+        }
     }
 }
 
@@ -1505,12 +1520,12 @@ fn multiline_approval_collapse_does_not_duplicate_growing_activity_rail() {
     screen.on_event(AgentEvent::ApprovalRequested {
         issuing_message_id: pluto_engine::history::MessageId::from(1),
         request_id: "approval".into(),
-        calls: vec![ApprovalCall {
-            id: "approval-call".into(),
-            name: "bash".into(),
-            args: serde_json::json!({"command": long_command}).to_string(),
-            reason: ApprovalReason::ExplicitHostRequest,
-        }],
+        calls: vec![ApprovalCall::new(
+            "approval-call",
+            "bash",
+            serde_json::json!({"command": long_command}).to_string(),
+            ApprovalReason::ExplicitHostRequest,
+        )],
     });
 
     let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
@@ -1542,8 +1557,10 @@ fn multiline_approval_collapse_does_not_duplicate_growing_activity_rail() {
         "fixture must exercise a clipped approval frame: {:?}",
         previous.lines
     );
-    assert!(
-        screen.select_approval(crate::ui::modal::approval::ApprovalAction::AllowSession.index())
+    assert!(screen.select_approval(1));
+    assert_eq!(
+        screen.approval().map(|approval| approval.selected_action()),
+        Some(crate::ui::modal::approval::ApprovalAction::AllowSession)
     );
     assert!(screen.confirm_approval().is_some());
     render_next(&mut screen, &compiler, &mut driver, &mut previous, size);
@@ -4474,12 +4491,12 @@ fn state_band_singular_approval_uses_a_singular_verb() {
     screen.on_event(AgentEvent::ApprovalRequested {
         issuing_message_id: pluto_engine::history::MessageId::from(1),
         request_id: "singular-approval".into(),
-        calls: vec![ApprovalCall {
-            id: "call-1".into(),
-            name: "bash".into(),
-            args: r#"{"command":"cargo test -p pluto-cli"}"#.into(),
-            reason: ApprovalReason::ExplicitHostRequest,
-        }],
+        calls: vec![ApprovalCall::new(
+            "call-1",
+            "bash",
+            r#"{"command":"cargo test -p pluto-cli"}"#,
+            ApprovalReason::ExplicitHostRequest,
+        )],
     });
 
     let frame = view::layout(&screen, 80, 24, &Theme::dark());

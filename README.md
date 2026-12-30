@@ -80,7 +80,7 @@ requested operations.
 
 Run this from the repository root. `pluto run` prints the final answer to
 stdout and writes structured events to the `--events` JSONL file
-(`pluto.events/v5`). The prompt, state, and events paths are created outside
+(`pluto.events/v6`). The prompt, state, and events paths are created outside
 the task workspace. This example uses the model you configured above:
 
 ```bash
@@ -103,7 +103,7 @@ protocol messages. See the [ACP and Zed setup](docs/TOOLS.md#zed-setup).
 - [Configuration and providers](docs/CONFIGURATION.md)
 - [Built-in tools and approvals](docs/TOOLS.md)
 - [Custom agents](docs/AGENTS_AUTHORING.md)
-- [Headless event schema, v5](docs/pluto.events.v5.schema.json)
+- [Headless event schema, v6](docs/pluto.events.v6.schema.json)
 - [Architecture](docs/ARCHITECTURE.md) · [roadmap](docs/ROADMAP.md)
 
 ## Contributing

@@ -11,9 +11,10 @@ use agent_client_protocol::schema::v1::{
 use agent_client_protocol::{ConnectionTo, Error as AcpError, RequestCancellation};
 use futures::future::join_all;
 use pluto_engine::agent::{
-    AgentError, AgentRunner, ApprovalCall, ApprovalDecision, SUBAGENT_DRAIN_TIMEOUT,
+    AgentError, AgentRunner, ApprovalCall, ApprovalDecision, ApprovalOffer, SUBAGENT_DRAIN_TIMEOUT,
     SUBAGENT_JOIN_TIMEOUT,
 };
+use pluto_engine::history::MessageId;
 use pluto_engine::identity::SubagentId;
 use pluto_engine::providers::ToolCallId;
 use pluto_engine::runtime::RuntimeParts;
@@ -266,6 +267,7 @@ impl SessionRuntime {
     /// client. A denied or malformed response is always fail-closed.
     pub(crate) async fn spawn_permission(
         self: &Arc<Self>,
+        issuing_message_id: MessageId,
         request_id: String,
         call: ApprovalCall,
         identity: crate::event_map::AcpCallIdentity,
@@ -286,7 +288,7 @@ impl SessionRuntime {
                 .await
                 && let Err(error) = session
                     .runner
-                    .resolve_approval_call(request_id, call.id, decision)
+                    .resolve_approval_call(issuing_message_id, request_id, call.id, decision)
                     .await
             {
                 tracing::debug!(
@@ -386,7 +388,7 @@ impl SessionRuntime {
         let request = RequestPermissionRequest::new(
             SessionId::new(self.session_id.clone()),
             tool_call,
-            permission_options(),
+            permission_options(call.offer()),
         );
         let sent = self.connection.send_request(request);
         let request_id = sent.id().clone();
@@ -655,15 +657,22 @@ fn resolve_resource_path(workspace: &Path, uri: &str) -> Result<PathBuf, AcpErro
     Ok(resolved)
 }
 
+const ALLOW_ONCE: &str = "allow_once";
+const ALLOW_SESSION: &str = "allow_session";
+const ALLOW_WORKSPACE: &str = "allow_workspace";
+const DENY: &str = "deny";
+
+/// Decodes any known option id, offered or not: the engine checks the choice
+/// against its offer and refuses the call when they disagree.
 fn permission_decision(outcome: RequestPermissionOutcome) -> ApprovalDecision {
     match outcome {
         RequestPermissionOutcome::Cancelled => ApprovalDecision::Deny,
         RequestPermissionOutcome::Selected(SelectedPermissionOutcome { option_id, .. }) => {
             match option_id.to_string().as_str() {
-                "allow_once" => ApprovalDecision::AllowOnce,
-                "allow_session" => ApprovalDecision::AllowSession,
-                "allow_workspace" => ApprovalDecision::AllowWorkspace,
-                "deny" => ApprovalDecision::Deny,
+                ALLOW_ONCE => ApprovalDecision::AllowOnce,
+                ALLOW_SESSION => ApprovalDecision::AllowSession,
+                ALLOW_WORKSPACE => ApprovalDecision::AllowWorkspace,
+                DENY => ApprovalDecision::Deny,
                 unknown => {
                     tracing::warn!(
                         option_id = unknown,
@@ -677,23 +686,28 @@ fn permission_decision(outcome: RequestPermissionOutcome) -> ApprovalDecision {
     }
 }
 
-fn permission_options() -> Vec<PermissionOption> {
-    vec![
-        PermissionOption::new("allow_once", "Allow once", PermissionOptionKind::AllowOnce),
-        PermissionOption::new(
-            "allow_session",
+fn permission_options(offer: &ApprovalOffer) -> Vec<PermissionOption> {
+    offer.choices().map(permission_option).collect()
+}
+
+fn permission_option(choice: ApprovalDecision) -> PermissionOption {
+    // Both reusable choices are `AllowAlways` to ACP; the ids keep their
+    // process and workspace lifetimes apart when the result is decoded.
+    let (id, name, kind) = match choice {
+        ApprovalDecision::AllowOnce => (ALLOW_ONCE, "Allow once", PermissionOptionKind::AllowOnce),
+        ApprovalDecision::AllowSession => (
+            ALLOW_SESSION,
             "Allow for this session",
             PermissionOptionKind::AllowAlways,
         ),
-        // Both durable options use AllowAlways; the IDs retain their distinct
-        // process and workspace lifetimes when the result is decoded.
-        PermissionOption::new(
-            "allow_workspace",
+        ApprovalDecision::AllowWorkspace => (
+            ALLOW_WORKSPACE,
             "Allow for this project (8h)",
             PermissionOptionKind::AllowAlways,
         ),
-        PermissionOption::new("deny", "Deny", PermissionOptionKind::RejectOnce),
-    ]
+        ApprovalDecision::Deny => (DENY, "Deny", PermissionOptionKind::RejectOnce),
+    };
+    PermissionOption::new(id, name, kind)
 }
 
 fn parse_tool_args(args: &str) -> serde_json::Value {

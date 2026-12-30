@@ -664,7 +664,7 @@ impl Screen {
     }
 }
 
-use crate::ui::modal::approval::ApprovalResolution;
+use crate::ui::modal::approval::{ApprovalResolution, ApprovalSource};
 
 impl Screen {
     pub fn clear_pending_approval(&mut self) {
@@ -681,13 +681,13 @@ impl Screen {
     pub(crate) fn confirm_approval(&mut self) -> Option<ApprovalResolution> {
         let approval = self.modals.take_approval()?;
         let (resolution, feedback) = approval.resolve();
-        if let Some(id) = &resolution.subagent_id {
-            self.subagents
-                .remove_approval_key(id, &resolution.request_id);
-        }
-        if resolution.subagent_id.is_none() {
-            self.transcript
-                .replace_live(feedback.unwrap_or(LiveContent::Empty));
+        match &resolution.source {
+            ApprovalSource::Subagent(id) => self
+                .subagents
+                .remove_approval_key(id, &resolution.request_id),
+            ApprovalSource::Root { .. } => self
+                .transcript
+                .replace_live(feedback.unwrap_or(LiveContent::Empty)),
         }
         self.promote_child_approval();
         Some(resolution)

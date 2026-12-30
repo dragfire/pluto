@@ -160,7 +160,7 @@ impl EventForwarder {
                             .await?;
                     }
                     self.session
-                        .spawn_permission(request_id.clone(), call, identity)
+                        .spawn_permission(issuing_message_id, request_id.clone(), call, identity)
                         .await?;
                 }
                 Ok(())

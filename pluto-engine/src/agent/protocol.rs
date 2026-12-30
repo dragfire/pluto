@@ -4,13 +4,14 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use super::AgentError;
+use super::approval::ApprovalCall;
 use super::budget::{BudgetKind, BudgetUsage, BudgetWarning};
 use crate::config::{CompactionMode, ReasoningEffort};
 use crate::history::MessageId;
 use crate::identity::{OperationId, SubagentId};
 use crate::providers::{StopReason, TokenUsage, ToolCall, ToolCallId};
+use crate::tools::GrantResolution;
 use crate::tools::subagent::{ApprovalRouteOutcome, SubagentEvent};
-use crate::tools::{ApprovalReason, GrantResolution};
 
 pub const MAX_PENDING_STEERS: usize = 8;
 pub const MAX_PENDING_STEER_BYTES: usize = 32 * 1024;
@@ -250,7 +251,12 @@ pub enum AgentInput {
     /// terminates the actor after its in-flight work has been cancelled and
     /// joined, so a frontend can supervise the actor to a defined end.
     ShutdownRequested,
+    /// One answer for every call of a pending approval batch.
+    ///
+    /// Both ids come from [`AgentEvent::ApprovalRequested`]. Providers reuse
+    /// call ids, so only the pair names one request.
     ApprovalResolved {
+        issuing_message_id: MessageId,
         request_id: ToolCallId,
         decision: ApprovalDecision,
     },
@@ -262,6 +268,7 @@ pub enum AgentInput {
     /// then dispatches each call with the grant the user chose for that exact
     /// call and arguments.
     ApprovalCallResolved {
+        issuing_message_id: MessageId,
         request_id: ToolCallId,
         call_id: ToolCallId,
         decision: ApprovalDecision,
@@ -287,7 +294,7 @@ pub enum AgentInput {
     },
     /// Atomically resolve every outstanding permission in one exact child
     /// approval request. The acknowledgement is sent before the FSM consumes
-    /// this input, after exact request and call-id validation.
+    /// this input, after the answers were checked.
     SubagentApprovalResolved {
         operation: OperationId,
         request_id: ToolCallId,
@@ -453,14 +460,6 @@ pub enum ApprovalDecision {
     /// across restarts.
     AllowWorkspace,
     Deny,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ApprovalCall {
-    pub id: String,
-    pub name: String,
-    pub args: String,
-    pub reason: ApprovalReason,
 }
 
 /// One call of a dispatched batch, as announced by [`AgentEvent::ToolBatch`].

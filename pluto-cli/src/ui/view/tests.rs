@@ -7,7 +7,6 @@ use super::{Frame, layout, render_history_tail};
 use crate::ui::command::test_registry;
 use crate::ui::components::transcript::{render_item, render_tool};
 use crate::ui::contract::Key;
-use crate::ui::modal::approval::ApprovalAction;
 use crate::ui::provider_setup::ProviderOption;
 use crate::ui::screen::Screen;
 use crate::ui::screen::statusline::{StatusLineConfig, UiLayout};
@@ -26,7 +25,7 @@ use pluto_engine::history::{
 };
 use pluto_engine::identity::SubagentId;
 use pluto_engine::providers::ToolCallId;
-use pluto_engine::tools::ApprovalReason;
+use pluto_engine::tools::{ALL_APPROVAL_REASONS, ApprovalReason};
 use pluto_tui::render::Region;
 use pluto_tui::render::ReplayScope;
 use pluto_tui::render::{Span, encode_line};
@@ -4230,12 +4229,7 @@ fn unified_picker_reports_hidden_filtered_rows() {
 }
 
 fn approval_call(id: &str, command: &str, reason: ApprovalReason) -> ApprovalCall {
-    ApprovalCall {
-        id: id.to_string(),
-        name: "bash".to_string(),
-        args: format!(r#"{{"command":"{command}"}}"#),
-        reason,
-    }
+    ApprovalCall::new(id, "bash", format!(r#"{{"command":"{command}"}}"#), reason)
 }
 
 fn rendered(screen: &Screen, width: u16, height: u16) -> String {
@@ -4317,36 +4311,55 @@ fn golden_approval_wraps_a_long_command_at_a_narrow_width() {
 /// while still not saying that. The two goldens above cover the wording.
 #[test]
 fn every_approval_action_can_be_selected_and_marks_exactly_one_row() {
-    let mut screen = prompt_for(vec![approval_call(
-        "call-nav",
-        "ls",
-        ApprovalReason::SandboxUnavailable,
-    )]);
+    const REUSABLE: &[&str] = &[
+        "1. Approve once",
+        "2. Approve for this session",
+        "3. Approve for this project (8h)",
+        "4. Reject",
+        "5. Reject with feedback",
+    ];
+    const ONCE: &[&str] = &["1. Approve once", "2. Reject", "3. Reject with feedback"];
 
-    for index in 0..ApprovalAction::COUNT {
-        let text = rendered(&screen, 80, 40);
-        let marked = text.lines().filter(|line| line.contains('▸')).count();
-        // The heading carries a marker too, so the action list contributes
-        // exactly one more.
-        assert_eq!(
-            marked, 2,
-            "selection {index} marked {marked} rows, expected the heading plus one action:\n{text}"
-        );
+    for reason in ALL_APPROVAL_REASONS {
+        let labels = match reason {
+            ApprovalReason::ExplicitHostRequest
+            | ApprovalReason::SandboxUnavailable
+            | ApprovalReason::ExternalNetworkRequest => REUSABLE,
+            ApprovalReason::McpToolCall
+            | ApprovalReason::ExternalFileRead
+            | ApprovalReason::ExternalFileWrite => ONCE,
+        };
+        let mut screen = prompt_for(vec![approval_call("call-nav", "ls", *reason)]);
 
-        let expected = ApprovalAction::from_index(index).expect("index within COUNT");
-        assert!(
-            text.lines()
-                .any(|line| line.contains('▸') && line.contains(expected.label())),
-            "selection {index} did not mark {:?}:\n{text}",
-            expected
-        );
-        for action in ApprovalAction::ALL {
-            assert!(
-                text.contains(action.label()),
-                "row {action:?} missing at selection {index}:\n{text}"
+        // One step past the end, because the selection wraps.
+        for index in 0..=labels.len() {
+            let text = rendered(&screen, 80, 40);
+            let rows: Vec<&str> = text
+                .lines()
+                .filter(|line| labels.iter().any(|label| line.ends_with(label)))
+                .collect();
+            let expected: Vec<String> = labels
+                .iter()
+                .enumerate()
+                .map(|(row, label)| {
+                    let marker = if row == index % labels.len() {
+                        "▸"
+                    } else {
+                        " "
+                    };
+                    format!("{marker} {label}")
+                })
+                .collect();
+            assert_eq!(rows, expected, "{reason:?}:\n{text}");
+            assert_eq!(
+                text.lines()
+                    .filter(|line| line.contains("pprove ") || line.contains("Reject"))
+                    .count(),
+                labels.len(),
+                "{reason:?} shows a row that is not offered:\n{text}"
             );
+            screen.move_approval(1);
         }
-        screen.move_approval(1);
     }
 }
 
@@ -4394,12 +4407,12 @@ fn golden_approval_hides_composer_and_renders_selection() {
     screen.on_event(AgentEvent::ApprovalRequested {
         issuing_message_id: pluto_engine::history::MessageId::from(1),
         request_id: "approval-golden".to_string(),
-        calls: vec![ApprovalCall {
-            id: "call-golden".to_string(),
-            name: "bash".to_string(),
-            args: r#"{"command":"ls -la ~/.config/nvim/ 2>/dev/null","cwd":"/Users/devajitasem/dev/pluto"}"#.to_string(),
-            reason: ApprovalReason::ExplicitHostRequest,
-        }],
+        calls: vec![ApprovalCall::new(
+            "call-golden",
+            "bash",
+            r#"{"command":"ls -la ~/.config/nvim/ 2>/dev/null","cwd":"/Users/devajitasem/dev/pluto"}"#,
+            ApprovalReason::ExplicitHostRequest,
+        )],
     });
     let frame = layout(&screen, 80, 40, &Theme::dark());
     assert!(screen.approval().is_some());
@@ -4435,12 +4448,12 @@ fn golden_rejection_restores_composer_after_feedback_choice() {
     screen.on_event(AgentEvent::ApprovalRequested {
         issuing_message_id: pluto_engine::history::MessageId::from(1),
         request_id: "approval-rejection".to_string(),
-        calls: vec![ApprovalCall {
-            id: "call-rejection".to_string(),
-            name: "bash".to_string(),
-            args: r#"{"command":"ls -la ~/.config/nvim/"}"#.to_string(),
-            reason: ApprovalReason::ExplicitHostRequest,
-        }],
+        calls: vec![ApprovalCall::new(
+            "call-rejection",
+            "bash",
+            r#"{"command":"ls -la ~/.config/nvim/"}"#,
+            ApprovalReason::ExplicitHostRequest,
+        )],
     });
     screen.select_approval(3);
     assert!(screen.confirm_approval().is_some());

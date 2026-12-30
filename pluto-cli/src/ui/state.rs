@@ -21,7 +21,7 @@ use crate::ui::components::palette::PaletteBehavior;
 use crate::ui::components::transcript::TranscriptHistoryState;
 use crate::ui::contract::{Effects, Key, PlutoEvent, Reducer, UiCommand, UiEffect, UiEvent};
 use crate::ui::modal::Modal;
-use crate::ui::modal::approval::ApprovalAction;
+use crate::ui::modal::approval::{ApprovalAction, ApprovalSource, ApprovalState};
 use crate::ui::overlay::OverlayState;
 use crate::ui::screen::statusline::{StatusLineConfig, UiLayout};
 use crate::ui::screen::{Screen, selection::ModelSwitchError};
@@ -535,26 +535,22 @@ impl UiState {
                             approval.move_selection(1);
                         }
                     }
-                    Key::Enter | Key::Char('y') | Key::Char('Y') => {
-                        if matches!(key, Key::Char('y') | Key::Char('Y'))
-                            && let Some(approval) = self.model.modals_mut().approval_mut()
-                        {
-                            approval.select(ApprovalAction::AllowOnce.index());
-                        }
-                        return confirm_approval(&mut self.model);
+                    Key::Enter => return confirm_approval(&mut self.model),
+                    Key::Char('y') | Key::Char('Y') => {
+                        return choose_approval(&mut self.model, |approval| {
+                            approval.select(ApprovalAction::AllowOnce)
+                        });
                     }
                     Key::Esc | Key::Char('n') | Key::Char('N') => {
-                        if let Some(approval) = self.model.modals_mut().approval_mut() {
-                            approval.select(ApprovalAction::Reject.index());
-                        }
-                        return confirm_approval(&mut self.model);
+                        return choose_approval(&mut self.model, |approval| {
+                            approval.select(ApprovalAction::Reject)
+                        });
                     }
-                    Key::Char(character @ '1'..='4') => {
+                    Key::Char(character @ '1'..='9') => {
                         let index = character as usize - '1' as usize;
-                        if let Some(approval) = self.model.modals_mut().approval_mut() {
-                            approval.select(index);
-                        }
-                        return confirm_approval(&mut self.model);
+                        return choose_approval(&mut self.model, |approval| {
+                            approval.select_row(index)
+                        });
                     }
                     Key::Char(_)
                     | Key::Backspace
@@ -811,12 +807,25 @@ impl UiState {
     }
 }
 
+/// A shortcut for a row this menu does not have MUST NOT confirm the row that
+/// happens to be selected.
+fn choose_approval(
+    screen: &mut Screen,
+    select: impl FnOnce(&mut ApprovalState) -> bool,
+) -> Effects {
+    if screen.modals_mut().approval_mut().is_some_and(select) {
+        confirm_approval(screen)
+    } else {
+        Vec::new()
+    }
+}
+
 fn confirm_approval(screen: &mut Screen) -> Effects {
     let Some(resolution) = screen.confirm_approval() else {
         return Vec::new();
     };
-    match resolution.subagent_id {
-        Some(id) => {
+    match resolution.source {
+        ApprovalSource::Subagent(id) => {
             let request_id = pluto_engine::providers::ToolCallId::from(resolution.request_id);
             let decisions = resolution
                 .call_ids
@@ -829,7 +838,8 @@ fn confirm_approval(screen: &mut Screen) -> Effects {
                 decisions,
             }]
         }
-        None => vec![UiEffect::ResolveApproval {
+        ApprovalSource::Root { issuing_message_id } => vec![UiEffect::ResolveApproval {
+            issuing_message_id,
             request_id: resolution.request_id,
             decision: resolution.decision,
         }],
@@ -975,7 +985,7 @@ mod tests {
         Key, PlutoEvent, PromptDispatch, Reducer, SessionLaunch, TranscriptRequestId, UiCommand,
         UiEffect, UiEvent,
     };
-    use crate::ui::modal::approval::ApprovalAction;
+    use crate::ui::modal::approval::{ApprovalAction, ApprovalSource};
     use crate::ui::screen::statusline::{StatusLine, UiLayout};
     use crate::ui::screen::test_api::ScreenTestExt;
     use crate::ui::transcript::{ActivityDetail, CementedItem, LiveContent};
@@ -1073,12 +1083,12 @@ mod tests {
             AgentEvent::ApprovalRequested {
                 issuing_message_id: pluto_engine::history::MessageId::from(1),
                 request_id: "call-7".to_string(),
-                calls: vec![ApprovalCall {
-                    id: "call-7".to_string(),
-                    name: "bash".to_string(),
-                    args: r#"{"command":"open browser","execution":"host"}"#.to_string(),
-                    reason: ApprovalReason::ExplicitHostRequest,
-                }],
+                calls: vec![ApprovalCall::new(
+                    "call-7",
+                    "bash",
+                    r#"{"command":"open browser","execution":"host"}"#,
+                    ApprovalReason::ExplicitHostRequest,
+                )],
             },
         )));
 
@@ -1088,6 +1098,7 @@ mod tests {
         assert_eq!(
             state.reduce(UiEvent::Key(Key::Char('y'))),
             vec![UiEffect::ResolveApproval {
+                issuing_message_id: MessageId::from(1),
                 request_id: "call-7".to_string(),
                 decision: ApprovalDecision::AllowOnce,
             }]
@@ -1259,12 +1270,12 @@ mod tests {
             AgentEvent::ApprovalRequested {
                 issuing_message_id: pluto_engine::history::MessageId::from(1),
                 request_id: "sandbox-1".to_string(),
-                calls: vec![ApprovalCall {
-                    id: "sandbox-1".to_string(),
-                    name: "bash".to_string(),
-                    args: r#"{"command":"printf retained"}"#.to_string(),
-                    reason: ApprovalReason::SandboxUnavailable,
-                }],
+                calls: vec![ApprovalCall::new(
+                    "sandbox-1",
+                    "bash",
+                    r#"{"command":"printf retained"}"#,
+                    ApprovalReason::SandboxUnavailable,
+                )],
             },
         )));
 
@@ -1349,12 +1360,12 @@ mod tests {
             AgentEvent::ApprovalRequested {
                 issuing_message_id: pluto_engine::history::MessageId::from(1),
                 request_id: "call-9".to_string(),
-                calls: vec![ApprovalCall {
-                    id: "call-9".to_string(),
-                    name: "bash".to_string(),
-                    args: r#"{"command":"rm -rf /","execution":"host"}"#.to_string(),
-                    reason: ApprovalReason::ExplicitHostRequest,
-                }],
+                calls: vec![ApprovalCall::new(
+                    "call-9",
+                    "bash",
+                    r#"{"command":"rm -rf /","execution":"host"}"#,
+                    ApprovalReason::ExplicitHostRequest,
+                )],
             },
         )));
 
@@ -1404,12 +1415,12 @@ mod tests {
             AgentEvent::ApprovalRequested {
                 issuing_message_id: pluto_engine::history::MessageId::from(1),
                 request_id: "approval-session".to_string(),
-                calls: vec![ApprovalCall {
-                    id: "call-session".to_string(),
-                    name: "bash".to_string(),
-                    args: r#"{"command":"printf retained"}"#.to_string(),
-                    reason: ApprovalReason::ExplicitHostRequest,
-                }],
+                calls: vec![ApprovalCall::new(
+                    "call-session",
+                    "bash",
+                    r#"{"command":"printf retained"}"#,
+                    ApprovalReason::ExplicitHostRequest,
+                )],
             },
         )));
 
@@ -1424,6 +1435,7 @@ mod tests {
         assert_eq!(
             state.reduce(UiEvent::Key(Key::Enter)),
             vec![UiEffect::ResolveApproval {
+                issuing_message_id: MessageId::from(1),
                 request_id: "approval-session".to_string(),
                 decision: ApprovalDecision::AllowSession,
             }]
@@ -1443,12 +1455,12 @@ mod tests {
             AgentEvent::ApprovalRequested {
                 issuing_message_id: pluto_engine::history::MessageId::from(1),
                 request_id: "approval-workspace".to_string(),
-                calls: vec![ApprovalCall {
-                    id: "call-workspace".to_string(),
-                    name: "bash".to_string(),
-                    args: r#"{"command":"printf durable"}"#.to_string(),
-                    reason: ApprovalReason::ExplicitHostRequest,
-                }],
+                calls: vec![ApprovalCall::new(
+                    "call-workspace",
+                    "bash",
+                    r#"{"command":"printf durable"}"#,
+                    ApprovalReason::ExplicitHostRequest,
+                )],
             },
         )));
 
@@ -1464,6 +1476,7 @@ mod tests {
         assert_eq!(
             state.reduce(UiEvent::Key(Key::Enter)),
             vec![UiEffect::ResolveApproval {
+                issuing_message_id: MessageId::from(1),
                 request_id: "approval-workspace".to_string(),
                 decision: ApprovalDecision::AllowWorkspace,
             }]
@@ -1480,12 +1493,12 @@ mod tests {
             AgentEvent::ApprovalRequested {
                 issuing_message_id: pluto_engine::history::MessageId::from(1),
                 request_id: "approval-reject".to_string(),
-                calls: vec![ApprovalCall {
-                    id: "call-reject".to_string(),
-                    name: "bash".to_string(),
-                    args: r#"{"command":"printf nope"}"#.to_string(),
-                    reason: ApprovalReason::ExplicitHostRequest,
-                }],
+                calls: vec![ApprovalCall::new(
+                    "call-reject",
+                    "bash",
+                    r#"{"command":"printf nope"}"#,
+                    ApprovalReason::ExplicitHostRequest,
+                )],
             },
         )));
 
@@ -1502,10 +1515,125 @@ mod tests {
         assert_eq!(
             state.reduce(UiEvent::Key(Key::Enter)),
             vec![UiEffect::ResolveApproval {
+                issuing_message_id: MessageId::from(1),
                 request_id: "approval-reject".to_string(),
                 decision: ApprovalDecision::Deny,
             }]
         );
+    }
+
+    /// Press `keys` at an approval for `reasons` and return the decision sent
+    /// by the last one, or `None` when the prompt is still open.
+    fn approval_answer(
+        reasons: &[ApprovalReason],
+        child: bool,
+        keys: &[Key],
+    ) -> Option<ApprovalDecision> {
+        let request = AgentEvent::ApprovalRequested {
+            issuing_message_id: MessageId::from(1),
+            request_id: "request".to_string(),
+            calls: reasons
+                .iter()
+                .enumerate()
+                .map(|(index, reason)| {
+                    ApprovalCall::new(format!("call-{index}"), "probe", "{}", *reason)
+                })
+                .collect(),
+        };
+        let mut state = if child {
+            let (mut state, ids) = state_with_live_children(1);
+            child_inner(&mut state, &ids[0], request);
+            state
+        } else {
+            let mut state = UiState::new(test_registry());
+            state.reduce(UiEvent::App(PlutoEvent::Agent(request)));
+            state
+        };
+        let effects = keys
+            .iter()
+            .fold(Vec::new(), |_, key| state.reduce(UiEvent::Key(*key)));
+        match effects.as_slice() {
+            [] => {
+                assert!(state.screen().approval().is_some(), "the prompt was lost");
+                None
+            }
+            [UiEffect::ResolveApproval { decision, .. }] if !child => Some(*decision),
+            [UiEffect::ResolveSubagentApproval { decisions, .. }] if child => {
+                assert_eq!(decisions.len(), reasons.len());
+                assert!(decisions.iter().all(|(_, each)| *each == decisions[0].1));
+                Some(decisions[0].1)
+            }
+            other => panic!("unexpected effects: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_approval_key_answers_only_with_an_offered_choice() {
+        use ApprovalDecision::{AllowOnce, AllowSession, AllowWorkspace, Deny};
+        let full = [
+            ('1', Some(AllowOnce)),
+            ('2', Some(AllowSession)),
+            ('3', Some(AllowWorkspace)),
+            ('4', Some(Deny)),
+            ('5', Some(Deny)),
+            ('6', None),
+        ];
+        let short = [
+            ('1', Some(AllowOnce)),
+            ('2', Some(Deny)),
+            ('3', Some(Deny)),
+            ('4', None),
+            ('5', None),
+            ('6', None),
+        ];
+        for (reasons, digits) in [
+            (&[ApprovalReason::ExplicitHostRequest][..], full),
+            (&[ApprovalReason::SandboxUnavailable], full),
+            (&[ApprovalReason::ExternalNetworkRequest], full),
+            (&[ApprovalReason::McpToolCall], short),
+            (&[ApprovalReason::ExternalFileRead], short),
+            (&[ApprovalReason::ExternalFileWrite], short),
+            (
+                &[
+                    ApprovalReason::SandboxUnavailable,
+                    ApprovalReason::McpToolCall,
+                ],
+                short,
+            ),
+        ] {
+            let letters = [('y', Some(AllowOnce)), ('n', Some(Deny))];
+            for (key, expected) in digits.into_iter().chain(letters) {
+                for child in [false, true] {
+                    assert_eq!(
+                        approval_answer(reasons, child, &[Key::Char(key)]),
+                        expected,
+                        "{key:?} at {reasons:?}, child: {child}"
+                    );
+                }
+            }
+            assert_eq!(approval_answer(reasons, false, &[Key::Esc]), Some(Deny));
+        }
+    }
+
+    #[test]
+    fn arrow_keys_wrap_within_the_offered_rows() {
+        for (reason, rows) in [
+            (ApprovalReason::SandboxUnavailable, 5),
+            (ApprovalReason::ExternalFileRead, 3),
+        ] {
+            let mut keys = vec![Key::Down; rows];
+            keys.push(Key::Enter);
+            assert_eq!(
+                approval_answer(&[reason], false, &keys),
+                Some(ApprovalDecision::AllowOnce),
+                "{reason:?}"
+            );
+            assert_eq!(
+                approval_answer(&[reason], false, &[Key::Up, Key::Enter]),
+                Some(ApprovalDecision::Deny),
+                "{reason:?}"
+            );
+        }
     }
 
     /// The full `/permissions` round trip through the reducer: the runtime's
@@ -1589,18 +1717,19 @@ mod tests {
             AgentEvent::ApprovalRequested {
                 issuing_message_id: pluto_engine::history::MessageId::from(1),
                 request_id: "approval-feedback".to_string(),
-                calls: vec![ApprovalCall {
-                    id: "call-feedback".to_string(),
-                    name: "bash".to_string(),
-                    args: r#"{"command":"ls -la"}"#.to_string(),
-                    reason: ApprovalReason::ExplicitHostRequest,
-                }],
+                calls: vec![ApprovalCall::new(
+                    "call-feedback",
+                    "bash",
+                    r#"{"command":"ls -la"}"#,
+                    ApprovalReason::ExplicitHostRequest,
+                )],
             },
         )));
 
         assert_eq!(
             state.reduce(UiEvent::Key(Key::Char('4'))),
             vec![UiEffect::ResolveApproval {
+                issuing_message_id: MessageId::from(1),
                 request_id: "approval-feedback".to_string(),
                 decision: ApprovalDecision::Deny,
             }]
@@ -2273,12 +2402,12 @@ mod tests {
                 AgentEvent::ApprovalRequested {
                     issuing_message_id: MessageId::from(91),
                     request_id: "view-child-approval".to_string(),
-                    calls: vec![ApprovalCall {
-                        id: "view-child-call".to_string(),
-                        name: "bash".to_string(),
-                        args: r#"{"command":"cargo test"}"#.to_string(),
-                        reason: ApprovalReason::SandboxUnavailable,
-                    }],
+                    calls: vec![ApprovalCall::new(
+                        "view-child-call",
+                        "bash",
+                        r#"{"command":"cargo test"}"#,
+                        ApprovalReason::SandboxUnavailable,
+                    )],
                 },
             ))),
         })));
@@ -3884,12 +4013,12 @@ mod tests {
                 AgentEvent::ApprovalRequested {
                     issuing_message_id,
                     request_id: "wait-child-approval".to_string(),
-                    calls: vec![ApprovalCall {
-                        id: "wait-child-call".to_string(),
-                        name: "bash".to_string(),
-                        args: r#"{"command":"cargo test"}"#.to_string(),
-                        reason: ApprovalReason::SandboxUnavailable,
-                    }],
+                    calls: vec![ApprovalCall::new(
+                        "wait-child-call",
+                        "bash",
+                        r#"{"command":"cargo test"}"#,
+                        ApprovalReason::SandboxUnavailable,
+                    )],
                 },
             ))),
         })));
@@ -5415,12 +5544,12 @@ mod tests {
             AgentEvent::ApprovalRequested {
                 issuing_message_id: MessageId::from(30),
                 request_id: "root-approval".to_string(),
-                calls: vec![ApprovalCall {
-                    id: "root-host-call".to_string(),
-                    name: "bash".to_string(),
-                    args: "{}".to_string(),
-                    reason: ApprovalReason::ExplicitHostRequest,
-                }],
+                calls: vec![ApprovalCall::new(
+                    "root-host-call",
+                    "bash",
+                    "{}",
+                    ApprovalReason::ExplicitHostRequest,
+                )],
             },
         )));
         for (ordinal, id) in [(1, first.clone()), (2, second.clone())] {
@@ -5443,12 +5572,12 @@ mod tests {
                     AgentEvent::ApprovalRequested {
                         issuing_message_id,
                         request_id: format!("child-approval-{ordinal}"),
-                        calls: vec![ApprovalCall {
-                            id: format!("child-host-call-{ordinal}"),
-                            name: "bash".to_string(),
-                            args: "{}".to_string(),
-                            reason: ApprovalReason::SandboxUnavailable,
-                        }],
+                        calls: vec![ApprovalCall::new(
+                            format!("child-host-call-{ordinal}"),
+                            "bash",
+                            "{}",
+                            ApprovalReason::SandboxUnavailable,
+                        )],
                     },
                 ))),
             };
@@ -7753,7 +7882,13 @@ mod tests {
             true,
         ));
         state.screen_mut().modals_mut().set_approval(
-            crate::ui::modal::approval::ApprovalState::new("req-1".to_string(), Vec::new()),
+            crate::ui::modal::approval::ApprovalState::new(
+                ApprovalSource::Root {
+                    issuing_message_id: MessageId::from(1),
+                },
+                "req-1".to_string(),
+                Vec::new(),
+            ),
         );
         assert!(matches!(
             state.screen().modals().top(),

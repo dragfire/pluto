@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
 use super::AgentRunner;
+use super::approval::{AnswerError, CheckedAnswers, PendingApproval, execution_grant_for_call};
 use super::grants::resolve_grant;
 use super::selection::AgentSelection;
 use super::subagent::ChildrenWaitAction;
@@ -27,8 +28,7 @@ use crate::agent::protocol::AgentPhase;
 use crate::agent::protocol::CompactionBudgetDecision;
 use crate::agent::protocol::SubagentSteerAck;
 use crate::agent::protocol::{
-    AgentEvent, AgentInput, AgentState, ApprovalCall, ApprovalDecision, LlmPhase, SteerRejection,
-    ToolBatchCall, ToolStatus, WORKSPACE_GRANT_TTL,
+    AgentEvent, AgentInput, AgentState, LlmPhase, SteerRejection, ToolBatchCall, ToolStatus,
 };
 use crate::agent::{AgentError, Result};
 use crate::history::MAX_COMPLETION_NOTICE_PAGE_SIZE;
@@ -39,16 +39,31 @@ use crate::identity::OperationId;
 use crate::providers::{StopReason, ToolCall, ToolCallId};
 use crate::store::HistoryStore as _;
 use crate::tools::background::MAX_NOTICE_BATCH as MAX_BACKGROUND_NOTICE_BATCH;
+use crate::tools::subagent::ApprovalRouteOutcome;
 use crate::tools::{
     BackgroundCommandManager, FilteredToolView, GrantResolution, GrantScope, PermissionRule,
 };
-use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::sync::Mutex;
 pub(super) enum ControlDisposition {
     Handled,
     Shutdown,
     Protocol(AgentInput),
+}
+
+/// An answer that was not accepted never reaches the FSM, so the request it
+/// missed stays open.
+fn after_answer(
+    answered: std::result::Result<(), AnswerError>,
+    input: AgentInput,
+) -> ControlDisposition {
+    match answered {
+        Ok(()) => ControlDisposition::Protocol(input),
+        Err(error) => {
+            tracing::warn!(%error, "ignored an approval answer");
+            ControlDisposition::Handled
+        }
+    }
 }
 
 /// Root-only admission guard: dropping the actor future (including early error
@@ -878,8 +893,7 @@ impl AgentRunner {
         if child_actor {
             self.finish_one_run(turn, ChildTerminalCause::Failed(error.to_string()), false);
             turn.set_phase(AgentState::Idle);
-            turn.tracker = None;
-            turn.clear_approval_decisions();
+            turn.finish_prompt_turn();
             return Ok(());
         }
         let unresolved = unresolved_calls(state);
@@ -1175,6 +1189,31 @@ impl AgentRunner {
             return Ok(ControlDisposition::Handled);
         }
 
+        if let AgentInput::ApprovalResolved {
+            issuing_message_id,
+            request_id,
+            decision,
+        } = &input
+        {
+            let answered = turn.open_approval().and_then(|approval| {
+                approval.answer_all(*issuing_message_id, request_id, *decision)
+            });
+            return Ok(after_answer(answered, input));
+        }
+
+        if let AgentInput::ApprovalCallResolved {
+            issuing_message_id,
+            request_id,
+            call_id,
+            decision,
+        } = &input
+        {
+            let answered = turn.open_approval().and_then(|approval| {
+                approval.answer_call(*issuing_message_id, request_id, call_id, *decision)
+            });
+            return Ok(after_answer(answered, input));
+        }
+
         if let AgentInput::SubagentApprovalResolved {
             operation,
             request_id,
@@ -1182,13 +1221,18 @@ impl AgentRunner {
             ack,
         } = &mut input
         {
-            let outcome =
-                self.child_approval_decisions(turn, state, *operation, request_id, decisions);
-            let accepted = outcome.as_ref().is_ok_and(|outcome| {
-                *outcome == crate::tools::subagent::ApprovalRouteOutcome::Applied
-            });
+            let accepted = self.owns_child_operation(turn, *operation)
+                && turn
+                    .open_approval()
+                    .and_then(|approval| approval.answer_child(request_id, decisions))
+                    .is_ok();
+            let outcome = if accepted {
+                ApprovalRouteOutcome::Applied
+            } else {
+                ApprovalRouteOutcome::AlreadyResolved
+            };
             if let Some(ack) = ack.take()
-                && ack.send(outcome).is_err()
+                && ack.send(Ok(outcome)).is_err()
             {
                 tracing::debug!(%operation, "child approval acknowledgement receiver ended");
             }
@@ -1205,12 +1249,18 @@ impl AgentRunner {
             ack,
         } = &mut input
         {
-            let outcome = self.child_approval_withdrawal(turn, state, *operation, request_id);
-            let accepted = outcome.as_ref().is_ok_and(|outcome| {
-                *outcome == crate::tools::subagent::ApprovalRouteOutcome::Withdrawn
-            });
+            let accepted = self.owns_child_operation(turn, *operation)
+                && turn
+                    .open_approval()
+                    .and_then(|approval| approval.withdraw_child(request_id))
+                    .is_ok();
+            let outcome = if accepted {
+                ApprovalRouteOutcome::Withdrawn
+            } else {
+                ApprovalRouteOutcome::AlreadyResolved
+            };
             if let Some(ack) = ack.take()
-                && ack.send(outcome).is_err()
+                && ack.send(Ok(outcome)).is_err()
             {
                 tracing::debug!(%operation, "child approval withdrawal acknowledgement receiver ended");
             }
@@ -1259,8 +1309,7 @@ impl AgentRunner {
             if self.one_run.is_some() {
                 self.finish_one_run(turn, ChildTerminalCause::Cancelled, true);
                 turn.set_phase(AgentState::Idle);
-                turn.tracker = None;
-                turn.clear_approval_decisions();
+                turn.finish_prompt_turn();
                 return Ok(ControlDisposition::Shutdown);
             }
             if matches!(
@@ -1316,8 +1365,7 @@ impl AgentRunner {
             if self.one_run.is_some() {
                 self.finish_one_run(turn, ChildTerminalCause::Cancelled, true);
                 turn.set_phase(AgentState::Idle);
-                turn.tracker = None;
-                turn.clear_approval_decisions();
+                turn.finish_prompt_turn();
                 return Ok(ControlDisposition::Shutdown);
             }
             self.finalize_interrupted_prompt_turn(
@@ -1357,9 +1405,9 @@ impl AgentRunner {
             // must not become one just because the error surfaced here
             // rather than at dispatch a few states later.
             //
-            // Skipping it is safe *because* the dispatch loop fails closed:
-            // a call with no `approval_reasons` entry is granted
-            // `ExecutionGrant::sandboxed()`, and `execute_call` parses the
+            // Skipping it is safe *because* dispatch fails closed:
+            // `execution_grant_for_call` gives a call with no
+            // `approval_reasons` entry no authority, and `execute_call` parses the
             // same arguments again and fails before anything runs. The
             // model then receives `ToolFailed` carrying the parse error and
             // can reissue the call, which is the whole recovery this
@@ -1448,7 +1496,17 @@ impl AgentRunner {
                         AgentError::Failure("approval set lost its originating call".to_string())
                     })?
             };
-            turn.clear_approval_decisions();
+            let issuing_message_id = turn.issuing_message_id.ok_or_else(|| {
+                AgentError::Failure(
+                    "approval request has no persisted assistant message id".to_string(),
+                )
+            })?;
+            turn.approval = Some(PendingApproval::new(
+                issuing_message_id,
+                request_id.clone(),
+                calls,
+                &approval_reasons,
+            ));
             next = AgentState::AwaitingApproval {
                 request_id,
                 calls: calls.clone(),
@@ -1456,85 +1514,26 @@ impl AgentRunner {
             };
         }
 
+        // `handle_control` checked the answer before this input got here. Only
+        // a request with every call answered may leave `AwaitingApproval`.
         if let (
-            AgentState::AwaitingApproval {
-                request_id: current_request_id,
-                calls,
-                approval_reasons,
-            },
-            AgentInput::ApprovalResolved {
-                request_id: resolved_request_id,
-                decision,
-            },
+            AgentState::AwaitingApproval { calls, .. },
+            AgentInput::ApprovalResolved { .. }
+            | AgentInput::ApprovalCallResolved { .. }
+            | AgentInput::SubagentApprovalResolved { .. }
+            | AgentInput::SubagentApprovalWithdrawn { .. },
         ) = (state, input)
-            && current_request_id == resolved_request_id
         {
-            // Legacy batch resolution: the same decision applies to every
-            // call that still needed one.
-            turn.clear_approval_decisions();
-            for call in calls {
-                if matches!(
-                    approval_reasons.get(&call.id),
-                    Some(GrantResolution::NeedsAsk(_))
-                ) {
-                    turn.set_approval_decision(call.id.clone(), *decision);
-                }
-            }
-        }
-
-        if let (
-            AgentState::AwaitingApproval {
-                request_id: current_request_id,
-                calls,
-                approval_reasons,
-            },
-            AgentInput::ApprovalCallResolved {
-                request_id: resolved_request_id,
-                call_id,
-                decision,
-            },
-        ) = (state, input)
-            && current_request_id == resolved_request_id
-            && matches!(
-                approval_reasons.get(call_id),
-                Some(GrantResolution::NeedsAsk(_))
-            )
-        {
-            turn.set_approval_decision(call_id.clone(), *decision);
-            let all_decided = approval_reasons.iter().all(|(call_id, reason)| {
-                !matches!(reason, GrantResolution::NeedsAsk(_))
-                    || turn.has_approval_decision(call_id)
-            });
-            if all_decided {
-                next = AgentState::ExecutingTools {
+            let answered = turn
+                .approval
+                .as_ref()
+                .is_some_and(PendingApproval::is_answered);
+            next = if answered {
+                AgentState::ExecutingTools {
                     pending: calls.iter().map(|call| call.id.clone()).collect(),
-                };
-            }
-        }
-
-        if let (
-            AgentState::AwaitingApproval {
-                request_id: current_request_id,
-                calls,
-                approval_reasons,
-            },
-            AgentInput::SubagentApprovalResolved {
-                request_id: resolved_request_id,
-                ..
-            }
-            | AgentInput::SubagentApprovalWithdrawn {
-                request_id: resolved_request_id,
-                ..
-            },
-        ) = (state, input)
-            && current_request_id == resolved_request_id
-            && approval_reasons.iter().all(|(call_id, reason)| {
-                !matches!(reason, GrantResolution::NeedsAsk(_))
-                    || turn.approval_decisions.contains_key(call_id)
-            })
-        {
-            next = AgentState::ExecutingTools {
-                pending: calls.iter().map(|call| call.id.clone()).collect(),
+                }
+            } else {
+                state.clone()
             };
         }
 
@@ -1705,19 +1704,9 @@ impl AgentRunner {
                     }
                     record_source_tool_calls(turn.source_usage.as_ref(), calls.len());
                     self.publish_one_run_source_usage();
+                    let answers = CheckedAnswers::none();
                     for call in calls {
-                        let grant = match approval_reasons.get(&call.id) {
-                            Some(GrantResolution::AutoApproved(_)) => {
-                                crate::tools::ExecutionGrant::host_approved()
-                            }
-                            // This arm is unreachable when the state
-                            // transition is correct, but failing closed
-                            // preserves the old host-approval boundary if
-                            // that invariant is ever violated.
-                            Some(GrantResolution::NeedsAsk(_)) | None => {
-                                crate::tools::ExecutionGrant::sandboxed()
-                            }
-                        };
+                        let grant = execution_grant_for_call(&call.id, approval_reasons, &answers);
                         let occurrence = ToolCallOccurrence {
                             parent_session_id: session_id.to_string(),
                             issuing_message_id,
@@ -1751,13 +1740,16 @@ impl AgentRunner {
             }
             (
                 AgentState::AwaitingLlm { .. },
-                AgentState::AwaitingApproval {
-                    request_id,
-                    calls,
-                    approval_reasons,
-                },
+                AgentState::AwaitingApproval { request_id, .. },
                 AgentInput::LlmCompleted { .. },
             ) => {
+                let calls = turn
+                    .approval
+                    .as_ref()
+                    .map(|approval| approval.calls().to_vec())
+                    .ok_or_else(|| {
+                        AgentError::Failure("approval request was not opened".to_string())
+                    })?;
                 let issuing_message_id = turn.issuing_message_id.ok_or_else(|| {
                     AgentError::Failure(
                         "approval request has no persisted assistant message id".to_string(),
@@ -1766,33 +1758,31 @@ impl AgentRunner {
                 self.emit(AgentEvent::ApprovalRequested {
                     issuing_message_id,
                     request_id: request_id.as_str().to_string(),
-                    calls: calls
-                        .iter()
-                        .filter_map(|call| match approval_reasons.get(&call.id) {
-                            Some(GrantResolution::NeedsAsk(reason)) => Some(ApprovalCall {
-                                id: call.id.as_str().to_string(),
-                                name: call.name.clone(),
-                                args: call.args.raw().to_string(),
-                                reason: *reason,
-                            }),
-                            Some(GrantResolution::AutoApproved(_)) | None => None,
-                        })
-                        .collect(),
+                    calls,
                 })
                 .await?;
             }
             (
                 AgentState::AwaitingApproval {
-                    request_id,
                     calls,
                     approval_reasons,
+                    ..
                 },
                 AgentState::ExecutingTools { .. },
-                AgentInput::ApprovalResolved {
-                    request_id: resolved_id,
-                    decision: _,
-                },
-            ) if request_id == resolved_id => {
+                AgentInput::ApprovalResolved { .. }
+                | AgentInput::ApprovalCallResolved { .. }
+                | AgentInput::SubagentApprovalResolved { .. }
+                | AgentInput::SubagentApprovalWithdrawn { .. },
+            ) => {
+                let answers = turn
+                    .approval
+                    .take()
+                    .and_then(PendingApproval::into_answers)
+                    .ok_or_else(|| {
+                        AgentError::Failure(
+                            "approved tool dispatch has unanswered calls".to_string(),
+                        )
+                    })?;
                 let issuing_message_id = turn.issuing_message_id.ok_or_else(|| {
                     AgentError::Failure(
                         "approved tool dispatch has no persisted assistant message id".to_string(),
@@ -1806,54 +1796,7 @@ impl AgentRunner {
                 self.dispatch_tool_batch(
                     calls,
                     approval_reasons,
-                    &turn.approval_decisions,
-                    ToolBatchDispatchContext {
-                        session_id,
-                        issuing_message_id,
-                        operation_id,
-                        activity: turn.activity.as_ref(),
-                        source_usage: turn.source_usage.as_ref(),
-                        tool_occurrences: &mut turn.tool_occurrences,
-                        tracker: &mut turn.tracker,
-                        tool_handles: TurnState::tools_mut(&mut turn.phase)?,
-                    },
-                )
-                .await?;
-            }
-            (
-                AgentState::AwaitingApproval {
-                    request_id,
-                    calls,
-                    approval_reasons,
-                },
-                AgentState::ExecutingTools { .. },
-                AgentInput::ApprovalCallResolved {
-                    request_id: resolved_id,
-                    ..
-                }
-                | AgentInput::SubagentApprovalResolved {
-                    request_id: resolved_id,
-                    ..
-                }
-                | AgentInput::SubagentApprovalWithdrawn {
-                    request_id: resolved_id,
-                    ..
-                },
-            ) if request_id == resolved_id => {
-                let issuing_message_id = turn.issuing_message_id.ok_or_else(|| {
-                    AgentError::Failure(
-                        "approved tool dispatch has no persisted assistant message id".to_string(),
-                    )
-                })?;
-                let operation_id = turn.operation_id.ok_or_else(|| {
-                    AgentError::Failure(
-                        "approved tool dispatch has no active operation id".to_string(),
-                    )
-                })?;
-                self.dispatch_tool_batch(
-                    calls,
-                    approval_reasons,
-                    &turn.approval_decisions,
+                    &answers,
                     ToolBatchDispatchContext {
                         session_id,
                         issuing_message_id,
@@ -2154,15 +2097,12 @@ impl AgentRunner {
     /// Emit the batch roster and spawn one tool task per call with its own
     /// resolved grant.
     ///
-    /// Shared by batch-wide and per-call approval resolution. The turn must
-    /// hold a decision for every call whose `approval_reasons` entry is
-    /// `NeedsAsk`; the caller enforces that before synthesizing the
-    /// `ExecutingTools` transition.
+    /// Shared by every route an approval answer can take.
     async fn dispatch_tool_batch(
         self: &Arc<Self>,
         calls: &[ToolCall],
         approval_reasons: &HashMap<ToolCallId, GrantResolution>,
-        decisions: &HashMap<ToolCallId, ApprovalDecision>,
+        answers: &CheckedAnswers,
         context: ToolBatchDispatchContext<'_>,
     ) -> Result<()> {
         let ToolBatchDispatchContext {
@@ -2179,12 +2119,8 @@ impl AgentRunner {
             let Some(GrantResolution::NeedsAsk(reason)) = approval_reasons.get(&call.id) else {
                 continue;
             };
-            let scope = match decisions.get(&call.id) {
-                Some(ApprovalDecision::AllowSession) => GrantScope::Session,
-                Some(ApprovalDecision::AllowWorkspace) => GrantScope::Workspace {
-                    expires_at: SystemTime::now() + WORKSPACE_GRANT_TTL,
-                },
-                Some(ApprovalDecision::AllowOnce | ApprovalDecision::Deny) | None => continue,
+            let Some(scope) = answers.reuse_scope(&call.id, SystemTime::now()) else {
+                continue;
             };
 
             // The call still runs — the user approved it — but nothing is
@@ -2233,22 +2169,7 @@ impl AgentRunner {
             record_source_tool_calls(source_usage, calls.len());
             self.publish_one_run_source_usage();
             for call in calls {
-                let grant = match approval_reasons.get(&call.id) {
-                    Some(GrantResolution::AutoApproved(_)) => {
-                        crate::tools::ExecutionGrant::host_approved()
-                    }
-                    Some(GrantResolution::NeedsAsk(_)) => match decisions.get(&call.id) {
-                        Some(
-                            ApprovalDecision::AllowOnce
-                            | ApprovalDecision::AllowSession
-                            | ApprovalDecision::AllowWorkspace,
-                        ) => crate::tools::ExecutionGrant::host_approved(),
-                        Some(ApprovalDecision::Deny) | None => {
-                            crate::tools::ExecutionGrant::host_denied()
-                        }
-                    },
-                    None => crate::tools::ExecutionGrant::sandboxed(),
-                };
+                let grant = execution_grant_for_call(&call.id, approval_reasons, answers);
                 let occurrence = ToolCallOccurrence {
                     parent_session_id: session_id.to_string(),
                     issuing_message_id,
@@ -2523,92 +2444,17 @@ impl AgentRunner {
                 .await?;
         }
         turn.set_phase(AgentState::Idle);
-        turn.clear_approval_decisions();
         self.apply_pending_agent(session_id, turn).await?;
         Ok(())
     }
 
-    fn child_approval_decisions(
-        &self,
-        turn: &mut TurnState,
-        state: &AgentState,
-        operation: OperationId,
-        request_id: &ToolCallId,
-        decisions: &[(ToolCallId, ApprovalDecision)],
-    ) -> Result<crate::tools::subagent::ApprovalRouteOutcome> {
-        use crate::tools::subagent::ApprovalRouteOutcome;
-
-        let live_child = self
-            .one_run
-            .as_ref()
-            .is_some_and(|mode| mode.actor_operation == operation && !mode.is_closed());
-        let AgentState::AwaitingApproval {
-            request_id: active_request,
-            approval_reasons,
-            ..
-        } = state
-        else {
-            return Ok(ApprovalRouteOutcome::AlreadyResolved);
-        };
-        if !live_child || turn.operation_id != Some(operation) || active_request != request_id {
-            return Ok(ApprovalRouteOutcome::AlreadyResolved);
-        }
-
-        let required = approval_reasons
-            .iter()
-            .filter_map(|(id, reason)| {
-                matches!(reason, GrantResolution::NeedsAsk(_)).then_some(id.clone())
-            })
-            .collect::<HashSet<_>>();
-        let provided = decisions
-            .iter()
-            .map(|(id, _)| id.clone())
-            .collect::<HashSet<_>>();
-        if decisions.len() != provided.len() || provided != required {
-            return Err(AgentError::Failure(
-                "child approval decisions must match every pending call exactly".to_string(),
-            ));
-        }
-        turn.clear_approval_decisions();
-        turn.approval_decisions.extend(decisions.iter().cloned());
-        Ok(ApprovalRouteOutcome::Applied)
-    }
-
-    fn child_approval_withdrawal(
-        &self,
-        turn: &mut TurnState,
-        state: &AgentState,
-        operation: OperationId,
-        request_id: &ToolCallId,
-    ) -> Result<crate::tools::subagent::ApprovalRouteOutcome> {
-        use crate::tools::subagent::ApprovalRouteOutcome;
-
-        let live_child = self
-            .one_run
-            .as_ref()
-            .is_some_and(|mode| mode.actor_operation == operation && !mode.is_closed());
-        let AgentState::AwaitingApproval {
-            request_id: active_request,
-            calls,
-            approval_reasons,
-        } = state
-        else {
-            return Ok(ApprovalRouteOutcome::AlreadyResolved);
-        };
-        if !live_child || turn.operation_id != Some(operation) || active_request != request_id {
-            return Ok(ApprovalRouteOutcome::AlreadyResolved);
-        }
-        turn.clear_approval_decisions();
-        for call in calls {
-            if matches!(
-                approval_reasons.get(&call.id),
-                Some(GrantResolution::NeedsAsk(_))
-            ) {
-                turn.approval_decisions
-                    .insert(call.id.clone(), ApprovalDecision::Deny);
-            }
-        }
-        Ok(ApprovalRouteOutcome::Withdrawn)
+    /// Whether `operation` is the one this child actor is still running.
+    fn owns_child_operation(&self, turn: &TurnState, operation: OperationId) -> bool {
+        turn.operation_id == Some(operation)
+            && self
+                .one_run
+                .as_ref()
+                .is_some_and(|mode| mode.actor_operation == operation && !mode.is_closed())
     }
 
     pub(super) async fn reject_drained_prompt_inputs(

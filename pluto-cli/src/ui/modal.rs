@@ -176,7 +176,13 @@ mod tests {
     }
 
     fn approval() -> ApprovalState {
-        ApprovalState::new("req-1".to_string(), Vec::new())
+        ApprovalState::new(
+            approval::ApprovalSource::Root {
+                issuing_message_id: pluto_engine::history::MessageId::from(1),
+            },
+            "req-1".to_string(),
+            Vec::new(),
+        )
     }
 
     /// A picker opened first, an approval landing on top of it.

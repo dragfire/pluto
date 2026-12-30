@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -23,7 +23,7 @@ use pluto_engine::tools::subagent::{
     ApprovalRouteOutcome, CleanupEventOutcome, CleanupIncompleteReason, SubagentEvent,
     SubagentStatus,
 };
-use pluto_engine::tools::{ApprovalPolicy, ApprovalReason, MutationDrain};
+use pluto_engine::tools::{ALL_APPROVAL_REASONS, ApprovalPolicy, ApprovalReason, MutationDrain};
 
 use crate::paths::HostPaths;
 use serde::Serialize;
@@ -32,13 +32,14 @@ use super::session;
 use crate::config::ensure_config_file;
 use crate::paths::StateLayout;
 
-/// v5 adds scoped child lifecycle events. Older schema files stay on disk
-/// unchanged as historical contracts; the binary emits the newest only.
+/// The approval reasons are a closed enum in the schema, so a new reason needs
+/// a new version. Older schema files stay on disk unchanged as historical
+/// contracts; the binary emits the newest only.
 ///
 /// `progress` and `session_diff` are listed from v3. Some v2 streams carry
 /// `session_diff`, which the v2 enum does not list, so they do not validate
 /// against v2.
-const EVENT_SCHEMA: &str = "pluto.events/v5";
+const EVENT_SCHEMA: &str = "pluto.events/v6";
 
 /// One rendered `/diff` file in a `SessionDone` payload: the workspace-relative
 /// path, what the session did to it, and the unified diff against the session
@@ -553,7 +554,9 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
                         // the real call remains `ToolStarted` below.
                         AgentEvent::ToolCallPreparing { .. } => {}
                         AgentEvent::ApprovalRequested {
-                            request_id, calls, ..
+                            issuing_message_id,
+                            request_id,
+                            calls,
                         } => {
                             // Headless mode has no authenticated human interaction
                             // channel. Fail closed and return tool errors to the
@@ -564,7 +567,11 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
                                 reasons: calls.iter().map(|call| call.reason).collect(),
                             })?;
                             runner
-                                .resolve_approval(request_id, ApprovalDecision::Deny)
+                                .resolve_approval(
+                                    issuing_message_id,
+                                    request_id,
+                                    ApprovalDecision::Deny,
+                                )
                                 .await?;
                         }
                         // The roster only exists to let the TUI group calls it has
@@ -1318,24 +1325,12 @@ fn approval_route_label(outcome: ApprovalRouteOutcome) -> &'static str {
 fn approval_reason_categories(
     reasons: impl IntoIterator<Item = ApprovalReason>,
 ) -> Vec<ApprovalReason> {
-    let mut present = [false; 3];
-    for reason in reasons {
-        let slot = match reason {
-            ApprovalReason::ExplicitHostRequest => 0,
-            ApprovalReason::SandboxUnavailable => 1,
-            ApprovalReason::ExternalNetworkRequest => 2,
-        };
-        present[slot] = true;
-    }
-    [
-        ApprovalReason::ExplicitHostRequest,
-        ApprovalReason::SandboxUnavailable,
-        ApprovalReason::ExternalNetworkRequest,
-    ]
-    .into_iter()
-    .zip(present)
-    .filter_map(|(reason, present)| present.then_some(reason))
-    .collect()
+    let present: HashSet<ApprovalReason> = reasons.into_iter().collect();
+    ALL_APPROVAL_REASONS
+        .iter()
+        .copied()
+        .filter(|reason| present.contains(reason))
+        .collect()
 }
 
 fn bounded_event_text(text: &str, max_bytes: usize) -> String {
@@ -1837,16 +1832,16 @@ mod tests {
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .parent()
                 .expect("workspace root")
-                .join("docs/pluto.events.v5.schema.json"),
+                .join("docs/pluto.events.v6.schema.json"),
         )
-        .expect("read the published v5 schema");
+        .expect("read the published v6 schema");
         let schema: serde_json::Value =
             serde_json::from_str(&schema_source).expect("the published schema is valid JSON");
         assert_eq!(
             schema["properties"]["schema_version"]["const"], EVENT_SCHEMA,
             "the schema file and the emitted discriminator disagree"
         );
-        let validator = jsonschema::validator_for(&schema).expect("compile the v5 schema");
+        let validator = jsonschema::validator_for(&schema).expect("compile the v6 schema");
 
         let usage = pluto_engine::agent::BudgetUsage {
             model_requests: 800,
@@ -2372,11 +2367,14 @@ mod tests {
         .await
         .expect("record bounded progress");
         let calls = (0..300)
-            .map(|index| pluto_engine::agent::ApprovalCall {
-                id: format!("approval-call-{index}"),
-                name: "bash".to_string(),
-                args: "{}".to_string(),
-                reason: ApprovalReason::SandboxUnavailable,
+            .zip(ALL_APPROVAL_REASONS.iter().cycle())
+            .map(|(index, reason)| {
+                pluto_engine::agent::ApprovalCall::new(
+                    format!("approval-call-{index}"),
+                    "bash",
+                    "{}",
+                    *reason,
+                )
             })
             .collect();
         record_subagent_inner_event(
@@ -2397,11 +2395,11 @@ mod tests {
         let schema_path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .expect("workspace root")
-            .join("docs/pluto.events.v5.schema.json");
+            .join("docs/pluto.events.v6.schema.json");
         let schema: serde_json::Value =
             serde_json::from_slice(&fs::read(schema_path).expect("read schema"))
                 .expect("parse schema");
-        let validator = jsonschema::validator_for(&schema).expect("compile v5 schema");
+        let validator = jsonschema::validator_for(&schema).expect("compile v6 schema");
         let records = fs::read_to_string(&path)
             .expect("read event records")
             .lines()
@@ -2424,7 +2422,17 @@ mod tests {
         assert!(records[3]["message"].as_str().unwrap().len() <= 4 * 1024);
         assert!(records[4]["request_id"].as_str().unwrap().len() <= 256);
         assert_eq!(records[4]["calls"], 300);
-        assert_eq!(records[4]["reasons"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            records[4]["reasons"],
+            serde_json::json!([
+                "explicit_host_request",
+                "sandbox_unavailable",
+                "external_network_request",
+                "mcp_tool_call",
+                "external_file_read",
+                "external_file_write",
+            ])
+        );
 
         let mut oversized_tool_result = records[2].clone();
         oversized_tool_result["output"] = serde_json::Value::String("x".repeat(8 * 1024 + 1));
@@ -2847,7 +2855,7 @@ max_output_size = 4000
 
         assert_eq!(run_inner(&args).await.unwrap(), 0);
         let recorded = fs::read_to_string(events).unwrap();
-        assert!(recorded.contains("\"schema_version\":\"pluto.events/v5\""));
+        assert!(recorded.contains("\"schema_version\":\"pluto.events/v6\""));
         assert!(recorded.contains("\"status\":\"completed\""));
         assert!(recorded.contains("\"content\":\"done\""));
         assert!(!recorded.contains("private"));

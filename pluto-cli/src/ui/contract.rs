@@ -237,6 +237,7 @@ pub enum UiEffect {
     SubmitSteer(pluto_engine::agent::SteerRequest),
     CancelAgent,
     ResolveApproval {
+        issuing_message_id: pluto_engine::history::MessageId,
         request_id: String,
         decision: pluto_engine::agent::ApprovalDecision,
     },

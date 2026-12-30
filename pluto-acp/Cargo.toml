@@ -20,5 +20,6 @@ uuid = { version = "1.10", features = ["v4"] }
 pluto-engine = { version = "0.1.0", path = "../pluto-engine" }
 
 [dev-dependencies]
+async-trait = "0.1.89"
 tempfile = "3.27.0"
 wiremock = "0.6.5"

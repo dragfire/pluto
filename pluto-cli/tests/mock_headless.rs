@@ -242,14 +242,14 @@ fn a_tool_call_round_trips_and_the_conversation_continues() {
         run.summary()
     );
     let schema: serde_json::Value =
-        serde_json::from_str(include_str!("../../docs/pluto.events.v5.schema.json"))
-            .expect("v5 event schema is valid JSON");
-    let validator = jsonschema::validator_for(&schema).expect("v5 schema compiles");
+        serde_json::from_str(include_str!("../../docs/pluto.events.v6.schema.json"))
+            .expect("v6 event schema is valid JSON");
+    let validator = jsonschema::validator_for(&schema).expect("v6 schema compiles");
     for event in &run.events {
         validator
             .validate(event)
-            .unwrap_or_else(|error| panic!("event violates v5 schema: {error}: {event}"));
-        assert_eq!(event["schema_version"], "pluto.events/v5");
+            .unwrap_or_else(|error| panic!("event violates v6 schema: {error}: {event}"));
+        assert_eq!(event["schema_version"], "pluto.events/v6");
     }
 }
 
