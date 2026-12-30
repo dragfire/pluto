@@ -620,5 +620,3 @@ mod tests {
         assert!(contains_word("&Screen", "Screen"));
     }
 }
-
-// deliberate fmt break
