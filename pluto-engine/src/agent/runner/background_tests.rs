@@ -415,19 +415,24 @@ async fn between_tool_batches_notice_is_last_system_after_tool_results() {
     let mut h = Harness::start(
         "bg-batch-session",
         vec![
-            // Background job finishes ~0.05s in, while parallel foreground bash
-            // holds tool batch 1 open for 0.4s. By the next starting_llm the bg
-            // job is terminal and its notice flushes right after tool results.
+            // The foreground call holds the batch open until the test has seen
+            // the background job finish.
             Step::Calls(vec![
                 (
                     "bash",
                     json!({
-                        "command": "sleep 0.05; printf batchdone",
+                        "command": "printf batchdone",
                         "execution": "host",
                         "run_in_background": true,
                     }),
                 ),
-                ("bash", json!({"command": "sleep 0.4", "execution": "host"})),
+                (
+                    "bash",
+                    json!({
+                        "command": "while [ ! -f release-marker ]; do sleep 0.02; done",
+                        "execution": "host",
+                    }),
+                ),
             ]),
             Step::Text("batch complete"),
         ],
@@ -437,11 +442,24 @@ async fn between_tool_batches_notice_is_last_system_after_tool_results() {
     .await;
 
     h.runner.prompt("run tools".to_string()).await.unwrap();
+    let mgr = h.bg_manager();
+    tokio::time::timeout(EVENT_TIMEOUT, async {
+        while !mgr
+            .test_job_ids()
+            .first()
+            .is_some_and(|id| job_status_of(&mgr, id).is_terminal())
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the background job finishes");
+    std::fs::write(h.dir.path().join("release-marker"), b"1").unwrap();
     h.wait_requests(2).await;
     h.next_event(|e| matches!(e, AgentEvent::PromptTurnComplete { .. }))
         .await;
 
-    let job_id = single_bg_job(&h.bg_manager());
+    let job_id = single_bg_job(&mgr);
     {
         let reqs = h.provider.requests.lock().unwrap();
         let second_history = &reqs[1];
