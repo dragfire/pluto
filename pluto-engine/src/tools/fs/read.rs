@@ -16,8 +16,10 @@ use sha2::{Digest, Sha256};
 
 use crate::registry::Named;
 use crate::tools::context::ReadEvidence;
+use crate::tools::external::{PathAccess, PathArgument, external_requirement};
 use crate::tools::{
-    ExecutionContext, Tool, ToolOutput, ToolResultMetadata, TouchedFile, schema_json,
+    ExecutionContext, ExecutionRequirement, Tool, ToolOutput, ToolResultMetadata, TouchedFile,
+    schema_json,
 };
 
 /// Advertised in snake_case only. The aliases exist because a model that has
@@ -62,6 +64,28 @@ struct ReadFileArgs {
     force: bool,
 }
 
+impl ReadFileArgs {
+    fn parse(raw_args: &str) -> crate::tools::Result<Self> {
+        let args: Self = serde_json::from_str(raw_args)?;
+        if let Some(start) = args.start_line
+            && start == 0
+        {
+            return Err(anyhow::anyhow!("start_line must be a positive one-based integer").into());
+        }
+        if let Some(end) = args.end_line {
+            if end == 0 {
+                return Err(
+                    anyhow::anyhow!("end_line must be a positive one-based integer").into(),
+                );
+            }
+            if end < args.start_line.unwrap_or(1) {
+                return Err(anyhow::anyhow!("end_line must not precede start_line").into());
+            }
+        }
+        Ok(args)
+    }
+}
+
 #[derive(Debug)]
 pub struct ReadFileTool;
 
@@ -95,28 +119,28 @@ impl Tool for ReadFileTool {
         schema_json::<ReadFileArgs>()
     }
 
+    fn execution_requirement(
+        &self,
+        raw_args: &str,
+        ctx: &ExecutionContext,
+    ) -> crate::tools::Result<ExecutionRequirement> {
+        external_requirement(ctx, PathAccess::Read, || {
+            let args = ReadFileArgs::parse(raw_args)?;
+            Ok(vec![(
+                PathArgument::Named("absolute_path"),
+                args.absolute_path,
+            )])
+        })
+    }
+
     async fn execute(
         &self,
         raw_args: &str,
         ctx: &ExecutionContext,
-        _grant: crate::tools::ExecutionGrant,
+        grant: crate::tools::ExecutionGrant,
     ) -> crate::tools::Result<ToolOutput> {
-        let args: ReadFileArgs = serde_json::from_str(raw_args)?;
-        if let Some(start) = args.start_line
-            && start == 0
-        {
-            return Err(anyhow::anyhow!("start_line must be a positive one-based integer").into());
-        }
-        if let Some(end) = args.end_line {
-            if end == 0 {
-                return Err(
-                    anyhow::anyhow!("end_line must be a positive one-based integer").into(),
-                );
-            }
-            if end < args.start_line.unwrap_or(1) {
-                return Err(anyhow::anyhow!("end_line must not precede start_line").into());
-            }
-        }
+        grant.refuse_external()?;
+        let args = ReadFileArgs::parse(raw_args)?;
         let target = ctx.resolve_configured_read_target(&args.absolute_path)?;
         let output_limit = ctx.policy().max_output_bytes();
         let file_limit = ctx.policy().max_file_bytes();

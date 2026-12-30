@@ -218,7 +218,7 @@ the durable history is provider-valid and no cancelled work remains alive.
 - `ExecutingTools { pending }` — one or more tool calls running concurrently; `pending` is the set of call IDs not yet reported back.
 - `Faulted(String)` — recoverable failure (network error, unknown provider, a tool call outside the agent's `ToolFilter`). A `Prompt` while `Faulted` starts a fresh turn. Budget exhaustion is deliberately *not* here: an operation that used its allowance did not fail, so it persists its partial work and returns to `Idle` with an `AgentEvent::BudgetExhausted` instead (see `agent::budget`).
 
-There is no generic confirmation state for every tool and no separate `Thinking`/`Finished` state. Approval is deliberately narrower: only a tool declaring `ExecutionRequirement::HostApproval` enters `AwaitingApproval`.
+There is no generic confirmation state for every tool and no separate `Thinking`/`Finished` state. Approval is deliberately narrower: only a call whose `ExecutionRequirement` is `HostApproval` or `ExternalFilesystem` enters `AwaitingApproval`.
 
 Pure transition logic lives in `transition(state, input) -> state` (`agent/fsm.rs`) and performs no I/O. `AgentRunner::run_loop` receives inputs and delegates control handling, transition planning, budget checks, and task dispatch. `TurnState` owns the live `AgentPhase<ToolTasks>`; only its `ExecutingTools` variant carries the task map. The persisted `AgentState` is an `AgentPhase<HashSet<ToolCallId>>`, projected from the live handles for the transition table and history boundary. Pending IDs are not retained as a second live collection. State variant changes are persisted before their effects; LLM phase changes remain transient.
 
@@ -247,7 +247,7 @@ ApprovalReason ──> ApprovalOffer ──> ApprovalCall ──> TUI / ACP menu
 ExecutionGrant <── execution_grant_for_call <── CheckedAnswers <── PendingApproval
       │                                              │
       ▼                                              └──> PermissionRule (reuse)
-ToolRegistry (checks the grant against the call's reason again)
+ToolRegistry (works out what the call needs again; the grant must be for exactly that)
 ```
 
 `ApprovalReason` holds the policy, in two exhaustive methods:
@@ -258,9 +258,9 @@ ToolRegistry (checks the grant against the call's reason again)
 | `McpToolCall` | no | no | once, deny |
 | `ExternalFileRead`, `ExternalFileWrite` | yes | no | once, deny |
 
-No tool returns `McpToolCall`, `ExternalFileRead`, or `ExternalFileWrite`. The
-registry refuses a call with either external file reason under every grant, so
-Pluto cannot read or write an external file through an approval.
+No tool returns `McpToolCall`. The external file reasons cannot be raised in any
+runtime a user can start, and Pluto cannot read or write an external file
+through an approval; see "External file requests" below.
 
 - `ApprovalOffer` (`agent/approval.rs`) is built from the reason and travels on
   each `ApprovalCall`. Frontends MUST build their menus from it. One answer for
@@ -287,6 +287,56 @@ the user's own answer. Headless mode denies every request.
 
 A session paused at an approval stores the reason. A Pluto that does not know a
 stored reason refuses to load that session and changes nothing in it.
+
+A host grant carries the reason the user saw. If the call needs approval for
+another reason when it runs, or no longer needs any, the registry refuses it.
+
+### External file requests
+
+This path is not available to users. It runs only in
+`ExternalAccessMode::ScopedApprovalInteractive`, which no frontend or
+configuration selects, and it ends in a refusal: the filesystem tools do not
+act on the grant. In `RejectOutsideConfiguredRoots` a tool asks for nothing and
+refuses the path itself.
+
+```text
+read_file, list_directory, search_files, edit_file, write_file
+      │ execution_requirement ──> external_requirement (tools/external.rs)
+      ▼
+ExternalFilesystemRequest { operation, targets }
+      │ moved into
+      ▼
+PendingApproval ── copy for display ──> ApprovalCall::external_files
+      │ moved out by a checked allow answer
+      ▼
+ExecutionGrant ──> ToolRegistry builds the request again; the two must be equal
+```
+
+- A request is data, not authority. It is not `Clone`, has no serialization,
+  and holds plain paths, which the file workers do not accept.
+- It lists every external path of the call in argument order, repeats included,
+  each with its argument, the text the model wrote, and the canonical path. A
+  file that does not exist yet has its canonical parent and its name. Paths
+  that need no approval are not listed; the argument tells which ones are.
+- Reads are external outside the read roots. Writes are external outside the
+  workspace, so a write to an extra read root is external too.
+- Bad arguments, `..`, a path that cannot be resolved, and a protected path are
+  errors for the model and never a prompt. A protected directory is also
+  recognized under another name for the same directory.
+- The request lives in `turn.approval`. Leaving the approval phase drops it, and
+  dispatch drops what no allow answer took. The stored `AwaitingApproval` state
+  has the call and its reason only, so a resumed session cannot approve it.
+
+| Grant | Call needs nothing | Call needs host approval | Call needs external files |
+|---|---|---|---|
+| sandboxed | runs | refused | refused |
+| host, for a reason | refused | runs if the reason is the same | refused |
+| external files | refused | refused | reaches the tool if the requests are equal |
+| denied, or answer rejected | refused | refused | refused |
+
+Building a request opens no file and creates nothing. It looks up metadata for
+each path on the actor's own task, so a path on a hung mount delays that
+session.
 
 ### Background shell jobs: session-runtime ownership
 

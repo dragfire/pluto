@@ -21,6 +21,8 @@ mod cache_tests;
 #[cfg(test)]
 mod children_wait_tests;
 #[cfg(test)]
+mod external_access_tests;
+#[cfg(test)]
 mod tests;
 
 use std::collections::HashSet;

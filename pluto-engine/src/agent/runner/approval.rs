@@ -1,10 +1,11 @@
 //! The only path from a user's answer to authority to run a call.
 //!
-//! [`PendingApproval`] checks each answer against the offer that was shown.
-//! What passes becomes [`CheckedAnswers`], which nothing else can build and
-//! which rule founding and [`execution_grant_for_call`] require.
+//! [`PendingApproval`] keeps what each call needs beside the call, and checks
+//! each answer against the offer that was shown. What passes becomes
+//! [`CheckedAnswers`], which nothing else can build and which rule founding and
+//! [`execution_grant_for_call`] require.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::SystemTime;
 
 use thiserror::Error;
@@ -13,7 +14,9 @@ use crate::agent::approval::{ApprovalCall, ApprovalOffer};
 use crate::agent::protocol::{ApprovalDecision, WORKSPACE_GRANT_TTL};
 use crate::history::MessageId;
 use crate::providers::{ToolCall, ToolCallId};
-use crate::tools::{ApprovalReason, ExecutionGrant, GrantResolution, GrantScope};
+use crate::tools::{
+    ExecutionGrant, ExecutionRequirement, GrantResolution, GrantScope, HostApprovalReason,
+};
 
 /// Why an answer was ignored. The open request, if any, keeps waiting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
@@ -56,6 +59,28 @@ impl CheckedAnswer {
     }
 }
 
+/// One call the user is asked about.
+#[derive(Debug)]
+pub(super) struct WaitingCall {
+    id: ToolCallId,
+    shown: ApprovalCall,
+    /// What an allow answer turns into a grant. Lives in memory only.
+    requirement: ExecutionRequirement,
+    answer: Option<CheckedAnswer>,
+}
+
+impl WaitingCall {
+    /// `None` if the call needs no approval.
+    pub(super) fn new(call: &ToolCall, requirement: ExecutionRequirement) -> Option<Self> {
+        Some(Self {
+            id: call.id.clone(),
+            shown: ApprovalCall::for_requirement(call, &requirement)?,
+            requirement,
+            answer: None,
+        })
+    }
+}
+
 /// The approval request the actor is waiting on.
 #[derive(Debug)]
 pub(super) struct PendingApproval {
@@ -63,39 +88,24 @@ pub(super) struct PendingApproval {
     /// also name an earlier request in the same session.
     issuing_message_id: MessageId,
     request_id: ToolCallId,
-    calls: Vec<ApprovalCall>,
-    answers: HashMap<ToolCallId, CheckedAnswer>,
+    calls: Vec<WaitingCall>,
 }
 
 impl PendingApproval {
     pub(super) fn new(
         issuing_message_id: MessageId,
         request_id: ToolCallId,
-        calls: &[ToolCall],
-        resolutions: &HashMap<ToolCallId, GrantResolution>,
+        calls: Vec<WaitingCall>,
     ) -> Self {
-        let calls = calls
-            .iter()
-            .filter_map(|call| match resolutions.get(&call.id) {
-                Some(GrantResolution::NeedsAsk(reason)) => Some(ApprovalCall::new(
-                    call.id.as_str(),
-                    call.name.as_str(),
-                    call.args.raw(),
-                    *reason,
-                )),
-                Some(GrantResolution::AutoApproved(_)) | None => None,
-            })
-            .collect();
         Self {
             issuing_message_id,
             request_id,
             calls,
-            answers: HashMap::new(),
         }
     }
 
-    pub(super) fn calls(&self) -> &[ApprovalCall] {
-        &self.calls
+    pub(super) fn calls(&self) -> impl Iterator<Item = &ApprovalCall> {
+        self.calls.iter().map(|call| &call.shown)
     }
 
     /// Apply one answer to every call that has none yet.
@@ -106,20 +116,19 @@ impl PendingApproval {
         decision: ApprovalDecision,
     ) -> Result<(), AnswerError> {
         self.expect_request(issuing_message_id, request_id)?;
-        let waiting: Vec<&ApprovalCall> = self
+        let mut waiting: Vec<&mut WaitingCall> = self
             .calls
-            .iter()
-            .filter(|call| !self.answers.contains_key(&call_id(call)))
+            .iter_mut()
+            .filter(|call| call.answer.is_none())
             .collect();
         if waiting.is_empty() {
             return Err(AnswerError::AlreadyAnswered);
         }
-        let answer = CheckedAnswer::new(&ApprovalOffer::common(waiting.iter().copied()), decision);
-        let answers: Vec<_> = waiting
-            .into_iter()
-            .map(|call| (call_id(call), answer))
-            .collect();
-        self.answers.extend(answers);
+        let offer = ApprovalOffer::common(waiting.iter().map(|call| &call.shown));
+        let answer = CheckedAnswer::new(&offer, decision);
+        for call in &mut waiting {
+            call.answer = Some(answer);
+        }
         Ok(())
     }
 
@@ -134,14 +143,13 @@ impl PendingApproval {
         self.expect_request(issuing_message_id, request_id)?;
         let call = self
             .calls
-            .iter()
-            .find(|call| call.id == id.as_str())
+            .iter_mut()
+            .find(|call| call.id == *id)
             .ok_or(AnswerError::UnknownCall)?;
-        if self.answers.contains_key(id) {
+        if call.answer.is_some() {
             return Err(AnswerError::AlreadyAnswered);
         }
-        self.answers
-            .insert(id.clone(), CheckedAnswer::new(call.offer(), decision));
+        call.answer = Some(CheckedAnswer::new(call.shown.offer(), decision));
         Ok(())
     }
 
@@ -157,56 +165,55 @@ impl PendingApproval {
         decisions: &[(ToolCallId, ApprovalDecision)],
     ) -> Result<(), AnswerError> {
         self.expect_child_request(request_id)?;
-        let waiting: HashSet<ToolCallId> = self.calls.iter().map(call_id).collect();
         let named: HashMap<&ToolCallId, ApprovalDecision> = decisions
             .iter()
             .map(|(id, decision)| (id, *decision))
             .collect();
         let exact = named.len() == decisions.len()
-            && named.len() == waiting.len()
-            && waiting.iter().all(|id| named.contains_key(id));
+            && named.len() == self.calls.len()
+            && self.calls.iter().all(|call| named.contains_key(&call.id));
         if !exact {
             tracing::warn!(
-                waiting = waiting.len(),
+                waiting = self.calls.len(),
                 answers = decisions.len(),
                 "approval answers did not match the waiting calls; none of them will run"
             );
         }
-        self.answers = self
-            .calls
-            .iter()
-            .map(|call| {
-                let id = call_id(call);
-                let answer = match named.get(&id) {
-                    Some(decision) if exact => CheckedAnswer::new(call.offer(), *decision),
-                    Some(_) | None => CheckedAnswer::Rejected,
-                };
-                (id, answer)
-            })
-            .collect();
+        for call in &mut self.calls {
+            call.answer = Some(match named.get(&call.id) {
+                Some(decision) if exact => CheckedAnswer::new(call.shown.offer(), *decision),
+                Some(_) | None => CheckedAnswer::Rejected,
+            });
+        }
         Ok(())
     }
 
     /// Close a child's request with every call denied.
     pub(super) fn withdraw_child(&mut self, request_id: &ToolCallId) -> Result<(), AnswerError> {
         self.expect_child_request(request_id)?;
-        self.answers = self
-            .calls
-            .iter()
-            .map(|call| (call_id(call), CheckedAnswer::Denied))
-            .collect();
+        for call in &mut self.calls {
+            call.answer = Some(CheckedAnswer::Denied);
+        }
         Ok(())
     }
 
     pub(super) fn is_answered(&self) -> bool {
-        self.calls
-            .iter()
-            .all(|call| self.answers.contains_key(&call_id(call)))
+        self.calls.iter().all(|call| call.answer.is_some())
     }
 
     /// The answers, or `None` while a call still has none.
     pub(super) fn into_answers(self) -> Option<CheckedAnswers> {
-        self.is_answered().then_some(CheckedAnswers(self.answers))
+        self.calls
+            .into_iter()
+            .map(|call| {
+                let answered = AnsweredCall {
+                    answer: call.answer?,
+                    requirement: call.requirement,
+                };
+                Some((call.id, answered))
+            })
+            .collect::<Option<_>>()
+            .map(CheckedAnswers)
     }
 
     fn expect_request(
@@ -229,13 +236,15 @@ impl PendingApproval {
     }
 }
 
-fn call_id(call: &ApprovalCall) -> ToolCallId {
-    ToolCallId::from(call.id.as_str())
+#[derive(Debug)]
+struct AnsweredCall {
+    answer: CheckedAnswer,
+    requirement: ExecutionRequirement,
 }
 
 /// Answers that passed [`PendingApproval`]'s checks, one per call that asked.
 #[derive(Debug)]
-pub(super) struct CheckedAnswers(HashMap<ToolCallId, CheckedAnswer>);
+pub(super) struct CheckedAnswers(HashMap<ToolCallId, AnsweredCall>);
 
 impl CheckedAnswers {
     /// For a batch in which no call had to ask.
@@ -245,7 +254,7 @@ impl CheckedAnswers {
 
     /// How long the user let the approval of `id` be reused, if at all.
     pub(super) fn reuse_scope(&self, id: &ToolCallId, now: SystemTime) -> Option<GrantScope> {
-        match self.0.get(id)? {
+        match self.0.get(id)?.answer {
             CheckedAnswer::AllowSession => Some(GrantScope::Session),
             CheckedAnswer::AllowWorkspace => Some(GrantScope::Workspace {
                 expires_at: now + WORKSPACE_GRANT_TTL,
@@ -256,33 +265,47 @@ impl CheckedAnswers {
 }
 
 /// The only place the runner decides what one call may do.
+///
+/// Takes the answer out of `answers`, so an approval is spent on one call.
 pub(super) fn execution_grant_for_call(
     id: &ToolCallId,
     resolutions: &HashMap<ToolCallId, GrantResolution>,
-    answers: &CheckedAnswers,
+    answers: &mut CheckedAnswers,
 ) -> ExecutionGrant {
     match resolutions.get(id) {
         None => ExecutionGrant::sandboxed(),
-        Some(GrantResolution::AutoApproved(reason)) => host_grant(*reason),
-        Some(GrantResolution::NeedsAsk(reason)) => match answers.0.get(id) {
-            Some(
+        Some(GrantResolution::AutoApproved(reason)) => {
+            match HostApprovalReason::try_from(*reason) {
+                Ok(reason) => ExecutionGrant::host_approved(reason),
+                Err(error) => {
+                    tracing::warn!(%error, "ignoring an automatic approval");
+                    ExecutionGrant::sandboxed()
+                }
+            }
+        }
+        Some(GrantResolution::NeedsAsk(_)) => match answers.0.remove(id) {
+            None => ExecutionGrant::sandboxed(),
+            Some(AnsweredCall {
+                answer,
+                requirement,
+            }) => match answer {
                 CheckedAnswer::AllowOnce
                 | CheckedAnswer::AllowSession
-                | CheckedAnswer::AllowWorkspace,
-            ) => host_grant(*reason),
-            Some(CheckedAnswer::Denied) => ExecutionGrant::host_denied(),
-            Some(CheckedAnswer::Rejected) => ExecutionGrant::answer_rejected(),
-            None => ExecutionGrant::sandboxed(),
+                | CheckedAnswer::AllowWorkspace => approved_grant(requirement),
+                CheckedAnswer::Denied => ExecutionGrant::host_denied(),
+                CheckedAnswer::Rejected => ExecutionGrant::answer_rejected(),
+            },
         },
     }
 }
 
-/// A generic host grant does not say which files the user allowed, so it is
-/// never made for a reason that needs the user's explicit answer.
-fn host_grant(reason: ApprovalReason) -> ExecutionGrant {
-    if reason.requires_explicit_answer() {
-        ExecutionGrant::sandboxed()
-    } else {
-        ExecutionGrant::host_approved()
+/// The grant for exactly what the user was asked about.
+fn approved_grant(requirement: ExecutionRequirement) -> ExecutionGrant {
+    match requirement {
+        ExecutionRequirement::Sandboxed => ExecutionGrant::sandboxed(),
+        ExecutionRequirement::HostApproval(reason) => ExecutionGrant::host_approved(reason),
+        ExecutionRequirement::ExternalFilesystem(request) => {
+            ExecutionGrant::external_filesystem(request)
+        }
     }
 }

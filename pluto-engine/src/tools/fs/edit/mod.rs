@@ -29,19 +29,21 @@ mod text;
 mod trust;
 
 use anchor::{OCCURRENCE_ECHO_LIMIT, ResolvedSpan, explain_missing_anchor};
-use args::{EditFileArgs, TextEdit, normalize_shape};
+use args::{EditFileArgs, EditRequest, TextEdit};
 use report::{batch_report, extra_report_fields, preview_report};
 use text::{canonicalize_line_endings, dominant_line_ending, line_of};
 
 use crate::registry::Named;
 use crate::tools::context::{ReadEvidence, ReadLedgerHandle, TargetBoundary, TargetPath};
+use crate::tools::external::{PathAccess, external_requirement};
 use crate::tools::fs::{
     MutationEnv, check_expected_digest_preflight, commit_all, mutation_lock, mutation_report,
-    read_within_limit, revalidate_target, sha256_bytes, stage, validate_digest,
+    read_within_limit, revalidate_target, sha256_bytes, stage,
 };
 use crate::tools::session_changes::{ChangeKind, record_change};
 use crate::tools::{
-    ExecutionContext, Tool, ToolOutput, ToolResultMetadata, TouchedFile, schema_json,
+    ExecutionContext, ExecutionRequirement, Tool, ToolOutput, ToolResultMetadata, TouchedFile,
+    schema_json,
 };
 use rejection::Rejection;
 use trust::{Trust, Verdict};
@@ -83,17 +85,35 @@ impl Tool for EditFileTool {
         schema_json::<EditFileArgs>()
     }
 
+    /// A preview asks too: it shows the file's content.
+    fn execution_requirement(
+        &self,
+        raw_args: &str,
+        ctx: &ExecutionContext,
+    ) -> crate::tools::Result<ExecutionRequirement> {
+        external_requirement(ctx, PathAccess::Edit, || {
+            let files = EditRequest::parse(raw_args)?.files;
+            Ok(files
+                .into_iter()
+                .map(|(argument, file)| (argument, file.absolute_path))
+                .collect())
+        })
+    }
+
     async fn execute(
         &self,
         raw_args: &str,
         ctx: &ExecutionContext,
-        _grant: crate::tools::ExecutionGrant,
+        grant: crate::tools::ExecutionGrant,
     ) -> crate::tools::Result<ToolOutput> {
-        let args: EditFileArgs = serde_json::from_str(raw_args)?;
-        let (files, preview, expected_sha256) = normalize_shape(args)?;
-        validate_digest(expected_sha256.as_deref())?;
+        grant.refuse_external()?;
+        let EditRequest {
+            files,
+            preview,
+            expected_sha256,
+        } = EditRequest::parse(raw_args)?;
         let mut requests = Vec::with_capacity(files.len());
-        for file in files {
+        for (_, file) in files {
             requests.push(FileRequest {
                 target: ctx.resolve_authorized_write_target(&file.absolute_path)?.0,
                 edits: file.edits,

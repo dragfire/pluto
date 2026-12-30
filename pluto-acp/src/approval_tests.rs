@@ -1,6 +1,7 @@
 //! What an ACP client is offered for each approval reason, and what its answer
 //! gives when it picks something else. Drives a real session over a real
-//! connection with a tool that needs approval for a chosen reason.
+//! connection with a call that needs approval for a chosen reason: a fake tool
+//! for the host reasons, a real one for external files.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -12,6 +13,7 @@ use agent_client_protocol::schema::v1::{
     StopReason, TextContent,
 };
 use agent_client_protocol::{Agent, Channel, Client};
+use pluto_engine::access::ExternalAccessMode;
 use pluto_engine::agent::{AgentRunner, AgentSpec, PromptTurnBudget, ToolFilter};
 use pluto_engine::history::{History, Message, WorkspaceKey};
 use pluto_engine::providers::{
@@ -19,9 +21,10 @@ use pluto_engine::providers::{
 };
 use pluto_engine::registry::{Named, Registry};
 use pluto_engine::runtime::{ProviderReadiness, RuntimeParts};
+use pluto_engine::tools::fs::{ReadFileTool, WriteFileTool};
 use pluto_engine::tools::{
     self, ALL_APPROVAL_REASONS, ApprovalReason, ExecutionContext, ExecutionGrant, ExecutionPolicy,
-    ExecutionRequirement, GrantKey, Tool, ToolOutput, ToolRegistry,
+    ExecutionRequirement, GrantKey, HostApprovalReason, Tool, ToolOutput, ToolRegistry,
 };
 
 use crate::TurnEnd;
@@ -29,8 +32,10 @@ use crate::session::SessionRuntime;
 
 const SESSION: &str = "approval-session";
 
-#[derive(Debug, Default)]
-struct OneCall(AtomicUsize);
+#[derive(Debug)]
+struct OneCall {
+    call: Mutex<Option<ToolCall>>,
+}
 
 impl Named for OneCall {
     fn name(&self) -> &'static str {
@@ -46,21 +51,15 @@ impl LlmProvider for OneCall {
         _tools: &[serde_json::Value],
         _options: LlmRequestOptions,
     ) -> providers::Result<TokenStream> {
-        let (event, stop_reason) = if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
-            let call = ToolCall {
-                id: "call".into(),
-                name: "guarded".to_string(),
-                args: "{}".into(),
-            };
-            (
+        let (event, stop_reason) = match self.call.lock().unwrap().take() {
+            Some(call) => (
                 StreamEvent::ToolCalls(vec![call]),
                 providers::StopReason::ToolCalls,
-            )
-        } else {
-            (
+            ),
+            None => (
                 StreamEvent::TextChunk("done".to_string()),
                 providers::StopReason::EndTurn,
-            )
+            ),
         };
         let done = StreamEvent::Done {
             stop_reason,
@@ -72,7 +71,7 @@ impl LlmProvider for OneCall {
 
 #[derive(Debug)]
 struct Guarded {
-    reason: ApprovalReason,
+    reason: HostApprovalReason,
     executions: Arc<AtomicUsize>,
 }
 
@@ -132,21 +131,45 @@ async fn answer_with(reason: ApprovalReason, option_id: &'static str) -> Answere
     let key = WorkspaceKey::new(&root);
     history.register_session(SESSION, &key).await.unwrap();
 
+    let outside = tempfile::tempdir().unwrap();
+    let file = outside.path().join("file.txt");
+    std::fs::write(&file, "outside").unwrap();
     let executions = Arc::new(AtomicUsize::new(0));
     let mut registry: ToolRegistry = Registry::new();
-    registry.add(Arc::new(Guarded {
-        reason,
-        executions: Arc::clone(&executions),
-    }));
+    registry.add(Arc::new(ReadFileTool));
+    registry.add(Arc::new(WriteFileTool));
+    let (name, args) = match HostApprovalReason::try_from(reason) {
+        Ok(reason) => {
+            registry.add(Arc::new(Guarded {
+                reason,
+                executions: Arc::clone(&executions),
+            }));
+            ("guarded", serde_json::json!({}))
+        }
+        Err(_) if reason == ApprovalReason::ExternalFileRead => {
+            ("read_file", serde_json::json!({"absolute_path": file}))
+        }
+        Err(_) => (
+            "write_file",
+            serde_json::json!({"absolute_path": file, "content": "changed"}),
+        ),
+    };
     let mut providers: LlmProviderRegistry = Registry::new();
-    providers.add(Arc::new(OneCall::default()));
+    providers.add(Arc::new(OneCall {
+        call: Mutex::new(Some(ToolCall {
+            id: "call".into(),
+            name: name.to_string(),
+            args: args.to_string().into(),
+        })),
+    }));
     let (event_tx, event_rx) = tokio::sync::mpsc::channel(64);
     let (input_tx, input_rx) = tokio::sync::mpsc::channel(64);
     let runner = Arc::new(AgentRunner::new(
         Arc::clone(&history),
         providers,
         registry,
-        ExecutionContext::with_policy(root.clone(), ExecutionPolicy::default()),
+        ExecutionContext::with_policy(root.clone(), ExecutionPolicy::default())
+            .with_external_access(ExternalAccessMode::ScopedApprovalInteractive),
         event_tx,
         input_tx,
         Arc::new(AgentSpec {
@@ -243,6 +266,7 @@ async fn answer_with(reason: ApprovalReason, option_id: &'static str) -> Answere
         panic!("the turn left too few messages: {messages:?}");
     };
     let offered = offered.lock().unwrap().clone();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "outside");
     Answered {
         offered,
         stop_reason: response.stop_reason,

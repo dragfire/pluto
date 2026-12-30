@@ -24,7 +24,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::registry::Named;
-use crate::tools::{ExecutionContext, Tool, ToolOutput, schema_json};
+use crate::tools::external::{PathAccess, PathArgument, external_requirement};
+use crate::tools::{ExecutionContext, ExecutionRequirement, Tool, ToolOutput, schema_json};
 
 #[derive(Deserialize, JsonSchema)]
 struct SearchFilesArgs {
@@ -55,6 +56,22 @@ struct SearchFilesArgs {
     after: Option<String>,
 }
 
+impl SearchFilesArgs {
+    fn parse(raw_args: &str) -> crate::tools::Result<Self> {
+        let args: Self = serde_json::from_str(raw_args)?;
+        if args.pattern.is_empty() {
+            return Err(anyhow::anyhow!("pattern must not be empty").into());
+        }
+        Ok(args)
+    }
+
+    /// An omitted path is checked like any other: the workspace may itself be
+    /// inside a protected root.
+    fn path(&self) -> &str {
+        self.path.as_deref().unwrap_or(".")
+    }
+}
+
 #[derive(Debug)]
 pub struct SearchFilesTool;
 
@@ -82,19 +99,26 @@ impl Tool for SearchFilesTool {
         schema_json::<SearchFilesArgs>()
     }
 
+    fn execution_requirement(
+        &self,
+        raw_args: &str,
+        ctx: &ExecutionContext,
+    ) -> crate::tools::Result<ExecutionRequirement> {
+        external_requirement(ctx, PathAccess::Read, || {
+            let args = SearchFilesArgs::parse(raw_args)?;
+            Ok(vec![(PathArgument::Named("path"), args.path().to_string())])
+        })
+    }
+
     async fn execute(
         &self,
         raw_args: &str,
         ctx: &ExecutionContext,
-        _grant: crate::tools::ExecutionGrant,
+        grant: crate::tools::ExecutionGrant,
     ) -> crate::tools::Result<ToolOutput> {
-        let args: SearchFilesArgs = serde_json::from_str(raw_args)?;
-        if args.pattern.is_empty() {
-            return Err(anyhow::anyhow!("pattern must not be empty").into());
-        }
-        // An omitted path goes through the same check: the workspace may itself
-        // be inside a protected root.
-        let root = ctx.resolve_configured_read_target(args.path.as_deref().unwrap_or("."))?;
+        grant.refuse_external()?;
+        let args = SearchFilesArgs::parse(raw_args)?;
+        let root = ctx.resolve_configured_read_target(args.path())?;
         let workspace_root = ctx.workspace_root().to_path_buf();
         let protected_roots = ctx.protected_roots().to_vec();
         let output_limit = ctx.policy().max_output_bytes();

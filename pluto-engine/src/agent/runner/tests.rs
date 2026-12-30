@@ -867,7 +867,9 @@ async fn compaction_acknowledgement_distinguishes_stop_from_user_cancellation() 
 /// pass even if the exclusion never reached a spawned command.
 #[tokio::test]
 async fn reloading_providers_hides_the_new_credential_from_the_next_command() {
-    use crate::tools::{ExecutionContext, ExecutionGrant, Tool, bash::BashTool};
+    use crate::tools::{
+        ExecutionContext, ExecutionGrant, HostApprovalReason, Tool, bash::BashTool,
+    };
 
     let workspace = tempfile::tempdir().unwrap();
     let control = "PLUTO_RELOAD_CONTROL_TEST";
@@ -908,7 +910,7 @@ async fn reloading_providers_hides_the_new_credential_from_the_next_command() {
             .execute(
                 &serde_json::json!({"command": &command, "execution": "host"}).to_string(),
                 runner.execution_context(),
-                ExecutionGrant::host_approved(),
+                ExecutionGrant::host_approved(HostApprovalReason::ExplicitHostRequest),
             )
             .await
             .unwrap()
@@ -1513,10 +1515,15 @@ fn an_unclassifiable_tool_call_logs_without_its_rejected_argument() {
         "the rejected argument reached the log: {:?}",
         debug_lines_mentioning(&off.full_log, ARGUMENT_SENTINEL)
     );
+    // Tests running in parallel log this warning for their own sessions.
+    let is_warning = |line: &&str| {
+        line.contains("session_id=bad-call-session")
+            && line.contains("could not be classified for approval")
+    };
     let warning = off
         .full_log
         .lines()
-        .find(|line| line.contains("could not be classified for approval"))
+        .find(is_warning)
         .unwrap_or_else(|| panic!("no classification warning: {}", off.full_log));
     assert!(warning.contains(" WARN "), "{warning}");
     assert!(
@@ -1529,7 +1536,7 @@ fn an_unclassifiable_tool_call_logs_without_its_rejected_argument() {
     let warning_on = on
         .full_log
         .lines()
-        .find(|line| line.contains("could not be classified for approval"))
+        .find(is_warning)
         .unwrap_or_else(|| panic!("no classification warning: {}", on.full_log));
     assert!(
         warning_on.contains(ARGUMENT_SENTINEL),

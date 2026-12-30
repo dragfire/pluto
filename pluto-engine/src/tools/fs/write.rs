@@ -10,6 +10,7 @@ use serde::Deserialize;
 
 use crate::registry::Named;
 use crate::tools::context::{ReadEvidence, TargetBoundary, TargetPath};
+use crate::tools::external::{PathAccess, PathArgument, external_requirement};
 use crate::tools::fs::{
     MutationEnv, atomic_persist, check_expected_digest_preflight, check_overwrite_revision,
     create_parent_dirs, mutation_lock, mutation_report, read_within_limit, revalidate_target,
@@ -17,7 +18,8 @@ use crate::tools::fs::{
 };
 use crate::tools::session_changes::{ChangeKind, record_change};
 use crate::tools::{
-    ExecutionContext, Tool, ToolOutput, ToolResultMetadata, TouchedFile, schema_json,
+    ExecutionContext, ExecutionRequirement, Tool, ToolOutput, ToolResultMetadata, TouchedFile,
+    schema_json,
 };
 
 #[derive(Clone, Copy, Default, Deserialize, JsonSchema)]
@@ -58,6 +60,17 @@ fn default_true() -> bool {
     true
 }
 
+impl WriteFileArgs {
+    fn parse(raw_args: &str) -> crate::tools::Result<Self> {
+        let args: Self = serde_json::from_str(raw_args)?;
+        if matches!(args.mode, WriteMode::Create) && args.expected_sha256.is_some() {
+            return Err(anyhow::anyhow!("expected_sha256 is invalid with create mode").into());
+        }
+        validate_digest(args.expected_sha256.as_deref())?;
+        Ok(args)
+    }
+}
+
 #[derive(Debug)]
 pub struct WriteFileTool;
 
@@ -84,17 +97,28 @@ impl Tool for WriteFileTool {
         schema_json::<WriteFileArgs>()
     }
 
+    fn execution_requirement(
+        &self,
+        raw_args: &str,
+        ctx: &ExecutionContext,
+    ) -> crate::tools::Result<ExecutionRequirement> {
+        external_requirement(ctx, PathAccess::Write, || {
+            let args = WriteFileArgs::parse(raw_args)?;
+            Ok(vec![(
+                PathArgument::Named("absolute_path"),
+                args.absolute_path,
+            )])
+        })
+    }
+
     async fn execute(
         &self,
         raw_args: &str,
         ctx: &ExecutionContext,
-        _grant: crate::tools::ExecutionGrant,
+        grant: crate::tools::ExecutionGrant,
     ) -> crate::tools::Result<ToolOutput> {
-        let args: WriteFileArgs = serde_json::from_str(raw_args)?;
-        if matches!(args.mode, WriteMode::Create) && args.expected_sha256.is_some() {
-            return Err(anyhow::anyhow!("expected_sha256 is invalid with create mode").into());
-        }
-        validate_digest(args.expected_sha256.as_deref())?;
+        grant.refuse_external()?;
+        let args = WriteFileArgs::parse(raw_args)?;
         let (target, boundary) = ctx.resolve_authorized_write_target(&args.absolute_path)?;
         let workspace = ctx.workspace_root().to_path_buf();
         let artifact_path = target.clone();

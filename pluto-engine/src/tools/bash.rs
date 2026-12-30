@@ -9,7 +9,7 @@ use crate::registry::Named;
 use crate::tools::background;
 use crate::tools::sandbox::{self, SEATBELT_EXECUTABLE, SandboxBackend};
 use crate::tools::{
-    ApprovalReason, ExecutionContext, ExecutionGrant, ExecutionRequirement, GrantKey, Tool,
+    ExecutionContext, ExecutionGrant, ExecutionRequirement, GrantKey, HostApprovalReason, Tool,
     ToolError, ToolOutput, schema_json,
 };
 
@@ -278,16 +278,16 @@ impl Tool for BashTool {
                 ExecutionRequirement::Sandboxed
             }
             BashExecution::Sandboxed => {
-                ExecutionRequirement::HostApproval(ApprovalReason::SandboxUnavailable)
+                ExecutionRequirement::HostApproval(HostApprovalReason::SandboxUnavailable)
             }
             BashExecution::Host => {
-                ExecutionRequirement::HostApproval(ApprovalReason::ExplicitHostRequest)
+                ExecutionRequirement::HostApproval(HostApprovalReason::ExplicitHostRequest)
             }
         })
     }
 
     /// Keyed on the command only. `execution` is deliberately absent: it is
-    /// what produces the [`ApprovalReason`], and the reason is already part of
+    /// what produces the [`HostApprovalReason`], and the reason is already part of
     /// rule identity, so folding it in here would be a second, weaker copy of
     /// the same check.
     ///
@@ -763,7 +763,7 @@ mod tests {
             BashTool
                 .execution_requirement(r#"{"command":"pwd"}"#, &context)
                 .unwrap(),
-            ExecutionRequirement::HostApproval(ApprovalReason::SandboxUnavailable)
+            ExecutionRequirement::HostApproval(HostApprovalReason::SandboxUnavailable)
         );
         let policy = ExecutionPolicy::new(Duration::from_secs(2), 4_096, Vec::new())
             .unwrap()
@@ -781,7 +781,7 @@ mod tests {
             BashTool
                 .execution_requirement(r#"{"command":"pwd","execution":"host"}"#, &context,)
                 .unwrap(),
-            ExecutionRequirement::HostApproval(ApprovalReason::ExplicitHostRequest)
+            ExecutionRequirement::HostApproval(HostApprovalReason::ExplicitHostRequest)
         );
     }
 
@@ -1049,7 +1049,7 @@ mod tests {
             .execute(
                 r#"{"command":"printf retained","execution":"sandboxed"}"#,
                 &context,
-                ExecutionGrant::host_approved(),
+                ExecutionGrant::host_approved(HostApprovalReason::SandboxUnavailable),
             )
             .await
             .unwrap()
@@ -1109,7 +1109,7 @@ mod tests {
             .execute(
                 &serde_json::json!({"command": command, "execution": "host"}).to_string(),
                 &context,
-                ExecutionGrant::host_approved(),
+                ExecutionGrant::host_approved(HostApprovalReason::ExplicitHostRequest),
             )
             .await
             .unwrap()
@@ -1157,7 +1157,7 @@ mod tests {
             .execute(
                 &serde_json::json!({"command": command, "execution": "host"}).to_string(),
                 &context,
-                ExecutionGrant::host_approved(),
+                ExecutionGrant::host_approved(HostApprovalReason::ExplicitHostRequest),
             )
             .await
             .unwrap()
@@ -1292,7 +1292,7 @@ mod tests {
             .execute(
                 &serde_json::json!({"command": command, "execution": "host"}).to_string(),
                 &context,
-                ExecutionGrant::host_approved(),
+                ExecutionGrant::host_approved(HostApprovalReason::ExplicitHostRequest),
             )
             .await
             .unwrap()

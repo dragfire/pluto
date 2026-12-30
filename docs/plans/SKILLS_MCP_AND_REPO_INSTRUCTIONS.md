@@ -2,7 +2,7 @@
 
 ## Status
 
-**Phases 1 to 3 and slices 4.1 and 4.2 are implemented.**
+**Phases 1 to 3 and slices 4.1 to 4.3 are implemented.**
 This plan defines the approved design and implementation gates. The `rmcp`
 3.17.1 and ACP schema 1.5.0 adapter details were checked against their pinned
 source. The path policy applies in the TUI, `pluto run`, and ACP. The

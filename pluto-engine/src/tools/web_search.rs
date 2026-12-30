@@ -24,7 +24,7 @@ use crate::config::WebSearchConfig;
 use crate::credentials::{Credentials, SecretString};
 use crate::registry::Named;
 use crate::tools::{
-    ApprovalReason, ExecutionContext, ExecutionRequirement, Tool, ToolOutput, schema_json,
+    ExecutionContext, ExecutionRequirement, HostApprovalReason, Tool, ToolOutput, schema_json,
 };
 
 /// Log a provider failure at `warn`: `kind` and `safe_detail` always, the
@@ -1744,7 +1744,7 @@ impl Tool for WebSearchTool {
         _ctx: &ExecutionContext,
     ) -> crate::tools::Result<ExecutionRequirement> {
         Ok(ExecutionRequirement::HostApproval(
-            ApprovalReason::ExternalNetworkRequest,
+            HostApprovalReason::ExternalNetworkRequest,
         ))
     }
 
@@ -2226,7 +2226,7 @@ mod tests {
             .execute(
                 r#"{"query":"rust","max_results":1,"topic":"general"}"#,
                 &context,
-                ExecutionGrant::host_approved(),
+                ExecutionGrant::host_approved(HostApprovalReason::ExternalNetworkRequest),
             )
             .await
             .unwrap();
@@ -2252,7 +2252,7 @@ mod tests {
             .execute(
                 r#"{"query":"rust"}"#,
                 &context,
-                ExecutionGrant::host_approved(),
+                ExecutionGrant::host_approved(HostApprovalReason::ExternalNetworkRequest),
             )
             .await
             .unwrap();
@@ -2286,7 +2286,7 @@ mod tests {
             .execute(
                 r#"{"query":"   "}"#,
                 &context,
-                ExecutionGrant::host_approved(),
+                ExecutionGrant::host_approved(HostApprovalReason::ExternalNetworkRequest),
             )
             .await
             .unwrap_err();
@@ -2299,7 +2299,7 @@ mod tests {
             .execute(
                 r#"{"query":"rust","max_results":21}"#,
                 &context,
-                ExecutionGrant::host_approved(),
+                ExecutionGrant::host_approved(HostApprovalReason::ExternalNetworkRequest),
             )
             .await
             .unwrap_err();
@@ -2318,7 +2318,11 @@ mod tests {
 
         let oversized = format!(r#"{{"query":"{}"}}"#, "x".repeat(MAX_ARGUMENT_BYTES));
         let error = tool
-            .execute(&oversized, &context, ExecutionGrant::host_approved())
+            .execute(
+                &oversized,
+                &context,
+                ExecutionGrant::host_approved(HostApprovalReason::ExternalNetworkRequest),
+            )
             .await
             .unwrap_err();
         assert!(matches!(
@@ -2335,7 +2339,7 @@ mod tests {
             .execute(
                 &serde_json::to_string(&arguments).unwrap(),
                 &context,
-                ExecutionGrant::host_approved(),
+                ExecutionGrant::host_approved(HostApprovalReason::ExternalNetworkRequest),
             )
             .await
             .unwrap_err();
@@ -2360,7 +2364,7 @@ mod tests {
             .execute(
                 r#"{"query":"rust"}"#,
                 &context,
-                ExecutionGrant::host_approved(),
+                ExecutionGrant::host_approved(HostApprovalReason::ExternalNetworkRequest),
             )
             .await
             .unwrap_err();
@@ -2382,7 +2386,7 @@ mod tests {
             .execute(
                 r#"{"query":"rust"}"#,
                 &context,
-                ExecutionGrant::host_approved(),
+                ExecutionGrant::host_approved(HostApprovalReason::ExternalNetworkRequest),
             )
             .await
             .unwrap();

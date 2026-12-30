@@ -9,6 +9,9 @@ use serde::de::Error as _;
 
 use schemars::JsonSchema;
 
+use crate::tools::external::PathArgument;
+use crate::tools::fs::validate_digest;
+
 /// Advertised in snake_case only; the camelCase aliases exist because
 /// `deny_unknown_fields` turns a model reaching for `oldText` into a hard
 /// failure that costs a full context resend to recover from.
@@ -224,14 +227,25 @@ where
     .map(Some)
 }
 
+/// A valid call. Each file keeps the argument its path came from.
+pub(super) struct EditRequest {
+    pub(super) files: Vec<(PathArgument, FileEdits)>,
+    pub(super) preview: bool,
+    pub(super) expected_sha256: Option<String>,
+}
+
+impl EditRequest {
+    pub(super) fn parse(raw_args: &str) -> crate::tools::Result<Self> {
+        normalize_shape(serde_json::from_str(raw_args)?)
+    }
+}
+
 /// Collapse the two accepted request shapes into the one the worker runs on.
 ///
 /// Classified once, here, rather than by asking `files.is_some()` at each of
 /// the places that would otherwise need to know: a shape decided in one place
 /// cannot be decided inconsistently in another.
-pub(super) fn normalize_shape(
-    args: EditFileArgs,
-) -> crate::tools::Result<(Vec<FileEdits>, bool, Option<String>)> {
+fn normalize_shape(args: EditFileArgs) -> crate::tools::Result<EditRequest> {
     let EditFileArgs {
         absolute_path,
         files,
@@ -261,11 +275,18 @@ pub(super) fn normalize_shape(
                 .into());
             }
             files
+                .into_iter()
+                .enumerate()
+                .map(|(index, file)| (PathArgument::InFiles(index), file))
+                .collect()
         }
-        (None, Some(absolute_path), Some(edits)) => vec![FileEdits {
-            absolute_path,
-            edits,
-        }],
+        (None, Some(absolute_path), Some(edits)) => vec![(
+            PathArgument::Named("absolute_path"),
+            FileEdits {
+                absolute_path,
+                edits,
+            },
+        )],
         (None, Some(path), None) => {
             return Err(anyhow::anyhow!(
                 "edits is required alongside absolute_path, and was null or absent. To edit \
@@ -296,10 +317,15 @@ pub(super) fn normalize_shape(
             .into());
         }
     };
-    for file in &files {
+    for (_, file) in &files {
         if file.edits.is_empty() {
             return Err(anyhow::anyhow!("edits must not be empty").into());
         }
     }
-    Ok((files, preview, expected_sha256))
+    validate_digest(expected_sha256.as_deref())?;
+    Ok(EditRequest {
+        files,
+        preview,
+        expected_sha256,
+    })
 }

@@ -1,7 +1,13 @@
 //! What the user may answer when a call needs approval.
 
+use std::path::PathBuf;
+
 use super::protocol::ApprovalDecision;
-use crate::tools::ApprovalReason;
+use crate::providers::ToolCall;
+use crate::tools::{
+    ApprovalReason, CanonicalTarget, ExecutionRequirement, ExternalFilesystemRequest,
+    ExternalOperation, PathArgument,
+};
 
 /// The answers the user may give, in menu order.
 ///
@@ -45,6 +51,48 @@ impl ApprovalOffer {
     }
 }
 
+/// The files an approval prompt is about.
+///
+/// For display only: nothing turns this back into the request that the runner
+/// keeps and moves into the grant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalFilesView {
+    pub operation: ExternalOperation,
+    /// In argument order. Paths that need no approval are not listed.
+    pub targets: Vec<ExternalFileView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalFileView {
+    pub argument: PathArgument,
+    /// The argument as the model wrote it.
+    pub raw: String,
+    /// Where it leads once every link is followed.
+    pub path: PathBuf,
+    pub exists: bool,
+}
+
+impl From<&ExternalFilesystemRequest> for ExternalFilesView {
+    fn from(request: &ExternalFilesystemRequest) -> Self {
+        Self {
+            operation: request.operation(),
+            targets: request
+                .targets()
+                .iter()
+                .map(|target| ExternalFileView {
+                    argument: target.argument(),
+                    raw: target.raw().to_string(),
+                    path: target.canonical().to_path_buf(),
+                    exists: match target.canonical() {
+                        CanonicalTarget::Existing(_) => true,
+                        CanonicalTarget::New { .. } => false,
+                    },
+                })
+                .collect(),
+        }
+    }
+}
+
 /// One call waiting for the user's answer, as a frontend shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovalCall {
@@ -54,6 +102,8 @@ pub struct ApprovalCall {
     pub reason: ApprovalReason,
     /// Private so that it can only come from the reason.
     offer: ApprovalOffer,
+    /// Private so that it can only come from the request being approved.
+    external_files: Option<ExternalFilesView>,
 }
 
 impl ApprovalCall {
@@ -69,11 +119,37 @@ impl ApprovalCall {
             args: args.into(),
             reason,
             offer: ApprovalOffer::for_reason(reason),
+            external_files: None,
         }
+    }
+
+    /// How `call` is shown while it waits, or `None` if it needs no approval.
+    pub(super) fn for_requirement(
+        call: &ToolCall,
+        requirement: &ExecutionRequirement,
+    ) -> Option<Self> {
+        let external_files = match requirement {
+            ExecutionRequirement::Sandboxed | ExecutionRequirement::HostApproval(_) => None,
+            ExecutionRequirement::ExternalFilesystem(request) => Some(request.into()),
+        };
+        Some(Self {
+            external_files,
+            ..Self::new(
+                call.id.as_str(),
+                call.name.as_str(),
+                call.args.raw(),
+                requirement.approval_reason()?,
+            )
+        })
     }
 
     pub fn offer(&self) -> &ApprovalOffer {
         &self.offer
+    }
+
+    /// The files the call would touch, if that is what it needs approval for.
+    pub fn external_files(&self) -> Option<&ExternalFilesView> {
+        self.external_files.as_ref()
     }
 }
 

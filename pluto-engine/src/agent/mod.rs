@@ -29,7 +29,7 @@ mod spec;
 pub(crate) mod subagent;
 mod tool_pattern;
 
-pub use approval::{ApprovalCall, ApprovalOffer};
+pub use approval::{ApprovalCall, ApprovalOffer, ExternalFileView, ExternalFilesView};
 pub use budget::{
     BudgetKind, BudgetUsage, BudgetWarning, DEFAULT_MAX_ACTIVE_SECS, DEFAULT_MAX_MODEL_REQUESTS,
     DEFAULT_MAX_MODEL_SILENCE_SECS, PromptTurnBudget,

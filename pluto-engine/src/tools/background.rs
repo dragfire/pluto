@@ -2243,7 +2243,7 @@ async fn reap_child_bounded(
 mod tests {
     use super::*;
     use crate::tools::bash::{BashTool, prepare_shell_command};
-    use crate::tools::{ExecutionPolicy, ExecutionRequirement, SandboxBackend};
+    use crate::tools::{ExecutionPolicy, ExecutionRequirement, HostApprovalReason, SandboxBackend};
     use serde_json::{Value, json};
     use std::path::{Path, PathBuf};
 
@@ -2267,7 +2267,7 @@ mod tests {
             command,
             crate::tools::bash::BashExecution::Host,
             ctx,
-            &ExecutionGrant::host_approved(),
+            &ExecutionGrant::host_approved(HostApprovalReason::ExplicitHostRequest),
         )
         .unwrap();
         BackgroundSpawnRequest {
@@ -2299,7 +2299,7 @@ mod tests {
                 "execution": "host",
                 "run_in_background": true,
             }),
-            ExecutionGrant::host_approved(),
+            ExecutionGrant::host_approved(HostApprovalReason::ExplicitHostRequest),
         )
         .await
         .expect("background bash spawn succeeds");
@@ -2485,7 +2485,7 @@ mod tests {
         let valid = json!({"command": "cargo test", "run_in_background": true}).to_string();
         assert_eq!(
             BashTool.execution_requirement(&valid, &ctx).unwrap(),
-            ExecutionRequirement::HostApproval(crate::tools::ApprovalReason::SandboxUnavailable)
+            ExecutionRequirement::HostApproval(HostApprovalReason::SandboxUnavailable)
         );
         assert_eq!(
             BashTool.grant_key(&valid),
@@ -2962,7 +2962,7 @@ mod tests {
                 &json!({"command": "sleep 20", "execution": "host", "run_in_background": true})
                     .to_string(),
                 &ctx,
-                ExecutionGrant::host_approved(),
+                ExecutionGrant::host_approved(HostApprovalReason::ExplicitHostRequest),
             )
             .await
             .expect_err("third job over cap is rejected");
@@ -2991,7 +2991,7 @@ mod tests {
                         .execute(
                             &json!({"command": "printf x", "execution": "host", "run_in_background": true}).to_string(),
                             &ctx_c,
-                            ExecutionGrant::host_approved(),
+                            ExecutionGrant::host_approved(HostApprovalReason::ExplicitHostRequest),
                         )
                         .await
                         .unwrap()
@@ -3171,7 +3171,7 @@ mod tests {
                     "sleep 30",
                     crate::tools::bash::BashExecution::Host,
                     &ctx,
-                    &ExecutionGrant::host_approved(),
+                    &ExecutionGrant::host_approved(HostApprovalReason::ExplicitHostRequest),
                 )
                 .unwrap();
                 prepared.command
@@ -3200,7 +3200,7 @@ mod tests {
         let text = run_bash_with_grant(
             &child,
             json!({"command": "sleep 20", "execution": "host", "run_in_background": true}),
-            ExecutionGrant::host_approved(),
+            ExecutionGrant::host_approved(HostApprovalReason::ExplicitHostRequest),
         )
         .await
         .unwrap();

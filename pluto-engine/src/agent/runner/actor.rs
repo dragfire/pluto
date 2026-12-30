@@ -10,7 +10,9 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
 use super::AgentRunner;
-use super::approval::{AnswerError, CheckedAnswers, PendingApproval, execution_grant_for_call};
+use super::approval::{
+    AnswerError, CheckedAnswers, PendingApproval, WaitingCall, execution_grant_for_call,
+};
 use super::grants::resolve_grant;
 use super::selection::AgentSelection;
 use super::subagent::ChildrenWaitAction;
@@ -1391,6 +1393,7 @@ impl AgentRunner {
         input: &AgentInput,
     ) -> Result<(AgentState, HashMap<ToolCallId, GrantResolution>)> {
         let mut approval_reasons = HashMap::new();
+        let mut waiting = Vec::new();
         if let AgentInput::LlmCompleted { calls, .. } = input {
             // Session and workspace rules are one list at resolution time:
             // they differ in how long they live, not in what they cover,
@@ -1453,17 +1456,21 @@ impl AgentRunner {
                 };
                 if let Some(reason) = requirement.approval_reason() {
                     let key = self.tools.grant_key(call);
-                    approval_reasons.insert(
-                        call.id.clone(),
-                        resolve_grant(
-                            self.execution_context.policy(),
-                            &rules,
-                            now,
-                            &call.name,
-                            reason,
-                            &key,
-                        ),
+                    let resolution = resolve_grant(
+                        self.execution_context.policy(),
+                        &rules,
+                        now,
+                        &call.name,
+                        reason,
+                        &key,
                     );
+                    match resolution {
+                        GrantResolution::NeedsAsk(_) => {
+                            waiting.extend(WaitingCall::new(call, requirement));
+                        }
+                        GrantResolution::AutoApproved(_) => {}
+                    }
+                    approval_reasons.insert(call.id.clone(), resolution);
                 }
             }
         }
@@ -1504,8 +1511,7 @@ impl AgentRunner {
             turn.approval = Some(PendingApproval::new(
                 issuing_message_id,
                 request_id.clone(),
-                calls,
-                &approval_reasons,
+                waiting,
             ));
             next = AgentState::AwaitingApproval {
                 request_id,
@@ -1704,9 +1710,10 @@ impl AgentRunner {
                     }
                     record_source_tool_calls(turn.source_usage.as_ref(), calls.len());
                     self.publish_one_run_source_usage();
-                    let answers = CheckedAnswers::none();
+                    let mut answers = CheckedAnswers::none();
                     for call in calls {
-                        let grant = execution_grant_for_call(&call.id, approval_reasons, &answers);
+                        let grant =
+                            execution_grant_for_call(&call.id, approval_reasons, &mut answers);
                         let occurrence = ToolCallOccurrence {
                             parent_session_id: session_id.to_string(),
                             issuing_message_id,
@@ -1746,7 +1753,7 @@ impl AgentRunner {
                 let calls = turn
                     .approval
                     .as_ref()
-                    .map(|approval| approval.calls().to_vec())
+                    .map(|approval| approval.calls().cloned().collect())
                     .ok_or_else(|| {
                         AgentError::Failure("approval request was not opened".to_string())
                     })?;
@@ -1796,7 +1803,7 @@ impl AgentRunner {
                 self.dispatch_tool_batch(
                     calls,
                     approval_reasons,
-                    &answers,
+                    answers,
                     ToolBatchDispatchContext {
                         session_id,
                         issuing_message_id,
@@ -2102,7 +2109,7 @@ impl AgentRunner {
         self: &Arc<Self>,
         calls: &[ToolCall],
         approval_reasons: &HashMap<ToolCallId, GrantResolution>,
-        answers: &CheckedAnswers,
+        mut answers: CheckedAnswers,
         context: ToolBatchDispatchContext<'_>,
     ) -> Result<()> {
         let ToolBatchDispatchContext {
@@ -2169,7 +2176,7 @@ impl AgentRunner {
             record_source_tool_calls(source_usage, calls.len());
             self.publish_one_run_source_usage();
             for call in calls {
-                let grant = execution_grant_for_call(&call.id, approval_reasons, answers);
+                let grant = execution_grant_for_call(&call.id, approval_reasons, &mut answers);
                 let occurrence = ToolCallOccurrence {
                     parent_session_id: session_id.to_string(),
                     issuing_message_id,

@@ -11,9 +11,12 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use super::approval::{AnswerError, CheckedAnswers, PendingApproval, execution_grant_for_call};
+use super::approval::{
+    AnswerError, CheckedAnswers, PendingApproval, WaitingCall, execution_grant_for_call,
+};
 use super::turn::TurnState;
 use super::{AgentRunner, Result};
+use crate::access::ExternalAccessMode;
 use crate::agent::child::ChildTerminalCause;
 use crate::agent::{
     AgentEvent, AgentInput, AgentSpec, AgentState, ApprovalCall, ApprovalDecision,
@@ -27,19 +30,20 @@ use crate::providers::{
 };
 use crate::registry::{Named, Registry};
 use crate::store::WorkspaceKey;
+use crate::tools::external::{PathAccess, external_requirement};
 use crate::tools::subagent::ApprovalRouteOutcome;
 use crate::tools::{
-    ALL_APPROVAL_REASONS, ApprovalPolicy, ApprovalReason, ExecutionContext, ExecutionGrant,
-    ExecutionPolicy, ExecutionRequirement, GrantKey, GrantResolution, GrantScope, PermissionRule,
-    Tool, ToolOutput, ToolRegistry,
+    ALL_APPROVAL_REASONS, ApprovalPolicy, ApprovalReason, CanonicalTarget, ExecutionContext,
+    ExecutionGrant, ExecutionPolicy, ExecutionRequirement, ExternalFilesystemRequest,
+    ExternalOperation, GrantKey, GrantResolution, GrantScope, HostApprovalReason, PathArgument,
+    PermissionRule, Tool, ToolOutput, ToolRegistry,
 };
 
 const WAIT: Duration = Duration::from_secs(8);
 const TARGET: &str = "same-target";
-const SESSION: &str = "approval-session";
-const DENIED: &str = "user denied host execution";
+pub(super) const SESSION: &str = "approval-session";
+pub(super) const DENIED: &str = "user denied host execution";
 const REJECTED: &str = "did not match what was offered";
-const UNSUPPORTED: &str = "does not support yet";
 
 const DECISIONS: [ApprovalDecision; 4] = [
     ApprovalDecision::AllowOnce,
@@ -134,13 +138,22 @@ impl Tool for ProbeTool {
     fn execution_requirement(
         &self,
         raw_args: &str,
-        _ctx: &ExecutionContext,
+        ctx: &ExecutionContext,
     ) -> crate::tools::Result<ExecutionRequirement> {
         let args: ProbeArgs = serde_json::from_str(raw_args)?;
-        Ok(args.reason.map_or(
-            ExecutionRequirement::Sandboxed,
-            ExecutionRequirement::HostApproval,
-        ))
+        let access = match args.reason {
+            None => return Ok(ExecutionRequirement::Sandboxed),
+            Some(ApprovalReason::ExternalFileRead) => PathAccess::Read,
+            Some(ApprovalReason::ExternalFileWrite) => PathAccess::Write,
+            Some(reason) => {
+                return Ok(ExecutionRequirement::HostApproval(
+                    reason.try_into().unwrap(),
+                ));
+            }
+        };
+        external_requirement(ctx, access, || {
+            Ok(vec![(PathArgument::Named("label"), "/".to_string())])
+        })
     }
 
     fn grant_key(&self, _raw_args: &str) -> GrantKey {
@@ -174,42 +187,58 @@ fn labelled_probe(id: &str, label: &str, reason: Option<ApprovalReason>) -> Tool
 
 /// Every way an answer reaches the engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Route {
+pub(super) enum Route {
     Batch,
     PerCall,
     Child,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Request {
+pub(super) struct Request {
     message_id: MessageId,
-    id: String,
-    calls: Vec<ApprovalCall>,
+    pub(super) id: String,
+    pub(super) calls: Vec<ApprovalCall>,
 }
 
 #[derive(Debug)]
-enum Step {
+pub(super) enum Step {
     Asked(Request),
     Finished,
 }
 
-struct Session {
-    runner: Arc<AgentRunner>,
+pub(super) struct Session {
+    pub(super) runner: Arc<AgentRunner>,
     events: mpsc::Receiver<AgentEvent>,
     ran: Arc<Mutex<Vec<String>>>,
     results: Vec<(String, ToolStatus, String)>,
-    root: Option<JoinHandle<Result<()>>>,
+    pub(super) root: Option<JoinHandle<Result<()>>>,
     child: Option<OneRunActor>,
     child_end: Option<ChildTerminalCause>,
-    store: Arc<History>,
+    pub(super) store: Arc<History>,
 }
 
 impl Session {
-    /// Start an actor and its first prompt.
+    /// Start an actor that can ask about external files, and its first prompt.
     async fn start(
         route: Route,
         dir: &Path,
         policy: ApprovalPolicy,
+        rules: &[PermissionRule],
+        turns: Vec<Vec<ToolCall>>,
+    ) -> Self {
+        let execution_policy = ExecutionPolicy::default();
+        execution_policy.set_approval(policy);
+        let context = ExecutionContext::with_policy(dir.to_path_buf(), execution_policy)
+            .with_external_access(ExternalAccessMode::ScopedApprovalInteractive);
+        Self::launch(route, dir, context, Registry::new(), rules, turns).await
+    }
+
+    /// `tools` are offered beside the probe.
+    pub(super) async fn launch(
+        route: Route,
+        dir: &Path,
+        context: ExecutionContext,
+        mut tools: ToolRegistry,
         rules: &[PermissionRule],
         turns: Vec<Vec<ToolCall>>,
     ) -> Self {
@@ -219,19 +248,16 @@ impl Session {
             .await
             .unwrap();
         let ran = Arc::new(Mutex::new(Vec::new()));
-        let mut tools: ToolRegistry = Registry::new();
         tools.add(Arc::new(ProbeTool(Arc::clone(&ran))));
         let mut providers: LlmProviderRegistry = Registry::new();
         providers.add(Arc::new(Script(Mutex::new(turns.into()))));
-        let execution_policy = ExecutionPolicy::default();
-        execution_policy.set_approval(policy);
         let (event_tx, events) = mpsc::channel(256);
         let (input_tx, input_rx) = mpsc::channel(64);
         let mut runner = AgentRunner::new(
             Arc::clone(&store),
             providers,
             tools,
-            ExecutionContext::with_policy(dir.to_path_buf(), execution_policy),
+            context,
             event_tx,
             input_tx,
             Arc::new(AgentSpec {
@@ -320,7 +346,7 @@ impl Session {
     }
 
     /// Run until the next approval request or the end of the prompt turn.
-    async fn step(&mut self) -> Step {
+    pub(super) async fn step(&mut self) -> Step {
         let step = tokio::time::timeout(WAIT, async {
             loop {
                 match self.next_event().await {
@@ -351,14 +377,14 @@ impl Session {
         step.unwrap_or_else(|_| panic!("the turn hung; results so far: {:?}", self.results))
     }
 
-    async fn request(&mut self) -> Request {
+    pub(super) async fn request(&mut self) -> Request {
         match self.step().await {
             Step::Asked(request) => request,
             Step::Finished => panic!("no approval was requested; results: {:?}", self.results),
         }
     }
 
-    async fn finish(&mut self) {
+    pub(super) async fn finish(&mut self) {
         match self.step().await {
             Step::Finished => {
                 if self.child.is_some() {
@@ -370,7 +396,7 @@ impl Session {
     }
 
     /// Give `decision` for every call of `request`.
-    async fn answer(&self, route: Route, request: &Request, decision: ApprovalDecision) {
+    pub(super) async fn answer(&self, route: Route, request: &Request, decision: ApprovalDecision) {
         match route {
             Route::Batch => self
                 .runner
@@ -396,14 +422,19 @@ impl Session {
         }
     }
 
-    async fn answer_call(&self, request: &Request, id: &str, decision: ApprovalDecision) {
+    pub(super) async fn answer_call(
+        &self,
+        request: &Request,
+        id: &str,
+        decision: ApprovalDecision,
+    ) {
         self.runner
             .resolve_approval_call(request.message_id, request.id.as_str(), id, decision)
             .await
             .unwrap();
     }
 
-    async fn answer_child(
+    pub(super) async fn answer_child(
         &self,
         request_id: &str,
         answers: Vec<(&str, ApprovalDecision)>,
@@ -430,7 +461,7 @@ impl Session {
     }
 
     /// The error text of each call that failed, and `None` for each that ran.
-    fn result(&self, id: &str) -> Option<&str> {
+    pub(super) fn result(&self, id: &str) -> Option<&str> {
         let (_, status, output) = self
             .results
             .iter()
@@ -439,7 +470,16 @@ impl Session {
         (*status == ToolStatus::Err).then_some(output.as_str())
     }
 
-    fn assert_refused(&self, id: &str, why: &str, case: &str) {
+    /// Every error of a call id that several responses reuse.
+    pub(super) fn errors(&self, id: &str) -> Vec<&str> {
+        self.results
+            .iter()
+            .filter(|(result, status, _)| result == id && *status == ToolStatus::Err)
+            .map(|(.., output)| output.as_str())
+            .collect()
+    }
+
+    pub(super) fn assert_refused(&self, id: &str, why: &str, case: &str) {
         let error = self.result(id);
         assert!(
             error.is_some_and(|error| error.contains(why)),
@@ -447,11 +487,11 @@ impl Session {
         );
     }
 
-    fn assert_no_rules(&self, case: &str) {
+    pub(super) fn assert_no_rules(&self, case: &str) {
         assert_eq!(self.runner.live_rules(), [], "{case}");
     }
 
-    async fn stop(mut self) {
+    pub(super) async fn stop(mut self) {
         if let Some(root) = self.root.take() {
             self.runner.shutdown().await.unwrap();
             tokio::time::timeout(WAIT, root)
@@ -514,7 +554,7 @@ async fn every_choice_for_every_reason(route: Route) {
         for decision in DECISIONS {
             let case = format!("{reason:?} answered {decision:?} by {route:?}");
             let offered = is_offered(reason, decision);
-            let runs = offered && decision != ApprovalDecision::Deny && !is_external(reason);
+            let runs = offered && decision != ApprovalDecision::Deny;
             let session_rule = offered && decision == ApprovalDecision::AllowSession;
             let workspace_rule = offered && decision == ApprovalDecision::AllowWorkspace;
             let founds_rule = session_rule || workspace_rule;
@@ -558,8 +598,6 @@ async fn every_choice_for_every_reason(route: Route) {
                 session.assert_refused("first", REJECTED, &case);
             } else if decision == ApprovalDecision::Deny {
                 session.assert_refused("first", DENIED, &case);
-            } else if is_external(reason) {
-                session.assert_refused("first", UNSUPPORTED, &case);
             } else {
                 assert_eq!(session.result("first"), None, "{case}");
             }
@@ -618,16 +656,13 @@ async fn auto_approve_never_answers_for_an_external_file() {
             .await;
             if is_external(reason) {
                 let request = session.request().await;
+                assert!(session.ran().is_empty(), "{case}");
                 session
                     .answer(route, &request, ApprovalDecision::AllowOnce)
                     .await;
-                session.finish().await;
-                session.assert_refused("first", UNSUPPORTED, &case);
-                assert!(session.ran().is_empty(), "{case}");
-            } else {
-                session.finish().await;
-                assert_eq!(session.ran(), ["first"], "{case}");
             }
+            session.finish().await;
+            assert_eq!(session.ran(), ["first"], "{case}");
             session.assert_no_rules(&case);
             assert_eq!(stored_rows(dir.path()).await, 0, "{case}");
         }
@@ -739,8 +774,7 @@ async fn one_answer_for_a_mixed_batch_is_checked_against_what_every_call_offers(
         .await;
     session.finish().await;
 
-    assert_eq!(session.ran(), ["host", "mcp", "plain"]);
-    session.assert_refused("read", UNSUPPORTED, "allow once");
+    assert_eq!(session.ran(), ["host", "mcp", "plain", "read"]);
     session.assert_no_rules("allow once");
 }
 
@@ -1110,56 +1144,78 @@ async fn a_session_paused_at_an_unknown_reason_does_not_load() {
     ));
 }
 
-fn open_request(calls: &[ToolCall], reason: ApprovalReason) -> PendingApproval {
-    let resolutions = calls
-        .iter()
-        .map(|call| (call.id.clone(), GrantResolution::NeedsAsk(reason)))
-        .collect();
+fn requirement_for(reason: ApprovalReason) -> ExecutionRequirement {
+    let external = |operation| {
+        let target = CanonicalTarget::Existing("/outside/file".into());
+        ExecutionRequirement::ExternalFilesystem(ExternalFilesystemRequest::for_test(
+            operation,
+            vec![(PathArgument::Named("path"), "file", target)],
+        ))
+    };
+    match reason {
+        ApprovalReason::ExternalFileRead => external(ExternalOperation::Read),
+        ApprovalReason::ExternalFileWrite => external(ExternalOperation::Write),
+        _ => ExecutionRequirement::HostApproval(reason.try_into().unwrap()),
+    }
+}
+
+fn open_request(call: &ToolCall, reason: ApprovalReason) -> PendingApproval {
     PendingApproval::new(
         MessageId::from(1),
         ToolCallId::from("request"),
-        calls,
-        &resolutions,
+        vec![WaitingCall::new(call, requirement_for(reason)).unwrap()],
     )
 }
 
 /// The actor and the registry each block these cases too, so only a direct
 /// call can show that the grant builder does.
 #[test]
-fn the_grant_builder_gives_no_host_grant_without_an_answer_or_for_an_external_file() {
+fn the_grant_builder_spends_one_answer_on_exactly_what_was_asked() {
     let id = ToolCallId::from("call");
     for reason in ALL_APPROVAL_REASONS.iter().copied() {
         let needs_ask = HashMap::from([(id.clone(), GrantResolution::NeedsAsk(reason))]);
         assert_eq!(
-            execution_grant_for_call(&id, &needs_ask, &CheckedAnswers::none()),
+            execution_grant_for_call(&id, &needs_ask, &mut CheckedAnswers::none()),
             ExecutionGrant::sandboxed(),
             "{reason:?} unanswered"
         );
 
-        let expected = || {
-            if is_external(reason) {
-                ExecutionGrant::sandboxed()
-            } else {
-                ExecutionGrant::host_approved()
-            }
+        let host = HostApprovalReason::try_from(reason).ok();
+        let answered = |decision| {
+            let mut approval = open_request(&probe("call", Some(reason)), reason);
+            approval
+                .answer_all(MessageId::from(1), &ToolCallId::from("request"), decision)
+                .unwrap();
+            approval.into_answers().unwrap()
         };
-        let mut approval = open_request(&[probe("call", Some(reason))], reason);
-        approval
-            .answer_all(
-                MessageId::from(1),
-                &ToolCallId::from("request"),
-                ApprovalDecision::AllowOnce,
-            )
-            .unwrap();
+        let mut allowed = answered(ApprovalDecision::AllowOnce);
+        let expected = match requirement_for(reason) {
+            ExecutionRequirement::ExternalFilesystem(request) => {
+                ExecutionGrant::external_filesystem(request)
+            }
+            ExecutionRequirement::HostApproval(reason) => ExecutionGrant::host_approved(reason),
+            ExecutionRequirement::Sandboxed => unreachable!(),
+        };
         assert_eq!(
-            execution_grant_for_call(&id, &needs_ask, &approval.into_answers().unwrap()),
-            expected(),
+            execution_grant_for_call(&id, &needs_ask, &mut allowed),
+            expected,
             "{reason:?} allowed once"
         );
+        assert_eq!(
+            execution_grant_for_call(&id, &needs_ask, &mut allowed),
+            ExecutionGrant::sandboxed(),
+            "{reason:?} allowed once and used twice"
+        );
+        assert_eq!(
+            execution_grant_for_call(&id, &needs_ask, &mut answered(ApprovalDecision::Deny)),
+            ExecutionGrant::host_denied(),
+            "{reason:?} denied"
+        );
+
         let automatic = HashMap::from([(id.clone(), GrantResolution::AutoApproved(reason))]);
         assert_eq!(
-            execution_grant_for_call(&id, &automatic, &CheckedAnswers::none()),
-            expected(),
+            execution_grant_for_call(&id, &automatic, &mut CheckedAnswers::none()),
+            host.map_or_else(ExecutionGrant::sandboxed, ExecutionGrant::host_approved),
             "{reason:?} approved by policy"
         );
     }
@@ -1168,7 +1224,7 @@ fn the_grant_builder_gives_no_host_grant_without_an_answer_or_for_an_external_fi
 #[test]
 fn a_fully_answered_request_takes_no_more_answers() {
     let request = ToolCallId::from("request");
-    let mut approval = open_request(&[probe("call", HOST)], ApprovalReason::SandboxUnavailable);
+    let mut approval = open_request(&probe("call", HOST), ApprovalReason::SandboxUnavailable);
     let mut answer = |decision| approval.answer_all(MessageId::from(1), &request, decision);
     assert_eq!(answer(ApprovalDecision::Deny), Ok(()));
     assert_eq!(
@@ -1181,7 +1237,7 @@ fn a_fully_answered_request_takes_no_more_answers() {
 fn leaving_the_approval_phase_closes_the_request() {
     let mut turn = TurnState::new(AgentState::Idle);
     turn.approval = Some(open_request(
-        &[probe("call", HOST)],
+        &probe("call", HOST),
         ApprovalReason::SandboxUnavailable,
     ));
     turn.set_phase(AgentState::Idle);

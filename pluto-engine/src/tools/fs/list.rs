@@ -20,7 +20,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::registry::Named;
-use crate::tools::{ExecutionContext, Tool, ToolOutput, schema_json};
+use crate::tools::external::{PathAccess, PathArgument, external_requirement};
+use crate::tools::{ExecutionContext, ExecutionRequirement, Tool, ToolOutput, schema_json};
 
 /// Depth ceiling. Beyond this a listing stops being a listing — it is a
 /// `search_files` query with no pattern, at the price of the whole tree.
@@ -41,6 +42,29 @@ struct ListDirectoryArgs {
     /// almost never the thing being looked for.
     #[serde(default)]
     include_ignored: bool,
+}
+
+impl ListDirectoryArgs {
+    fn parse(raw_args: &str) -> crate::tools::Result<Self> {
+        let args: Self = serde_json::from_str(raw_args)?;
+        if args.depth() == 0 {
+            return Err(anyhow::anyhow!("max_depth must be at least 1").into());
+        }
+        if args.depth() > MAX_DEPTH {
+            return Err(anyhow::anyhow!("max_depth must not exceed {MAX_DEPTH}").into());
+        }
+        Ok(args)
+    }
+
+    fn depth(&self) -> usize {
+        self.max_depth.unwrap_or(1)
+    }
+
+    /// An omitted path is checked like any other: the workspace may itself be
+    /// inside a protected root.
+    fn path(&self) -> &str {
+        self.absolute_path.as_deref().unwrap_or(".")
+    }
 }
 
 #[derive(Debug)]
@@ -67,24 +91,30 @@ impl Tool for ListDirectoryTool {
         schema_json::<ListDirectoryArgs>()
     }
 
+    fn execution_requirement(
+        &self,
+        raw_args: &str,
+        ctx: &ExecutionContext,
+    ) -> crate::tools::Result<ExecutionRequirement> {
+        external_requirement(ctx, PathAccess::Read, || {
+            let args = ListDirectoryArgs::parse(raw_args)?;
+            Ok(vec![(
+                PathArgument::Named("absolute_path"),
+                args.path().to_string(),
+            )])
+        })
+    }
+
     async fn execute(
         &self,
         raw_args: &str,
         ctx: &ExecutionContext,
-        _grant: crate::tools::ExecutionGrant,
+        grant: crate::tools::ExecutionGrant,
     ) -> crate::tools::Result<ToolOutput> {
-        let args: ListDirectoryArgs = serde_json::from_str(raw_args)?;
-        let depth = args.max_depth.unwrap_or(1);
-        if depth == 0 {
-            return Err(anyhow::anyhow!("max_depth must be at least 1").into());
-        }
-        if depth > MAX_DEPTH {
-            return Err(anyhow::anyhow!("max_depth must not exceed {MAX_DEPTH}").into());
-        }
-        // An omitted path goes through the same check: the workspace may itself
-        // be inside a protected root.
-        let root =
-            ctx.resolve_configured_read_target(args.absolute_path.as_deref().unwrap_or("."))?;
+        grant.refuse_external()?;
+        let args = ListDirectoryArgs::parse(raw_args)?;
+        let depth = args.depth();
+        let root = ctx.resolve_configured_read_target(args.path())?;
         let workspace_root = ctx.workspace_root().to_path_buf();
         let protected_roots = ctx.protected_roots().to_vec();
         let output_limit = ctx.policy().max_output_bytes();

@@ -2,6 +2,7 @@ pub mod background;
 pub mod bash;
 pub mod context;
 pub mod diff;
+pub(crate) mod external;
 pub mod fs;
 pub mod grants;
 #[cfg(test)]
@@ -41,6 +42,9 @@ pub use background::{
 pub use context::{
     ApprovalPolicy, ExecutionContext, ExecutionPolicy, MutationAdmissionError, MutationDrain,
     MutationSupervisor, TargetBoundary, TargetPath, WorkspacePath,
+};
+pub use external::{
+    CanonicalTarget, ExternalFilesystemRequest, ExternalOperation, ExternalTarget, PathArgument,
 };
 pub use grants::{GrantKey, GrantScope, PermissionRule};
 pub use origin::{NamespaceId, NamespaceIdError, ToolOrigin};
@@ -184,22 +188,69 @@ impl fmt::Display for ApprovalReason {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ExecutionRequirement {
-    #[default]
-    Sandboxed,
-    HostApproval(ApprovalReason),
+/// Why a call needs host approval.
+///
+/// The external file reasons are not among them, because such a call must say
+/// which files it means: see [`ExecutionRequirement::ExternalFilesystem`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostApprovalReason {
+    ExplicitHostRequest,
+    SandboxUnavailable,
+    ExternalNetworkRequest,
+    McpToolCall,
 }
 
-impl ExecutionRequirement {
-    pub fn approval_reason(self) -> Option<ApprovalReason> {
-        match self {
-            Self::Sandboxed => None,
-            Self::HostApproval(reason) => Some(reason),
+impl From<HostApprovalReason> for ApprovalReason {
+    fn from(reason: HostApprovalReason) -> Self {
+        match reason {
+            HostApprovalReason::ExplicitHostRequest => Self::ExplicitHostRequest,
+            HostApprovalReason::SandboxUnavailable => Self::SandboxUnavailable,
+            HostApprovalReason::ExternalNetworkRequest => Self::ExternalNetworkRequest,
+            HostApprovalReason::McpToolCall => Self::McpToolCall,
         }
     }
 }
 
+#[derive(Debug, Error, PartialEq, Eq)]
+#[error("host approval cannot cover a call that {0}")]
+pub struct NotAHostApprovalReason(ApprovalReason);
+
+impl TryFrom<ApprovalReason> for HostApprovalReason {
+    type Error = NotAHostApprovalReason;
+
+    fn try_from(reason: ApprovalReason) -> std::result::Result<Self, Self::Error> {
+        match reason {
+            ApprovalReason::ExplicitHostRequest => Ok(Self::ExplicitHostRequest),
+            ApprovalReason::SandboxUnavailable => Ok(Self::SandboxUnavailable),
+            ApprovalReason::ExternalNetworkRequest => Ok(Self::ExternalNetworkRequest),
+            ApprovalReason::McpToolCall => Ok(Self::McpToolCall),
+            ApprovalReason::ExternalFileRead | ApprovalReason::ExternalFileWrite => {
+                Err(NotAHostApprovalReason(reason))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub enum ExecutionRequirement {
+    #[default]
+    Sandboxed,
+    HostApproval(HostApprovalReason),
+    ExternalFilesystem(ExternalFilesystemRequest),
+}
+
+impl ExecutionRequirement {
+    pub fn approval_reason(&self) -> Option<ApprovalReason> {
+        match self {
+            Self::Sandboxed => None,
+            Self::HostApproval(reason) => Some((*reason).into()),
+            Self::ExternalFilesystem(request) => Some(request.approval_reason()),
+        }
+    }
+}
+
+/// What one call may do. Not `Clone`, and dispatch consumes it, so it cannot
+/// serve a second call.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ExecutionGrant(GrantKind);
 
@@ -207,7 +258,8 @@ pub struct ExecutionGrant(GrantKind);
 enum GrantKind {
     #[default]
     Sandboxed,
-    HostApproved,
+    HostApproved(HostApprovalReason),
+    ExternalFilesystem(ExternalFilesystemRequest),
     HostDenied,
     AnswerRejected,
 }
@@ -217,23 +269,58 @@ impl ExecutionGrant {
         Self(GrantKind::Sandboxed)
     }
 
-    /// Whether this grant lets a call run that needs approval for `reason`.
-    fn authorize(&self, reason: ApprovalReason) -> Result<()> {
-        match &self.0 {
-            GrantKind::HostDenied => Err(ToolError::HostApprovalDenied),
-            GrantKind::AnswerRejected => Err(ToolError::ApprovalAnswerRejected),
-            // No grant kind records which files the user allowed, so none can
-            // stand for external file access.
-            GrantKind::HostApproved | GrantKind::Sandboxed if reason.requires_explicit_answer() => {
-                Err(ToolError::ExternalAccessUnsupported(reason))
+    /// Whether this grant is for exactly what the call needs now.
+    fn authorize(&self, required: &ExecutionRequirement) -> Result<()> {
+        use ExecutionRequirement as Required;
+
+        match (&self.0, required) {
+            (GrantKind::HostDenied, _) => Err(ToolError::HostApprovalDenied),
+            (GrantKind::AnswerRejected, _) => Err(ToolError::ApprovalAnswerRejected),
+            (GrantKind::Sandboxed, Required::Sandboxed) => Ok(()),
+            (GrantKind::Sandboxed, Required::HostApproval(_)) => {
+                Err(ToolError::HostApprovalRequired)
             }
-            GrantKind::HostApproved => Ok(()),
-            GrantKind::Sandboxed => Err(ToolError::HostApprovalRequired),
+            (GrantKind::Sandboxed, Required::ExternalFilesystem(request)) => Err(
+                ToolError::ExternalApprovalRequired(request.approval_reason()),
+            ),
+            (GrantKind::HostApproved(approved), Required::HostApproval(needed))
+                if approved == needed =>
+            {
+                Ok(())
+            }
+            (GrantKind::ExternalFilesystem(approved), Required::ExternalFilesystem(needed))
+                if approved == needed =>
+            {
+                Ok(())
+            }
+            (GrantKind::HostApproved(_) | GrantKind::ExternalFilesystem(_), _) => {
+                Err(ToolError::ApprovalMismatch)
+            }
         }
     }
 
-    pub(crate) fn host_approved() -> Self {
-        Self(GrantKind::HostApproved)
+    /// The filesystem tools do not act on an external grant, so they refuse
+    /// one instead of running into their path checks.
+    pub(crate) fn refuse_external(&self) -> Result<()> {
+        match &self.0 {
+            GrantKind::ExternalFilesystem(request) => Err(ToolError::ExternalAccessUnsupported(
+                request.approval_reason(),
+            )),
+            GrantKind::Sandboxed
+            | GrantKind::HostApproved(_)
+            | GrantKind::HostDenied
+            | GrantKind::AnswerRejected => Ok(()),
+        }
+    }
+
+    pub(crate) fn host_approved(reason: HostApprovalReason) -> Self {
+        Self(GrantKind::HostApproved(reason))
+    }
+
+    /// Only for a request the user allowed. In production,
+    /// `execution_grant_for_call` is the one caller.
+    pub(crate) fn external_filesystem(request: ExternalFilesystemRequest) -> Self {
+        Self(GrantKind::ExternalFilesystem(request))
     }
 
     pub(crate) fn host_denied() -> Self {
@@ -246,7 +333,7 @@ impl ExecutionGrant {
     }
 
     pub(crate) fn is_host_approved(&self) -> bool {
-        self.0 == GrantKind::HostApproved
+        matches!(self.0, GrantKind::HostApproved(_))
     }
 }
 
@@ -277,6 +364,13 @@ pub enum ToolError {
         "the approval answer did not match what was offered for this call, so the call was not run"
     )]
     ApprovalAnswerRejected,
+    #[error("the call {0}, which was not approved, so it was not run")]
+    ExternalApprovalRequired(ApprovalReason),
+    #[error(
+        "what this call needs is not what was approved, so it was not run. Something it depends \
+         on changed in between; issue the call again to ask for approval"
+    )]
+    ApprovalMismatch,
     #[error("the call {0}, which Pluto does not support yet, even with approval; it was not run")]
     ExternalAccessUnsupported(ApprovalReason),
 }
@@ -292,6 +386,8 @@ impl ToolError {
             Self::HostApprovalRequired => "host_approval_required",
             Self::HostApprovalDenied => "host_approval_denied",
             Self::ApprovalAnswerRejected => "approval_answer_rejected",
+            Self::ExternalApprovalRequired(_) => "external_approval_required",
+            Self::ApprovalMismatch => "approval_mismatch",
             Self::ExternalAccessUnsupported(_) => "external_access_unsupported",
         }
     }
@@ -319,6 +415,8 @@ impl ToolError {
             Self::HostApprovalRequired
             | Self::HostApprovalDenied
             | Self::ApprovalAnswerRejected
+            | Self::ExternalApprovalRequired(_)
+            | Self::ApprovalMismatch
             | Self::ExternalAccessUnsupported(_) => self.to_string(),
         }
     }
@@ -372,6 +470,8 @@ impl ToolError {
             | Self::HostApprovalRequired
             | Self::HostApprovalDenied
             | Self::ApprovalAnswerRejected
+            | Self::ExternalApprovalRequired(_)
+            | Self::ApprovalMismatch
             | Self::ExternalAccessUnsupported(_) => None,
         }
     }
@@ -549,6 +649,10 @@ pub trait Tool: Named + Send + Sync + fmt::Debug {
     fn write_capability(&self) -> WriteCapability {
         WriteCapability::ReadOnly
     }
+    /// What the call needs before it may run.
+    ///
+    /// Asked when the call is planned and again just before it runs. The call
+    /// is refused if the second answer is not what was granted.
     fn execution_requirement(
         &self,
         _raw_args: &str,
@@ -560,7 +664,8 @@ pub trait Tool: Named + Send + Sync + fmt::Debug {
     ///
     /// Only meaningful for a tool whose [`Tool::execution_requirement`] can
     /// return [`ExecutionRequirement::HostApproval`]; nothing asks an
-    /// auto-sandboxed tool for a key.
+    /// auto-sandboxed tool for a key, and approval of external files is never
+    /// reused.
     ///
     /// The tool answers rather than the runner because the argument schema is
     /// the tool's own. A runner that matched on tool names would need a new arm
@@ -656,10 +761,10 @@ impl ToolRegistry {
         match self.get(&call.name) {
             Some(tool) => {
                 let args = executable_args(call)?;
-                let requirement = tool.execution_requirement(args, ctx)?;
-                if let Some(reason) = requirement.approval_reason() {
-                    grant.authorize(reason)?;
-                }
+                // Built again, because the filesystem may have changed since
+                // the user was asked.
+                let required = tool.execution_requirement(args, ctx)?;
+                grant.authorize(&required)?;
                 tool.execute_invocation(args, ctx, grant, &invocation).await
             }
             None => Err(ToolError::UnknownTool(call.name.clone())),
@@ -1064,7 +1169,7 @@ mod tests {
 
         assert_eq!(
             registry.execution_requirement(&call, &context).unwrap(),
-            ExecutionRequirement::HostApproval(ApprovalReason::ExternalNetworkRequest)
+            ExecutionRequirement::HostApproval(HostApprovalReason::ExternalNetworkRequest)
         );
         let error = registry
             .execute_call(&call, &context, ExecutionGrant::sandboxed())
@@ -1185,9 +1290,53 @@ mod tests {
         assert!(matches!(error, ToolError::HostApprovalRequired));
     }
 
+    /// One of each kind of requirement, and for external files one that
+    /// differs from the first in each thing a request records.
+    fn distinct_requirements() -> Vec<ExecutionRequirement> {
+        let file = |name: &str| CanonicalTarget::Existing(format!("/outside/{name}").into());
+        let first = || (PathArgument::InFiles(0), "a", file("a"));
+        let second = || (PathArgument::InFiles(1), "b", file("b"));
+        let external = |operation, targets| {
+            ExecutionRequirement::ExternalFilesystem(ExternalFilesystemRequest::for_test(
+                operation, targets,
+            ))
+        };
+        let read = |targets| external(ExternalOperation::Read, targets);
+        vec![
+            ExecutionRequirement::Sandboxed,
+            ExecutionRequirement::HostApproval(HostApprovalReason::ExplicitHostRequest),
+            ExecutionRequirement::HostApproval(HostApprovalReason::SandboxUnavailable),
+            ExecutionRequirement::HostApproval(HostApprovalReason::ExternalNetworkRequest),
+            ExecutionRequirement::HostApproval(HostApprovalReason::McpToolCall),
+            read(vec![first(), second()]),
+            external(ExternalOperation::Write, vec![first(), second()]),
+            read(vec![second(), first()]),
+            read(vec![first()]),
+            read(vec![first(), second(), second()]),
+            read(vec![(PathArgument::InFiles(2), "a", file("a")), second()]),
+            read(vec![
+                (PathArgument::InFiles(0), "other/a", file("a")),
+                second(),
+            ]),
+            read(vec![(PathArgument::InFiles(0), "a", file("c")), second()]),
+            read(vec![
+                (
+                    PathArgument::InFiles(0),
+                    "a",
+                    CanonicalTarget::New {
+                        parent: "/outside".into(),
+                        file_name: "a".into(),
+                    },
+                ),
+                second(),
+            ]),
+        ]
+    }
+
     #[derive(Debug)]
     struct Guarded {
-        reason: ApprovalReason,
+        /// An index into [`distinct_requirements`].
+        required: usize,
         executions: std::sync::atomic::AtomicUsize,
     }
 
@@ -1200,7 +1349,7 @@ mod tests {
     #[async_trait]
     impl Tool for Guarded {
         fn description(&self) -> &'static str {
-            "needs approval for one reason"
+            "has one fixed requirement"
         }
         fn schema(&self) -> serde_json::Value {
             serde_json::json!({"type": "object"})
@@ -1210,7 +1359,7 @@ mod tests {
             _raw_args: &str,
             _ctx: &ExecutionContext,
         ) -> Result<ExecutionRequirement> {
-            Ok(ExecutionRequirement::HostApproval(self.reason))
+            Ok(distinct_requirements().swap_remove(self.required))
         }
         async fn execute(
             &self,
@@ -1225,48 +1374,72 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_registry_runs_no_external_file_call_under_any_grant() {
-        for reason in ALL_APPROVAL_REASONS.iter().copied() {
-            let external = matches!(
-                reason,
-                ApprovalReason::ExternalFileRead | ApprovalReason::ExternalFileWrite
-            );
+    async fn a_grant_runs_only_a_call_that_needs_exactly_what_it_grants() {
+        let grant_for = |requirement| match requirement {
+            ExecutionRequirement::Sandboxed => ExecutionGrant::sandboxed(),
+            ExecutionRequirement::HostApproval(reason) => ExecutionGrant::host_approved(reason),
+            ExecutionRequirement::ExternalFilesystem(request) => {
+                ExecutionGrant::external_filesystem(request)
+            }
+        };
+        let workspace = tempfile::tempdir().unwrap();
+        let context = ExecutionContext::with_test_policy(workspace.path().to_path_buf());
+        let call = call_with("guarded", "{}");
+
+        for (required, requirement) in distinct_requirements().into_iter().enumerate() {
             let tool = Arc::new(Guarded {
-                reason,
+                required,
                 executions: Default::default(),
             });
             let mut registry = ToolRegistry::new();
             registry.add(tool.clone());
-            let workspace = tempfile::tempdir().unwrap();
-            let context = ExecutionContext::with_test_policy(workspace.path().to_path_buf());
-            let call = call_with("guarded", "{}");
             let run = |grant| registry.execute_call(&call, &context, grant);
 
-            let approved = run(ExecutionGrant::host_approved()).await;
-            let sandboxed = run(ExecutionGrant::sandboxed()).await.unwrap_err();
-            if external {
-                for error in [approved.unwrap_err(), sandboxed] {
-                    assert!(
-                        matches!(error, ToolError::ExternalAccessUnsupported(named) if named == reason),
-                        "{reason:?}: {error:?}"
-                    );
+            for (granted, for_grant) in distinct_requirements().into_iter().enumerate() {
+                let case = format!("{for_grant:?} granted, {requirement:?} needed");
+                let result = run(grant_for(for_grant)).await;
+                if granted == required {
+                    assert_eq!(result.unwrap().content, "ran", "{case}");
+                    continue;
                 }
-            } else {
-                assert_eq!(approved.unwrap().content, "ran", "{reason:?}");
-                assert!(
-                    matches!(sandboxed, ToolError::HostApprovalRequired),
-                    "{reason:?}: {sandboxed:?}"
-                );
+                let error = result.expect_err(&case);
+                let expected = match &requirement {
+                    ExecutionRequirement::HostApproval(_) if granted == 0 => {
+                        "host_approval_required"
+                    }
+                    ExecutionRequirement::ExternalFilesystem(_) if granted == 0 => {
+                        "external_approval_required"
+                    }
+                    ExecutionRequirement::Sandboxed
+                    | ExecutionRequirement::HostApproval(_)
+                    | ExecutionRequirement::ExternalFilesystem(_) => "approval_mismatch",
+                };
+                assert_eq!(error.kind(), expected, "{case}");
             }
-            let denied = run(ExecutionGrant::host_denied()).await.unwrap_err();
-            assert!(matches!(denied, ToolError::HostApprovalDenied));
-            let rejected = run(ExecutionGrant::answer_rejected()).await.unwrap_err();
-            assert!(matches!(rejected, ToolError::ApprovalAnswerRejected));
-            assert_eq!(
-                counted(&tool.executions),
-                usize::from(!external),
-                "{reason:?}"
-            );
+            for (grant, expected) in [
+                (ExecutionGrant::host_denied(), "host_approval_denied"),
+                (
+                    ExecutionGrant::answer_rejected(),
+                    "approval_answer_rejected",
+                ),
+            ] {
+                let error = run(grant).await.unwrap_err();
+                assert_eq!(error.kind(), expected, "{requirement:?}");
+            }
+            assert_eq!(counted(&tool.executions), 1, "{requirement:?}");
+        }
+    }
+
+    #[test]
+    fn host_approval_covers_every_reason_except_external_files() {
+        for reason in ALL_APPROVAL_REASONS.iter().copied() {
+            match HostApprovalReason::try_from(reason) {
+                Ok(host) => {
+                    assert_eq!(ApprovalReason::from(host), reason);
+                    assert!(!reason.requires_explicit_answer(), "{reason:?}");
+                }
+                Err(_) => assert!(reason.requires_explicit_answer(), "{reason:?}"),
+            }
         }
     }
 

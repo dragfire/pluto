@@ -265,6 +265,49 @@ fn normalize_protected_root(root: &Path) -> PathBuf {
     }
 }
 
+/// Whether the canonical `path` lies in `root` under a name that a prefix
+/// comparison misses.
+///
+/// Canonicalization keeps macOS firmlinks (`/System/Volumes/Data/Users` is
+/// `/Users`) and bind mounts. It also cannot correct the case of a name that
+/// does not exist yet, so the missing part of `root` is compared without case.
+pub(crate) fn lies_under_alias_of(path: &Path, root: &Path) -> bool {
+    let Some((existing, identity)) = root
+        .ancestors()
+        .find_map(|ancestor| Some((ancestor, directory_identity(ancestor)?)))
+    else {
+        return path.starts_with(root);
+    };
+    let missing = caseless_names_below(root, existing);
+    path.ancestors()
+        .filter(|ancestor| directory_identity(ancestor).as_ref() == Some(&identity))
+        .any(|ancestor| caseless_names_below(path, ancestor).starts_with(&missing))
+}
+
+fn caseless_names_below(path: &Path, ancestor: &Path) -> Vec<String> {
+    path.strip_prefix(ancestor)
+        .iter()
+        .flat_map(|names| names.components())
+        // Both ways: lowercasing alone keeps `ſ` and uppercasing alone keeps
+        // the Kelvin sign, which macOS treats as `s` and `k`.
+        .map(|name| name.as_os_str().to_string_lossy().to_lowercase())
+        .map(|name| name.to_uppercase())
+        .collect()
+}
+
+/// Equal for two paths that name the same directory.
+#[cfg(unix)]
+fn directory_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((metadata.dev(), metadata.ino()))
+}
+
+#[cfg(not(unix))]
+fn directory_identity(path: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(path).ok()
+}
+
 /// Canonicalize `configured_read_roots`: `workspace_root` first, then sorted
 /// unique canonical extra roots (config extras, host runtime extras, and opt-in
 /// dependency cache directories), skipping invalid candidates into failures.

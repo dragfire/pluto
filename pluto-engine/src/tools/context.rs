@@ -1,13 +1,15 @@
 use anyhow::{Context, Result};
 use std::collections::{BTreeSet, HashMap};
+use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Duration;
 
-use crate::access::{ExternalAccessMode, normalize_protected_roots};
+use crate::access::{ExternalAccessMode, lies_under_alias_of, normalize_protected_roots};
 use crate::identity::{SubagentId, WriterId};
 
 use super::background::BackgroundCommandManager;
+use super::external::{CanonicalTarget, PathAccess};
 use super::plan::{PlanLedger, PlanLedgerHandle};
 use super::sandbox::{ExternalRunnerConfig, SandboxBackend};
 use super::session_changes::{ChangeLedger, ChangeLedgerHandle};
@@ -1061,15 +1063,9 @@ impl ExecutionContext {
 
     pub fn resolve_configured_read_target(&self, raw: &str) -> Result<PathBuf> {
         let canonical = self.canonicalize_read_candidate(raw)?;
+        self.ensure_unprotected(raw, &canonical)?;
         anyhow::ensure!(
-            !self.is_protected(&canonical),
-            "Permission denied: '{}' is inside a protected path",
-            raw
-        );
-        anyhow::ensure!(
-            self.read_roots
-                .iter()
-                .any(|root| canonical.starts_with(root)),
+            self.is_in_read_roots(&canonical),
             "Permission denied: '{}' resolves outside configured read roots and \
              external read is not allowed by current runtime policy (workspace root '{}')",
             raw,
@@ -1078,19 +1074,13 @@ impl ExecutionContext {
         Ok(canonical)
     }
 
-    /// Authorized write target and its commit boundary. External write
-    /// tickets are added by the approval phase; until then only workspace
-    /// targets resolve.
+    /// Write target and its commit boundary. Only workspace targets resolve.
     pub fn resolve_authorized_write_target(
         &self,
         raw: &str,
     ) -> Result<(TargetPath, TargetBoundary)> {
         let path = self.resolve_write_target(raw)?;
-        anyhow::ensure!(
-            !self.is_protected(path.as_path()),
-            "Permission denied: '{}' is inside a protected path",
-            raw
-        );
+        self.ensure_unprotected(raw, path.as_path())?;
         Ok((TargetPath::from(path), self.write_boundary()))
     }
 
@@ -1121,6 +1111,16 @@ impl ExecutionContext {
     }
 
     pub fn resolve_write_target(&self, raw: &str) -> Result<WorkspacePath> {
+        let (mut resolved, missing) = self.nearest_existing(raw)?;
+        self.ensure_in_workspace(raw, &resolved)?;
+        resolved.extend(missing);
+        self.ensure_in_workspace(raw, &resolved)?;
+        self.workspace_path(raw, resolved)
+    }
+
+    /// The canonical nearest existing ancestor of `raw`, and the missing names
+    /// below it, outermost first.
+    fn nearest_existing(&self, raw: &str) -> Result<(PathBuf, Vec<OsString>)> {
         let candidate = self.candidate(raw)?;
         let mut ancestor = candidate.as_path();
         let mut missing = Vec::new();
@@ -1133,13 +1133,79 @@ impl ExecutionContext {
                 anyhow::anyhow!("Permission denied: '{}' has no existing ancestor", raw)
             })?;
         }
-        let mut resolved = std::fs::canonicalize(ancestor)?;
-        self.ensure_in_workspace(raw, &resolved)?;
-        for component in missing.iter().rev() {
-            resolved.push(component);
+        missing.reverse();
+        Ok((std::fs::canonicalize(ancestor)?, missing))
+    }
+
+    /// Where `raw` leads if the call needs the user's approval to go there, or
+    /// `None` if it may go there without.
+    ///
+    /// A protected path is an error, because no approval covers one.
+    pub(crate) fn resolve_external(
+        &self,
+        access: PathAccess,
+        raw: &str,
+    ) -> Result<Option<CanonicalTarget>> {
+        let (existing, mut missing) = match access {
+            PathAccess::Read => (self.canonicalize_read_candidate(raw)?, Vec::new()),
+            PathAccess::Edit | PathAccess::Write => self.nearest_existing(raw)?,
+        };
+        let mut path = existing.clone();
+        path.extend(&missing);
+        self.ensure_unprotected(raw, &path)?;
+        let allowed = match access {
+            PathAccess::Read => self.is_in_read_roots(&path),
+            PathAccess::Edit | PathAccess::Write => path.starts_with(&self.workspace_root),
+        };
+        if allowed {
+            return Ok(None);
         }
-        self.ensure_in_workspace(raw, &resolved)?;
-        self.workspace_path(raw, resolved)
+        if self
+            .protected_roots
+            .iter()
+            .any(|root| lies_under_alias_of(&path, root))
+        {
+            return Err(protected_path_error(raw));
+        }
+
+        let Some(file_name) = missing.pop() else {
+            return Ok(Some(CanonicalTarget::Existing(existing)));
+        };
+        // `Path::exists` is also false for a dangling link, a name below a
+        // regular file, and a directory that may not be searched.
+        let first_missing = existing.join(missing.first().unwrap_or(&file_name));
+        let obstacle = match std::fs::symlink_metadata(first_missing) {
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound && access == PathAccess::Write =>
+            {
+                None
+            }
+            Err(error) => Some(error.to_string()),
+            Ok(_) => Some("part of it exists but cannot be followed".to_string()),
+        };
+        if let Some(obstacle) = obstacle {
+            anyhow::bail!(
+                "Unable to resolve path '{raw}': {obstacle}. Paths resolve against the \
+                 workspace root '{}'.",
+                self.workspace_root.display()
+            );
+        }
+        let mut parent = existing;
+        parent.extend(missing);
+        Ok(Some(CanonicalTarget::New { parent, file_name }))
+    }
+
+    fn is_in_read_roots(&self, canonical: &Path) -> bool {
+        self.read_roots
+            .iter()
+            .any(|root| canonical.starts_with(root))
+    }
+
+    fn ensure_unprotected(&self, raw: &str, canonical: &Path) -> Result<()> {
+        if self.is_protected(canonical) {
+            return Err(protected_path_error(raw));
+        }
+        Ok(())
     }
 
     fn candidate(&self, raw: &str) -> Result<PathBuf> {
@@ -1169,6 +1235,10 @@ impl ExecutionContext {
         );
         Ok(())
     }
+}
+
+fn protected_path_error(raw: &str) -> anyhow::Error {
+    anyhow::anyhow!("Permission denied: '{raw}' is inside a protected path")
 }
 
 fn canonical_roots(roots: Vec<PathBuf>) -> Vec<PathBuf> {
