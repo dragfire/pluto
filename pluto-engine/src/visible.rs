@@ -15,6 +15,21 @@ pub fn visible_text(text: &str) -> String {
     shown
 }
 
+/// [`visible_text`] of at most `max_bytes`. Text that does not fit ends in `…`,
+/// so two long texts can come out the same.
+pub(crate) fn visible_excerpt(text: &str, max_bytes: usize) -> String {
+    const CUT: &str = "…";
+
+    // Nothing is shown in fewer bytes than it has.
+    let read = &text[..text.floor_char_boundary(max_bytes)];
+    let mut shown = visible_text(read);
+    if read.len() < text.len() || shown.len() > max_bytes {
+        shown.truncate(shown.floor_char_boundary(max_bytes.saturating_sub(CUT.len())));
+        shown.push_str(CUT);
+    }
+    shown
+}
+
 /// [`visible_text`] of a path as a model wrote it, in quotes if it holds a
 /// space or a quote.
 pub fn visible_argument(text: &str) -> String {
@@ -188,6 +203,22 @@ mod tests {
         ] {
             assert_eq!(visible_argument(name), shown);
             assert_eq!(visible_path(Path::new(name)), shown);
+        }
+    }
+
+    #[test]
+    fn an_excerpt_is_visible_and_never_longer_than_its_limit() {
+        assert_eq!(visible_excerpt("abcdef", 6), "abcdef");
+        assert_eq!(visible_excerpt("abcdefg", 6), "abc…");
+        assert_eq!(visible_excerpt("", 6), "");
+        // Fits as it is, but not once it is shown.
+        assert_eq!(visible_excerpt("a\u{202e}b", 6), "a\\u…");
+        for text in ["é".repeat(50), "\n".repeat(50), "a\u{0}".repeat(50)] {
+            for limit in 3..40 {
+                let shown = visible_excerpt(&text, limit);
+                assert!(shown.len() <= limit, "{limit}: {shown}");
+                assert!(shown.ends_with('…'), "{limit}: {shown}");
+            }
         }
     }
 

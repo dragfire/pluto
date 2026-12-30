@@ -235,6 +235,11 @@ fn main() -> ExitCode {
         eprintln!("  {failure}");
         return ExitCode::FAILURE;
     }
+    if let Err(failure) = check_mcp_boundary() {
+        eprintln!("\n✗ MCP boundary");
+        eprintln!("  {failure}");
+        return ExitCode::FAILURE;
+    }
 
     println!("\n✓ {stage} gate green in {:.1}s", elapsed(started));
     ExitCode::SUCCESS
@@ -356,6 +361,12 @@ fn merge(branch: &str) -> ExitCode {
         abort_merge();
         return ExitCode::FAILURE;
     }
+    if let Err(failure) = check_mcp_boundary() {
+        eprintln!("\n✗ MCP boundary\n  {failure}");
+        eprintln!("  aborting the merge; master is unchanged");
+        abort_merge();
+        return ExitCode::FAILURE;
+    }
 
     if let Err(error) = git(&["commit", "--no-edit"]) {
         eprintln!("{error}");
@@ -423,16 +434,7 @@ fn run(step: &Step) -> Result<(), String> {
 fn check_framework_boundary() -> Result<(), String> {
     const FORBIDDEN: [&str; 3] = ["Screen", "CommandRegistry", "cement_live_separator"];
 
-    let mut offenders = Vec::new();
-    for entry in walk("pluto-tui/src")? {
-        let contents = std::fs::read_to_string(&entry)
-            .map_err(|error| format!("reading {}: {error}", entry.display()))?;
-        for (number, line) in contents.lines().enumerate() {
-            if let Some(name) = FORBIDDEN.iter().find(|name| contains_word(line, name)) {
-                offenders.push(format!("{}:{}: {name}", entry.display(), number + 1));
-            }
-        }
-    }
+    let offenders = lines_naming(&walk("pluto-tui/src")?, &FORBIDDEN)?;
     if offenders.is_empty() {
         return Ok(());
     }
@@ -441,6 +443,42 @@ fn check_framework_boundary() -> Result<(), String> {
          The framework may not know what a Screen is; move the coupling into pluto-cli.",
         offenders.join("\n    ")
     ))
+}
+
+/// The MCP library is named in one file, so that its types and its error texts,
+/// which quote the server, stay behind the engine's own.
+fn check_mcp_boundary() -> Result<(), String> {
+    const ADAPTER: &str = "pluto-engine/src/mcp/rmcp_client.rs";
+
+    let mut files = Vec::new();
+    for root in ["pluto-acp", "pluto-cli", "pluto-engine", "pluto-tui"] {
+        files.extend(walk(root)?);
+    }
+    files.retain(|file| file != std::path::Path::new(ADAPTER));
+    let offenders = lines_naming(&files, &["rmcp"])?;
+    if offenders.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "The MCP library is named outside its adapter:\n    {}\n  \
+         Use the types of `pluto_engine::mcp`, or extend {ADAPTER}.",
+        offenders.join("\n    ")
+    ))
+}
+
+/// Each line of `files` that names one of `words`, as `path:line: word`.
+fn lines_naming(files: &[std::path::PathBuf], words: &[&str]) -> Result<Vec<String>, String> {
+    let mut found = Vec::new();
+    for file in files {
+        let contents = std::fs::read_to_string(file)
+            .map_err(|error| format!("reading {}: {error}", file.display()))?;
+        for (number, line) in contents.lines().enumerate() {
+            if let Some(word) = words.iter().find(|word| contains_word(line, word)) {
+                found.push(format!("{}:{}: {word}", file.display(), number + 1));
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// Whether `line` names `word` as a whole identifier rather than as a fragment
@@ -538,7 +576,22 @@ fn elapsed(since: Instant) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::contains_word;
+    use super::{check_mcp_boundary, contains_word, lines_naming, walk};
+
+    /// The checks read paths from the workspace root.
+    fn enter_workspace() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        std::env::set_current_dir(root).unwrap();
+    }
+
+    #[test]
+    fn only_the_adapter_names_the_mcp_library() {
+        enter_workspace();
+        assert_eq!(check_mcp_boundary(), Ok(()));
+        let naming = lines_naming(&walk("pluto-engine/src/mcp").unwrap(), &["rmcp"]).unwrap();
+        assert!(!naming.is_empty(), "the check looks for the wrong name");
+        assert!(!contains_word("mod rmcp_client;", "rmcp"));
+    }
 
     #[test]
     fn the_boundary_check_reads_identifiers_not_substrings() {

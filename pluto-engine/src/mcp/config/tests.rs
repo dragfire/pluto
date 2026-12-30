@@ -1,0 +1,465 @@
+use std::ffi::OsString;
+
+use super::*;
+use crate::config::{ConfigError, EngineConfig};
+use crate::log_capture::capture;
+use crate::mcp::{McpServerError, McpServerSet, merge_sources};
+
+/// Used in no other test: a captured log also holds what runs beside it.
+const SENTINEL: &str = "CONFIG-SENTINEL";
+
+fn load(body: &str) -> Result<McpConfig, ConfigError> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, body).unwrap();
+    EngineConfig::load(&path).map(|config| config.mcp)
+}
+
+/// The only server of a file with this entry.
+fn server(entry: &str) -> Result<McpServerConfig, McpConfigError> {
+    let (mut servers, mut failures) = load(&format!("[mcp.servers.one]\n{entry}"))
+        .unwrap()
+        .servers();
+    match (servers.pop(), failures.pop()) {
+        (Some(server), None) => Ok(server),
+        (None, Some(failure)) => match failure.reason() {
+            McpServerError::Config(reason) => Err(reason.clone()),
+            other => panic!("{other:?}"),
+        },
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn an_empty_table_and_no_table_are_the_defaults() {
+    let defaults = McpConfig::default();
+    assert!(defaults.enabled);
+    assert_eq!(defaults.tool_timeout_secs, 120);
+    assert_eq!(defaults.startup_timeout_secs, 15);
+    assert_eq!(defaults.servers(), (vec![], vec![]));
+    for body in ["", "[mcp]\n", "[mcp.servers]\n"] {
+        assert_eq!(load(body).unwrap(), defaults, "{body}");
+    }
+}
+
+#[test]
+fn a_minimal_stdio_server_gets_the_defaults() {
+    let server = server("transport = \"stdio\"\ncommand = \"run\"\n").unwrap();
+    assert_eq!(server.key().as_str(), "one");
+    assert!(server.enabled());
+    assert_eq!(server.enabled_tools(), None);
+    assert_eq!(server.startup_timeout(), Duration::from_secs(15));
+    assert_eq!(server.tool_timeout(), Duration::from_secs(120));
+    let McpTransport::Stdio(stdio) = server.transport() else {
+        panic!("{server:?}");
+    };
+    assert_eq!(stdio.command(), "run");
+    assert!(stdio.args().is_empty());
+    assert!(stdio.env().is_empty());
+}
+
+#[test]
+fn every_key_of_a_stdio_server_is_read() {
+    let server = server(
+        r#"
+        transport = "stdio"
+        command = "run"
+        args = ["-y", "${env:ARG}"]
+        env = { TOKEN = "${env:MY_TOKEN}", MODE = "x${env:MY_TOKEN}" }
+        enabled = false
+        enabled_tools = ["b", "a", "b"]
+        startup_timeout_secs = 3
+        tool_timeout_secs = 4
+        "#,
+    )
+    .unwrap();
+    assert!(!server.enabled());
+    let enabled: Vec<_> = server.enabled_tools().unwrap().iter().collect();
+    assert_eq!(enabled, ["a", "b"]);
+    assert_eq!(server.startup_timeout(), Duration::from_secs(3));
+    assert_eq!(server.tool_timeout(), Duration::from_secs(4));
+    let McpTransport::Stdio(stdio) = server.transport() else {
+        panic!("{server:?}");
+    };
+    let args: Vec<_> = stdio.args().iter().map(SecretString::expose).collect();
+    assert_eq!(args, ["-y", "${env:ARG}"]);
+    assert!(matches!(&stdio.env()["TOKEN"], ValueSource::Env(var) if var.as_str() == "MY_TOKEN"));
+    assert_eq!(
+        stdio.env()["MODE"],
+        ValueSource::Literal("x${env:MY_TOKEN}".into())
+    );
+}
+
+#[test]
+fn both_names_of_the_http_transport_are_the_same() {
+    for name in ["http", "streamable-http"] {
+        let server = server(&format!(
+            r#"
+            transport = "{name}"
+            url = "https://example.com/mcp"
+            headers = {{ Authorization = "${{env:MY_TOKEN}}", X-Mode = "fast" }}
+            "#
+        ))
+        .unwrap();
+        let McpTransport::StreamHttp(http) = server.transport() else {
+            panic!("{server:?}");
+        };
+        assert_eq!(http.url().expose(), "https://example.com/mcp");
+        let names: Vec<_> = http.headers().keys().collect();
+        assert_eq!(names, ["authorization", "x-mode"]);
+        assert!(matches!(
+            &http.headers()["authorization"],
+            ValueSource::Env(var) if var.as_str() == "MY_TOKEN"
+        ));
+    }
+}
+
+#[test]
+fn the_timeouts_of_the_section_apply_to_servers_without_their_own() {
+    let config = load(
+        r#"
+        [mcp]
+        startup_timeout_secs = 7
+        tool_timeout_secs = 8
+        [mcp.servers.a]
+        transport = "stdio"
+        command = "run"
+        [mcp.servers.b]
+        transport = "stdio"
+        command = "run"
+        tool_timeout_secs = 9
+        "#,
+    )
+    .unwrap();
+    let timeouts: Vec<_> = config
+        .servers()
+        .0
+        .iter()
+        .map(|server| {
+            (
+                server.startup_timeout().as_secs(),
+                server.tool_timeout().as_secs(),
+            )
+        })
+        .collect();
+    assert_eq!(timeouts, [(7, 8), (7, 9)]);
+}
+
+#[test]
+fn every_unusable_entry_has_its_own_reason() {
+    use McpConfigError as E;
+    let not_for = |key, transport| E::NotForTransport { key, transport };
+    let stdio = "transport = \"stdio\"\ncommand = \"run\"\n";
+    let http = "transport = \"http\"\nurl = \"https://example.com\"\n";
+    for (base, extra, expected) in [
+        ("", "command = \"run\"", E::Missing("transport")),
+        ("", "transport = \"sse\"", E::UnknownTransport),
+        ("", "transport = \"Stdio\"", E::UnknownTransport),
+        ("", "transport = \"\"", E::UnknownTransport),
+        ("", "transport = 3", E::WrongType("transport")),
+        ("", "transport = \"stdio\"", E::Missing("command")),
+        (
+            "",
+            "transport = \"stdio\"\ncommand = \"\"",
+            E::Empty("command"),
+        ),
+        (
+            "",
+            "transport = \"stdio\"\ncommand = \"a\\u0000b\"",
+            E::Nul("command"),
+        ),
+        (stdio, "args = \"-y\"", E::WrongType("args")),
+        (stdio, "args = [1]", E::WrongType("args")),
+        (stdio, "args = [\"a\\u0000b\"]", E::Nul("args")),
+        (stdio, "env = { A = 1 }", E::WrongType("env")),
+        (stdio, "env = { A = \"a\\u0000b\" }", E::Nul("env")),
+        (stdio, "env = { \"\" = \"x\" }", E::InvalidEnvName),
+        (stdio, "env = { \"A=B\" = \"x\" }", E::InvalidEnvName),
+        (stdio, "env = { \"A\\u0000\" = \"x\" }", E::InvalidEnvName),
+        (stdio, "enabled = \"yes\"", E::WrongType("enabled")),
+        (stdio, "enabled_tools = [1]", E::WrongType("enabled_tools")),
+        (
+            stdio,
+            "startup_timeout_secs = 0",
+            E::ZeroTimeout("startup_timeout_secs"),
+        ),
+        (
+            stdio,
+            "tool_timeout_secs = 0",
+            E::ZeroTimeout("tool_timeout_secs"),
+        ),
+        (
+            stdio,
+            "tool_timeout_secs = -1",
+            E::WrongType("tool_timeout_secs"),
+        ),
+        (
+            stdio,
+            "startup_timeout_secs = 1.5",
+            E::WrongType("startup_timeout_secs"),
+        ),
+        (stdio, "cwd = \"/\"", E::UnknownKey("cwd".into())),
+        (stdio, "zz = 1\naa = 1", E::UnknownKey("aa".into())),
+        (
+            stdio,
+            "\"a\\u202eb\" = 1",
+            E::UnknownKey("a\\u{202e}b".into()),
+        ),
+        (
+            stdio,
+            "url = \"https://example.com\"",
+            not_for("url", McpTransportKind::Stdio),
+        ),
+        (
+            stdio,
+            "headers = { A = \"x\" }",
+            not_for("headers", McpTransportKind::Stdio),
+        ),
+        (
+            http,
+            "command = \"run\"",
+            not_for("command", McpTransportKind::StreamHttp),
+        ),
+        (
+            http,
+            "args = [\"-y\"]",
+            not_for("args", McpTransportKind::StreamHttp),
+        ),
+        (
+            http,
+            "env = { A = \"x\" }",
+            not_for("env", McpTransportKind::StreamHttp),
+        ),
+        ("", "transport = \"http\"", E::Missing("url")),
+        (
+            "",
+            "transport = \"http\"\nurl = \"example.com\"",
+            E::InvalidUrl,
+        ),
+        (
+            "",
+            "transport = \"http\"\nurl = \"ftp://example.com\"",
+            E::UnsupportedUrlScheme,
+        ),
+        (
+            "",
+            "transport = \"http\"\nurl = \"file:///x\"",
+            E::UnsupportedUrlScheme,
+        ),
+        (http, "headers = { \"A: b\" = \"x\" }", E::InvalidHeaderName),
+        (http, "headers = { \"\" = \"x\" }", E::InvalidHeaderName),
+        (
+            http,
+            "headers = { X-A = \"a\\nb\" }",
+            E::InvalidHeaderValue("x-a".into()),
+        ),
+        (
+            http,
+            "headers = { X-A = \"1\", x-a = \"2\" }",
+            E::DuplicateHeader("x-a".into()),
+        ),
+        (
+            http,
+            "headers = { Accept = \"x\" }",
+            E::ReservedHeader("accept"),
+        ),
+        (
+            http,
+            "headers = { Last-Event-ID = \"x\" }",
+            E::ReservedHeader("last-event-id"),
+        ),
+        (
+            http,
+            "headers = { MCP-Protocol-Version = \"x\" }",
+            E::ReservedHeader("mcp-protocol-version"),
+        ),
+        (
+            http,
+            "headers = { Mcp-Session-Id = \"x\" }",
+            E::ReservedHeader("mcp-session-id"),
+        ),
+    ] {
+        assert_eq!(
+            server(&format!("{base}{extra}\n")),
+            Err(expected),
+            "{extra}"
+        );
+    }
+}
+
+#[test]
+fn a_bad_entry_fails_beside_its_valid_siblings() {
+    let config = load(
+        r#"
+        [mcp.servers]
+        "b d" = { transport = "stdio", command = "run" }
+        "" = { transport = "stdio", command = "run" }
+        c = 3
+        a = { transport = "stdio", command = "run" }
+        z = { transport = "stdio", command = "run" }
+        e = { transport = "pipe" }
+        "#,
+    )
+    .unwrap();
+    let (servers, failures) = config.servers();
+    let keys: Vec<_> = servers.iter().map(|server| server.key().as_str()).collect();
+    assert_eq!(keys, ["a", "z"]);
+    let failures: Vec<_> = failures.iter().map(ToString::to_string).collect();
+    assert_eq!(failures.len(), 4);
+    assert!(failures[0].starts_with("MCP server `` (config.toml): its name is not usable"));
+    assert!(failures[1].starts_with("MCP server `b d` (config.toml): its name is not usable"));
+    assert_eq!(
+        failures[2],
+        "MCP server `c` (config.toml): it is not a table"
+    );
+    assert_eq!(
+        failures[3],
+        "MCP server `e` (config.toml): unknown transport; use `stdio` or `http`"
+    );
+}
+
+#[test]
+fn a_name_that_is_not_usable_is_visible_and_short_in_its_failure() {
+    let long = "x".repeat(1000);
+    let config = load(&format!("[mcp.servers.\"a\\u202e\\n{long}\"]\n")).unwrap();
+    let (_, failures) = config.servers();
+    let shown = failures[0].to_string();
+    assert!(shown.starts_with("MCP server `a\\u{202e}\\nxxx"), "{shown}");
+    assert!(shown.len() < 400, "{shown}");
+}
+
+#[test]
+fn a_problem_with_the_section_itself_fails_the_load() {
+    for key in ["tool_timeout_secs", "startup_timeout_secs"] {
+        let result = load(&format!("[mcp]\n{key} = 0\n"));
+        assert!(
+            matches!(
+                result,
+                Err(ConfigError::InvalidMcp { reason: McpSettingsError::ZeroTimeout(named), .. })
+                    if named == key
+            ),
+            "{key}: {result:?}"
+        );
+        load(&format!("[mcp]\n{key} = 1\n")).unwrap();
+    }
+    for body in [
+        "mcp = 3\n",
+        "[mcp]\nenabled = \"yes\"\n",
+        "[mcp]\ntimeout = 1\n",
+        "[mcp]\nservers = 1\n",
+    ] {
+        let result = load(body);
+        assert!(
+            matches!(result, Err(ConfigError::Parse { .. })),
+            "{body}: {result:?}"
+        );
+    }
+}
+
+/// Every string that a user can write into an entry, once in a valid entry and
+/// once in each entry that is rejected because of it.
+#[test]
+fn no_secret_reaches_an_error_a_log_or_debug_output() {
+    let stdio = "transport = \"stdio\"\ncommand = \"run\"\n";
+    let http = "transport = \"http\"\n";
+    let entries = [
+        format!("{stdio}args = [\"--key={SENTINEL}\"]\nenv = {{ A = \"{SENTINEL}\" }}\n"),
+        format!(
+            "{http}url = \"https://{SENTINEL}:{SENTINEL}@example.com/{SENTINEL}?k={SENTINEL}#{SENTINEL}\"\n\
+             headers = {{ Authorization = \"{SENTINEL}\" }}\n"
+        ),
+        format!("transport = \"{SENTINEL}\"\n"),
+        format!("transport = [\"{SENTINEL}\"]\n"),
+        format!("transport = \"stdio\"\ncommand = [\"{SENTINEL}\"]\n"),
+        format!("transport = \"stdio\"\ncommand = \"\\u0000{SENTINEL}\"\n"),
+        format!("{stdio}args = \"{SENTINEL}\"\n"),
+        format!("{stdio}args = [\"\\u0000{SENTINEL}\"]\n"),
+        format!("{stdio}env = \"{SENTINEL}\"\n"),
+        format!("{stdio}env = {{ A = [\"{SENTINEL}\"] }}\n"),
+        format!("{stdio}env = {{ A = \"\\u0000{SENTINEL}\" }}\n"),
+        format!("{stdio}env = {{ \"A={SENTINEL}\" = \"\" }}\n"),
+        format!("{stdio}enabled = \"{SENTINEL}\"\n"),
+        format!("{stdio}enabled_tools = \"{SENTINEL}\"\n"),
+        format!("{stdio}tool_timeout_secs = \"{SENTINEL}\"\n"),
+        format!("{stdio}cwd = \"{SENTINEL}\"\n"),
+        format!("{stdio}url = \"{SENTINEL}\"\n"),
+        format!("{stdio}headers = {{ A = \"{SENTINEL}\" }}\n"),
+        format!("{http}url = \"{SENTINEL}\"\n"),
+        format!("{http}url = \"https://{SENTINEL}@[bad\"\n"),
+        format!("{http}url = \"ftp://{SENTINEL}@example.com\"\n"),
+        format!("{http}url = \"https://a.b\"\nheaders = {{ \"A: {SENTINEL}\" = \"x\" }}\n"),
+        format!("{http}url = \"https://a.b\"\nheaders = {{ A = \"\\n{SENTINEL}\" }}\n"),
+        format!("{http}url = \"https://a.b\"\nheaders = {{ Accept = \"{SENTINEL}\" }}\n"),
+        format!(
+            "{http}url = \"https://a.b\"\nheaders = {{ A = \"{SENTINEL}\", a = \"{SENTINEL}\" }}\n"
+        ),
+        format!("{http}url = \"https://a.b\"\ncommand = \"{SENTINEL}\"\n"),
+    ];
+    let mut usable = 0;
+    for entry in &entries {
+        let mut shown = String::new();
+        let logged = capture(|| {
+            let config = load(&format!("[mcp.servers.one]\n{entry}")).unwrap();
+            let (servers, failures) = config.servers();
+            assert_eq!(servers.len() + failures.len(), 1, "{entry}");
+            usable += servers.len();
+            shown = format!("{config:?} {config:#?} {servers:?} {servers:#?} {failures:?}");
+            for failure in &failures {
+                shown.push_str(&failure.to_string());
+            }
+            for server in &servers {
+                if let McpTransport::StreamHttp(http) = server.transport() {
+                    shown.push_str(&http.url().to_string());
+                }
+            }
+            let McpServerSet { servers, failures } =
+                merge_sources([(McpServerSource::GlobalConfig, (servers, failures))]);
+            shown.push_str(&format!("{servers:?} {failures:?}"));
+        });
+        assert!(!shown.contains(SENTINEL), "{entry}\n{shown}");
+        assert!(!logged.contains(SENTINEL), "{entry}\n{logged}");
+    }
+    assert_eq!(usable, 2);
+
+    for body in [
+        format!("[mcp]\nenabled = \"{SENTINEL}\"\n"),
+        format!("mcp = \"{SENTINEL}\"\n"),
+        format!("[mcp]\nservers = \"{SENTINEL}\"\n"),
+        format!("[mcp.servers.one]\nenv = {{ A = \"{SENTINEL}\n"),
+    ] {
+        let error = anyhow::Error::new(load(&body).unwrap_err());
+        let shown = format!("{error} {error:#} {error:?}");
+        assert!(!shown.contains(SENTINEL), "{body}\n{shown}");
+    }
+}
+
+#[test]
+fn a_url_is_shown_as_its_origin() {
+    let server = server(
+        "transport = \"http\"\nurl = \"https://user:pw@example.com:8443/key/mcp?token=1#x\"\n",
+    )
+    .unwrap();
+    let McpTransport::StreamHttp(http) = server.transport() else {
+        panic!("{server:?}");
+    };
+    assert_eq!(http.url().to_string(), "https://example.com:8443");
+    assert_eq!(
+        format!("{:?}", http.url()),
+        "ServerUrl(https://example.com:8443)"
+    );
+}
+
+#[test]
+fn a_configured_reference_resolves_only_when_asked() {
+    let server = server(
+        "transport = \"stdio\"\ncommand = \"run\"\nenv = { A = \"${env:PLUTO_TEST_UNSET}\" }\n",
+    )
+    .unwrap();
+    let McpTransport::Stdio(stdio) = server.transport() else {
+        panic!("{server:?}");
+    };
+    let source = &stdio.env()["A"];
+    assert!(source.resolve(|_| None).is_err());
+    let resolved = source.resolve(|_| Some(OsString::from("value"))).unwrap();
+    assert_eq!(resolved.expose(), "value");
+}

@@ -4,6 +4,7 @@ use thiserror::Error;
 
 use crate::agent::{AgentSpec, AuthoredToolFilter, PromptTurnBudget, ToolFilter, ToolFilterError};
 use crate::credentials::SecretString;
+use crate::mcp::{McpConfig, McpSettingsError};
 use crate::toml_diagnostic::RedactedTomlError;
 use crate::tools::ApprovalPolicy;
 use std::collections::BTreeMap;
@@ -58,6 +59,11 @@ pub enum ConfigError {
     InvalidInstructions {
         path: PathBuf,
         reason: InstructionsConfigError,
+    },
+    #[error("{path}: [mcp] is invalid: {reason}")]
+    InvalidMcp {
+        path: PathBuf,
+        reason: McpSettingsError,
     },
 }
 
@@ -119,6 +125,8 @@ pub struct EngineConfig {
     pub access: AccessConfig,
     #[serde(default)]
     pub instructions: InstructionsConfig,
+    #[serde(default)]
+    pub mcp: McpConfig,
 }
 
 /// Size limits for the `AGENTS.md` files put into the system message.
@@ -1207,7 +1215,14 @@ impl EngineConfig {
         config
             .instructions
             .validate()
-            .map_err(|reason| ConfigError::InvalidInstructions { path, reason })?;
+            .map_err(|reason| ConfigError::InvalidInstructions {
+                path: path.clone(),
+                reason,
+            })?;
+        config
+            .mcp
+            .validate()
+            .map_err(|reason| ConfigError::InvalidMcp { path, reason })?;
         Ok(config)
     }
 }

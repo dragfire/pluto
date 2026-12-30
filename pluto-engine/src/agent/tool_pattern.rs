@@ -6,9 +6,8 @@ use std::str::FromStr;
 
 use thiserror::Error;
 
-use crate::tools::{NamespaceId, NamespaceIdError, ToolOrigin};
+use crate::tools::{NAMESPACE_PREFIX, NamespaceId, NamespaceIdError, ToolOrigin};
 
-const NAMESPACE_PREFIX: &str = "mcp__";
 const NAMESPACE_WILDCARD_SUFFIX: &str = "__*";
 
 /// One parsed entry of a tool list. [`fmt::Display`] writes it as authored.

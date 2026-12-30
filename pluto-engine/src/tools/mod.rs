@@ -54,6 +54,7 @@ pub use external::{
     ExternalReadGrant, ExternalTarget, PathArgument,
 };
 pub use grants::{GrantKey, GrantScope, PermissionRule};
+pub(crate) use origin::NAMESPACE_PREFIX;
 pub use origin::{NamespaceId, NamespaceIdError, ToolOrigin};
 pub use plan::{PlanItem, PlanReport, PlanStatus};
 pub use reach::ApprovedFile;

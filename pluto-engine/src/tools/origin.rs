@@ -3,6 +3,9 @@ use std::str::FromStr;
 
 use thiserror::Error;
 
+/// What the exposed name of every namespaced tool starts with.
+pub(crate) const NAMESPACE_PREFIX: &str = "mcp__";
+
 /// Where a tool comes from.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum ToolOrigin {
@@ -21,11 +24,15 @@ pub enum ToolOrigin {
 /// Providers limit a tool name to 64 bytes of the same characters. An exposed
 /// name is `mcp__<namespace>__<tool>`, so the longest namespace takes 39 bytes
 /// with its separators and leaves 25 for the tool.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NamespaceId(String);
 
 impl NamespaceId {
     pub const MAX_BYTES: usize = 32;
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]

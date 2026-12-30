@@ -1,0 +1,186 @@
+//! What can go wrong with a server or one of its tools.
+//!
+//! Every text that a server chose is in visible characters and bounded.
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::time::Duration;
+
+use thiserror::Error;
+
+use super::{McpConfigError, McpServerSource, ValueError};
+use crate::tools::NamespaceId;
+use crate::visible::visible_excerpt;
+
+const MAX_SHOWN_NAME_BYTES: usize = 128;
+const MAX_SHOWN_MESSAGE_BYTES: usize = 1024;
+
+/// Why a request to a server failed.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum McpError {
+    #[error("the connection to the server is closed")]
+    ConnectionClosed,
+    #[error("the request could not be sent to the server")]
+    SendFailed,
+    #[error("the server did not answer within {} s", .after.as_secs_f64())]
+    TimedOut { after: Duration },
+    #[error("the server answered with error {code}: {message}")]
+    Rejected { code: i32, message: String },
+    #[error("the answer of the server is larger than {max_bytes} bytes")]
+    ResponseTooLarge { max_bytes: usize },
+    #[error("the server uses protocol version `{version}`, which is not supported")]
+    UnsupportedVersion { version: String },
+    #[error("the answer of the server does not follow the protocol")]
+    UnexpectedResponse,
+}
+
+impl McpError {
+    pub(super) fn rejected(code: i32, message: &str) -> Self {
+        Self::Rejected {
+            code,
+            message: visible_excerpt(message, MAX_SHOWN_MESSAGE_BYTES),
+        }
+    }
+
+    pub(super) fn unsupported_version(version: &str) -> Self {
+        Self::UnsupportedVersion {
+            version: visible_excerpt(version, MAX_SHOWN_NAME_BYTES),
+        }
+    }
+}
+
+/// Why no tool of a server can be used.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum McpServerError {
+    #[error(transparent)]
+    Config(#[from] McpConfigError),
+    #[error("the name is used in more than one place, so none of these servers is started")]
+    DuplicateKey,
+    #[error(transparent)]
+    Value(#[from] ValueError),
+    #[error("the session could not be started: {0}")]
+    Handshake(McpError),
+    #[error("the tools could not be listed: {0}")]
+    ListTools(McpError),
+}
+
+/// A server that is left out. The others stay usable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpServerFailure {
+    server: String,
+    sources: BTreeSet<McpServerSource>,
+    reason: McpServerError,
+}
+
+impl McpServerFailure {
+    /// `server` is the name as written, which may break the grammar of
+    /// [`NamespaceId`].
+    pub fn new(
+        server: &str,
+        sources: impl IntoIterator<Item = McpServerSource>,
+        reason: impl Into<McpServerError>,
+    ) -> Self {
+        Self {
+            server: visible_excerpt(server, MAX_SHOWN_NAME_BYTES),
+            sources: sources.into_iter().collect(),
+            reason: reason.into(),
+        }
+    }
+
+    pub fn server(&self) -> &str {
+        &self.server
+    }
+
+    /// Where the server is configured.
+    pub fn sources(&self) -> &BTreeSet<McpServerSource> {
+        &self.sources
+    }
+
+    pub fn reason(&self) -> &McpServerError {
+        &self.reason
+    }
+}
+
+impl fmt::Display for McpServerFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "MCP server `{}` (", self.server)?;
+        for (index, source) in self.sources.iter().enumerate() {
+            let separator = if index == 0 { "" } else { ", " };
+            write!(formatter, "{separator}{source}")?;
+        }
+        write!(formatter, "): {}", self.reason)
+    }
+}
+
+/// Why one tool of a server is left out.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum McpToolError {
+    #[error("its definition does not follow the protocol")]
+    Malformed,
+    #[error("its name is longer than {max} bytes")]
+    NameTooLong { max: usize },
+    #[error("its input schema cannot be used: {0}")]
+    Schema(#[from] SchemaError),
+    #[error("the name `{exposed_name}` is already taken")]
+    NameTaken { exposed_name: String },
+    #[error("`enabled_tools` names it, but the server does not offer it")]
+    NotOffered,
+}
+
+/// Why a model provider would reject an input schema.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum SchemaError {
+    #[error("its `type` is not `object`")]
+    NotAnObject,
+    #[error("`{0}` is not allowed at the top level")]
+    TopLevelKeyword(&'static str),
+    #[error("its `properties` is not an object")]
+    InvalidProperties,
+    #[error("it is larger than {max} bytes")]
+    TooLarge { max: usize },
+}
+
+/// A tool that is left out. The others stay usable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpToolFailure {
+    server: NamespaceId,
+    tool: String,
+    reason: McpToolError,
+}
+
+impl McpToolFailure {
+    pub(super) fn new(
+        server: NamespaceId,
+        wire_name: &str,
+        reason: impl Into<McpToolError>,
+    ) -> Self {
+        Self {
+            server,
+            tool: visible_excerpt(wire_name, MAX_SHOWN_NAME_BYTES),
+            reason: reason.into(),
+        }
+    }
+
+    pub fn server(&self) -> &NamespaceId {
+        &self.server
+    }
+
+    /// The wire name, for display only.
+    pub fn tool(&self) -> &str {
+        &self.tool
+    }
+
+    pub fn reason(&self) -> &McpToolError {
+        &self.reason
+    }
+}
+
+impl fmt::Display for McpToolFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "tool `{}` of MCP server `{}`: {}",
+            self.tool, self.server, self.reason
+        )
+    }
+}

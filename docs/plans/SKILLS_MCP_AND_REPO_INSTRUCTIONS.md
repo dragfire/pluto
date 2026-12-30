@@ -2,7 +2,7 @@
 
 ## Status
 
-**Phases 1 to 4 are implemented.**
+**Phases 1 to 4 and slice 5.1 are implemented.**
 This plan defines the approved design and implementation gates. The `rmcp`
 3.17.1 and ACP schema 1.5.0 adapter details were checked against their pinned
 source. The path policy applies in the TUI, `pluto run`, and ACP. The
@@ -1870,11 +1870,11 @@ Domain `McpConnection` stdio connection creation in `mcp/rmcp_client.rs`:
     resolved via `std::env::var` now or `LiteralSecret` literal) — these are
     intentionally provided to the MCP server itself and never filtered through
     `ExecutionPolicy::excluded_environment`.
-  - Stdio frame line bound: set builder max line length to **4 MiB**
-    (`4_194_304` bytes) using
-    `TokioChildProcess::builder(command).max_line_length(4 * 1024 * 1024)`, and
-    `.stderr(Stdio::piped())`. Messages over line cap fail transport read ->
-    error notice, never unbounded allocation.
+  - Stdio frame line bound: set builder max line length to **16 MiB**
+    (`MAX_MESSAGE_BYTES` in the adapter) using
+    `TokioChildProcess::builder(command).max_line_length(MAX_MESSAGE_BYTES)`, and
+    `.stderr(Stdio::piped())`. A message over the line cap fails its call and
+    leaves the connection open, never unbounded allocation.
   - `process_tree_cleanup(true)` kept default (explicit call to make intent
     obvious). Stderr: `.stderr(Stdio::piped())`, spawn via builder `spawn()`
     returns `(proc, Some(stderr))` — spawn dedicated tokio task continuously
@@ -2993,7 +2993,7 @@ plan and its tests before code changes land.
    for calls to already-authorized servers but never trusts project config.
 3. **External API verification:** `rmcp` is pinned to `=3.17.1`. Build stdio
    clients with `TokioChildProcess::builder(command)` and set the line bound with
-   `TokioChildProcessBuilder::max_line_length(4 * 1024 * 1024)`. Its
+   `TokioChildProcessBuilder::max_line_length(16 * 1024 * 1024)`. Its
    `CallToolResult.content` is a `Vec<ContentBlock>` with `Text`, `Image`,
    `Audio`, `Resource`, and `ResourceLink` variants. Map resource contents
    exhaustively, including text and blob resource variants. Non-text output

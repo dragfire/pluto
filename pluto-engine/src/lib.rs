@@ -10,6 +10,7 @@ pub mod instructions;
 #[cfg(test)]
 mod log_capture;
 mod markup;
+pub mod mcp;
 pub mod models;
 pub mod persist;
 pub(crate) mod pinned;
