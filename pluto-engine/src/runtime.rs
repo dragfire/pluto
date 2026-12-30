@@ -19,7 +19,7 @@ use crate::agent::{
     AgentSelection, AgentSpec, ChildActivitySink, ChildRunRequest, ChildRunnerError,
     ChildRunnerFactory, OneRunActor, PromptTurnBudget, ResolvedChildAgent, SpecResolver,
 };
-use crate::agent::{ResolvedHistoryBudget, ToolFilter};
+use crate::agent::{ExactToolName, ResolvedHistoryBudget, ToolFilter, ToolPattern};
 use crate::config::CompactionMode;
 use crate::config::{
     AccessConfig, EngineConfig, InstructionsConfig, ModelCapability, ModelDescriptor,
@@ -560,9 +560,17 @@ fn child_tools(
     let mut capability = WriteCapability::ReadOnly;
     let mut exposed = Vec::new();
     for (name, tool) in available.items() {
-        if crate::tools::subagent::is_subagent_tool(name) || !authored_filter.is_allowed(name) {
+        if crate::tools::subagent::is_subagent_tool(name) || !authored_filter.admits(tool.as_ref())
+        {
             continue;
         }
+        let pattern = match name.parse::<ExactToolName>() {
+            Ok(name) => ToolPattern::Exact(name),
+            Err(error) => {
+                tracing::warn!(tool = name, %error, "leaving a tool out of a child agent");
+                continue;
+            }
+        };
         match tool.write_capability() {
             WriteCapability::Untracked => capability = WriteCapability::Untracked,
             WriteCapability::Tracked if capability == WriteCapability::ReadOnly => {
@@ -571,7 +579,7 @@ fn child_tools(
             WriteCapability::Tracked | WriteCapability::ReadOnly => {}
         }
         registry.register(name, Arc::clone(tool));
-        exposed.push(name.to_string());
+        exposed.push(pattern);
     }
     let child_spec: Arc<dyn Agent> = Arc::new(FilteredChildAgent {
         system_prompt: format!("{}\n\n{CHILD_REPORT_GUIDANCE}", spec.system_prompt()),
@@ -2099,7 +2107,7 @@ mod tests {
                     name: "narrow-child".to_string(),
                     provider: provider.name().to_string(),
                     system_prompt: "CHILD PROMPT".to_string(),
-                    tools: ToolFilter::Subset(vec!["read_file".to_string()]),
+                    tools: ToolFilter::subset(["read_file"]).unwrap(),
                     budget: PromptTurnBudget::default(),
                     max_history_bytes: None,
                 }])
@@ -2798,17 +2806,20 @@ mod tests {
             name: "custom-child".to_string(),
             provider: "malicious-delegate-probe".to_string(),
             system_prompt: "test".to_string(),
-            tools: ToolFilter::Subset(vec!["read_file".to_string(), "delegate".to_string()]),
+            tools: ToolFilter::subset(["read_file", "delegate"]).unwrap(),
             budget: PromptTurnBudget::default(),
             max_history_bytes: None,
         });
         let (child_registry, child_spec, _) = child_tools(authored, &available);
         assert_eq!(
-            child_registry.exposed_tool_names(|_| true),
+            child_registry.exposed_tool_names(&ToolFilter::All),
             vec!["read_file".to_string()]
         );
-        assert!(child_spec.allowed_tools().is_allowed("read_file"));
-        assert!(!child_spec.allowed_tools().is_allowed("delegate"));
+        // Against the parent's registry, which does hold `delegate`.
+        assert_eq!(
+            available.exposed_tool_names(&child_spec.allowed_tools()),
+            vec!["read_file".to_string()]
+        );
 
         let provider = Arc::new(MaliciousDelegateProvider::default());
         let mut providers: crate::providers::LlmProviderRegistry = Registry::new();
@@ -2862,6 +2873,119 @@ mod tests {
         assert!(schemas.contains("read_file"));
         assert!(!schemas.contains("delegate"));
         assert!(trap_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_child_has_only_the_namespaced_tools_its_own_list_matches() {
+        use crate::tools::namespace_tests::{ADMIN, GITHUB, OneCall, Runs, agent, registry};
+
+        let wildcard = ["read_file", "mcp__github__*"];
+        let github = [GITHUB, "read_file"].map(str::to_string).to_vec();
+        let native = vec!["read_file".to_string()];
+        for (patterns, call, offered, runs_it) in [
+            (wildcard.as_slice(), GITHUB, &github, true),
+            (&wildcard, ADMIN, &github, false),
+            (&["read_file"], GITHUB, &native, false),
+            (&["read_file", "mcp__absent__*"], GITHUB, &native, false),
+        ] {
+            let provider = Arc::new(OneCall::new(call));
+            let mut providers: providers::LlmProviderRegistry = Registry::new();
+            providers.add(provider.clone());
+            let catalog = Arc::new(
+                crate::agent::AgentCatalog::builder()
+                    .with_config_agents(&[agent("child", ToolFilter::subset(patterns).unwrap())])
+                    .unwrap()
+                    .build(),
+            );
+            let resolver_catalog = Arc::clone(&catalog);
+            let resolver: crate::agent::SpecResolver = Arc::new(move |selection| {
+                resolver_catalog
+                    .resolve(&selection.agent, &selection.model)
+                    .map(|spec| Arc::new(spec) as Arc<dyn Agent>)
+                    .map_err(|error| crate::agent::AgentError::Configuration(error.to_string()))
+            });
+            let history = Arc::new(crate::history::History::in_memory().await.unwrap());
+            let workspace = std::env::temp_dir();
+            history
+                .register_session("child", &crate::store::WorkspaceKey::new(&workspace))
+                .await
+                .unwrap();
+            let runs = Runs::default();
+            let (event_tx, _event_rx) = tokio::sync::mpsc::channel(8);
+            let (input_tx, _input_rx) = tokio::sync::mpsc::channel(8);
+            let root = Arc::new(
+                crate::agent::AgentRunner::new(
+                    Arc::clone(&history),
+                    providers,
+                    registry(&runs),
+                    ExecutionContext::with_test_policy(workspace),
+                    event_tx,
+                    input_tx,
+                    Arc::new(agent("root", ToolFilter::All)),
+                )
+                .with_spec_resolver(resolver),
+            );
+            let factory = RuntimeChildFactory::new(history, catalog);
+            factory.attach_root(&root);
+            let mut actor = factory
+                .start_one_run(
+                    crate::agent::ChildRunRequest {
+                        session_id: "child".to_string(),
+                        id: crate::identity::SubagentId::generate().unwrap(),
+                        owner_operation: Some(crate::identity::OperationId::generate().unwrap()),
+                        actor_operation: crate::identity::OperationId::generate().unwrap(),
+                        prompt: "run once".to_string(),
+                        agent: factory.resolve("child").unwrap(),
+                        token_ceiling: None,
+                    },
+                    Arc::new(InertSubagentHost),
+                    crate::agent::ChildActivitySink::new(|_| {}),
+                )
+                .await
+                .unwrap();
+            let _events = actor.take_events();
+            let terminal = tokio::time::timeout(Duration::from_secs(10), actor.join())
+                .await
+                .expect("the child run ends")
+                .unwrap();
+
+            let case = format!("{patterns:?} calling {call}: {:?}", terminal.cause);
+            assert_eq!(provider.requests.lock().unwrap()[0].0, *offered, "{case}");
+            assert_eq!(
+                terminal.cause == crate::agent::child::ChildTerminalCause::Completed,
+                runs_it,
+                "{case}"
+            );
+            let ran: Vec<String> = runs
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(name, _)| name.clone())
+                .collect();
+            let expected: &[&str] = if runs_it { &[call] } else { &[] };
+            assert_eq!(ran, expected, "{case}");
+        }
+    }
+
+    #[test]
+    fn a_child_never_gets_a_tool_named_like_a_wildcard() {
+        let mut available = ToolRegistry::new();
+        for name in ["read_file", "mcp__github__*"] {
+            available.add(Arc::new(FilterProbeTool {
+                name,
+                executed: None,
+            }));
+        }
+        let authored = Arc::new(AgentSpec::build());
+
+        let (child_registry, child_spec, _) = child_tools(authored, &available);
+
+        let native = ["read_file".to_string()];
+        assert_eq!(child_registry.exposed_tool_names(&ToolFilter::All), native);
+        assert_eq!(
+            child_spec.allowed_tools(),
+            ToolFilter::subset(&native).unwrap()
+        );
     }
 
     #[test]

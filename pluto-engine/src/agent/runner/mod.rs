@@ -46,6 +46,7 @@ use super::protocol::{
     AgentEvent, AgentInput, AgentState, ApprovalDecision, CompactionFailure, SteerRequest,
 };
 use super::spec::{Agent, ToolFilter};
+use super::tool_pattern::ToolPattern;
 use super::{AgentError, Result};
 use crate::agent::child::ChildActivitySink;
 use crate::agent::child::SubagentRuntimeBridge;
@@ -573,12 +574,17 @@ impl AgentRunner {
                 self.spec().provider_id()
             )));
         }
-        if let ToolFilter::Subset(names) = self.spec().allowed_tools() {
-            for name in names {
+        if let ToolFilter::Subset(patterns) = self.spec().allowed_tools() {
+            for pattern in patterns {
+                let name = match &pattern {
+                    ToolPattern::Exact(name) => name.as_str(),
+                    // The extension behind a namespace may have failed to start.
+                    ToolPattern::NamespaceAll { .. } => continue,
+                };
                 // Registered only when there is a skill, so naming one is not
                 // an error without.
-                let absent_skill_tool = SKILL_TOOL_NAMES.contains(&name.as_str());
-                if self.tools.get(&name).is_none() && !absent_skill_tool {
+                let absent_skill_tool = SKILL_TOOL_NAMES.contains(&name);
+                if self.tools.get(name).is_none() && !absent_skill_tool {
                     return Err(AgentError::Configuration(format!(
                         "agent '{}' allows unregistered tool '{}'",
                         self.spec().name(),
@@ -588,6 +594,12 @@ impl AgentRunner {
             }
         }
         Ok(())
+    }
+
+    /// Whether the active agent may call `name`. Every check of a model's call
+    /// goes through here.
+    fn may_call(&self, name: &str) -> bool {
+        self.spec().allowed_tools().admits_call(&self.tools, name)
     }
 
     fn validate_model_tool_calls(&self, calls: &[ToolCall]) -> Result<()> {
@@ -604,7 +616,7 @@ impl AgentRunner {
                     call.id.as_str()
                 )));
             }
-            if !self.spec().allowed_tools().is_allowed(&call.name) {
+            if !self.may_call(&call.name) {
                 return Err(AgentError::Configuration(format!(
                     "agent '{}' cannot use tool '{}'",
                     self.spec().name(),

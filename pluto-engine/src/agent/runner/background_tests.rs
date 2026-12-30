@@ -287,26 +287,26 @@ fn single_bg_job(
 
 #[test]
 fn tool_filter_companion_rules() {
-    let filter = ToolFilter::Subset(vec!["bash".to_string()]);
-    assert!(filter.is_allowed("bash"));
-    assert!(filter.is_allowed("bash_output"));
-    assert!(filter.is_allowed("bash_kill"));
-
-    let only_output = ToolFilter::Subset(vec!["bash_output".to_string()]);
-    assert!(only_output.is_allowed("bash_output"));
-    assert!(!only_output.is_allowed("bash"));
-    assert!(!only_output.is_allowed("bash_kill"));
-
-    let only_kill = ToolFilter::Subset(vec!["bash_kill".to_string()]);
-    assert!(only_kill.is_allowed("bash_kill"));
-    assert!(!only_kill.is_allowed("bash"));
-    assert!(!only_kill.is_allowed("bash_output"));
-
-    let other = ToolFilter::Subset(vec!["read_file".to_string()]);
-    assert!(!other.is_allowed("bash_output"));
-    assert!(!other.is_allowed("bash_kill"));
-    assert!(ToolFilter::All.is_allowed("bash_output"));
-    assert!(ToolFilter::All.is_allowed("bash_kill"));
+    let shell = ["bash", "bash_output", "bash_kill"];
+    let subset = |names: &[&str]| ToolFilter::subset(names).unwrap();
+    // The rule holds for a call to a tool the registry lacks, too.
+    for registry in [crate::tools::build_registry(), Default::default()] {
+        for (filter, expected) in [
+            (subset(&["bash"]), shell.as_slice()),
+            (subset(&["bash_output"]), &["bash_output"]),
+            (subset(&["bash_kill"]), &["bash_kill"]),
+            (subset(&["read_file"]), &[]),
+            (subset(&["mcp__bash__*"]), &[]),
+            (ToolFilter::All, &shell),
+            (ToolFilter::None, &[]),
+        ] {
+            let admitted: Vec<&str> = shell
+                .into_iter()
+                .filter(|name| filter.admits_call(&registry, name))
+                .collect();
+            assert_eq!(admitted, expected, "{filter:?}");
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -487,7 +487,7 @@ async fn subset_with_bash_runs_bash_output_companion() {
             Step::Calls(vec![("bash_output", json!({}))]),
             Step::Text("filtered end"),
         ],
-        ToolFilter::Subset(vec!["bash".to_string()]),
+        ToolFilter::subset(["bash"]).unwrap(),
         true,
     )
     .await;
@@ -519,7 +519,7 @@ async fn subset_with_only_bash_output_does_not_allow_bash() {
             "bash",
             json!({"command": "echo nope", "execution": "host", "run_in_background": true}),
         )])],
-        ToolFilter::Subset(vec!["bash_output".to_string()]),
+        ToolFilter::subset(["bash_output"]).unwrap(),
         true,
     )
     .await;

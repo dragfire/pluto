@@ -31,7 +31,7 @@ use crate::identity::OperationId;
 use crate::instructions::Attachment;
 use crate::providers::{ProviderError, ProviderTimeoutPhase, StreamEvent, ToolCall, ToolCallId};
 use crate::store::HistoryStore as _;
-use crate::tools::TouchedFile;
+use crate::tools::{FilteredToolView, TouchedFile};
 use std::sync::Mutex;
 /// File-producing tool calls can stream thousands of argument fragments. A
 /// heartbeat keeps the frontend's volatile preparation state fresh without
@@ -665,8 +665,8 @@ impl AgentRunner {
     /// the outcome back on the input channel.
     ///
     /// `run_loop` guarantees that only allowed tool calls reach this method
-    /// (filtered via `self.spec().allowed_tools().is_allowed(name)` before
-    /// spawning). No permission check is performed here.
+    /// (filtered via `may_call` before spawning). No permission check is
+    /// performed here.
     ///
     /// A failed call is not a failed turn: the error is saved as the tool
     /// message the model will read, so it can correct itself on the next turn
@@ -698,6 +698,10 @@ impl AgentRunner {
                 })
                 .await?;
 
+                let offered = FilteredToolView::new(&this.tools, &this.spec().allowed_tools())
+                    .exposed_names()
+                    .map(str::to_string)
+                    .collect();
                 let result = this
                     .tools
                     .execute_invocation(
@@ -707,7 +711,7 @@ impl AgentRunner {
                         crate::tools::ToolInvocation {
                             occurrence: Some(occurrence),
                             operation_id: Some(operation_id),
-                            offered: Some(this.spec().allowed_tools()),
+                            offered: Some(offered),
                         },
                     )
                     .await;

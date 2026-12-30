@@ -2209,7 +2209,7 @@ mod tests {
         use strum::IntoEnumIterator;
 
         let root = pluto_engine::tools::build_registry();
-        let mut registered = root.exposed_tool_names(|_| true);
+        let mut registered = root.exposed_tool_names(&pluto_engine::agent::ToolFilter::All);
         // The subagent tools are registered by `register_tools`, which needs a
         // live host, so `build_registry` does not contain them. Their names are
         // published as constants that each `Named::name()` returns, and the

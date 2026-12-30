@@ -1,6 +1,7 @@
 //! `load_skill` and `read_skill_file`. Neither touches the read ledger: a skill
 //! is not a workspace file, and a trimmed result can simply be asked for again.
 
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
@@ -11,7 +12,6 @@ use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::agent::ToolFilter;
 use crate::markup::{escape_attribute, escape_path, escape_xml};
 use crate::registry::Named;
 use crate::skills::{
@@ -147,9 +147,9 @@ fn sandbox_note(
 fn render_skill(
     entry: &SkillEntry,
     ctx: &ExecutionContext,
-    filter: Option<&ToolFilter>,
+    exposed: Option<&BTreeSet<String>>,
 ) -> Result<String> {
-    let allowed = |name| filter.is_some_and(|filter| filter.is_allowed(name));
+    let allowed = |name| exposed.is_some_and(|names| names.contains(name));
     let offered = Offered {
         bash: allowed(BASH_TOOL_NAME),
         read_files: allowed(READ_SKILL_FILE_TOOL_NAME),

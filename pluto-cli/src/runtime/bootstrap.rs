@@ -424,6 +424,10 @@ pub(super) fn load_agent_catalog(
         .context("failed to load [[agents]] from config.toml")?
         .with_directory(&agents_dir)
         .with_context(|| format!("failed to load agents from {}", agents_dir.display()))?;
+    for rejected in &config.rejected_agents {
+        tracing::warn!(reason = %rejected, "skipping a configured agent");
+        eprintln!("pluto: skipping a configured agent: {rejected}");
+    }
     // Discovered files fail individually. Editing an unused agent must not
     // stop the default one launching, so each is reported and the rest stay
     // usable — a requested one that is broken still fails below.

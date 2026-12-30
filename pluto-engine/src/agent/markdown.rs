@@ -12,7 +12,7 @@ use serde::Deserialize;
 
 use super::budget::PromptTurnBudget;
 use super::catalog::{AgentCatalogError, AgentDefinition, AgentSource};
-use super::spec::{AgentSpec, ToolFilter};
+use super::spec::{AgentSpec, AuthoredToolFilter, ToolFilter};
 
 /// The fence that opens and closes the frontmatter block. `+++` rather than
 /// `---`: the block is TOML, and `---` is the YAML convention. Using the wrong
@@ -41,7 +41,7 @@ struct Frontmatter {
     #[serde(default)]
     description: Option<String>,
     #[serde(default)]
-    tools: ToolFilter,
+    tools: AuthoredToolFilter,
     #[serde(default)]
     budget: PromptTurnBudget,
     #[serde(default)]
@@ -63,6 +63,12 @@ pub(super) fn parse(
             path: path.to_path_buf(),
             source: error,
         })?;
+    let tools = ToolFilter::try_from(frontmatter.tools).map_err(|reason| {
+        AgentCatalogError::InvalidTools {
+            path: path.to_path_buf(),
+            reason,
+        }
+    })?;
 
     let body = body.trim();
     if body.is_empty() {
@@ -107,7 +113,7 @@ pub(super) fn parse(
             // independent axes.
             provider: frontmatter.provider.unwrap_or_default(),
             system_prompt: body.to_string(),
-            tools: frontmatter.tools,
+            tools,
             budget: frontmatter.budget,
             max_history_bytes: frontmatter.max_history_bytes,
         },
@@ -242,10 +248,7 @@ mod tests {
         let spec = definition.spec();
         assert_eq!(spec.provider, "openrouter");
         assert_eq!(spec.system_prompt, "You review code.");
-        assert_eq!(
-            spec.tools,
-            ToolFilter::Subset(vec!["read_file".to_string()])
-        );
+        assert_eq!(spec.tools, ToolFilter::subset(["read_file"]).unwrap());
         assert_eq!(spec.budget.max_model_requests.get(), 40);
         assert_eq!(
             spec.budget.max_total_tokens.map(NonZeroU64::get),

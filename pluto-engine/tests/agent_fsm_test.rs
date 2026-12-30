@@ -239,11 +239,7 @@ fn resolves_built_in_and_custom_agents() {
     let plan = resolve_agent("plan", "configured-provider", &[]).unwrap();
     assert_eq!(
         plan.tools,
-        ToolFilter::Subset(vec![
-            "read_file".to_string(),
-            "list_directory".to_string(),
-            "search_files".to_string(),
-        ])
+        ToolFilter::subset(["read_file", "list_directory", "search_files"]).unwrap()
     );
 
     let custom = AgentSpec {
@@ -1144,22 +1140,27 @@ mod run_loop_integration {
 
     #[test]
     fn tool_filter_all_allows_everything() {
-        assert!(ToolFilter::All.is_allowed("bash"));
-        assert!(ToolFilter::All.is_allowed("anything"));
+        let registry = pluto_engine::tools::build_registry();
+        assert!(ToolFilter::All.admits_call(&registry, "bash"));
+        assert!(ToolFilter::All.admits_call(&registry, "anything"));
     }
 
     #[test]
     fn tool_filter_none_allows_nothing() {
-        assert!(!ToolFilter::None.is_allowed("bash"));
-        assert!(!ToolFilter::None.is_allowed("anything"));
+        let registry = pluto_engine::tools::build_registry();
+        assert!(!ToolFilter::None.admits_call(&registry, "bash"));
+        assert!(!ToolFilter::None.admits_call(&registry, "anything"));
     }
 
     #[test]
     fn tool_filter_subset_allows_only_listed() {
-        let f = ToolFilter::Subset(vec!["read_file".into(), "bash".into()]);
-        assert!(f.is_allowed("read_file"));
-        assert!(f.is_allowed("bash"));
-        assert!(!f.is_allowed("edit_file"));
+        let registry = pluto_engine::tools::build_registry();
+        let f = ToolFilter::subset(["read_file", "bash", "unregistered"]).unwrap();
+        assert!(f.admits_call(&registry, "read_file"));
+        assert!(f.admits_call(&registry, "bash"));
+        assert!(f.admits_call(&registry, "unregistered"));
+        assert!(!f.admits_call(&registry, "edit_file"));
+        assert!(!f.admits_call(&registry, "anything"));
     }
 
     #[tokio::test]
@@ -1777,7 +1778,7 @@ tools = ["read_file", "bash"]
         let spec: AgentSpec = toml::from_str(toml).unwrap();
         assert_eq!(
             spec.tools,
-            ToolFilter::Subset(vec!["read_file".into(), "bash".into()])
+            ToolFilter::subset(["read_file", "bash"]).unwrap()
         );
     }
 
@@ -4195,7 +4196,7 @@ tools = "maybe"
                         "reader",
                         "mock",
                         1,
-                        ToolFilter::Subset(vec!["read_file".to_string()]),
+                        ToolFilter::subset(["read_file"]).unwrap(),
                     )),
                     other => Err(format!("unknown agent: {other}").into()),
                 }

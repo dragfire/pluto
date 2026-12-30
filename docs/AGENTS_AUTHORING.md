@@ -54,9 +54,8 @@ The same rule is what rejects the removed `max_turns` key.
 
 ### Shell and background tool access
 
-`ToolFilter::is_allowed` treats shell access and its background companions as
-a unit when filtering a `Subset`, while still letting you allow a companion
-alone:
+`ToolFilter` treats shell access and its background companions as a unit when
+filtering a `Subset`, while still letting you allow a companion alone:
 
 | `tools` setting | `bash` | `bash_output` | `bash_kill` |
 |---|---|---|---|

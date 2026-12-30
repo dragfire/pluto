@@ -1,7 +1,11 @@
 use serde::{Deserialize, Serialize};
 
 use super::budget::PromptTurnBudget;
+use super::tool_pattern::{ExactToolName, ToolFilterError, ToolPattern};
 use super::{DEFAULT_MAX_HISTORY_BYTES, ResolvedHistoryBudget};
+use crate::tools::background::is_bash_companion_tool;
+use crate::tools::bash::BASH_TOOL_NAME;
+use crate::tools::{Tool, ToolOrigin, ToolRegistry};
 
 // ---------------------------------------------------------------------------
 // Agent behavior specification (trait + TOML adapter)
@@ -20,30 +24,75 @@ pub enum ToolFilter {
     /// Agent may use all registered tools.
     #[default]
     All,
-    /// Agent may use only the named tools.
-    Subset(Vec<String>),
+    /// Agent may use only the tools these patterns match.
+    Subset(Vec<ToolPattern>),
     /// Agent may not use any tools.
     None,
 }
 
 impl ToolFilter {
-    /// Returns true if the named tool is permitted by this filter.
+    /// Parse a tool list as an agent definition writes it.
+    pub fn subset<S: AsRef<str>>(
+        patterns: impl IntoIterator<Item = S>,
+    ) -> std::result::Result<Self, ToolFilterError> {
+        patterns
+            .into_iter()
+            .map(|pattern| pattern.as_ref().parse())
+            .collect::<std::result::Result<_, _>>()
+            .map(Self::Subset)
+    }
+
+    /// Whether an agent with this filter has `tool`.
+    pub fn admits(&self, tool: &dyn Tool) -> bool {
+        self.matches(tool.name(), &tool.origin())
+    }
+
+    /// Whether an agent with this filter may call `name`.
     ///
-    /// A subset containing `"bash"` also permits the two bash background-job
-    /// companion tools (`bash_output` and `bash_kill`): arbitrary shell access
-    /// already subsumes reading or stopping the caller's processes, and one
-    /// predicate keeps schemas, model-call validation, and child filters aligned.
-    pub fn is_allowed(&self, tool_name: &str) -> bool {
+    /// A name missing from `registry` has no origin, so no wildcard matches it.
+    /// One that `"all"` or an exact entry covers is admitted, and the call then
+    /// fails as an unknown tool, which the model can recover from.
+    pub fn admits_call(&self, registry: &ToolRegistry, name: &str) -> bool {
+        match registry.get(name) {
+            Some(tool) => self.admits(tool.as_ref()),
+            None => self.matches(name, &ToolOrigin::Native),
+        }
+    }
+
+    /// Private because a name alone cannot answer a namespace wildcard.
+    ///
+    /// `"bash"` also permits its background-job companions: shell access already
+    /// subsumes reading or stopping the caller's processes.
+    fn matches(&self, name: &str, origin: &ToolOrigin) -> bool {
         match self {
             ToolFilter::All => true,
             ToolFilter::None => false,
-            ToolFilter::Subset(names) => {
-                names.iter().any(|n| n == tool_name)
-                    || (names
-                        .iter()
-                        .any(|n| n == crate::tools::bash::BASH_TOOL_NAME)
-                        && crate::tools::background::is_bash_companion_tool(tool_name))
+            ToolFilter::Subset(patterns) => {
+                let listed = |name| patterns.iter().any(|pattern| pattern.matches(name, origin));
+                listed(name) || (is_bash_companion_tool(name) && listed(BASH_TOOL_NAME))
             }
+        }
+    }
+}
+
+/// A `tools` value whose patterns are not parsed yet, for a caller that reports
+/// a [`ToolFilterError`] itself instead of through a deserializer.
+#[derive(Debug, Default)]
+pub(crate) enum AuthoredToolFilter {
+    #[default]
+    All,
+    None,
+    List(Vec<String>),
+}
+
+impl TryFrom<AuthoredToolFilter> for ToolFilter {
+    type Error = ToolFilterError;
+
+    fn try_from(authored: AuthoredToolFilter) -> std::result::Result<Self, Self::Error> {
+        match authored {
+            AuthoredToolFilter::All => Ok(Self::All),
+            AuthoredToolFilter::None => Ok(Self::None),
+            AuthoredToolFilter::List(patterns) => Self::subset(patterns),
         }
     }
 }
@@ -56,7 +105,9 @@ impl Serialize for ToolFilter {
         match self {
             ToolFilter::All => serializer.serialize_str("all"),
             ToolFilter::None => serializer.serialize_str("none"),
-            ToolFilter::Subset(names) => names.serialize(serializer),
+            ToolFilter::Subset(patterns) => {
+                serializer.collect_seq(patterns.iter().map(ToolPattern::to_string))
+            }
         }
     }
 }
@@ -66,12 +117,23 @@ impl<'de> Deserialize<'de> for ToolFilter {
     where
         D: serde::Deserializer<'de>,
     {
+        AuthoredToolFilter::deserialize(deserializer)?
+            .try_into()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+impl<'de> Deserialize<'de> for AuthoredToolFilter {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
         use serde::de;
 
         struct ToolFilterVisitor;
 
         impl<'de> de::Visitor<'de> for ToolFilterVisitor {
-            type Value = ToolFilter;
+            type Value = AuthoredToolFilter;
 
             fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
                 formatter.write_str(r#"a string ("all" or "none") or a list of tool names"#)
@@ -82,8 +144,8 @@ impl<'de> Deserialize<'de> for ToolFilter {
                 E: de::Error,
             {
                 match value {
-                    "all" => Ok(ToolFilter::All),
-                    "none" => Ok(ToolFilter::None),
+                    "all" => Ok(AuthoredToolFilter::All),
+                    "none" => Ok(AuthoredToolFilter::None),
                     _ => Err(de::Error::custom(format!(
                         r#"unknown tool filter "{value}", expected "all" or "none" or a list of tool names"#
                     ))),
@@ -98,7 +160,7 @@ impl<'de> Deserialize<'de> for ToolFilter {
                 while let Some(name) = seq.next_element::<String>()? {
                     names.push(name);
                 }
-                Ok(ToolFilter::Subset(names))
+                Ok(AuthoredToolFilter::List(names))
             }
         }
 
@@ -271,6 +333,11 @@ impl AgentSpec {
     /// Built-in "plan" agent — repository inspection without mutation.
     /// Unpinned for the same reason as [`AgentSpec::build`].
     pub fn plan() -> Self {
+        const TOOLS: [ExactToolName; 3] = [
+            ExactToolName::literal("read_file"),
+            ExactToolName::literal("list_directory"),
+            ExactToolName::literal("search_files"),
+        ];
         Self {
             name: "plan".to_string(),
             provider: String::new(),
@@ -278,11 +345,7 @@ impl AgentSpec {
                 "You are a software architecture planner. Analyze the request and produce a concrete implementation plan without modifying the workspace. Your final response must end with an H2 section exactly titled `## Implementation Plan`. Put the complete, decision-ready plan in that section, and include nothing after it. Do not use that handoff format for intermediate responses; finalize the plan only when it is complete. {}",
                 Self::TOOL_BATCHING_GUIDANCE
             ),
-            tools: ToolFilter::Subset(vec![
-                "read_file".to_string(),
-                "list_directory".to_string(),
-                "search_files".to_string(),
-            ]),
+            tools: ToolFilter::Subset(TOOLS.map(ToolPattern::Exact).to_vec()),
             budget: PromptTurnBudget::default(),
             max_history_bytes: None,
         }
@@ -300,6 +363,36 @@ mod tests {
             AgentSpec::plan().system_prompt,
         ] {
             assert!(prompt.contains(AgentSpec::TOOL_BATCHING_GUIDANCE));
+        }
+    }
+
+    #[test]
+    fn a_filter_reads_back_as_it_was_written() {
+        for authored in [
+            r#""all""#,
+            r#""none""#,
+            "[]",
+            r#"["read_file","bash","read_file"]"#,
+            r#"["mcp__github__admin__*","mcp__github__echo","mcp__a__*"]"#,
+        ] {
+            let filter: ToolFilter = serde_json::from_str(authored).unwrap();
+            let written = serde_json::to_string(&filter).unwrap();
+            assert_eq!(written, authored);
+            assert_eq!(
+                serde_json::from_str::<ToolFilter>(&written).unwrap(),
+                filter
+            );
+        }
+    }
+
+    #[test]
+    fn a_bad_pattern_fails_deserialization_and_is_quoted() {
+        for pattern in ["*", "read_*", "mcp__*", "mcp____*"] {
+            let error =
+                serde_json::from_value::<ToolFilter>(serde_json::json!(["read_file", pattern]))
+                    .unwrap_err()
+                    .to_string();
+            assert!(error.contains(&format!("`{pattern}`")), "{error}");
         }
     }
 }

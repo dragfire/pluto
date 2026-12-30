@@ -26,6 +26,7 @@ mod resolve;
 mod runner;
 mod spec;
 pub(crate) mod subagent;
+mod tool_pattern;
 
 pub use budget::{
     BudgetKind, BudgetUsage, BudgetWarning, DEFAULT_MAX_ACTIVE_SECS, DEFAULT_MAX_MODEL_REQUESTS,
@@ -55,11 +56,13 @@ pub use protocol::{
 };
 pub use resolve::resolve_agent;
 pub use runner::{AgentRunner, AgentSelection, SpecResolver};
+pub(crate) use spec::AuthoredToolFilter;
 pub use spec::{Agent, AgentSpec, RESERVED_AGENTS, ToolFilter};
 pub use subagent::{
     SUBAGENT_DRAIN_TIMEOUT, SUBAGENT_JOIN_TIMEOUT, SubagentOccupancySnapshot,
     SubagentRuntimeHandle, SupervisorDrainReport,
 };
+pub use tool_pattern::{ExactToolName, ToolFilterError, ToolPattern};
 
 pub use crate::context::{BYTES_PER_TOKEN, DEFAULT_MAX_HISTORY_BYTES, ResolvedHistoryBudget};
 

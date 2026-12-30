@@ -2667,7 +2667,7 @@ async fn child_approval_ids_bind_to_each_persisted_assistant_batch() {
             name: "child".to_string(),
             provider: "reused-approval-call-probe".to_string(),
             system_prompt: "test".to_string(),
-            tools: crate::agent::ToolFilter::Subset(vec!["bash".to_string()]),
+            tools: crate::agent::ToolFilter::subset(["bash"]).unwrap(),
             budget: crate::agent::PromptTurnBudget::default(),
             max_history_bytes: None,
         }),
@@ -2864,7 +2864,7 @@ async fn child_source_usage_exhausts_shared_cap_while_root_tool_is_active() {
             name: "test".to_string(),
             provider: "token-wake-probe".to_string(),
             system_prompt: "test".to_string(),
-            tools: crate::agent::ToolFilter::Subset(vec!["blocking-tool".to_string()]),
+            tools: crate::agent::ToolFilter::subset(["blocking-tool"]).unwrap(),
             budget: crate::agent::PromptTurnBudget {
                 max_total_tokens: std::num::NonZeroU64::new(10),
                 ..crate::agent::PromptTurnBudget::default()
@@ -3343,7 +3343,7 @@ async fn child_terminal_proposal_uses_the_final_response_not_prior_narration() {
             name: "child".to_string(),
             provider: "child-final-response-probe".to_string(),
             system_prompt: "test".to_string(),
-            tools: crate::agent::ToolFilter::Subset(vec!["invocation_probe".to_string()]),
+            tools: crate::agent::ToolFilter::subset(["invocation_probe"]).unwrap(),
             budget: crate::agent::PromptTurnBudget::default(),
             max_history_bytes: None,
         }),

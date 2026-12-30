@@ -39,7 +39,9 @@ use crate::identity::OperationId;
 use crate::providers::{StopReason, ToolCall, ToolCallId};
 use crate::store::HistoryStore as _;
 use crate::tools::background::MAX_NOTICE_BATCH as MAX_BACKGROUND_NOTICE_BATCH;
-use crate::tools::{BackgroundCommandManager, GrantResolution, GrantScope, PermissionRule};
+use crate::tools::{
+    BackgroundCommandManager, FilteredToolView, GrantResolution, GrantScope, PermissionRule,
+};
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -410,9 +412,7 @@ impl AgentRunner {
         }
 
         if let AgentInput::LlmCompleted { calls, .. } = &input
-            && let Some(call) = calls
-                .iter()
-                .find(|call| !self.spec().allowed_tools().is_allowed(&call.name))
+            && let Some(call) = calls.iter().find(|call| !self.may_call(&call.name))
         {
             let message = format!(
                 "agent '{}' cannot use tool '{}'",
@@ -1046,8 +1046,8 @@ impl AgentRunner {
                 Some(AgentError::Failure(
                     "cannot continue a subagent while the parent turn is active".to_string(),
                 ))
-            } else if !self.spec().allowed_tools().is_allowed("delegate")
-                || self.tools.get("delegate").is_none()
+            } else if !FilteredToolView::new(&self.tools, &self.spec().allowed_tools())
+                .contains("delegate")
             {
                 Some(AgentError::Configuration(
                     "the active agent does not expose the delegate tool required to continue a subagent"

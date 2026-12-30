@@ -79,8 +79,8 @@ child context built by `ExecutionContext::child` clones that manager handle
 while replacing `writer_id` with `WriterId::Subagent`, so background jobs are
 shared across one runtime rather than scoped to one prompt turn or child.
 `build_registry` registers `BashOutputTool` and `BashKillTool` by default next
-to `BashTool`; `ToolFilter::is_allowed` implicitly allows both companions in
-any `ToolFilter::Subset` containing `"bash"`, and also permits naming either
+to `BashTool`; `ToolFilter` implicitly allows both companions in any
+`ToolFilter::Subset` containing `"bash"`, and also permits naming either
 companion alone.
 
 `pluto-cli` additionally depends on `pluto-tui`, which sits beside the flow
@@ -135,9 +135,10 @@ Verified against: `pluto-cli/src/runtime/bootstrap.rs`, `runtime/acp.rs`,
 ## Agent definition and the catalog (verified: `pluto-engine/src/agent/catalog.rs`)
 
 `pluto-engine/src/agent/` separates what an agent *is* from how one *runs*.
-`spec.rs` (`Agent`, `AgentSpec`, `ToolFilter`), `catalog.rs`, `markdown.rs`, and
-`resolve.rs` are the definition half and are frontend-neutral; `runner/`,
-`fsm.rs`, and `protocol.rs` are the runtime half and own channels and tasks.
+`spec.rs` (`Agent`, `AgentSpec`, `ToolFilter`), `tool_pattern.rs`, `catalog.rs`,
+`markdown.rs`, and `resolve.rs` are the definition half and are
+frontend-neutral; `runner/`, `fsm.rs`, and `protocol.rs` are the runtime half
+and own channels and tasks.
 
 `AgentCatalog` is built at bootstrap from four sources, in precedence and cycle
 order: built-ins (`build`, `plan`), `[[agents]]` in `config.toml`,
@@ -498,7 +499,7 @@ operation-owned delegation and host approvals.
 
 There is no broad `SecurityManager`, permission-profile hierarchy, or workspace-trust mode. The actual gates are:
 
-1. **`ToolFilter`** (`agent/spec.rs`, `pub enum ToolFilter { All, Subset(Vec<String>), None }`) — a static, per-`AgentSpec` allowlist checked once, when the model's tool calls arrive. It answers "may this agent type call this tool at all," not "should this specific invocation be allowed to touch this path/run this command." Calls outside the filter fault the whole turn (`run_loop`'s `LlmCompleted` handling, which turns a disallowed call into `LlmFailed`).
+1. **`ToolFilter`** (`agent/spec.rs`, `pub enum ToolFilter { All, Subset(Vec<ToolPattern>), None }`) — a static, per-`AgentSpec` allowlist checked once, when the model's tool calls arrive. A `ToolPattern` is an exact exposed name, or `mcp__<namespace>__*`, which matches tools whose `Tool::origin` is that namespace and never looks at the name. `ToolFilter::admits` is the one predicate; `FilteredToolView`, dispatch validation, and `child_tools` all use it. No tool declares a namespace yet. It answers "may this agent type call this tool at all," not "should this specific invocation be allowed to touch this path/run this command." Calls outside the filter fault the whole turn (`run_loop`'s `LlmCompleted` handling, which turns a disallowed call into `LlmFailed`).
 2. **`ExecutionContext` path confinement** (`tools/context.rs`) — real and enforced for every filesystem tool. `resolve_existing` and `resolve_write_target` both canonicalize the target (`std::fs::canonicalize`), reject paths containing `..` components before that, and then require the canonical result to `starts_with(&self.workspace_root)` (`ensure_in_workspace`). All four fs tools route through this: `read.rs:87`, `edit.rs:54`, `list.rs:74` call `resolve_existing`; `write.rs:69` calls `resolve_write_target`. This is genuine sandboxing for filesystem access — it is the one place the old document's confidence was earned.
 3. **Shell sandbox selection** (`tools/bash.rs`, `tools/sandbox.rs`,
    `tools/context.rs`) — `bash` defaults to `execution = "sandboxed"`. A
@@ -660,7 +661,7 @@ skills::catalog_block                 tools/skills.rs
 
 The two tools are ordinary registry entries, added only when the catalog is not
 empty, so a session without skills sends what it would without the feature.
-`ToolInvocation::offered` carries the caller's tool filter, so a result names no
+`ToolInvocation::offered` carries the caller's exposed names, so a result names no
 tool that agent lacks. `open_file` repeats containment at read time and walks
 the path with `O_NOFOLLOW`, because the directory can change after discovery.
 Neither tool adds a read root or touches the read ledger.

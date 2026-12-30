@@ -4,6 +4,9 @@ pub mod context;
 pub mod diff;
 pub mod fs;
 pub mod grants;
+#[cfg(test)]
+pub(crate) mod namespace_tests;
+mod origin;
 pub mod plan;
 pub mod sandbox;
 pub mod search;
@@ -13,7 +16,7 @@ pub mod subagent;
 mod view;
 pub mod web_search;
 
-use std::{fmt, sync::Arc};
+use std::{collections::BTreeSet, fmt, sync::Arc};
 
 use async_trait::async_trait;
 use serde::de::Error as _;
@@ -21,6 +24,7 @@ use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
+use crate::agent::ToolFilter;
 use crate::providers::{ToolCall, ToolCallArgs};
 use crate::registry::{Named, Registry};
 
@@ -39,6 +43,7 @@ pub use context::{
     MutationSupervisor, TargetBoundary, TargetPath, WorkspacePath,
 };
 pub use grants::{GrantKey, GrantScope, PermissionRule};
+pub use origin::{NamespaceId, NamespaceIdError, ToolOrigin};
 pub use plan::{PlanItem, PlanReport, PlanStatus};
 pub use sandbox::{ExternalRunnerConfig, SandboxBackend};
 pub use session_changes::{ChangeKind, ChangeLedgerHandle, DiffError, DiffOutcome};
@@ -456,14 +461,19 @@ pub enum WriteCapability {
 pub struct ToolInvocation {
     pub occurrence: Option<crate::history::ToolCallOccurrence>,
     pub operation_id: Option<crate::identity::OperationId>,
-    /// The tools of the agent that made the call, when the runtime knows them.
-    pub offered: Option<crate::agent::ToolFilter>,
+    /// Names exposed to the agent that made the call, when the runtime knows
+    /// them.
+    pub offered: Option<BTreeSet<String>>,
 }
 
 #[async_trait]
 pub trait Tool: Named + Send + Sync + fmt::Debug {
     fn description(&self) -> &str;
     fn schema(&self) -> serde_json::Value;
+    /// Decides which namespace wildcards match this tool; its name never does.
+    fn origin(&self) -> ToolOrigin {
+        ToolOrigin::Native
+    }
     fn write_capability(&self) -> WriteCapability {
         WriteCapability::ReadOnly
     }
@@ -509,19 +519,19 @@ pub type ToolRegistry = Registry<dyn Tool>;
 
 impl ToolRegistry {
     pub fn schemas(&self) -> Vec<serde_json::Value> {
-        self.schemas_matching(|_| true)
+        self.schemas_matching(&ToolFilter::All)
     }
 
-    /// Return schemas for tools accepted by `allowed`.
-    pub fn schemas_matching(&self, allowed: impl Fn(&str) -> bool) -> Vec<serde_json::Value> {
-        FilteredToolView::matching(self, allowed).schemas()
+    /// Return schemas for tools `filter` admits.
+    pub fn schemas_matching(&self, filter: &ToolFilter) -> Vec<serde_json::Value> {
+        FilteredToolView::new(self, filter).schemas()
     }
 
     /// Names exposed by the same registry filter used to build provider
     /// schemas. Keeping this derived from the registry, rather than the
     /// configured filter strings, prevents stale claims after a switch.
-    pub fn exposed_tool_names(&self, allowed: impl Fn(&str) -> bool) -> Vec<String> {
-        FilteredToolView::matching(self, allowed)
+    pub fn exposed_tool_names(&self, filter: &ToolFilter) -> Vec<String> {
+        FilteredToolView::new(self, filter)
             .exposed_names()
             .map(str::to_string)
             .collect()
@@ -826,9 +836,8 @@ mod tests {
     #[test]
     fn schema_filter_hides_tools_an_agent_cannot_use() {
         let registry = build_registry();
-        let schemas = registry.schemas_matching(|name| {
-            matches!(name, "read_file" | "list_directory" | "search_files")
-        });
+        let filter = ToolFilter::subset(["read_file", "list_directory", "search_files"]).unwrap();
+        let schemas = registry.schemas_matching(&filter);
         let names = schemas
             .iter()
             .map(|schema| schema["function"]["name"].as_str().unwrap())
@@ -836,12 +845,10 @@ mod tests {
 
         assert_eq!(names, vec!["list_directory", "read_file", "search_files"]);
         assert_eq!(
-            registry.exposed_tool_names(|name| {
-                matches!(name, "read_file" | "list_directory" | "search_files")
-            }),
+            registry.exposed_tool_names(&filter),
             vec!["list_directory", "read_file", "search_files"]
         );
-        assert!(registry.exposed_tool_names(|_| false).is_empty());
+        assert!(registry.exposed_tool_names(&ToolFilter::None).is_empty());
     }
 
     #[test]
@@ -861,7 +868,7 @@ mod tests {
             build_registry_with_web_search(Some(&config), &credentials, reqwest::Client::new())
                 .unwrap();
         let names: Vec<_> = registry
-            .schemas_matching(|name| name == "web_search")
+            .schemas_matching(&ToolFilter::subset(["web_search"]).unwrap())
             .into_iter()
             .map(|schema| schema["function"]["name"].as_str().unwrap().to_string())
             .collect();

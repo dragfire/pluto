@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use super::markdown;
 use super::spec::{AgentSpec, RESERVED_AGENTS, ToolFilter};
+use super::tool_pattern::ToolFilterError;
 
 /// Where a definition came from. Carried past loading because it is what makes
 /// a collision message actionable — "duplicate agent 'reviewer'" is useless
@@ -65,6 +66,11 @@ pub enum AgentCatalogError {
         path: PathBuf,
         #[source]
         source: toml::de::Error,
+    },
+    #[error("agent file {path} has an invalid tools list: {reason}")]
+    InvalidTools {
+        path: PathBuf,
+        reason: ToolFilterError,
     },
     #[error("agent file {path} has an empty body; the body is the system prompt")]
     EmptyBody { path: PathBuf },
@@ -432,6 +438,37 @@ mod tests {
             "the valid file was discarded"
         );
         assert!(catalog.get("build").is_some(), "a built-in was discarded");
+    }
+
+    #[test]
+    fn a_bad_tool_pattern_is_reported_against_its_file_and_spares_the_others() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        write(dir.path(), "a.md", "+++\ntools = [\"read_*\"]\n+++\nA.\n");
+        write(
+            dir.path(),
+            "b.md",
+            "+++\ntools = [\"mcp__github__*\"]\n+++\nB.\n",
+        );
+
+        let builder = AgentCatalog::builder()
+            .with_builtins()
+            .with_directory(dir.path())
+            .expect("a bad pattern is reported, not fatal");
+
+        let [failure] = builder.failures() else {
+            panic!("one failure, not {:?}", builder.failures());
+        };
+        let bad = dir.path().join("a.md");
+        assert_eq!(failure.path, bad);
+        assert!(failure.reason.contains("`read_*`"), "{}", failure.reason);
+        let catalog = builder.build();
+        let names: Vec<_> = catalog.entries().map(AgentDefinition::name).collect();
+        assert_eq!(names, ["build", "plan", "b"]);
+
+        assert!(matches!(
+            AgentCatalog::builder().with_file(&bad),
+            Err(AgentCatalogError::InvalidTools { path, .. }) if path == bad
+        ));
     }
 
     /// The other half of the contract: a file the user *asked* for is a hard

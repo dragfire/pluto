@@ -14,14 +14,10 @@ pub struct FilteredToolView<'a> {
 
 impl<'a> FilteredToolView<'a> {
     pub fn new(registry: &'a ToolRegistry, filter: &ToolFilter) -> Self {
-        Self::matching(registry, |name| filter.is_allowed(name))
-    }
-
-    pub(super) fn matching(registry: &'a ToolRegistry, allowed: impl Fn(&str) -> bool) -> Self {
         Self {
             tools: registry
                 .values()
-                .filter(|tool| allowed(tool.name()))
+                .filter(|tool| filter.admits(tool.as_ref()))
                 .map(|tool| (tool.name(), tool.as_ref()))
                 .collect(),
         }
@@ -110,11 +106,7 @@ mod tests {
         let registry = crate::tools::build_registry();
         let mut registered: Vec<&str> = registry.values().map(|tool| tool.name()).collect();
         registered.sort_unstable();
-        let subset = ToolFilter::Subset(
-            ["read_file", "bash", "not_registered"]
-                .map(str::to_string)
-                .to_vec(),
-        );
+        let subset = ToolFilter::subset(["read_file", "bash", "not_registered"]).unwrap();
 
         for (filter, expected) in [
             (ToolFilter::All, registered.clone()),

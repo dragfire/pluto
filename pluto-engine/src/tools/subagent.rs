@@ -2137,7 +2137,7 @@ mod tests {
         let operation = OperationId::generate().unwrap();
         let (_root, ctx) = context();
         let registry = build_registry(&host, DelegationCapability::operation_only());
-        let names = registry.exposed_tool_names(|_| true);
+        let names = registry.exposed_tool_names(&crate::agent::ToolFilter::All);
         let mut expected_names = SUBAGENT_TOOL_NAMES
             .iter()
             .map(|name| (*name).to_string())

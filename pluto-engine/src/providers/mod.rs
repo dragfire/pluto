@@ -2184,8 +2184,8 @@ mod usable_registry_tests {
             .mount(&server)
             .await;
 
-        let tools =
-            crate::tools::build_registry().schemas_matching(|name| name == "list_directory");
+        let tools = crate::tools::build_registry()
+            .schemas_matching(&crate::agent::ToolFilter::subset(["list_directory"]).unwrap());
         let provider = openai_compatible(
             reqwest::Client::new(),
             &format!("{}/chat/completions", server.uri()),

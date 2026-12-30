@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-use crate::agent::{AgentSpec, PromptTurnBudget};
+use crate::agent::{AgentSpec, AuthoredToolFilter, PromptTurnBudget, ToolFilter, ToolFilterError};
 use crate::credentials::SecretString;
 use crate::toml_diagnostic::RedactedTomlError;
 use crate::tools::ApprovalPolicy;
@@ -63,6 +63,16 @@ pub enum ConfigError {
 
 pub type Result<T> = std::result::Result<T, ConfigError>;
 
+/// An `[[agents]]` entry left out because of its `tools` patterns. The rest of
+/// the configuration stays usable, as it does beside a bad agent file.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("{path}: `{label}.tools` is invalid: {reason}")]
+pub struct RejectedAgent {
+    pub path: PathBuf,
+    pub label: String,
+    pub reason: ToolFilterError,
+}
+
 #[derive(Debug, Deserialize, Default)]
 pub struct EngineConfig {
     /// Defaulted so an empty or partial file still parses: a missing `[agent]`
@@ -92,6 +102,9 @@ pub struct EngineConfig {
     pub tools: ToolsConfig,
     #[serde(default)]
     pub agents: Vec<AgentSpec>,
+    /// The `[[agents]]` entries missing from `agents`, for the host to report.
+    #[serde(skip)]
+    pub rejected_agents: Vec<RejectedAgent>,
     pub log_level: Option<String>,
     #[serde(default)]
     pub runtime: Option<OpenAiRuntimeConfig>,
@@ -1177,17 +1190,20 @@ impl EngineConfig {
         // Two steps, and the two failures are different categories: the
         // document is not TOML, or it is TOML that does not fit. Neither
         // error is rendered — see `toml_diagnostic`.
-        let document: toml::Table =
+        let mut document: toml::Table =
             toml::from_str(&content).map_err(|source| ConfigError::Parse {
                 path: path.clone(),
                 source: RedactedTomlError::syntax(&content, &source),
             })?;
         reject_removed_keys(&path, &document)?;
         reject_invalid_retry(&path, &document)?;
-        let config: EngineConfig = document.try_into().map_err(|source| ConfigError::Parse {
-            path: path.clone(),
-            source: RedactedTomlError::shape(&content, &source),
-        })?;
+        let rejected_agents = take_rejected_agents(&path, &mut document);
+        let mut config: EngineConfig =
+            document.try_into().map_err(|source| ConfigError::Parse {
+                path: path.clone(),
+                source: RedactedTomlError::shape(&content, &source),
+            })?;
+        config.rejected_agents = rejected_agents;
         config
             .instructions
             .validate()
@@ -1217,6 +1233,45 @@ fn reject_invalid_retry(path: &Path, document: &toml::Table) -> Result<()> {
         })
 }
 
+/// Remove each `[[agents]]` entry whose `tools` patterns do not parse.
+///
+/// A `tools` value of the wrong shape is left to the generic conversion.
+fn take_rejected_agents(path: &Path, document: &mut toml::Table) -> Vec<RejectedAgent> {
+    let Some(toml::Value::Array(agents)) = document.get_mut("agents") else {
+        return Vec::new();
+    };
+    let mut rejected = Vec::new();
+    let mut index = 0;
+    agents.retain(|agent| {
+        let label = agent_label(index, agent);
+        index += 1;
+        let authored = agent
+            .get("tools")
+            .and_then(|tools| AuthoredToolFilter::deserialize(tools.clone()).ok());
+        match authored.map(ToolFilter::try_from) {
+            Some(Err(reason)) => {
+                rejected.push(RejectedAgent {
+                    path: path.to_path_buf(),
+                    label,
+                    reason,
+                });
+                false
+            }
+            Some(Ok(_)) | None => true,
+        }
+    });
+    rejected
+}
+
+/// Names the agent rather than only the index: a user with eight custom agents
+/// should not have to count `[[agents]]` blocks.
+fn agent_label(index: usize, agent: &toml::Value) -> String {
+    agent.get("name").and_then(toml::Value::as_str).map_or_else(
+        || format!("agents[{index}]"),
+        |name| format!("agents.{name}"),
+    )
+}
+
 /// Reject keys that were removed rather than renamed.
 ///
 /// Scoped to the exact locations where each key was once supported, on purpose.
@@ -1240,16 +1295,8 @@ fn reject_removed_keys(path: &Path, document: &toml::Table) -> Result<()> {
 
     if let Some(agents) = document.get("agents").and_then(toml::Value::as_array) {
         for (index, agent) in agents.iter().enumerate() {
-            let Some(agent) = agent.as_table() else {
-                continue;
-            };
-            if agent.contains_key("max_turns") {
-                // Name the agent rather than only the index: a user with eight
-                // custom agents should not have to count `[[agents]]` blocks.
-                let label = agent.get("name").and_then(toml::Value::as_str).map_or_else(
-                    || format!("agents[{index}]"),
-                    |name| format!("agents.{name}"),
-                );
+            if agent.get("max_turns").is_some() {
+                let label = agent_label(index, agent);
                 return Err(ConfigError::RemovedKey {
                     path: path.to_path_buf(),
                     key: format!("{label}.max_turns"),
@@ -1641,6 +1688,61 @@ mod tests {
         // Named, not indexed: a user with eight custom agents should not have
         // to count `[[agents]]` blocks to find the one at fault.
         assert!(message.contains("agents.reviewer.max_turns"), "{message}");
+    }
+
+    #[test]
+    fn a_bad_tool_pattern_rejects_only_its_agent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let agent = |keys: &str| {
+            format!("[[agents]]\nprovider = \"mock\"\nsystem_prompt = \"x\"\n{keys}\n\n")
+        };
+        let path = write_config(
+            dir.path(),
+            &[
+                agent("name = \"first\"\ntools = [\"mcp__github__*\"]"),
+                agent("name = \"globbed\"\ntools = [\"bash\", \"read_*\"]"),
+                agent("tools = [\"mcp____*\"]"),
+                agent("name = \"last\"\ntools = \"none\""),
+            ]
+            .concat(),
+        );
+
+        let config = EngineConfig::load(&path).expect("the rest of the file is usable");
+
+        let kept: Vec<_> = config.agents.iter().map(|spec| &spec.name).collect();
+        assert_eq!(kept, ["first", "last"]);
+        let reports: Vec<_> = config
+            .rejected_agents
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let [globbed, unnamed] = reports.as_slice() else {
+            panic!("two rejections, not {reports:?}");
+        };
+        for report in [globbed, unnamed] {
+            assert!(report.contains(&path.display().to_string()), "{report}");
+        }
+        assert!(globbed.contains("`agents.globbed.tools`"), "{globbed}");
+        assert!(globbed.contains("`read_*`"), "{globbed}");
+        assert!(unnamed.contains("`agents[2].tools`"), "{unnamed}");
+        assert!(unnamed.contains("cannot be empty"), "{unnamed}");
+    }
+
+    #[test]
+    fn a_tools_value_of_the_wrong_shape_still_fails_the_load() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for tools in ["3", "\"some\"", "[3]"] {
+            let path = write_config(
+                dir.path(),
+                &format!(
+                    "[[agents]]\nname = \"a\"\nprovider = \"m\"\nsystem_prompt = \"x\"\ntools = {tools}\n"
+                ),
+            );
+            assert!(
+                matches!(EngineConfig::load(&path), Err(ConfigError::Parse { .. })),
+                "{tools}"
+            );
+        }
     }
 
     /// The removed-key check must not turn into a blanket unknown-key
