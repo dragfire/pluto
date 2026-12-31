@@ -557,9 +557,9 @@ and not from an ACP client.
 
 **Secrets.** Write `"${env:VAR}"` as the whole value to pass on your variable
 `VAR`. If it is not set, the server fails. `bash` cannot see a variable that any
-entry names this way, also if the server is disabled or failed. That holds for
-`PATH` and `HOME` too, so do not name those. Pluto keeps the values out of its
-logs and messages. It does **not** hide:
+entry names this way, also if the server is disabled or failed. The variables
+that every server gets anyway, such as `PATH`, stay visible to `bash`. Pluto keeps
+the values out of its logs and messages. It does **not** hide:
 
 - what a server puts into a tool result or a description; the model gets it;
 - a secret written into this file as plain text; a command approved for the host

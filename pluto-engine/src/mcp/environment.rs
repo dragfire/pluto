@@ -39,6 +39,11 @@ const INHERITED: [&str; 26] = [
     "XDG_DATA_HOME",
 ];
 
+/// Whether every server gets this variable without naming it.
+pub(super) fn is_inherited(name: &str) -> bool {
+    INHERITED.contains(&name)
+}
+
 /// The variables of the user. It has no `Debug` output, because most of them
 /// are none of Pluto's business.
 pub(super) struct UserEnvironment(BTreeMap<OsString, OsString>);
@@ -66,7 +71,7 @@ impl UserEnvironment {
     fn inherited(&self) -> impl Iterator<Item = (&OsString, &OsString)> {
         self.0
             .iter()
-            .filter(|(name, _)| name.to_str().is_some_and(|name| INHERITED.contains(&name)))
+            .filter(|(name, _)| name.to_str().is_some_and(is_inherited))
     }
 }
 

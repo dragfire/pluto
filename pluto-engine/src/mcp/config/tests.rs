@@ -482,6 +482,19 @@ fn every_variable_that_any_entry_names_is_known() {
 }
 
 #[test]
+fn a_variable_that_every_server_gets_is_not_hidden_from_bash() {
+    let config = load(
+        "[mcp.servers.a]\ntransport = \"stdio\"\ncommand = \"run\"\n\
+         env = { PATH = \"/opt/bin:${env:PATH}\", H = \"${env:HOME}\", L = \"${env:LC_ALL}\", \
+         S = \"${env:LC_TOKEN}\", P = \"${env:PATH_TOKEN}\" }\n",
+    )
+    .unwrap();
+    let names = config.named_variables();
+    let names: Vec<_> = names.iter().map(ToString::to_string).collect();
+    assert_eq!(names, ["LC_TOKEN", "PATH_TOKEN"]);
+}
+
+#[test]
 fn a_configured_reference_resolves_only_when_asked() {
     let server = server(
         "transport = \"stdio\"\ncommand = \"run\"\nenv = { A = \"${env:PLUTO_TEST_UNSET}\" }\n",

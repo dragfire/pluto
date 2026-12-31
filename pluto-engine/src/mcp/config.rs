@@ -13,6 +13,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use thiserror::Error;
 
+use super::environment::is_inherited;
 use super::{EnvVarName, McpServerFailure, McpServerSource, ValueSource};
 use crate::credentials::SecretString;
 use crate::tools::{NamespaceId, NamespaceIdError};
@@ -223,11 +224,15 @@ impl McpConfig {
     /// Every variable that an entry names as `${env:VAR}`. Entries that are
     /// disabled or cannot be used count too, and so does each place in them: a
     /// name in the wrong one most likely still means a secret.
+    ///
+    /// Left out are the variables that every server gets, such as `PATH`. They
+    /// are no secrets, and `bash` needs them.
     pub fn named_variables(&self) -> BTreeSet<EnvVarName> {
         let mut names = BTreeSet::new();
         for RawServer(entry) in self.servers.values() {
             collect_named_variables(entry, &mut names);
         }
+        names.retain(|name| !is_inherited(name.as_str()));
         names
     }
 
