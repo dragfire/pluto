@@ -47,6 +47,10 @@ fn state_line(server: &McpServerStatus) -> String {
             "connection closed, {} unavailable until the session is restarted",
             tool_count(*tools)
         ),
+        McpServerState::Unreached { tools } => format!(
+            "could not be reached at the last attempt, {}; the next call tries again",
+            tool_count(*tools)
+        ),
         McpServerState::Failed(failure) => format!("failed: {}", failure.reason()),
         McpServerState::Disabled => "disabled".to_string(),
     };
@@ -101,6 +105,10 @@ mod tests {
                 transport: Some(McpTransportKind::StreamHttp),
                 ..server("web", McpServerState::Failed(failure))
             },
+            McpServerStatus {
+                transport: Some(McpTransportKind::StreamHttp),
+                ..server("zed", McpServerState::Unreached { tools: 2 })
+            },
         ];
         assert_eq!(
             mcp_report(&servers),
@@ -109,7 +117,9 @@ mod tests {
              gone (stdio): connection closed, 2 tools unavailable until the session is restarted\n    \
              not all of its tools are known: the server lists the same page again\n  \
              old: disabled\n  \
-             web (http): failed: the session could not be started: the server cannot be reached"
+             web (http): failed: the session could not be started: the server cannot be reached\n  \
+             zed (http): could not be reached at the last attempt, 2 tools; the next call tries \
+             again"
         );
         assert!(mcp_report(&[]).starts_with("No MCP servers are configured."));
     }

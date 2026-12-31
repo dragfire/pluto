@@ -42,7 +42,7 @@ pub use names::{NamedMcpTool, exposed_tool_name, name_tools};
 pub use rmcp_client::is_library_log;
 pub use sources::{McpServerSet, McpServerSource, merge_sources};
 pub use status::{McpServerState, McpServerStatus};
-pub use value::{EnvVarName, ValueError, ValueSource};
+pub use value::{EnvVarName, ValueError, ValueSource, ValueTemplate};
 
 /// A server that has been connected and asked for its tools.
 #[derive(Debug)]
@@ -68,6 +68,10 @@ pub trait McpConnection: fmt::Debug + Send + Sync {
     /// Whether the connection has ended. It does not come back: every later
     /// call fails at once.
     fn is_closed(&self) -> bool;
+
+    /// Whether the last attempt to connect to the server failed. The next call
+    /// tries again.
+    fn last_connect_failed(&self) -> bool;
 
     /// Ends the connection and waits until the server can see that. Calls that
     /// are still running fail. It can be called again.

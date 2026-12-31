@@ -348,6 +348,7 @@ fn states(runtime: &McpRuntime) -> Vec<String> {
     let state = |state: &McpServerState| match state {
         McpServerState::Connected { tools } => format!("connected, {tools}"),
         McpServerState::Closed { tools } => format!("closed, {tools}"),
+        McpServerState::Unreached { tools } => format!("unreached, {tools}"),
         McpServerState::Failed(_) => "failed".to_string(),
         McpServerState::Disabled => "disabled".to_string(),
     };

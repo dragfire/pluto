@@ -55,6 +55,10 @@ impl McpConnection for Scripted {
         self.closed
     }
 
+    fn last_connect_failed(&self) -> bool {
+        self.answer == Err(McpError::Unreachable)
+    }
+
     async fn close(&self) {}
 }
 
@@ -443,7 +447,8 @@ async fn an_error_says_what_happened_without_passing_on_text_as_our_own() {
         ),
         (
             McpError::Unreachable,
-            "MCP server `docs`: the server cannot be reached.",
+            "MCP server `docs`: the server cannot be reached.\nA later call tries to connect \
+             again.",
         ),
         (
             McpError::Interrupted,

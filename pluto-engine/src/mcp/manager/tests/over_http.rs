@@ -184,6 +184,29 @@ async fn a_start_ends_with_its_timeout_however_the_server_delays() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_start_that_fails_ends_the_request_that_resumes_an_answer() {
+    let fixture = server_but(Server::default(), |request, wire| {
+        if is(request, "tools/list") {
+            broken_stream(wire);
+        } else if request.method == "GET" {
+            wire.hold();
+        } else {
+            return false;
+        }
+        true
+    });
+
+    let failure = failure_of(fixture.entry("a", "startup_timeout_secs = 2")).await;
+
+    assert_eq!(
+        failure.to_string(),
+        "the tools could not be listed: the server did not answer within 2 s"
+    );
+    assert_eq!(fixture.with_method("GET").len(), 1);
+    eventually("the request is given up", || fixture.hung_up() > 0).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_call_ends_with_its_timeout_however_the_server_delays() {
     for way in 0..4 {
         let fixture = server_with_a_bad_call(move |_, wire| stall(way, wire));
@@ -275,7 +298,8 @@ async fn a_failed_call_is_not_sent_again() {
         let runtime = start_one(fixture.entry("a", "")).await;
 
         assert_eq!(call(&runtime).await.unwrap_err(), expected);
-        assert!(!is_closed(&runtime), "{expected}");
+        // It could be reached, whatever it did then.
+        assert_eq!(states(&runtime), ["a: connected, 0 (http)"], "{expected}");
         assert_eq!(text_of(call(&runtime).await), CALLED, "{expected}");
         assert_eq!(fixture.received("tools/call").len(), 2, "{expected}");
         assert_eq!(fixture.received("initialize").len(), 1);
@@ -410,20 +434,91 @@ async fn a_server_that_forgot_the_session_is_closed() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_server_that_is_gone_is_closed() {
+async fn a_server_that_cannot_be_reached_for_a_call_is_tried_again_at_the_next() {
     for session in [false, true] {
-        let fixture = HttpFixture::serving(Server {
+        let calls = AtomicUsize::new(0);
+        let server = Server {
             session,
             streamed: false,
+        };
+        let mut fixture = server_but(server, move |request, wire| {
+            // The first call that arrives gets an error, which also reaches it.
+            let fails = is(request, "tools/call") && calls.fetch_add(1, Ordering::SeqCst) == 0;
+            if fails {
+                wire.respond(503, &[], "");
+            }
+            fails
         });
         let runtime = start_one(fixture.entry("a", "")).await;
-        drop(fixture);
 
+        fixture.go_away();
+        for _ in 0..2 {
+            assert_eq!(call(&runtime).await.unwrap_err(), McpError::Unreachable);
+            assert!(!is_closed(&runtime));
+            assert_eq!(states(&runtime), ["a: unreached, 0 (http)"]);
+        }
+        assert_eq!(fixture.received("tools/call").len(), 0);
+
+        fixture.come_back();
+        let status = 503;
+        assert_eq!(
+            call(&runtime).await.unwrap_err(),
+            McpError::HttpStatus { status }
+        );
+        assert_eq!(states(&runtime), ["a: connected, 0 (http)"]);
+        assert_eq!(text_of(call(&runtime).await), CALLED);
+        assert_eq!(fixture.received("tools/call").len(), 2);
+        assert_eq!(fixture.received("initialize").len(), 1);
+
+        fixture.go_away();
         assert_eq!(call(&runtime).await.unwrap_err(), McpError::Unreachable);
-
-        assert_eq!(states(&runtime), ["a: closed, 0 (http)"]);
-        assert!(shut_down(&runtime).await < SLOW_MACHINE);
+        fixture.come_back();
+        // The session is ended although the last request did not get there.
+        shut_down(&runtime).await;
+        assert_eq!(fixture.with_method("DELETE").len(), usize::from(session));
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_does_not_wait_for_a_server_that_is_gone() {
+    let mut fixture = HttpFixture::serving(Server {
+        session: true,
+        streamed: false,
+    });
+    let runtime = start_one(fixture.entry("a", "")).await;
+    fixture.go_away();
+
+    assert!(shut_down(&runtime).await < SLOW_MACHINE);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_request_is_sent_on_a_connection_that_has_been_used() {
+    // A server that has closed an idle connection looks like this to the client.
+    let fixture = HttpFixture::start(|request, wire| {
+        wire.keep_open();
+        Server::default().reply(request, wire);
+    });
+    let runtime = start_one(fixture.entry("a", "")).await;
+
+    for _ in 0..3 {
+        assert_eq!(text_of(call(&runtime).await), CALLED);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    shut_down(&runtime).await;
+}
+
+#[test]
+fn a_header_value_is_not_in_the_debug_output_of_the_headers() {
+    let entry = mcp_http::entry("a", "http://127.0.0.1:9/mcp", HEADERS);
+    let set = servers(&[entry]);
+    let McpTransport::StreamHttp(server) = set.servers[0].1.transport() else {
+        panic!("{set:?}");
+    };
+    let headers = crate::mcp::http::resolve_headers(server, &user()).unwrap();
+
+    assert_eq!(headers.values.len(), 2);
+    let shown = format!("{:?}", headers.values);
+    assert!(!shown.contains(SECRET), "{shown}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -752,13 +847,30 @@ async fn a_large_message_within_the_limit_arrives() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_header_can_name_variables_inside_other_text() {
+    let fixture = HttpFixture::serving(Server::default());
+    let headers = "headers = { Authorization = \"Bearer ${env:MY_TOKEN}\", \
+                   X-Pair = \"${env:MY_TOKEN}:${env:OTHER_TOKEN};\" }";
+    let runtime = start_one(fixture.entry("a", headers)).await;
+    shut_down(&runtime).await;
+
+    let request = &fixture.requests()[0];
+    let bearer = format!("Bearer {SECRET}");
+    assert_eq!(request.header("authorization"), Some(bearer.as_str()));
+    let pair = format!("{SECRET}:{UNRELATED_SECRET};");
+    assert_eq!(request.header("x-pair"), Some(pair.as_str()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_header_value_is_read_when_the_server_starts() {
     let fixture = HttpFixture::serving(Server::default());
-    let entry = fixture.entry("a", "headers = { X-A = \"${env:NOT_SET}\" }");
-    assert_eq!(
-        failure_of(entry).await.to_string(),
-        "the environment variable `NOT_SET` is not set"
-    );
+    for value in ["${env:NOT_SET}", "Bearer ${env:NOT_SET}"] {
+        let entry = fixture.entry("a", &format!("headers = {{ X-A = \"{value}\" }}"));
+        assert_eq!(
+            failure_of(entry).await.to_string(),
+            "the environment variable `NOT_SET` is not set"
+        );
+    }
 
     let user = UserEnvironment::from_pairs(&[("TWO_LINES", "SECRET-first\nsecond")]);
     let entry = fixture.entry("a", "headers = { X-A = \"${env:TWO_LINES}\" }");
@@ -780,7 +892,8 @@ fn no_secret_of_an_http_server_is_in_an_error_a_log_or_debug_output() {
     const IN_PATH: &str = "SECRET-in-the-path";
     const IN_QUERY: &str = "SECRET-in-the-query";
     const IN_BODY: &str = "SECRET-only-the-server-has";
-    let secrets = [SECRET, BEARER, IN_PATH, IN_QUERY, IN_BODY];
+    const INSIDE: &str = "SECRET-inside-other-text";
+    let secrets = [SECRET, BEARER, IN_PATH, IN_QUERY, IN_BODY, INSIDE];
     let mut shown = String::new();
     let captured = crate::log_capture::capture(|| {
         let tokio = tokio::runtime::Runtime::new().unwrap();
@@ -844,10 +957,26 @@ fn no_secret_of_an_http_server_is_in_an_error_a_log_or_debug_output() {
             }
             entries.push(with_url(&refusals[0]));
             entries.push(mcp_http::entry("dead", &dead_url(), bearer));
+            // Quotes a header, and what a variable put into it.
+            let quoting = server_but(session, move |request, wire| {
+                let first = is(request, "initialize");
+                if first {
+                    let sent = request.header("x-key").unwrap_or_default();
+                    let inside = sent.trim_start_matches("key=").trim_end_matches(";v=1");
+                    let message = format!("only {inside}, all {sent}");
+                    let error = json!({ "code": -32000, "message": message });
+                    let id = request.message()["id"].clone();
+                    let answer = json!({ "jsonrpc": "2.0", "id": id, "error": error });
+                    session.answer(&answer, &[], wire);
+                }
+                first
+            });
+            entries.push(quoting.entry("y", "headers = { X-Key = \"key=${env:KEY};v=1\" }"));
 
             let user = UserEnvironment::from_pairs(&[
                 ("MY_TOKEN", SECRET),
                 ("BEARER", &format!("Bearer {BEARER}")),
+                ("KEY", INSIDE),
             ]);
             let set = servers(&entries);
             let workspace = tempfile::tempdir().unwrap();
@@ -871,6 +1000,7 @@ fn no_secret_of_an_http_server_is_in_an_error_a_log_or_debug_output() {
         "the server refused the credentials (HTTP 401)",
         "the server answered with HTTP status 500",
         "the server cannot be reached",
+        "the server answered with error -32000: only <redacted>, all <redacted>",
     ] {
         assert!(shown.contains(expected), "{expected}\n{shown}");
     }

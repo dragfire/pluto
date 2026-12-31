@@ -96,8 +96,19 @@ pub(super) async fn connect_http(
         abandoned,
         link: Arc::clone(&link),
     };
-    let mut config =
-        StreamableHttpClientTransportConfig::with_uri(url.expose()).custom_headers(headers);
+    let transport = http_transport(url.expose(), client, headers);
+    let session = connect(server, secrets, transport, Answers::IfIdle, link).await?;
+    if_the_start_fails.disarm();
+    Ok(session)
+}
+
+/// The transport of the library, with its bounds.
+fn http_transport(
+    url: &str,
+    client: HttpClient,
+    headers: HashMap<HeaderName, HeaderValue>,
+) -> StreamableHttpClientTransport<HttpClient> {
+    let mut config = StreamableHttpClientTransportConfig::with_uri(url).custom_headers(headers);
     // A new session would send the failed message a second time.
     config.reinit_on_expired_session = false;
     config.max_sse_event_size = MAX_MESSAGE_BYTES;
@@ -108,18 +119,18 @@ pub(super) async fn connect_http(
     resume.max_times = Some(RESUME_ATTEMPTS);
     resume.duration = RESUME_DELAY;
     config.retry_config = Arc::new(resume);
-    let transport = StreamableHttpClientTransport::with_client(client, config);
-    let session = connect(server, secrets, transport, Answers::IfIdle, link).await?;
-    if_the_start_fails.disarm();
-    Ok(session)
+    StreamableHttpClientTransport::with_client(client, config)
 }
 
 /// What the transport of one connection finds out about it.
 #[derive(Debug, Default)]
 struct Link {
-    /// Set as soon as either side has ended the connection, or the server is
-    /// gone. `RunningService::is_closed` does not report the latter.
+    /// Set as soon as either side has ended the connection, or the server has
+    /// forgotten the session. `RunningService::is_closed` does not report the
+    /// latter.
     closed: AtomicBool,
+    /// Whether the last request over HTTP that ended could not connect.
+    connect_failed: AtomicBool,
     /// Events of a stream that were too large. Such a stream just ends, so this
     /// tells why its request got no answer.
     oversized_events: AtomicU64,
@@ -283,7 +294,7 @@ impl HttpClient {
         request: impl Future<Output = Result<T, HttpError>>,
     ) -> Result<T, HttpError> {
         match self.abandoned.run_until_cancelled(request).await {
-            Some(result) => result.map_err(|error| self.observed(error)),
+            Some(result) => self.observed(result),
             None => Err(StreamableHttpError::TransportChannelClosed),
         }
     }
@@ -303,17 +314,23 @@ impl HttpClient {
             .boxed()
     }
 
-    /// Notes that the server is gone, and drops what it wrote, which the
-    /// library would log and carry along.
-    fn observed(&self, error: HttpError) -> HttpError {
-        let is_gone = match &error {
-            StreamableHttpError::SessionExpired => true,
-            StreamableHttpError::Client(error) => error.is_connect(),
-            _ => false,
-        };
-        if is_gone {
+    /// Notes what a request has shown about the server, and drops what the
+    /// server wrote, which the library would log and carry along.
+    fn observed<T>(&self, result: Result<T, HttpError>) -> Result<T, HttpError> {
+        let connect_failed = matches!(
+            &result,
+            Err(StreamableHttpError::Client(error)) if error.is_connect()
+        );
+        self.link
+            .connect_failed
+            .store(connect_failed, Ordering::Release);
+        if matches!(result, Err(StreamableHttpError::SessionExpired)) {
             self.link.closed.store(true, Ordering::Release);
         }
+        result.map_err(Self::without_server_text)
+    }
+
+    fn without_server_text(error: HttpError) -> HttpError {
         let status = |status: u16| format!("HTTP {status}").into();
         match error {
             StreamableHttpError::UnexpectedServerResponse(text) => {
@@ -390,10 +407,10 @@ impl StreamableHttpClient for HttpClient {
         auth_header: Option<String>,
         custom_headers: HashMap<HeaderName, HeaderValue>,
     ) -> Result<(), HttpError> {
-        self.client
-            .delete_session(uri, session_id, auth_header, custom_headers)
-            .await
-            .map_err(|error| self.observed(error))
+        let request = self
+            .client
+            .delete_session(uri, session_id, auth_header, custom_headers);
+        self.observed(request.await)
     }
 
     async fn get_stream(
@@ -429,22 +446,21 @@ impl StreamableHttpClient for HttpClient {
         if last_event_id.is_none() {
             return Err(StreamableHttpError::ServerDoesNotSupportSse);
         }
-        let request = async {
-            // The server says how long to wait, and it can say not at all.
-            tokio::time::sleep(RESUME_DELAY).await;
-            self.client
-                .get_stream_with_max_sse_event_size(
-                    uri,
-                    session_id,
-                    last_event_id,
-                    auth_header,
-                    custom_headers,
-                    max_sse_event_size,
-                )
-                .await
-        };
-        let stream = self.unless_abandoned(request).await?;
-        Ok(self.watched(stream))
+        // The server says how long to wait, and it can say not at all.
+        tokio::time::sleep(RESUME_DELAY).await;
+        // The library drops this request with the stream that it resumes.
+        let response = self
+            .client
+            .get_stream_with_max_sse_event_size(
+                uri,
+                session_id,
+                last_event_id,
+                auth_header,
+                custom_headers,
+                max_sse_event_size,
+            )
+            .await;
+        Ok(self.watched(self.observed(response)?))
     }
 }
 
@@ -608,6 +624,10 @@ impl McpConnection for RmcpConnection {
         self.link.closed.load(Ordering::Acquire) || self.peer.is_transport_closed()
     }
 
+    fn last_connect_failed(&self) -> bool {
+        self.link.connect_failed.load(Ordering::Acquire)
+    }
+
     async fn close(&self) {
         self.link.closed.store(true, Ordering::Release);
         if let Err(error) = self.service.lock().await.close().await {
@@ -744,7 +764,71 @@ fn rejected(error: &ErrorData, secrets: &KnownSecrets) -> McpError {
 
 #[cfg(test)]
 mod tests {
-    use super::is_library_log;
+    use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_server_that_sends_faster_than_its_messages_are_read_is_held_back() {
+        use crate::mcp_http::{HttpFixture, Server};
+        use serde_json::json;
+
+        const OFFERED: usize = 30;
+        let (report, taken) = std::sync::mpsc::channel();
+        let report = std::sync::Mutex::new(report);
+        let fixture = HttpFixture::start(move |request, wire| {
+            if request.rpc().as_deref() != Some("tools/call") {
+                return Server::default().reply(request, wire);
+            }
+            let data = "x".repeat(4 * 1024 * 1024);
+            let notification = json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/message",
+                "params": { "level": "info", "data": data },
+            });
+            wire.give_up_after(Duration::from_secs(1));
+            wire.begin_events();
+            let taken = (0..OFFERED)
+                .take_while(|_| wire.event(&notification))
+                .count();
+            report.lock().unwrap().send(taken).unwrap();
+        });
+        let client = HttpClient {
+            client: reqwest::Client::new(),
+            abandoned: CancellationToken::new(),
+            link: Arc::default(),
+        };
+        let mut transport = http_transport(&fixture.url(), client, HashMap::new());
+        let client = json!({ "name": "test", "version": "1" });
+        let params = json!({
+            "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": client,
+        });
+        for message in [
+            json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize", "params": params }),
+            json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "t" } }),
+        ] {
+            let is_first = message["method"] == "initialize";
+            let message = serde_json::from_value(message).unwrap();
+            let limit = Duration::from_secs(10);
+            let sent = tokio::time::timeout(limit, transport.send(message)).await;
+            sent.expect("the message is sent").unwrap();
+            // Nothing is read after this one.
+            if is_first {
+                let answer = tokio::time::timeout(limit, transport.receive()).await;
+                answer.expect("an answer").unwrap();
+            }
+        }
+
+        let taken =
+            tokio::task::spawn_blocking(move || taken.recv_timeout(Duration::from_secs(30)));
+        let taken = taken.await.unwrap().unwrap();
+
+        // Those that the queues and the sockets hold.
+        assert!(taken < OFFERED / 2, "{taken}");
+        // Not closed: the library's `close` waits for its worker, which waits
+        // for room in a queue here.
+        drop(transport);
+    }
 
     #[test]
     fn every_module_of_the_library_and_nothing_else_is_its_log() {

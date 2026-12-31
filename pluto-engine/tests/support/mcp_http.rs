@@ -1,5 +1,5 @@
 //! An MCP server over HTTP for tests, in threads of the test, that does what a
-//! test tells it to. Every connection carries one request.
+//! test tells it to. A connection carries one request.
 
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -39,9 +39,23 @@ pub struct Wire {
     stream: TcpStream,
     stopped: Arc<AtomicBool>,
     hung_up: Arc<AtomicUsize>,
+    stays_open: bool,
 }
 
 impl Wire {
+    /// The response will not say that the connection ends, and it stays open
+    /// until the client closes it or sends more, which gets no answer.
+    pub fn keep_open(&mut self) {
+        self.stays_open = true;
+    }
+
+    /// From now on [`Self::send`] fails if the client takes nothing for this long.
+    pub fn give_up_after(&mut self, stall: Duration) {
+        self.stream
+            .set_write_timeout(Some(stall))
+            .expect("a limit for writing");
+    }
+
     /// A whole response.
     pub fn respond(&mut self, status: u16, headers: &[(&str, &str)], body: &str) {
         let length = body.len().to_string();
@@ -53,7 +67,10 @@ impl Wire {
 
     /// The head of a response whose body ends with the connection.
     pub fn begin(&mut self, status: u16, headers: &[(&str, &str)]) {
-        let mut head = format!("HTTP/1.1 {status} Test\r\nConnection: close\r\n");
+        let mut head = format!("HTTP/1.1 {status} Test\r\n");
+        if !self.stays_open {
+            head.push_str("Connection: close\r\n");
+        }
         for (name, value) in headers {
             head.push_str(&format!("{name}: {value}\r\n"));
         }
@@ -87,26 +104,33 @@ impl Wire {
 
     /// Says nothing more, until the client hangs up.
     pub fn hold(&mut self) {
+        while self.read_more() {}
+        if !self.stopped.load(Ordering::Acquire) {
+            self.hung_up.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Waits for the client to send something. `false` if it hung up instead,
+    /// or the server ends.
+    fn read_more(&mut self) -> bool {
         let timeout = Some(Duration::from_millis(20));
         if self.stream.set_read_timeout(timeout).is_err() {
-            return;
+            return false;
         }
         let mut ignored = [0; 1024];
         while !self.stopped.load(Ordering::Acquire) {
             match self.stream.read(&mut ignored) {
-                Ok(0) => break,
-                Ok(_) => {}
+                Ok(0) => return false,
+                Ok(_) => return true,
                 Err(error)
                     if matches!(
                         error.kind(),
                         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                     ) => {}
-                Err(_) => break,
+                Err(_) => return false,
             }
         }
-        if !self.stopped.load(Ordering::Acquire) {
-            self.hung_up.fetch_add(1, Ordering::AcqRel);
-        }
+        false
     }
 }
 
@@ -173,66 +197,66 @@ impl Server {
 
 type Requests = Arc<Mutex<Vec<HttpRequest>>>;
 type Connections = Arc<Mutex<Vec<TcpStream>>>;
+type Handler = dyn Fn(&HttpRequest, &mut Wire) + Send + Sync;
 
-/// A server on a port of its own, until it is dropped.
-pub struct HttpFixture {
-    address: SocketAddr,
+/// What the threads of one server share.
+#[derive(Clone)]
+struct Shared {
+    handler: Arc<Handler>,
     requests: Requests,
     connections: Connections,
     hung_up: Arc<AtomicUsize>,
     stopped: Arc<AtomicBool>,
-    accepting: Option<std::thread::JoinHandle<()>>,
+}
+
+/// The thread that takes new connections, and owns the port.
+struct Accepting {
+    closing: Arc<AtomicBool>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+/// A server on a port of its own, until it is dropped.
+pub struct HttpFixture {
+    address: SocketAddr,
+    shared: Shared,
+    accepting: Option<Accepting>,
 }
 
 impl HttpFixture {
     pub fn start(handler: impl Fn(&HttpRequest, &mut Wire) + Send + Sync + 'static) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("a port for the server");
         let address = listener.local_addr().expect("the port of the server");
-        let requests = Requests::default();
-        let connections = Connections::default();
-        let hung_up = Arc::new(AtomicUsize::new(0));
-        let stopped = Arc::new(AtomicBool::new(false));
-        let handler = Arc::new(handler);
-        let accepting = {
-            let (requests, connections) = (Arc::clone(&requests), Arc::clone(&connections));
-            let (hung_up, stopped) = (Arc::clone(&hung_up), Arc::clone(&stopped));
-            std::thread::spawn(move || {
-                for stream in listener.incoming() {
-                    if stopped.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let Ok(stream) = stream else { continue };
-                    let Ok(kept) = stream.try_clone() else {
-                        continue;
-                    };
-                    locked(&connections).push(kept);
-                    let requests = Arc::clone(&requests);
-                    let handler = Arc::clone(&handler);
-                    let mut wire = Wire {
-                        stream,
-                        stopped: Arc::clone(&stopped),
-                        hung_up: Arc::clone(&hung_up),
-                    };
-                    std::thread::spawn(move || {
-                        let Some(request) = read_request(&mut wire.stream) else {
-                            return;
-                        };
-                        locked(&requests).push(request.clone());
-                        handler(&request, &mut wire);
-                        // The kept handle would hold the connection open.
-                        wire.stream.shutdown(Shutdown::Write).ok();
-                    });
-                }
-            })
+        let shared = Shared {
+            handler: Arc::new(handler),
+            requests: Requests::default(),
+            connections: Connections::default(),
+            hung_up: Arc::default(),
+            stopped: Arc::default(),
         };
+        let accepting = Some(accept(listener, shared.clone()));
         Self {
             address,
-            requests,
-            connections,
-            hung_up,
-            stopped,
-            accepting: Some(accepting),
+            shared,
+            accepting,
         }
+    }
+
+    /// Closes the port, so that connections are refused.
+    pub fn go_away(&mut self) {
+        let Some(accepting) = self.accepting.take() else {
+            return;
+        };
+        accepting.closing.store(true, Ordering::Release);
+        // Wakes the thread that waits for a connection.
+        if TcpStream::connect(self.address).is_ok() {
+            accepting.thread.join().ok();
+        }
+    }
+
+    /// Takes connections on the same port again.
+    pub fn come_back(&mut self) {
+        let listener = TcpListener::bind(self.address).expect("the port of the server");
+        self.accepting = Some(accept(listener, self.shared.clone()));
     }
 
     pub fn serving(server: Server) -> Self {
@@ -249,7 +273,7 @@ impl HttpFixture {
     }
 
     pub fn requests(&self) -> Vec<HttpRequest> {
-        locked(&self.requests).clone()
+        locked(&self.shared.requests).clone()
     }
 
     /// The requests whose message has this method.
@@ -269,23 +293,57 @@ impl HttpFixture {
     /// How often the client closed a connection on which the server was still
     /// busy.
     pub fn hung_up(&self) -> usize {
-        self.hung_up.load(Ordering::Acquire)
+        self.shared.hung_up.load(Ordering::Acquire)
     }
 }
 
 impl Drop for HttpFixture {
     fn drop(&mut self) {
-        self.stopped.store(true, Ordering::Release);
-        for connection in locked(&self.connections).drain(..) {
+        self.shared.stopped.store(true, Ordering::Release);
+        for connection in locked(&self.shared.connections).drain(..) {
             connection.shutdown(Shutdown::Both).ok();
         }
-        // Wakes the thread that waits for a connection.
-        if TcpStream::connect(self.address).is_ok()
-            && let Some(accepting) = self.accepting.take()
-        {
-            accepting.join().ok();
-        }
+        self.go_away();
     }
+}
+
+fn accept(listener: TcpListener, shared: Shared) -> Accepting {
+    let closing = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&closing);
+    let thread = std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            if seen.load(Ordering::Acquire) {
+                break;
+            }
+            let Ok(stream) = stream else { continue };
+            let Ok(kept) = stream.try_clone() else {
+                continue;
+            };
+            locked(&shared.connections).push(kept);
+            let shared = shared.clone();
+            let wire = Wire {
+                stream,
+                stopped: Arc::clone(&shared.stopped),
+                hung_up: Arc::clone(&shared.hung_up),
+                stays_open: false,
+            };
+            std::thread::spawn(move || serve(wire, &shared));
+        }
+    });
+    Accepting { closing, thread }
+}
+
+fn serve(mut wire: Wire, shared: &Shared) {
+    let Some(request) = read_request(&mut wire.stream) else {
+        return;
+    };
+    locked(&shared.requests).push(request.clone());
+    (shared.handler)(&request, &mut wire);
+    if wire.stays_open {
+        wire.read_more();
+    }
+    // The kept handle would hold the connection open.
+    wire.stream.shutdown(Shutdown::Write).ok();
 }
 
 pub fn entry(key: &str, url: &str, extra: &str) -> String {

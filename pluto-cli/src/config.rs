@@ -131,8 +131,8 @@ enabled = true
 # [mcp.servers.search]           # example of a service
 # transport = "http"             # `https`, or `http` on this machine
 # url = "https://example.com/mcp"
-# headers = { Authorization = "${env:SEARCH_AUTHORIZATION}" }  # the whole
-#                                             # value, such as "Bearer <token>"
+# headers = { Authorization = "Bearer ${env:SEARCH_TOKEN}" }  # with your
+#                                             # variable in its place
 
 # [context]
 # compaction = "summarize"       # "summarize" checkpoints older context;
@@ -762,7 +762,7 @@ mod tests {
         let reference = fs::read_to_string(path).expect("read docs/CONFIGURATION.md");
         for (header, lines, variable) in [
             ("[mcp.servers.docs]", 5, "DOCS_TOKEN"),
-            ("[mcp.servers.search]", 4, "SEARCH_AUTHORIZATION"),
+            ("[mcp.servers.search]", 4, "SEARCH_TOKEN"),
         ] {
             let from_template: Vec<_> = super::DEFAULT_CONFIG
                 .lines()

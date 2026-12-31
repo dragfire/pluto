@@ -446,9 +446,13 @@ ToolRegistry <── tools::mcp::register <── name_tools (fixed order, no na
   Streamable HTTP (`mcp/http.rs`: header values, known secrets, the HTTP client
   and its redirects). Both use the same start, status, limits, and shutdown.
 - Over HTTP, `mcp/rmcp_client.rs` puts its own `HttpClient` around the one of the
-  library. It drops response bodies from errors, notices that a server is gone,
-  and refuses the stream on which a server sends by itself. The library MUST NOT
-  set up a new session after a 404: it would send the failed message again.
+  library. It drops response bodies from errors, notes whether a request could
+  connect and whether the server has forgotten the session, and refuses the
+  stream on which a server sends by itself. Only the forgotten session closes the
+  connection. The library MUST NOT set up a new session after a 404: it would
+  send the failed message again.
+- Header values are read as `ValueSource` templates. Only the reader of
+  `config.toml` makes one, so a value from elsewhere stays literal.
 - `tools/mcp.rs` makes a `Tool` of each listed tool. Its origin is the namespace
   of the server, so `ToolFilter` and `child_tools` need no rule for MCP.
 - The host builds `McpRuntimeInput`, and `runtime.rs` starts the servers before it

@@ -1403,6 +1403,8 @@ pub enum EnvValueSource {
   exact `${env:VAR}` pattern (whole string matches `^\$\{env:([A-Za-z_][A-Za-z0-9_]*)\}$`)
   -> `EnvRef { var }`; any other string -> `LiteralSecret` (partial strings like
   `"prefix-${env:X}"` are treated as `LiteralSecret`, never substring-expanded).
+  One exception: in `headers` of `config.toml` a reference may stand inside other
+  text, as in `"Bearer ${env:X}"`. Slice 7.1 decides this for `.mcp.json`.
 - ACP `mcpServers` converter constructs **only** `EnvValueSource::LiteralSecret`
   directly from ACP `EnvVariable` / `HttpHeader` values — ACP conversion code
   never calls the `${env:...}` parser and never produces `EnvRef`. Thus a

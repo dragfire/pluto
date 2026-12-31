@@ -208,12 +208,15 @@ impl McpTool {
             ),
         };
         if self.connection.is_closed() {
-            return anyhow!(
+            anyhow!(
                 "{said}\nThe tools of this server stay unavailable until the user restarts the \
                  session."
-            );
+            )
+        } else if *error == McpError::Unreachable {
+            anyhow!("{said}\nA later call tries to connect again.")
+        } else {
+            anyhow!(said)
         }
-        anyhow!(said)
     }
 }
 

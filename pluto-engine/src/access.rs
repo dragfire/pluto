@@ -228,6 +228,7 @@ fn failed_server(server: &McpServerStatus) -> Option<String> {
         McpServerState::Failed(failure) => Some(format!("skipped {failure}")),
         McpServerState::Connected { .. }
         | McpServerState::Closed { .. }
+        | McpServerState::Unreached { .. }
         | McpServerState::Disabled => None,
     }
 }

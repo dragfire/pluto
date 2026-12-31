@@ -162,7 +162,7 @@ fn bash_cannot_see_what_the_servers_refer_to() {
         fixture.entry("c", "", &(token("OF_DISABLED") + "\nenabled = false")),
         remote.entry(
             "d",
-            "headers = { X-Token = \"${env:PLUTO_MCP_TEST_OF_HTTP}\" }",
+            "headers = { X-Token = \"Bearer ${env:PLUTO_MCP_TEST_OF_HTTP}\" }",
         ),
     ];
     let mut run = Headless::new(&mock)
@@ -188,7 +188,7 @@ fn bash_cannot_see_what_the_servers_refer_to() {
     let [call] = &remote.received("tools/call")[..] else {
         panic!("{:?}", remote.requests());
     };
-    assert_eq!(call.header("x-token"), Some("value-OF_HTTP"));
+    assert_eq!(call.header("x-token"), Some("Bearer value-OF_HTTP"));
     assert_eq!(remote.with_method("DELETE").len(), 1);
     assert_nowhere(&run, "value-OF_HTTP");
 }

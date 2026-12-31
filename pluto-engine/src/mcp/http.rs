@@ -9,6 +9,7 @@ use reqwest::{Client, StatusCode, Url};
 
 use super::environment::UserEnvironment;
 use super::secrets::KnownSecrets;
+use super::value::Resolved;
 use super::{HttpServer, McpConfigError, McpServerError, ServerUrl};
 use crate::credentials::SecretString;
 
@@ -28,7 +29,10 @@ pub(super) fn resolve_headers(
     let mut values = HashMap::new();
     let mut secrets: Vec<SecretString> = server.url().secrets().collect();
     for (name, source) in server.headers() {
-        let value = source.resolve(|var| user.get(var))?;
+        let Resolved { value, inserted } = source.resolve_parts(|var| user.get(var))?;
+        // A server can quote one of them without the text around it.
+        let inserted = inserted.iter().map(|value| value.expose().trim());
+        secrets.extend(inserted.map(SecretString::from));
         let mut header = HeaderValue::from_str(value.expose())
             .map_err(|_| McpConfigError::InvalidHeaderValue(name.clone()))?;
         header.set_sensitive(true);

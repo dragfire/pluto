@@ -29,6 +29,10 @@ pub enum McpServerState {
     Closed {
         tools: usize,
     },
+    /// The last attempt to connect to it failed. Its next call tries again.
+    Unreached {
+        tools: usize,
+    },
     Failed(McpServerFailure),
     Disabled,
 }
@@ -65,6 +69,8 @@ impl McpServerSession {
             transport: Some(self.transport),
             state: if self.session.connection.is_closed() {
                 McpServerState::Closed { tools }
+            } else if self.session.connection.last_connect_failed() {
+                McpServerState::Unreached { tools }
             } else {
                 McpServerState::Connected { tools }
             },

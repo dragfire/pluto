@@ -141,6 +141,11 @@ pub enum McpConfigError {
     #[error("the value of the header `{0}` contains characters that a header cannot hold")]
     InvalidHeaderValue(String),
     #[error(
+        "the value of the header `{0}` has a `${{env:` that does not continue as a variable name \
+         and `}}`"
+    )]
+    InvalidReference(String),
+    #[error(
         "its headers or password would be sent unencrypted; use `https`, or `http` only for this \
          machine"
     )]
@@ -445,9 +450,11 @@ impl HttpServer {
             if let Some(reserved) = RESERVED_HEADERS.iter().find(|reserved| **reserved == name) {
                 return Err(McpConfigError::ReservedHeader(reserved));
             }
-            let value = ValueSource::from_config(value);
-            if let ValueSource::Literal(literal) = &value
-                && HeaderValue::from_str(literal.expose()).is_err()
+            let value = ValueSource::from_header_config(value)
+                .ok_or_else(|| McpConfigError::InvalidReference(name.clone()))?;
+            if value
+                .written_text()
+                .any(|text| HeaderValue::from_str(text).is_err())
             {
                 return Err(McpConfigError::InvalidHeaderValue(name));
             }

@@ -255,6 +255,16 @@ fn every_unusable_entry_has_its_own_reason() {
         ),
         (
             http,
+            "headers = { X-A = \"${env:A}\\n${env:B}\" }",
+            E::InvalidHeaderValue("x-a".into()),
+        ),
+        (
+            http,
+            "headers = { X-A = \"Bearer ${env:A\" }",
+            E::InvalidReference("x-a".into()),
+        ),
+        (
+            http,
             "headers = { X-A = \"1\", x-a = \"2\" }",
             E::DuplicateHeader("x-a".into()),
         ),
@@ -356,6 +366,32 @@ fn a_problem_with_the_section_itself_fails_the_load() {
     }
 }
 
+#[test]
+fn only_a_header_takes_a_reference_inside_other_text() {
+    let text = "Bearer ${env:A}";
+    let entry = "transport = \"stdio\"\ncommand = \"run\"\n";
+    let entry = format!("{entry}args = [\"{text}\", \"${{env:\"]\nenv = {{ A = \"{text}\" }}\n");
+    let stdio = server(&entry).unwrap();
+    let McpTransport::Stdio(stdio) = stdio.transport() else {
+        panic!("{stdio:?}");
+    };
+    assert_eq!(stdio.args()[0].expose(), text);
+    assert_eq!(stdio.env()["A"], ValueSource::Literal(text.into()));
+
+    let entry = "transport = \"http\"\nurl = \"https://example.com/${env:A}\"\n";
+    let http = server(&format!("{entry}headers = {{ A = \"{text}\" }}\n")).unwrap();
+    let McpTransport::StreamHttp(http) = http.transport() else {
+        panic!("{http:?}");
+    };
+    assert_eq!(
+        http.url().expose(),
+        "https://example.com/$%7Benv:A%7D",
+        "the URL is used as it is written"
+    );
+    let resolved = http.headers()["a"].resolve(|_| Some("abc".into()));
+    assert_eq!(resolved.unwrap().expose(), "Bearer abc");
+}
+
 /// Every string that a user can write into an entry, once in a valid entry and
 /// once in each entry that is rejected because of it.
 #[test]
@@ -394,6 +430,11 @@ fn no_secret_reaches_an_error_a_log_or_debug_output() {
             "{http}url = \"https://a.b\"\nheaders = {{ A = \"{SENTINEL}\", a = \"{SENTINEL}\" }}\n"
         ),
         format!("{http}url = \"https://a.b\"\ncommand = \"{SENTINEL}\"\n"),
+        format!(
+            "{http}url = \"https://a.b\"\n\
+             headers = {{ A = \"{SENTINEL} ${{env:B}} {SENTINEL}\" }}\n"
+        ),
+        format!("{http}url = \"https://a.b\"\nheaders = {{ A = \"{SENTINEL}${{env:\" }}\n"),
     ];
     let mut usable = 0;
     for entry in &entries {
@@ -419,7 +460,7 @@ fn no_secret_reaches_an_error_a_log_or_debug_output() {
         assert!(!shown.contains(SENTINEL), "{entry}\n{shown}");
         assert!(!logged.contains(SENTINEL), "{entry}\n{logged}");
     }
-    assert_eq!(usable, 2);
+    assert_eq!(usable, 3);
 
     for body in [
         format!("[mcp]\nenabled = \"{SENTINEL}\"\n"),

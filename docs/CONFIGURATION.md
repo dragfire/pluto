@@ -529,11 +529,8 @@ env = { DOCS_TOKEN = "${env:DOCS_TOKEN}" }
 [mcp.servers.search]
 transport = "http"
 url = "https://example.com/mcp"
-headers = { Authorization = "${env:SEARCH_AUTHORIZATION}" }
+headers = { Authorization = "Bearer ${env:SEARCH_TOKEN}" }
 ```
-
-Here the variable `SEARCH_AUTHORIZATION` holds the whole value of the header,
-such as `Bearer abc123`.
 
 **A program runs with your own rights, outside Pluto's sandbox.** It can read
 and change whatever you can. Approval covers the calls of its tools, not what the
@@ -570,13 +567,19 @@ yours: `HOME`, `LANG`, the standard `LC_*` names, `LOGNAME`, `PATH`, `SHELL`,
 and `XDG_DATA_HOME`. It gets nothing else. Its working directory is the
 workspace.
 
-**Secrets.** Write `"${env:VAR}"` as the whole value, in `env` or `headers`, to
-pass on your variable `VAR`. A reference inside other text, such as
-`"Bearer ${env:VAR}"`, is **not** replaced. If `VAR` is not set, the server
-fails. `bash` cannot see a variable that any entry names, also if the server is
-disabled or failed. The variables that every `stdio` server gets anyway, such as
-`PATH`, stay visible to `bash`. Pluto keeps values of 8 bytes or more out of its
-logs and messages. It does **not** hide:
+**Secrets.** Write `"${env:VAR}"` to pass on your variable `VAR`.
+
+- In `env` it MUST be the whole value. Inside other text it is not replaced.
+- In `headers` it can also stand inside other text, more than once, as in
+  `"Bearer ${env:VAR}"`. What a variable holds is not read for references again.
+  A `${env:` that is not followed by a name and `}` makes the entry unusable.
+- No other key reads variables.
+
+If `VAR` is not set, the server fails. `bash` cannot see a variable that any
+entry names, also if the server is disabled or failed. The variables that every
+`stdio` server gets anyway, such as `PATH`, stay visible to `bash`. Pluto keeps
+values of 8 bytes or more out of its logs and messages: each value of a
+variable, and each whole header. It does **not** hide:
 
 - what a server puts into a tool result or a description; the model gets it;
 - a secret written into this file as plain text; a command approved for the host
@@ -596,24 +599,28 @@ logs and messages. It does **not** hide:
 - A tool call is sent once. If its answer breaks off, Pluto may ask for the rest,
   but does not send the call again.
 - Pluto does not open the stream on which a server sends messages by itself. So
-  it notices that a server is gone only at the next call. Once Pluto cannot
-  connect, or the server has forgotten the session, the server stays closed until
-  you restart the session.
+  it notices that a server is gone only at the next call.
+- If Pluto cannot connect, only that call fails, and the next one tries again.
+  Once the server has forgotten the session, the server stays closed until you
+  restart the session.
 - At the end of a session Pluto asks the server to end it, and waits a few
   seconds at most.
 
-Not supported: OAuth and other logins, the old HTTP and SSE transport, and
-reconnecting. For a server that needs a token, put the token into a header.
+Not supported: OAuth and other logins, the old HTTP and SSE transport, and a new
+session in place of one that the server has forgotten. For a server that needs a
+token, put the token into a header.
 
 **Start and failures.** Pluto waits until every server is ready or its time is
 up. The TUI and `pluto run` say so on stderr; `pluto acp` writes it to the log.
 A server or tool that cannot be used is left out with a warning, and the session
-starts without it. The TUI and ACP show the warning in the session, and
-`pluto run` on stderr. If a server ends later, its calls fail until you restart
-the session; Pluto does not reconnect.
+starts without it. That holds too for a server at a URL that cannot be reached
+at the start. The TUI and ACP show the warning in the session, and `pluto run`
+on stderr. If a `stdio` server ends later, or a server at a URL forgets the
+session, its calls fail until you restart the session.
 
-`/mcp` shows each configured server: its transport, whether it is connected and
-with how many tools, why it failed, and the tools that were left out.
+`/mcp` shows each configured server: its transport, whether it is connected, has
+closed, or could not be reached at the last attempt, with how many tools, why it
+failed, and the tools that were left out.
 
 Mock and offline runs start no server.
 
