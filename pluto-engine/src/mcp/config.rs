@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::net::IpAddr;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -139,6 +140,11 @@ pub enum McpConfigError {
     DuplicateHeader(String),
     #[error("the value of the header `{0}` contains characters that a header cannot hold")]
     InvalidHeaderValue(String),
+    #[error(
+        "its headers or password would be sent unencrypted; use `https`, or `http` only for this \
+         machine"
+    )]
+    Unencrypted,
 }
 
 /// One checked server entry. Its `Debug` output holds no secret.
@@ -449,10 +455,12 @@ impl HttpServer {
                 return Err(McpConfigError::DuplicateHeader(name));
             }
         }
-        Ok(Self {
-            url: ServerUrl(url),
-            headers,
-        })
+        let url = ServerUrl(url);
+        let has_credentials = !headers.is_empty() || url.has_user_info();
+        if has_credentials && url.0.scheme() == "http" && !url.is_loopback() {
+            return Err(McpConfigError::Unencrypted);
+        }
+        Ok(Self { url, headers })
     }
 
     pub fn url(&self) -> &ServerUrl {
@@ -468,6 +476,35 @@ impl ServerUrl {
     /// The whole URL. Do not put it into an error or a log.
     pub fn expose(&self) -> &str {
         self.0.as_str()
+    }
+
+    /// Whether the server is on this machine.
+    pub(super) fn is_loopback(&self) -> bool {
+        let Some(host) = self.0.host_str() else {
+            return false;
+        };
+        let address = host.trim_start_matches('[').trim_end_matches(']');
+        address == "localhost"
+            || address
+                .parse::<IpAddr>()
+                .is_ok_and(|address| address.is_loopback())
+    }
+
+    fn has_user_info(&self) -> bool {
+        !self.0.username().is_empty() || self.0.password().is_some()
+    }
+
+    /// The parts that can be a key.
+    pub(super) fn secrets(&self) -> impl Iterator<Item = SecretString> {
+        let user_info = [Some(self.0.username()), self.0.password()];
+        let path = self.0.path_segments().into_iter().flatten();
+        let query = self.0.query_pairs().map(|(_, value)| value.into_owned());
+        user_info
+            .into_iter()
+            .flatten()
+            .chain(path)
+            .map(SecretString::from)
+            .chain(query.map(SecretString::from))
     }
 }
 

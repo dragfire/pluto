@@ -7,6 +7,7 @@ mod config;
 mod discovery;
 mod environment;
 mod failure;
+mod http;
 mod manager;
 mod names;
 #[cfg(unix)]

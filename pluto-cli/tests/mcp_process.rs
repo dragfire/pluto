@@ -7,6 +7,8 @@
 pub mod mcp_fixture;
 #[path = "support/mcp_host.rs"]
 pub mod mcp_host;
+#[path = "../../pluto-engine/tests/support/mcp_http.rs"]
+pub mod mcp_http;
 #[path = "support/mock_llm.rs"]
 mod mock_llm;
 pub mod support;
@@ -22,6 +24,7 @@ use mcp_host::{
     HOST_ARGS, LONG_STARTUP, NO_MODEL, SIGNALS, STUBBORN, assert_terminal_status, both, configure,
     for_each_signal, home_with_full_log, logs, returned_code, run_args, send,
 };
+use mcp_http::{HttpFixture, HttpRequest, Server, Wire};
 use mock_llm::{MockLlm, Turn};
 use serde_json::{Value, json};
 use support::IsolatedHome;
@@ -373,6 +376,114 @@ fn no_log_level_shows_a_secret_of_an_acp_host() {
     assert!(logs.contains("token <redacted>"), "{logs}");
     assert!(logs.contains("TRACE") && logs.contains("Starting the MCP server a "));
     assert!(!logs.contains(SECRET), "{logs}");
+}
+
+/// A server with sessions that keeps each request with this method waiting.
+fn http_server_that_holds(what: &'static str) -> HttpFixture {
+    let server = Server {
+        session: true,
+        streamed: false,
+    };
+    HttpFixture::start(move |request: &HttpRequest, wire: &mut Wire| {
+        let holds = request.method == what || request.rpc().as_deref() == Some(what);
+        if holds {
+            wire.hold();
+        } else {
+            server.reply(request, wire);
+        }
+    })
+}
+
+#[test]
+fn a_signal_ends_a_run_and_the_session_at_its_http_server() {
+    for_each_signal(|signal| {
+        let model = silent_model();
+        let server = http_server_that_holds("nothing");
+        let mut run = Host::run(&model.api_base_url(), &server.entry("a", ""));
+        wait_for_a_request(&model);
+        run.send(signal);
+        run.assert_ends_with(128 + signal);
+        run.assert_terminal_status("cancelled");
+        assert_eq!(server.with_method("DELETE").len(), 1);
+    });
+}
+
+#[test]
+fn a_signal_ends_an_acp_host_and_the_session_at_its_http_server() {
+    for_each_signal(|signal| {
+        let model = silent_model();
+        let server = http_server_that_holds("nothing");
+        let mut host = Host::acp(&model.api_base_url(), &server.entry("a", ""));
+        let mut client = AcpClient::of(&mut host);
+        client.new_session(host.workspace.path());
+        let session_id = client.session_id();
+        client.prompt(&session_id);
+        wait_for_a_request(&model);
+        host.send(signal);
+        host.assert_ends_with(128 + signal);
+        assert_eq!(server.with_method("DELETE").len(), 1);
+    });
+}
+
+#[test]
+fn a_signal_ends_a_run_whose_http_server_never_answers() {
+    for_each_signal(|signal| {
+        let server = http_server_that_holds("initialize");
+        let mut run = Host::run(NO_MODEL, &server.entry("a", LONG_STARTUP));
+        until("the start of the session", || {
+            (!server.received("initialize").is_empty()).then_some(())
+        });
+        run.send(signal);
+        run.assert_ends_with(128 + signal);
+        assert!(!run.home.path().join("events.jsonl").exists());
+    });
+}
+
+#[test]
+fn an_http_server_that_never_ends_the_session_does_not_keep_a_run() {
+    let model = MockLlm::serving(&[Turn::text("done")]);
+    let server = http_server_that_holds("DELETE");
+    let mut run = Host::run(&model.api_base_url(), &server.entry("a", ""));
+    run.assert_ends_with(0);
+    run.assert_terminal_status("completed");
+    assert_eq!(server.with_method("DELETE").len(), 1);
+}
+
+#[test]
+fn no_log_level_shows_a_secret_of_an_http_server() {
+    const IN_HEADER: &str = "SECRET-in-a-header";
+    const IN_URL: &str = "SECRET-in-the-url";
+    let good = HttpFixture::serving(Server {
+        session: true,
+        streamed: true,
+    });
+    let bad = HttpFixture::start(|request, wire| {
+        let sent = request.header("authorization").unwrap_or_default();
+        let message = format!("bad {sent} at {}", request.path);
+        let error = json!({ "code": -32000, "message": message });
+        let answer = json!({ "jsonrpc": "2.0", "id": request.message()["id"], "error": error });
+        Server::default().answer(&answer, &[], wire);
+    });
+    let headers = format!("headers = {{ Authorization = \"{IN_HEADER}\" }}");
+    let url = format!("{}?key={IN_URL}", bad.url());
+    let entries = good.entry("a", &headers) + &mcp_http::entry("b", &url, &headers);
+    let mut host = Host::start(home_with_full_log(NO_MODEL), &entries, "acp", None);
+    let mut client = AcpClient::of(&mut host);
+    client.new_session(host.workspace.path());
+    client.session_id();
+    drop(client.input);
+    host.assert_ends_with(0);
+
+    assert_eq!(good.with_method("DELETE").len(), 1);
+    let logs = logs(host.home.path());
+    assert!(
+        logs.contains("bad <redacted> at /mcp?key=<redacted>"),
+        "{logs}"
+    );
+    assert!(logs.contains("TRACE") && logs.contains("reqwest"), "{logs}");
+    for secret in [IN_HEADER, IN_URL] {
+        assert!(!logs.contains(secret), "{secret}\n{logs}");
+    }
 }
 
 #[test]

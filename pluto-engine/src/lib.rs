@@ -14,6 +14,9 @@ pub mod mcp;
 #[cfg(all(test, unix))]
 #[path = "../tests/support/mcp_fixture.rs"]
 pub mod mcp_fixture;
+#[cfg(all(test, unix))]
+#[path = "../tests/support/mcp_http.rs"]
+pub mod mcp_http;
 // The fixture is shared with other crates and names this one as they do.
 #[cfg(all(test, unix))]
 extern crate self as pluto_engine;

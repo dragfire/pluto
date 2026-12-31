@@ -512,8 +512,10 @@ To run a skill's scripts inside the sandbox, keep the skill outside
 
 ## `[mcp]`
 
-MCP servers whose tools the agents can call. Pluto starts them with each
-session, in the TUI, `pluto run`, and `pluto acp`, and ends them with it.
+MCP servers whose tools the agents can call. A server is a program that Pluto
+starts (`stdio`), or a service that Pluto reaches at a URL (`http`). Pluto starts
+or connects to them with each session, in the TUI, `pluto run`, and
+`pluto acp`, and ends that with the session.
 
 ```toml
 [mcp.servers.docs]
@@ -523,9 +525,20 @@ args = ["-y", "@example/docs-server"]
 env = { DOCS_TOKEN = "${env:DOCS_TOKEN}" }
 ```
 
-**A server is a program that runs with your own rights, outside Pluto's
-sandbox.** It can read and change whatever you can. Approval covers the calls of
-its tools, not what the program does by itself. Add only servers you trust.
+```toml
+[mcp.servers.search]
+transport = "http"
+url = "https://example.com/mcp"
+headers = { Authorization = "${env:SEARCH_AUTHORIZATION}" }
+```
+
+Here the variable `SEARCH_AUTHORIZATION` holds the whole value of the header,
+such as `Bearer abc123`.
+
+**A program runs with your own rights, outside Pluto's sandbox.** It can read
+and change whatever you can. Approval covers the calls of its tools, not what the
+program does by itself. **A service gets your headers and the arguments of each
+call.** Add only servers you trust.
 
 | Key in `[mcp]` | Meaning | Default |
 |---|---|---|
@@ -535,10 +548,12 @@ its tools, not what the program does by itself. Add only servers you trust.
 
 | Key in `[mcp.servers.<name>]` | Meaning |
 |---|---|
-| `transport` | required; only `"stdio"` works so far |
-| `command` | required; a program on your `PATH`, or a path. A relative path starts at the workspace |
-| `args` | its arguments |
-| `env` | variables for the server only |
+| `transport` | required; `"stdio"`, or `"http"` (also `"streamable-http"`) |
+| `command` | `stdio`, required; a program on your `PATH`, or a path. A relative path starts at the workspace |
+| `args` | `stdio`; its arguments |
+| `env` | `stdio`; variables for the server only |
+| `url` | `http`, required; the `http` or `https` address of the server |
+| `headers` | `http`; headers of every request |
 | `enabled` | `false` keeps the entry but does not start it |
 | `enabled_tools` | the only tools to use, by the server's own names; unset means all |
 | `startup_timeout_secs`, `tool_timeout_secs` | instead of the ones in `[mcp]` |
@@ -546,24 +561,49 @@ its tools, not what the program does by itself. Add only servers you trust.
 A name has 1 to 32 letters, digits, `_`, or `-`.
 
 Pluto supports the protocol versions 2024-11-05, 2025-03-26, 2025-06-18, and
-2025-11-25. An entry with `transport = "http"` is checked but reported as not
-supported yet. Pluto reads servers only from this file: not from a repository,
-and not from an ACP client.
+2025-11-25. Pluto reads servers only from this file: not from a repository or
+`.mcp.json`, and not from an ACP client.
 
-**Environment.** A server gets the values in `env` and these variables of yours:
-`HOME`, `LANG`, the standard `LC_*` names, `LOGNAME`, `PATH`, `SHELL`, `TEMP`,
-`TERM`, `TMP`, `TMPDIR`, `USER`, `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`, and
-`XDG_DATA_HOME`. It gets nothing else. Its working directory is the workspace.
+**Environment.** A `stdio` server gets the values in `env` and these variables of
+yours: `HOME`, `LANG`, the standard `LC_*` names, `LOGNAME`, `PATH`, `SHELL`,
+`TEMP`, `TERM`, `TMP`, `TMPDIR`, `USER`, `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`,
+and `XDG_DATA_HOME`. It gets nothing else. Its working directory is the
+workspace.
 
-**Secrets.** Write `"${env:VAR}"` as the whole value to pass on your variable
-`VAR`. If it is not set, the server fails. `bash` cannot see a variable that any
-entry names this way, also if the server is disabled or failed. The variables
-that every server gets anyway, such as `PATH`, stay visible to `bash`. Pluto keeps
-the values out of its logs and messages. It does **not** hide:
+**Secrets.** Write `"${env:VAR}"` as the whole value, in `env` or `headers`, to
+pass on your variable `VAR`. A reference inside other text, such as
+`"Bearer ${env:VAR}"`, is **not** replaced. If `VAR` is not set, the server
+fails. `bash` cannot see a variable that any entry names, also if the server is
+disabled or failed. The variables that every `stdio` server gets anyway, such as
+`PATH`, stay visible to `bash`. Pluto keeps values of 8 bytes or more out of its
+logs and messages. It does **not** hide:
 
 - what a server puts into a tool result or a description; the model gets it;
 - a secret written into this file as plain text; a command approved for the host
   can read the file.
+
+**Servers at a URL.** Pluto speaks the Streamable HTTP transport.
+
+- Unencrypted `http` is for this machine: `localhost`, `127.0.0.1`, `[::1]`. For
+  another host, an entry with headers or with a password in the URL needs
+  `https`. This rule does not cover a key elsewhere in the URL.
+- For this machine Pluto uses no proxy. For another host your proxy variables
+  apply.
+- A redirect is followed only to the same scheme, host, and port, only with
+  status 307 or 308, and at most 3 times.
+- Pluto sets `Accept`, `Last-Event-ID`, `MCP-Protocol-Version`, and
+  `Mcp-Session-Id` itself. An entry cannot set them.
+- A tool call is sent once. If its answer breaks off, Pluto may ask for the rest,
+  but does not send the call again.
+- Pluto does not open the stream on which a server sends messages by itself. So
+  it notices that a server is gone only at the next call. Once Pluto cannot
+  connect, or the server has forgotten the session, the server stays closed until
+  you restart the session.
+- At the end of a session Pluto asks the server to end it, and waits a few
+  seconds at most.
+
+Not supported: OAuth and other logins, the old HTTP and SSE transport, and
+reconnecting. For a server that needs a token, put the token into a header.
 
 **Start and failures.** Pluto waits until every server is ready or its time is
 up. The TUI and `pluto run` say so on stderr; `pluto acp` writes it to the log.

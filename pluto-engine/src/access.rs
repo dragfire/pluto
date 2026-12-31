@@ -768,7 +768,7 @@ mod tests {
 
     #[test]
     fn mcp_servers_are_reported_when_something_is_missing() {
-        use crate::mcp::{McpServerError, McpServerFailure, McpServerSource};
+        use crate::mcp::{McpError, McpServerError, McpServerFailure, McpServerSource};
         use crate::mcp::{McpToolError, McpToolFailure, McpTransportKind, PartialList};
 
         let server = |name: &str, state| McpServerStatus {
@@ -785,7 +785,7 @@ mod tests {
             };
             (0..count).map(failure).collect::<Vec<_>>()
         };
-        let reason = McpServerError::UnsupportedTransport(McpTransportKind::StreamHttp);
+        let reason = McpServerError::Handshake(McpError::Unreachable);
         let failure = McpServerFailure::new("web", [McpServerSource::GlobalConfig], reason);
         let mut some = server("some", McpServerState::Connected { tools: 1 });
         some.skipped_tools = skipped(1);

@@ -120,13 +120,19 @@ enabled = true
 # default_max_results = 5
 
 # MCP servers whose tools the agents can call. A server is a program that runs
-# with your own rights, outside Pluto's sandbox. Each tool call asks first.
-# [mcp.servers.docs]             # example
-# transport = "stdio"            # the only one so far
+# with your own rights, outside Pluto's sandbox, or a service at a URL. Each
+# tool call asks first.
+# [mcp.servers.docs]             # example of a program
+# transport = "stdio"
 # command = "npx"
 # args = ["-y", "@example/docs-server"]
 # env = { DOCS_TOKEN = "${env:DOCS_TOKEN}" }  # passes your variable on, and
 #                                             # hides it from bash
+# [mcp.servers.search]           # example of a service
+# transport = "http"             # `https`, or `http` on this machine
+# url = "https://example.com/mcp"
+# headers = { Authorization = "${env:SEARCH_AUTHORIZATION}" }  # the whole
+#                                             # value, such as "Bearer <token>"
 
 # [context]
 # compaction = "summarize"       # "summarize" checkpoints older context;
@@ -750,27 +756,31 @@ mod tests {
     }
 
     #[test]
-    fn the_documented_mcp_example_is_a_usable_server() {
-        let header = "[mcp.servers.docs]";
-        let from_template: Vec<_> = super::DEFAULT_CONFIG
-            .lines()
-            .map(|line| line.trim_start_matches("# "))
-            .skip_while(|line| !line.starts_with(header))
-            .take(5)
-            .collect();
+    fn the_documented_mcp_examples_are_usable_servers() {
         let path =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/CONFIGURATION.md");
         let reference = fs::read_to_string(path).expect("read docs/CONFIGURATION.md");
-        let mut blocks = reference.split("```toml\n").skip(1);
-        let from_reference = blocks.find(|block| block.starts_with(header)).unwrap();
-        let from_reference = from_reference.split("```").next().unwrap();
+        for (header, lines, variable) in [
+            ("[mcp.servers.docs]", 5, "DOCS_TOKEN"),
+            ("[mcp.servers.search]", 4, "SEARCH_AUTHORIZATION"),
+        ] {
+            let from_template: Vec<_> = super::DEFAULT_CONFIG
+                .lines()
+                .map(|line| line.trim_start_matches("# "))
+                .skip_while(|line| !line.starts_with(header))
+                .take(lines)
+                .collect();
+            let mut blocks = reference.split("```toml\n").skip(1);
+            let from_reference = blocks.find(|block| block.starts_with(header)).unwrap();
+            let from_reference = from_reference.split("```").next().unwrap();
 
-        for example in [from_template.join("\n").as_str(), from_reference] {
-            let config: pluto_engine::config::EngineConfig = toml::from_str(example).unwrap();
-            let (servers, failures) = config.mcp.servers();
-            assert_eq!((servers.len(), failures), (1, vec![]), "{example}");
-            let names = config.mcp.named_variables();
-            assert_eq!(names.first().unwrap().as_str(), "DOCS_TOKEN");
+            for example in [from_template.join("\n").as_str(), from_reference] {
+                let config: pluto_engine::config::EngineConfig = toml::from_str(example).unwrap();
+                let (servers, failures) = config.mcp.servers();
+                assert_eq!((servers.len(), failures), (1, vec![]), "{example}");
+                let names = config.mcp.named_variables();
+                assert_eq!(names.first().unwrap().as_str(), variable);
+            }
         }
     }
 

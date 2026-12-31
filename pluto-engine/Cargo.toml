@@ -27,7 +27,7 @@ futures = "0.3.32"
 rand = "0.10.1"
 reqwest = { version = "0.13.4", features = ["form", "json", "query", "stream"] }
 # Named only in `src/mcp/rmcp_client.rs`; `cargo xtask` checks that.
-rmcp = { version = "=3.17.1", default-features = false, features = ["client", "transport-async-rw"] }
+rmcp = { version = "=3.17.1", default-features = false, features = ["client", "transport-async-rw", "transport-streamable-http-client-reqwest"] }
 scraper = "0.27"
 schemars = "1.2.1"
 serde = { version = "1.0.228", features = ["derive"] }

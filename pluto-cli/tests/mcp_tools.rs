@@ -5,10 +5,13 @@
 
 #[path = "../../pluto-engine/tests/support/mcp_fixture.rs"]
 pub mod mcp_fixture;
+#[path = "../../pluto-engine/tests/support/mcp_http.rs"]
+pub mod mcp_http;
 #[path = "support/mock_llm.rs"]
 mod mock_llm;
 
 use mcp_fixture::{FixtureProcess, McpFixture};
+use mcp_http::{HttpFixture, Server};
 use mock_llm::{Headless, MockLlm, RunOutcome, Turn};
 use serde_json::{Value, json};
 
@@ -143,18 +146,24 @@ fn bash_cannot_see_what_the_servers_refer_to() {
     let mock = MockLlm::serving(&[
         Turn::text("")
             .running("print", print.join("; "))
-            .calling(TOOL, "find", json!({})),
+            .calling(TOOL, "find", json!({}))
+            .calling("mcp__d__t", "remote", json!({})),
         Turn::text("ANSWER"),
     ]);
     let fixture = McpFixture::new();
+    let remote = HttpFixture::serving(Server {
+        session: true,
+        streamed: true,
+    });
     let token = |name: &str| format!("env = {{ TOKEN = \"${{env:PLUTO_MCP_TEST_{name}}}\" }}");
     let servers = [
         fixture.entry("a", "", &token("OF_A")),
         fixture.entry("b", "exit-at-once", &token("OF_FAILED")),
         fixture.entry("c", "", &(token("OF_DISABLED") + "\nenabled = false")),
-        "[mcp.servers.d]\ntransport = \"http\"\nurl = \"https://example.com/mcp\"\n\
-         headers = { X-Token = \"${env:PLUTO_MCP_TEST_OF_HTTP}\" }\n"
-            .to_string(),
+        remote.entry(
+            "d",
+            "headers = { X-Token = \"${env:PLUTO_MCP_TEST_OF_HTTP}\" }",
+        ),
     ];
     let mut run = Headless::new(&mock)
         .with_home_file(CONFIG, &servers.concat())
@@ -171,10 +180,45 @@ fn bash_cannot_see_what_the_servers_refer_to() {
     for name in &names[..4] {
         assert!(printed.contains(&format!("{name}=[]")), "{printed}");
     }
-    // The server itself still gets it.
+    // The servers themselves still get it.
     let found = result(&requests, "find");
     assert!(found.contains("token value-OF_A"), "{found}");
     assert_eq!(fixture.processes("c.server"), []);
+    assert!(result(&requests, "remote").contains("called over HTTP"));
+    let [call] = &remote.received("tools/call")[..] else {
+        panic!("{:?}", remote.requests());
+    };
+    assert_eq!(call.header("x-token"), Some("value-OF_HTTP"));
+    assert_eq!(remote.with_method("DELETE").len(), 1);
+    assert_nowhere(&run, "value-OF_HTTP");
+}
+
+#[test]
+fn a_proxy_gets_nothing_for_a_server_on_this_machine() {
+    let proxy = HttpFixture::start(|_, wire| wire.respond(502, &[], ""));
+    let server = HttpFixture::serving(Server::default());
+    let mock = MockLlm::serving(&[
+        Turn::text("").calling("mcp__a__t", "remote", json!({})),
+        Turn::text("ANSWER"),
+    ]);
+    // Another name than the one of the model, which is left out of the proxy.
+    let url = server.url().replace("127.0.0.1", "localhost");
+    let headers = format!("headers = {{ Authorization = \"{SECRET}\" }}");
+    let mut run = Headless::new(&mock)
+        .with_home_file(CONFIG, &mcp_http::entry("a", &url, &headers))
+        .arg("--yolo");
+    for name in ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
+        run = run.env(name, &proxy.url());
+    }
+    for name in ["NO_PROXY", "no_proxy"] {
+        run = run.env(name, "127.0.0.1");
+    }
+    let run = run.run("go");
+
+    assert_completed(&run);
+    let received = proxy.requests();
+    assert!(received.is_empty(), "{received:?}");
+    assert_eq!(server.received("tools/call").len(), 1);
 }
 
 #[test]

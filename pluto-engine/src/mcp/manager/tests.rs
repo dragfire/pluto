@@ -8,6 +8,8 @@ use super::*;
 use crate::mcp::{McpCallResult, McpResultBlock, McpServerState, is_library_log};
 use crate::mcp_fixture::{FixtureProcess, McpFixture, link_shell, runtime_input};
 
+mod over_http;
+
 const SECRET: &str = "SECRET-of-the-server";
 const UNRELATED_SECRET: &str = "SECRET-of-the-user";
 const TOKEN: &str = "env = { TOKEN = \"${env:MY_TOKEN}\" }";
@@ -298,21 +300,12 @@ async fn a_missing_command_is_a_failure_that_does_not_quote_it() {
 }
 
 #[tokio::test]
-async fn an_http_server_is_not_supported_yet() {
-    let entry = "[mcp.servers.a]\ntransport = \"http\"\nurl = \"http://127.0.0.1:9\"\n";
-    assert_eq!(
-        failure_of(entry.into()).await.to_string(),
-        "the `http` transport is not supported yet"
-    );
-}
-
-#[tokio::test]
 async fn nothing_starts_without_an_enabled_server() {
     let fixture = McpFixture::new();
     let workspace = tempfile::tempdir().unwrap();
     let broken = "[mcp.servers.broken]\ntransport = \"none\"\n".to_string();
-    let http =
-        "[mcp.servers.web]\ntransport = \"http\"\nurl = \"http://127.0.0.1:9\"\n".to_string();
+    let web = "[mcp.servers.web]\ntransport = \"http\"\nurl = \"http://127.0.0.1:9\"\n";
+    let http = format!("{web}enabled = false\n");
     let input = |entries: &[&String]| {
         let entries: String = entries.iter().map(|entry| entry.as_str()).collect();
         runtime_input(&entries)
@@ -329,7 +322,7 @@ async fn nothing_starts_without_an_enabled_server() {
         ),
         (
             input(&[&off, &broken, &http]),
-            &[disabled, "broken: failed (?)", "web: failed (http)"],
+            &[disabled, "broken: failed (?)", "web: disabled (http)"],
         ),
     ] {
         assert!(!input.starts_servers());
@@ -341,6 +334,13 @@ async fn nothing_starts_without_an_enabled_server() {
     }
     assert_eq!(fixture.processes("a.server"), []);
     assert!(input(&[&on]).starts_servers());
+    let remote = input(&[&web.to_string()]);
+    assert!(remote.starts_servers());
+    let notice = remote.startup_notice().unwrap();
+    assert!(
+        notice.starts_with("Starting the MCP server web "),
+        "{notice}"
+    );
 }
 
 /// Each server of the status as `name: state (transport)`.

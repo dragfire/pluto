@@ -10,11 +10,12 @@ use tokio::sync::Mutex;
 use tokio::time::Instant;
 
 use super::environment::{ServerEnvironment, UserEnvironment};
+use super::http::{self, Headers};
 use super::process::ServerProcess;
-use super::rmcp_client::connect_streams;
+use super::rmcp_client::{connect_http, connect_streams};
 use super::secrets::KnownSecrets;
 use super::{
-    EnvVarName, McpConfig, McpConnection, McpError, McpServerConfig, McpServerError,
+    EnvVarName, HttpServer, McpConfig, McpConnection, McpError, McpServerConfig, McpServerError,
     McpServerFailure, McpServerSet, McpServerSource, McpSession, McpTransport, McpTransportKind,
     StdioServer, merge_sources,
 };
@@ -54,7 +55,8 @@ impl McpRuntimeInput {
         self.named_variables.iter().map(ToString::to_string)
     }
 
-    /// Whether a runtime with this input starts any server.
+    /// Whether a runtime with this input starts any server, or connects to one.
+    /// Either has to be ended with it.
     pub fn starts_servers(&self) -> bool {
         self.starting().next().is_some()
     }
@@ -64,10 +66,6 @@ impl McpRuntimeInput {
             .servers
             .iter()
             .filter(|(_, server)| self.enabled && server.enabled())
-            .filter(|(_, server)| match server.transport() {
-                McpTransport::Stdio(_) => true,
-                McpTransport::StreamHttp(_) => false,
-            })
             .map(|(_, server)| server.key())
     }
 
@@ -125,7 +123,7 @@ pub(super) struct DisabledServer {
 /// Owns the servers of one session, their processes included.
 ///
 /// [`Self::shutdown`] is how a session ends them. Dropping the manager instead
-/// kills their processes at once.
+/// kills their processes at once, and waits for no server at a URL.
 #[derive(Debug, Default)]
 pub struct McpManager {
     servers: Vec<RunningServer>,
@@ -135,8 +133,18 @@ pub struct McpManager {
 struct RunningServer {
     key: NamespaceId,
     connection: Arc<dyn McpConnection>,
-    secrets: Arc<KnownSecrets>,
-    process: Mutex<ServerProcess>,
+    host: ServerHost,
+}
+
+#[derive(Debug)]
+enum ServerHost {
+    /// A child process of Pluto.
+    Process {
+        process: Box<Mutex<ServerProcess>>,
+        secrets: Arc<KnownSecrets>,
+    },
+    /// Whatever listens at its URL.
+    Remote,
 }
 
 impl McpRuntime {
@@ -223,14 +231,34 @@ impl RunningServer {
         workspace: &Path,
         user: &UserEnvironment,
     ) -> Result<(Self, McpSession), McpServerError> {
-        let stdio = match server.transport() {
-            McpTransport::Stdio(stdio) => stdio,
-            McpTransport::StreamHttp(_) => {
-                return Err(McpServerError::UnsupportedTransport(
-                    McpTransportKind::StreamHttp,
-                ));
-            }
+        match server.transport() {
+            McpTransport::Stdio(stdio) => Self::spawn(server, stdio, workspace, user).await,
+            McpTransport::StreamHttp(http) => Self::connect(server, http, user).await,
+        }
+    }
+
+    async fn connect(
+        server: &McpServerConfig,
+        http: &HttpServer,
+        user: &UserEnvironment,
+    ) -> Result<(Self, McpSession), McpServerError> {
+        let Headers { values, secrets } = http::resolve_headers(http, user)?;
+        let client = http::client(http.url())?;
+        let session = connect_http(server, http.url(), client, values, Arc::new(secrets)).await?;
+        let running = Self {
+            key: server.key().clone(),
+            connection: Arc::clone(&session.connection),
+            host: ServerHost::Remote,
         };
+        Ok((running, session))
+    }
+
+    async fn spawn(
+        server: &McpServerConfig,
+        stdio: &StdioServer,
+        workspace: &Path,
+        user: &UserEnvironment,
+    ) -> Result<(Self, McpSession), McpServerError> {
         let environment = ServerEnvironment::resolve(stdio, user)?;
         let secrets = Arc::new(known_secrets(stdio, &environment));
         let (mut process, (input, output)) = ServerProcess::spawn(stdio, &environment, workspace)?;
@@ -239,8 +267,10 @@ impl RunningServer {
                 let running = Self {
                     key: server.key().clone(),
                     connection: Arc::clone(&session.connection),
-                    secrets,
-                    process: Mutex::new(process),
+                    host: ServerHost::Process {
+                        process: Box::new(Mutex::new(process)),
+                        secrets,
+                    },
                 };
                 Ok((running, session))
             }
@@ -255,12 +285,27 @@ impl RunningServer {
         }
     }
 
+    /// Returns whether no process of the server is left.
     async fn stop(&self, deadline: Instant) -> bool {
-        let mut process = self.process.lock().await;
-        let stopped = process.stop(self.connection.close(), deadline).await;
-        let deadline = deadline.min(Instant::now() + STDERR_WAIT);
-        log_stderr(&self.key, &mut process, &self.secrets, deadline).await;
-        stopped
+        match &self.host {
+            ServerHost::Process { process, secrets } => {
+                let mut process = process.lock().await;
+                let stopped = process.stop(self.connection.close(), deadline).await;
+                let deadline = deadline.min(Instant::now() + STDERR_WAIT);
+                log_stderr(&self.key, &mut process, secrets, deadline).await;
+                stopped
+            }
+            ServerHost::Remote => {
+                let ended = tokio::time::timeout_at(deadline, self.connection.close());
+                if ended.await.is_err() {
+                    tracing::warn!(
+                        server = %self.key,
+                        "the session at an MCP server was not ended in time"
+                    );
+                }
+                true
+            }
+        }
     }
 }
 
@@ -305,8 +350,8 @@ async fn log_stderr(
 }
 
 impl McpManager {
-    /// Ends all servers at once and waits for that, for at most 8 seconds.
-    /// Returns the servers of which a process is still running then.
+    /// Ends all servers and sessions at once and waits for that, for at most 8
+    /// seconds. Returns the servers of which a process is still running then.
     ///
     /// Call it once nothing uses the tools any more. A second call only looks
     /// after the servers that are left.

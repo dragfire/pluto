@@ -3,12 +3,15 @@
 //! The text of an `rmcp` error holds what the server sent, so no error is passed
 //! on: each one becomes an [`McpError`].
 
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures::StreamExt;
+use reqwest::header::{HeaderName, HeaderValue};
 use rmcp::RoleClient;
 use rmcp::model::{
     CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig, ClientJsonRpcMessage,
@@ -20,27 +23,40 @@ use rmcp::service::{
     ClientInitializeError, Peer, PeerRequestOptions, RunningService, ServiceError, serve_client,
 };
 use rmcp::transport::async_rw::AsyncRwTransport;
-use rmcp::transport::{IntoTransport, Transport};
+use rmcp::transport::common::client_side_sse::{BoxedSseResponse, FixedInterval};
+use rmcp::transport::streamable_http_client::{
+    StreamableHttpClient, StreamableHttpClientTransportConfig, StreamableHttpError,
+    StreamableHttpPostResponse, StreamableHttpResponseLimits,
+};
+use rmcp::transport::{
+    DynamicTransportError, IntoTransport, StreamableHttpClientTransport, Transport,
+};
 use serde_json::{Map, Value};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use super::discovery::{OfferedDefinition, OfferedTool, ToolCollector};
 use super::secrets::KnownSecrets;
 use super::{
     McpCallResult, McpConnection, McpError, McpResultBlock, McpServerConfig, McpServerError,
-    McpSession, McpToolList, OmittedContent,
+    McpSession, McpToolList, OmittedContent, ServerUrl,
 };
 use crate::tools::canonicalize_json_keys;
 use crate::visible::visible_excerpt;
 
-/// The longest message that a server can send. A longer one is skipped without
-/// being kept in memory, and its call fails, so this has to hold a large image
-/// even though images are left out of the result.
+/// The longest message that a server can send. A longer one is skipped or cut
+/// off without being kept in memory, and its call fails, so this has to hold a
+/// large image even though images are left out of the result.
 const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_MIME_TYPE_BYTES: usize = 128;
+/// How long to wait before an answer over HTTP that broke off is asked for
+/// again, and how often that may fail in a row.
+const RESUME_DELAY: Duration = Duration::from_millis(500);
+const RESUME_ATTEMPTS: usize = 3;
+const EVENT_TOO_LARGE: &str = "SSE event exceeded the maximum size";
 
 /// Whether a log event with this target comes from the MCP library. It logs
 /// messages as the server sent them, which can hold a secret of the user, so a
@@ -61,13 +77,60 @@ pub(super) async fn connect_streams(
     writer: impl AsyncWrite + Send + Unpin + 'static,
 ) -> Result<McpSession, McpServerError> {
     let transport = AsyncRwTransport::new(reader, writer).with_max_line_length(MAX_MESSAGE_BYTES);
-    connect(server, secrets, transport).await
+    connect(server, secrets, transport, Answers::InTurn, Arc::default()).await
+}
+
+/// [`connect_streams`] for a server at a URL, with the headers in every request.
+pub(super) async fn connect_http(
+    server: &McpServerConfig,
+    url: &ServerUrl,
+    client: reqwest::Client,
+    headers: HashMap<HeaderName, HeaderValue>,
+    secrets: Arc<KnownSecrets>,
+) -> Result<McpSession, McpServerError> {
+    let link = Arc::new(Link::default());
+    let abandoned = CancellationToken::new();
+    let if_the_start_fails = abandoned.clone().drop_guard();
+    let client = HttpClient {
+        client,
+        abandoned,
+        link: Arc::clone(&link),
+    };
+    let mut config =
+        StreamableHttpClientTransportConfig::with_uri(url.expose()).custom_headers(headers);
+    // A new session would send the failed message a second time.
+    config.reinit_on_expired_session = false;
+    config.max_sse_event_size = MAX_MESSAGE_BYTES;
+    config.max_json_response_size = MAX_MESSAGE_BYTES;
+    // Each message that waits in a queue can be as large as that.
+    config.channel_buffer_capacity = 1;
+    let mut resume = FixedInterval::default();
+    resume.max_times = Some(RESUME_ATTEMPTS);
+    resume.duration = RESUME_DELAY;
+    config.retry_config = Arc::new(resume);
+    let transport = StreamableHttpClientTransport::with_client(client, config);
+    let session = connect(server, secrets, transport, Answers::IfIdle, link).await?;
+    if_the_start_fails.disarm();
+    Ok(session)
+}
+
+/// What the transport of one connection finds out about it.
+#[derive(Debug, Default)]
+struct Link {
+    /// Set as soon as either side has ended the connection, or the server is
+    /// gone. `RunningService::is_closed` does not report the latter.
+    closed: AtomicBool,
+    /// Events of a stream that were too large. Such a stream just ends, so this
+    /// tells why its request got no answer.
+    oversized_events: AtomicU64,
 }
 
 async fn connect<T, E, A>(
     server: &McpServerConfig,
     secrets: Arc<KnownSecrets>,
     transport: T,
+    answers: Answers,
+    link: Arc<Link>,
 ) -> Result<McpSession, McpServerError>
 where
     T: IntoTransport<RoleClient, E, A>,
@@ -75,24 +138,24 @@ where
 {
     let started = Instant::now();
     let timeout = server.startup_timeout();
-    let closed = Arc::new(AtomicBool::new(false));
     let transport = ToolsOnly {
         inner: transport.into_transport(),
         answer: JoinSet::new(),
-        closed: Arc::clone(&closed),
+        answers,
+        link: Arc::clone(&link),
     };
     let service = tokio::time::timeout(timeout, serve_client(client_config(), transport))
         .await
         .map_err(|_| McpError::TimedOut { after: timeout })
         .and_then(|started| started.map_err(|error| handshake_error(error, &secrets)))
         .map_err(McpServerError::Handshake)?;
-    let tools = list_tools(service.peer(), server, &secrets, started)
+    let tools = list_tools(service.peer(), server, &secrets, &link, started)
         .await
         .map_err(McpServerError::ListTools)?;
     let connection = RmcpConnection {
         peer: service.peer().clone(),
         service: Mutex::new(service),
-        closed,
+        link,
         tool_timeout: server.tool_timeout(),
         secrets,
     };
@@ -116,26 +179,45 @@ fn client_config() -> ClientConfig {
 ///
 /// Requests from the server are refused here and not in a handler: `rmcp` runs
 /// a task for each of them, so a server that sends many and reads none of the
-/// answers would fill the memory. Here the next message is not read before the
-/// last answer is written.
+/// answers would fill the memory. Here at most one answer is on its way.
 struct ToolsOnly<T> {
     inner: T,
     /// Holds at most one task. It runs on its own because the caller stops
     /// polling `receive` at any time, and a send that is not polled would keep
     /// the writer locked.
     answer: JoinSet<bool>,
-    closed: Arc<AtomicBool>,
+    answers: Answers,
+    link: Arc<Link>,
+}
+
+/// What happens to further requests while an answer is on its way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Answers {
+    /// Nothing is read before the answer is written, so the server has to wait.
+    /// A write that fails means that the pipe is broken.
+    InTurn,
+    /// They get no answer. Over HTTP the answer is sent by the same task that
+    /// hands over what is read, so to stop reading could stop both for good,
+    /// and one failed request says nothing about the next.
+    IfIdle,
 }
 
 impl<T: Transport<RoleClient>> ToolsOnly<T> {
     async fn next_answer(&mut self) -> Option<ServerJsonRpcMessage> {
         loop {
-            while let Some(sent) = self.answer.join_next().await {
-                if !sent.unwrap_or(false) {
-                    return None;
+            match self.answers {
+                Answers::InTurn => {
+                    while let Some(sent) = self.answer.join_next().await {
+                        if !sent.unwrap_or(false) {
+                            return None;
+                        }
+                    }
                 }
+                Answers::IfIdle => while self.answer.try_join_next().is_some() {},
             }
             match self.inner.receive().await? {
+                // Only with `IfIdle` can an answer still be on its way here.
+                JsonRpcMessage::Request(_) if !self.answer.is_empty() => {}
                 JsonRpcMessage::Request(request) => {
                     let answer = match request.request {
                         ServerRequest::PingRequest(_) => {
@@ -171,7 +253,7 @@ impl<T: Transport<RoleClient>> Transport<RoleClient> for ToolsOnly<T> {
     async fn receive(&mut self) -> Option<ServerJsonRpcMessage> {
         let answer = self.next_answer().await;
         if answer.is_none() {
-            self.closed.store(true, Ordering::Release);
+            self.link.closed.store(true, Ordering::Release);
         }
         answer
     }
@@ -182,10 +264,200 @@ impl<T: Transport<RoleClient>> Transport<RoleClient> for ToolsOnly<T> {
     }
 }
 
+/// The client of the library for one server, with what it sends by itself kept
+/// within bounds and without the texts of the server in its errors.
+#[derive(Clone)]
+struct HttpClient {
+    client: reqwest::Client,
+    /// Cancelled if the start fails. The library waits for some requests and
+    /// streams of the start without watching whether anyone still wants them.
+    abandoned: CancellationToken,
+    link: Arc<Link>,
+}
+
+type HttpError = StreamableHttpError<reqwest::Error>;
+
+impl HttpClient {
+    async fn unless_abandoned<T>(
+        &self,
+        request: impl Future<Output = Result<T, HttpError>>,
+    ) -> Result<T, HttpError> {
+        match self.abandoned.run_until_cancelled(request).await {
+            Some(result) => result.map_err(|error| self.observed(error)),
+            None => Err(StreamableHttpError::TransportChannelClosed),
+        }
+    }
+
+    fn watched(&self, stream: BoxedSseResponse) -> BoxedSseResponse {
+        let link = Arc::clone(&self.link);
+        stream
+            .inspect(move |event| {
+                // The library keeps the type of this error to itself.
+                if let Err(error) = event
+                    && error.to_string().contains(EVENT_TOO_LARGE)
+                {
+                    link.oversized_events.fetch_add(1, Ordering::Release);
+                }
+            })
+            .take_until(self.abandoned.clone().cancelled_owned())
+            .boxed()
+    }
+
+    /// Notes that the server is gone, and drops what it wrote, which the
+    /// library would log and carry along.
+    fn observed(&self, error: HttpError) -> HttpError {
+        let is_gone = match &error {
+            StreamableHttpError::SessionExpired => true,
+            StreamableHttpError::Client(error) => error.is_connect(),
+            _ => false,
+        };
+        if is_gone {
+            self.link.closed.store(true, Ordering::Release);
+        }
+        let status = |status: u16| format!("HTTP {status}").into();
+        match error {
+            StreamableHttpError::UnexpectedServerResponse(text) => {
+                StreamableHttpError::UnexpectedServerResponse(
+                    status_in(&text).map_or_else(Default::default, status),
+                )
+            }
+            StreamableHttpError::AuthRequired(_) => {
+                StreamableHttpError::UnexpectedServerResponse(status(401))
+            }
+            StreamableHttpError::InsufficientScope(_) => {
+                StreamableHttpError::UnexpectedServerResponse(status(403))
+            }
+            StreamableHttpError::UnexpectedContentType(_) => {
+                StreamableHttpError::UnexpectedContentType(None)
+            }
+            error => error,
+        }
+    }
+}
+
+impl StreamableHttpClient for HttpClient {
+    type Error = reqwest::Error;
+
+    async fn post_message(
+        &self,
+        uri: Arc<str>,
+        message: ClientJsonRpcMessage,
+        session_id: Option<Arc<str>>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+    ) -> Result<StreamableHttpPostResponse, HttpError> {
+        let limits = StreamableHttpResponseLimits::default();
+        self.post_message_with_response_limits(
+            uri,
+            message,
+            session_id,
+            auth_header,
+            custom_headers,
+            limits,
+        )
+        .await
+    }
+
+    async fn post_message_with_response_limits(
+        &self,
+        uri: Arc<str>,
+        message: ClientJsonRpcMessage,
+        session_id: Option<Arc<str>>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+        limits: StreamableHttpResponseLimits,
+    ) -> Result<StreamableHttpPostResponse, HttpError> {
+        let request = self.client.post_message_with_response_limits(
+            uri,
+            message,
+            session_id,
+            auth_header,
+            custom_headers,
+            limits,
+        );
+        Ok(match self.unless_abandoned(request).await? {
+            StreamableHttpPostResponse::Sse(stream, session_id) => {
+                StreamableHttpPostResponse::Sse(self.watched(stream), session_id)
+            }
+            response => response,
+        })
+    }
+
+    async fn delete_session(
+        &self,
+        uri: Arc<str>,
+        session_id: Arc<str>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+    ) -> Result<(), HttpError> {
+        self.client
+            .delete_session(uri, session_id, auth_header, custom_headers)
+            .await
+            .map_err(|error| self.observed(error))
+    }
+
+    async fn get_stream(
+        &self,
+        uri: Arc<str>,
+        session_id: Option<Arc<str>>,
+        last_event_id: Option<String>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+    ) -> Result<BoxedSseResponse, HttpError> {
+        self.get_stream_with_max_sse_event_size(
+            uri,
+            session_id,
+            last_event_id,
+            auth_header,
+            custom_headers,
+            MAX_MESSAGE_BYTES,
+        )
+        .await
+    }
+
+    async fn get_stream_with_max_sse_event_size(
+        &self,
+        uri: Arc<str>,
+        session_id: Option<Arc<str>>,
+        last_event_id: Option<String>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+        max_sse_event_size: usize,
+    ) -> Result<BoxedSseResponse, HttpError> {
+        // Without an event to resume after, this is the stream on which a server
+        // can send messages at any time. Pluto has no use for them.
+        if last_event_id.is_none() {
+            return Err(StreamableHttpError::ServerDoesNotSupportSse);
+        }
+        let request = async {
+            // The server says how long to wait, and it can say not at all.
+            tokio::time::sleep(RESUME_DELAY).await;
+            self.client
+                .get_stream_with_max_sse_event_size(
+                    uri,
+                    session_id,
+                    last_event_id,
+                    auth_header,
+                    custom_headers,
+                    max_sse_event_size,
+                )
+                .await
+        };
+        let stream = self.unless_abandoned(request).await?;
+        Ok(self.watched(stream))
+    }
+}
+
+/// The status of a response that the library describes as `HTTP 401 ...: body`.
+fn status_in(text: &str) -> Option<u16> {
+    text.strip_prefix("HTTP ")?.get(..3)?.parse().ok()
+}
+
 async fn list_tools(
     peer: &Peer<RoleClient>,
     server: &McpServerConfig,
     secrets: &KnownSecrets,
+    link: &Link,
     started: Instant,
 ) -> Result<McpToolList, McpError> {
     let timeout = server.startup_timeout();
@@ -199,6 +471,7 @@ async fn list_tools(
             Err(error) => {
                 let error = match error {
                     McpError::TimedOut { .. } => McpError::TimedOut { after: timeout },
+                    McpError::ConnectionClosed => unanswered(peer, link, 0),
                     error => error,
                 };
                 if is_first || error == McpError::ConnectionClosed {
@@ -289,9 +562,7 @@ struct RmcpConnection {
     peer: Peer<RoleClient>,
     /// Dropping it closes the connection.
     service: Mutex<RunningService<RoleClient, ClientConfig>>,
-    /// Set as soon as either side has ended the connection.
-    /// `RunningService::is_closed` does not report that the server is gone.
-    closed: Arc<AtomicBool>,
+    link: Arc<Link>,
     tool_timeout: Duration,
     secrets: Arc<KnownSecrets>,
 }
@@ -320,9 +591,13 @@ impl McpConnection for RmcpConnection {
         // server asks for more input. If this future is dropped, it cancels the
         // request.
         let call = self.peer.call_tool(request);
+        let oversized_before = self.link.oversized_events.load(Ordering::Acquire);
         match tokio::time::timeout(self.tool_timeout, call).await {
             Ok(Ok(result)) => Ok(result.into()),
-            Ok(Err(error)) => Err(service_error(error, &self.secrets)),
+            Ok(Err(error)) => Err(match service_error(error, &self.secrets) {
+                McpError::ConnectionClosed => unanswered(&self.peer, &self.link, oversized_before),
+                error => error,
+            }),
             Err(_) => Err(McpError::TimedOut {
                 after: self.tool_timeout,
             }),
@@ -330,11 +605,11 @@ impl McpConnection for RmcpConnection {
     }
 
     fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire) || self.peer.is_transport_closed()
+        self.link.closed.load(Ordering::Acquire) || self.peer.is_transport_closed()
     }
 
     async fn close(&self) {
-        self.closed.store(true, Ordering::Release);
+        self.link.closed.store(true, Ordering::Release);
         if let Err(error) = self.service.lock().await.close().await {
             // A panic message could quote the server.
             tracing::warn!(
@@ -390,10 +665,52 @@ impl From<ContentBlock> for McpResultBlock {
     }
 }
 
+/// Why a request got no answer. Over HTTP the answer to one request can end
+/// while the connection stays usable.
+fn unanswered(peer: &Peer<RoleClient>, link: &Link, oversized_before: u64) -> McpError {
+    if link.closed.load(Ordering::Acquire) || peer.is_transport_closed() {
+        McpError::ConnectionClosed
+    } else if link.oversized_events.load(Ordering::Acquire) != oversized_before {
+        McpError::ResponseTooLarge {
+            max_bytes: MAX_MESSAGE_BYTES,
+        }
+    } else {
+        McpError::Interrupted
+    }
+}
+
+/// `None` for the transport over pipes, whose errors say nothing more than that
+/// the write failed.
+fn transport_error(error: &DynamicTransportError) -> Option<McpError> {
+    let error = error.error.downcast_ref::<HttpError>()?;
+    let status = |status| match status {
+        401 | 403 => McpError::Unauthorized { status },
+        300..=399 => McpError::Redirected { status },
+        _ => McpError::HttpStatus { status },
+    };
+    Some(match error {
+        StreamableHttpError::SessionExpired => McpError::SessionEnded,
+        StreamableHttpError::Client(error) if error.is_connect() => McpError::Unreachable,
+        StreamableHttpError::Client(error) if error.is_builder() => McpError::SendFailed,
+        StreamableHttpError::Client(_) | StreamableHttpError::Io(_) => McpError::Interrupted,
+        StreamableHttpError::HttpStatus(error) => status(error.status),
+        StreamableHttpError::UnexpectedServerResponse(text) => {
+            status_in(text).map_or(McpError::UnexpectedResponse, status)
+        }
+        StreamableHttpError::ResponseBodyTooLarge { max_size } => McpError::ResponseTooLarge {
+            max_bytes: *max_size,
+        },
+        StreamableHttpError::TransportChannelClosed => McpError::ConnectionClosed,
+        _ => McpError::UnexpectedResponse,
+    })
+}
+
 fn service_error(error: ServiceError, secrets: &KnownSecrets) -> McpError {
     match error {
         ServiceError::McpError(error) => rejected(&error, secrets),
-        ServiceError::TransportSend(_) => McpError::SendFailed,
+        ServiceError::TransportSend(error) => {
+            transport_error(&error).unwrap_or(McpError::SendFailed)
+        }
         ServiceError::TransportClosed => McpError::ConnectionClosed,
         ServiceError::Timeout { timeout } => McpError::TimedOut { after: timeout },
         ServiceError::ResponseTooLarge { max_line_length } => McpError::ResponseTooLarge {
@@ -407,7 +724,9 @@ fn handshake_error(error: ClientInitializeError, secrets: &KnownSecrets) -> McpE
     match error {
         ClientInitializeError::JsonRpcError(error) => rejected(&error, secrets),
         ClientInitializeError::ConnectionClosed(_) => McpError::ConnectionClosed,
-        ClientInitializeError::TransportError { .. } => McpError::SendFailed,
+        ClientInitializeError::TransportError { error, .. } => {
+            transport_error(&error).unwrap_or(McpError::SendFailed)
+        }
         ClientInitializeError::NoCompatibleProtocolVersion {
             server_supported, ..
         } => {

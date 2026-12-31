@@ -32,6 +32,18 @@ pub enum McpError {
     UnsupportedVersion { version: String },
     #[error("the answer of the server does not follow the protocol")]
     UnexpectedResponse,
+    #[error("the server cannot be reached")]
+    Unreachable,
+    #[error("the connection broke before the server had answered")]
+    Interrupted,
+    #[error("the server no longer knows this session")]
+    SessionEnded,
+    #[error("the server refused the credentials (HTTP {status})")]
+    Unauthorized { status: u16 },
+    #[error("the server redirects to another place (HTTP {status}), which is not followed")]
+    Redirected { status: u16 },
+    #[error("the server answered with HTTP status {status}")]
+    HttpStatus { status: u16 },
 }
 
 impl McpError {
@@ -63,6 +75,9 @@ pub enum McpServerError {
     /// `reason` comes from the operating system.
     #[error("its command could not be started: {reason}")]
     Spawn { reason: String },
+    /// `reason` comes from the HTTP library.
+    #[error("no HTTP client could be set up: {reason}")]
+    HttpClient { reason: String },
     #[error("the session could not be started: {0}")]
     Handshake(McpError),
     #[error("the tools could not be listed: {0}")]

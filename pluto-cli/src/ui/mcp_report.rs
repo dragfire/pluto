@@ -70,7 +70,7 @@ fn push_rest(lines: &mut Vec<String>, indent: &str, count: usize, shown: usize) 
 mod tests {
     use super::*;
     use pluto_engine::mcp::{
-        McpServerError, McpServerFailure, McpServerSource, McpTransportKind, PartialList,
+        McpError, McpServerError, McpServerFailure, McpServerSource, McpTransportKind, PartialList,
     };
 
     fn server(name: &str, state: McpServerState) -> McpServerStatus {
@@ -85,7 +85,7 @@ mod tests {
 
     #[test]
     fn every_state_has_its_own_words() {
-        let reason = McpServerError::UnsupportedTransport(McpTransportKind::StreamHttp);
+        let reason = McpServerError::Handshake(McpError::Unreachable);
         let failure = McpServerFailure::new("web", [McpServerSource::GlobalConfig], reason);
         let servers = [
             server("docs", McpServerState::Connected { tools: 1 }),
@@ -109,7 +109,7 @@ mod tests {
              gone (stdio): connection closed, 2 tools unavailable until the session is restarted\n    \
              not all of its tools are known: the server lists the same page again\n  \
              old: disabled\n  \
-             web (http): failed: the `http` transport is not supported yet"
+             web (http): failed: the session could not be started: the server cannot be reached"
         );
         assert!(mcp_report(&[]).starts_with("No MCP servers are configured."));
     }

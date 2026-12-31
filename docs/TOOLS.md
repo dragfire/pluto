@@ -610,7 +610,9 @@ nothing.
 them `pluto run` denies every call at once.
 
 An approved call runs in the server, outside Pluto's sandbox. The rules for paths
-and files do not apply to it.
+and files do not apply to it. For a server at a URL, the arguments leave your
+machine if the server is elsewhere. A call is sent once. Pluto does not send it
+again after a failure.
 
 **Result.** The model gets the text inside
 `<untrusted_external_content source="mcp:<server>:<tool>">`. `&`, `<`, and `>` in

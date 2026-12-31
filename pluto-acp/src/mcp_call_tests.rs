@@ -257,10 +257,14 @@ async fn a_failed_server_is_reported_and_the_session_goes_on() {
     let model = model(|_| text_completion_stream("the answer")).await;
     let fixture = McpFixture::new();
     let token = format!("env = {{ TOKEN = \"{SECRET}\" }}");
+    // Nothing listens there once the listener is gone.
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/mcp", port.local_addr().unwrap());
+    drop(port);
     let entries = [
         fixture.entry("a", "", ""),
         fixture.entry("b", "refuse", &token),
-        "[mcp.servers.c]\ntransport = \"http\"\nurl = \"https://example.com/mcp\"\n".to_string(),
+        format!("[mcp.servers.c]\ntransport = \"http\"\nurl = \"{url}\"\n"),
     ];
     let options = options(&model, &entries.concat()).await;
     let seen = converse(options, &fixture, &[None], |_| "deny").await;
@@ -275,7 +279,7 @@ async fn a_failed_server_is_reported_and_the_session_goes_on() {
     assert!(b.starts_with("[pluto] skipped MCP server `b` "), "{b}");
     assert!(!b.contains(SECRET), "{b}");
     assert!(c.starts_with("skipped MCP server `c` "), "{c}");
-    assert!(c.ends_with("is not supported yet"), "{c}");
+    assert!(c.ends_with("the server cannot be reached"), "{c}");
     let requests = requests(&model).await;
     let names = tool_names(&requests[0]);
     assert!(names.contains(&TOOL), "{names:?}");

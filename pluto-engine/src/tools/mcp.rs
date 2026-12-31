@@ -191,11 +191,18 @@ impl McpTool {
                     Err(too_small) => return too_small,
                 }
             }
-            McpError::ConnectionClosed | McpError::SendFailed => {
+            McpError::ConnectionClosed
+            | McpError::SendFailed
+            | McpError::Unreachable
+            | McpError::SessionEnded
+            | McpError::Unauthorized { .. }
+            | McpError::Redirected { .. } => {
                 format!("MCP server `{server}`: {error}.")
             }
             McpError::TimedOut { .. }
             | McpError::ResponseTooLarge { .. }
+            | McpError::Interrupted
+            | McpError::HttpStatus { .. }
             | McpError::UnexpectedResponse => format!(
                 "MCP server `{server}`: {error}. The tool may have done its work all the same."
             ),

@@ -450,6 +450,51 @@ fn a_url_is_shown_as_its_origin() {
 }
 
 #[test]
+fn nothing_secret_is_sent_unencrypted_to_another_machine() {
+    let entry = |url: &str, extra: &str| {
+        server(&format!("transport = \"http\"\nurl = \"{url}\"\n{extra}\n"))
+    };
+    let headers = "headers = { X-Key = \"${env:KEY}\" }";
+    for url in [
+        "http://example.com/mcp",
+        "http://10.0.0.1/mcp",
+        "http://0.0.0.0/mcp",
+        "http://[::ffff:10.0.0.1]/mcp",
+        "http://localhost.example.com/mcp",
+        "http://127.0.0.1.example.com/mcp",
+    ] {
+        assert_eq!(
+            entry(url, headers),
+            Err(McpConfigError::Unencrypted),
+            "{url}"
+        );
+        assert!(entry(url, "").is_ok(), "{url}");
+        assert!(
+            entry(&url.replace("http:", "https:"), headers).is_ok(),
+            "{url}"
+        );
+    }
+    for url in ["http://user@example.com", "http://:word@example.com"] {
+        assert_eq!(entry(url, ""), Err(McpConfigError::Unencrypted), "{url}");
+    }
+    for url in [
+        "http://localhost:8080/mcp",
+        "http://LOCALHOST/mcp",
+        "http://127.0.0.1/mcp",
+        "http://127.8.9.10/mcp",
+        "http://[::1]:8080/mcp",
+        "http://user:word@localhost/mcp",
+    ] {
+        assert!(entry(url, headers).is_ok(), "{url}");
+    }
+    assert_eq!(
+        McpConfigError::Unencrypted.to_string(),
+        "its headers or password would be sent unencrypted; use `https`, or `http` only for \
+         this machine"
+    );
+}
+
+#[test]
 fn every_variable_that_any_entry_names_is_known() {
     let config = load(
         "[mcp]\nenabled = false\n\

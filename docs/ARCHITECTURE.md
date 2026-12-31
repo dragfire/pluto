@@ -58,7 +58,7 @@ labeled explicitly as such — nothing here is aspirational unless marked.
 │    diff.rs     — diff rendering helper for edit_file output            │
 │    mcp.rs      — the tools of MCP servers                              │
 │                                                                         │
-│  mcp/            — starts MCP servers, talks to them, and ends them    │
+│  mcp/            — starts or reaches MCP servers, and ends them        │
 │                                                                         │
 │  runtime.rs      — builds providers, tools, policy, and runner wiring  │
 │  history.rs      — public session/history operations                  │
@@ -442,6 +442,13 @@ ToolRegistry <── tools::mcp::register <── name_tools (fixed order, no na
 - `mcp/` holds the configuration, the processes, and the client. Only
   `mcp/rmcp_client.rs` may name the `rmcp` crate, and `cargo xtask` checks that.
   The rest of Pluto sees `McpConnection`.
+- There are two transports: a child process over pipes (`mcp/process.rs`), and
+  Streamable HTTP (`mcp/http.rs`: header values, known secrets, the HTTP client
+  and its redirects). Both use the same start, status, limits, and shutdown.
+- Over HTTP, `mcp/rmcp_client.rs` puts its own `HttpClient` around the one of the
+  library. It drops response bodies from errors, notices that a server is gone,
+  and refuses the stream on which a server sends by itself. The library MUST NOT
+  set up a new session after a 404: it would send the failed message again.
 - `tools/mcp.rs` makes a `Tool` of each listed tool. Its origin is the namespace
   of the server, so `ToolFilter` and `child_tools` need no rule for MCP.
 - The host builds `McpRuntimeInput`, and `runtime.rs` starts the servers before it
@@ -758,8 +765,9 @@ There is no broad `SecurityManager`, permission-profile hierarchy, or workspace-
    declare `ExecutionRequirement::Sandboxed`, never spawn processes, and
    never request host approval.
 
-An MCP server is a program with the user's own rights. None of these gates
-confines it. Approval covers the calls of its tools and nothing else it does.
+An MCP server is a program with the user's own rights, or a service at a URL.
+None of these gates confines it. Approval covers the calls of its tools and
+nothing else it does.
 
 Net posture: filesystem tools are confined to the workspace, the read roots, and
 the external files that the user approves in the TUI or ACP; shell calls use
