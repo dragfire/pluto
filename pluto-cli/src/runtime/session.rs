@@ -4,7 +4,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use pluto_engine::agent::{AgentEvent, AgentInput, AgentRunner, SubagentRuntimeHandle};
 use pluto_engine::agent::{SUBAGENT_DRAIN_TIMEOUT, SUBAGENT_JOIN_TIMEOUT, SupervisorDrainReport};
-use pluto_engine::mcp::McpManager;
+use pluto_engine::mcp::McpRuntime;
 use pluto_engine::runtime::RuntimeParts;
 use pluto_engine::tools::subagent::{ChildCleanupOutcome, CleanupReport};
 use pluto_engine::tools::{BackgroundDrain, MutationDrain, NamespaceId};
@@ -134,7 +134,7 @@ impl ShutdownReport {
 pub struct RuntimeSession {
     runner: Arc<AgentRunner>,
     subagents: Option<SubagentRuntimeHandle>,
-    mcp: Arc<McpManager>,
+    mcp: Arc<McpRuntime>,
     event_rx: Option<mpsc::Receiver<AgentEvent>>,
     input_rx: Option<mpsc::Receiver<AgentInput>>,
     cancel_tx: watch::Sender<bool>,
@@ -177,7 +177,7 @@ impl RuntimeSession {
         Self {
             runner: parts.runner,
             subagents: parts.subagents,
-            mcp: Arc::new(parts.mcp.manager),
+            mcp: Arc::new(parts.mcp),
             event_rx: Some(parts.event_rx),
             input_rx: Some(parts.input_rx),
             cancel_tx: watch::Sender::new(false),
@@ -202,7 +202,7 @@ impl RuntimeSession {
         self.subagents.as_ref()
     }
 
-    pub fn mcp_servers(&self) -> &Arc<McpManager> {
+    pub fn mcp(&self) -> &Arc<McpRuntime> {
         &self.mcp
     }
 
@@ -326,7 +326,7 @@ impl RuntimeSession {
     /// logged. Call it on its own only where something else than
     /// [`Self::shutdown`] has stopped the actor, which uses their tools.
     pub async fn shutdown_mcp(&self) -> Vec<NamespaceId> {
-        self.mcp.shutdown().await
+        self.mcp.manager.shutdown().await
     }
 }
 

@@ -201,6 +201,7 @@ async fn run(
     let deps = EffectDeps::new(EffectParts {
         runner: Arc::clone(&parts.runner),
         subagents: parts.subagents.clone(),
+        mcp: Default::default(),
         session_id: SESSION.to_string(),
         catalog: ThemeCatalog::load(&workspace),
         workspace: workspace.clone(),

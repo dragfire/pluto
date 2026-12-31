@@ -44,7 +44,7 @@ replaces it on the next request without adding synthetic conversation messages.
 | `name` | file stem | A value that disagrees with the stem wins, and is warned about. |
 | `provider` | unpinned | Unpinned agents follow whatever model is active, which keeps "which agent" and "which model" independent choices. A value pins the agent to one model regardless of `/model`. |
 | `description` | none | Shown beside the name in `/agent` and the picker. |
-| `tools` | `"all"` | `"all"`, `"none"`, or a list of tool names. Registered tools include `read_file`, `list_directory`, `write_file`, `edit_file`, `search_files`, `bash`, `bash_output`, `bash_kill`, the [skill tools](#skills) `load_skill` and `read_skill_file`, and the root-only delegation tools listed below. Naming `"bash"` in a list also allows `bash_output` and `bash_kill`. See [shell and background tool access](#shell-and-background-tool-access) and [filesystem write and revision guarantees](#filesystem-writes-and-revision-evidence). |
+| `tools` | `"all"` | `"all"`, `"none"`, or a list of tool names. Registered tools include `read_file`, `list_directory`, `write_file`, `edit_file`, `search_files`, `bash`, `bash_output`, `bash_kill`, the [skill tools](#skills) `load_skill` and `read_skill_file`, the [tools of MCP servers](#tools-of-mcp-servers), and the root-only delegation tools listed below. Naming `"bash"` in a list also allows `bash_output` and `bash_kill`. See [shell and background tool access](#shell-and-background-tool-access) and [filesystem write and revision guarantees](#filesystem-writes-and-revision-evidence). |
 | `budget` | see below | Per-prompt-turn resource limits. A TOML table, so it must come after every scalar key in the block. |
 | `max_history_bytes` | derived | Omit it: the budget is then sized from the serving model's context window, and re-sized on every model switch. A value larger than the estimated room left in the model window is an [error, not a clamp](CONFIGURATION.md), as is a prompt and tool list that leave under 4 KiB for history. |
 
@@ -107,6 +107,23 @@ ones it names; neither implies the other, and `plan` has neither.
 
 Naming them is not an error when no skill is installed. A child agent follows its
 own list. See [Skills](CONFIGURATION.md#skills).
+
+### Tools of MCP servers
+
+`"all"` includes every tool of every [MCP server](CONFIGURATION.md#mcp). A list
+includes only what it names:
+
+| Entry in `tools` | The agent gets |
+|---|---|
+| `"mcp__docs__*"` | every tool of the server `docs` |
+| `"mcp__docs__search"` | that one tool |
+
+`*` works only at the end of `mcp__<server>__`. An entry for a server that is not
+configured, or that failed, is not an error. The built-in `plan` agent has none of
+these tools.
+
+A child agent follows its own list and uses the servers of its parent. Each of its
+calls [asks for approval](TOOLS.md#tools-of-mcp-servers) like one of the parent.
 
 ### Filesystem writes and revision evidence
 

@@ -4,12 +4,15 @@
 //! the immutable request selection. The screen coordinator only sequences the
 //! resulting decision with transcript and engine effects.
 
+use std::collections::VecDeque;
+
 use crate::ui::transcript::LiveContent;
-use pluto_engine::agent::{ApprovalCall, ApprovalDecision, ApprovalOffer, ExternalFilesView};
+use pluto_engine::agent::{
+    ApprovalCall, ApprovalDecision, ApprovalOffer, ArgumentPreview, ExternalFilesView,
+};
 use pluto_engine::history::MessageId;
 use pluto_engine::identity::SubagentId;
 use pluto_engine::providers::ToolCallId;
-use pluto_engine::visible::{visible_json, visible_text};
 
 /// The closed set of actions shown while a tool call awaits approval.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,50 +54,18 @@ pub(crate) enum ApprovalSource {
     Subagent(SubagentId),
 }
 
-/// The arguments of one call, cut to a size that a prompt can show.
+/// The calls that one answer covers.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ArgumentPreview {
-    pub(crate) text: String,
-    /// How much of the whole text `text` leaves out at its end.
-    pub(crate) missing_bytes: usize,
-}
-
-impl ArgumentPreview {
-    const MAX_BYTES: usize = 4096;
-
-    fn new(args: &str) -> Self {
-        let mut text = match serde_json::from_str(args) {
-            Ok(value) => visible_json(&value),
-            Err(_) => visible_text(args),
-        };
-        let whole = text.len();
-        text.truncate(text.floor_char_boundary(Self::MAX_BYTES));
-        Self {
-            missing_bytes: whole - text.len(),
-            text,
-        }
-    }
-}
-
-/// The immutable request details plus the current list selection.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ApprovalState {
-    source: ApprovalSource,
-    request_id: String,
+struct Step {
     calls: Vec<ApprovalCall>,
     /// One for each of `calls`. Made once, because the arguments of a write
     /// can be a whole file and the prompt is drawn many times.
     previews: Vec<Option<ArgumentPreview>>,
     actions: Vec<ApprovalAction>,
-    selected: usize,
 }
 
-impl ApprovalState {
-    pub(crate) fn new(
-        source: ApprovalSource,
-        request_id: String,
-        calls: Vec<ApprovalCall>,
-    ) -> Self {
+impl Step {
+    fn new(calls: Vec<ApprovalCall>) -> Self {
         let actions = ApprovalOffer::common(&calls)
             .choices()
             .flat_map(ApprovalAction::for_choice)
@@ -103,18 +74,81 @@ impl ApprovalState {
         let previews = calls
             .iter()
             .map(|call| {
-                call.external_files()
-                    .map(|_| ArgumentPreview::new(&call.args))
+                let shows_arguments = call.external_files().is_some() || call.mcp_tool().is_some();
+                shows_arguments.then(|| call.argument_preview())
             })
             .collect();
         Self {
-            source,
-            request_id,
             calls,
             previews,
             actions,
+        }
+    }
+}
+
+/// One request of the engine. A call that has to be allowed alone is a step of
+/// its own, and the engine gets no answer before the last step has one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalState {
+    source: ApprovalSource,
+    request_id: String,
+    step: Step,
+    later: VecDeque<Step>,
+    answered: Vec<AnsweredStep>,
+    selected: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AnsweredStep {
+    calls: Vec<ApprovalCall>,
+    decision: ApprovalDecision,
+}
+
+/// What follows once the user has answered the step in front.
+#[derive(Debug)]
+pub(crate) enum ApprovalProgress {
+    NextStep(ApprovalState),
+    /// The second part shows the first rejection, if there is one.
+    Resolved(ApprovalResolution, Option<LiveContent>),
+}
+
+impl ApprovalState {
+    pub(crate) fn new(
+        source: ApprovalSource,
+        request_id: String,
+        calls: Vec<ApprovalCall>,
+    ) -> Self {
+        let (alone, together): (Vec<_>, Vec<_>) = calls
+            .into_iter()
+            .partition(|call| call.reason.is_allowed_alone());
+        let mut steps: VecDeque<_> = alone
+            .into_iter()
+            .map(|call| Step::new(vec![call]))
+            .collect();
+        let step = match (together.is_empty(), steps.pop_front()) {
+            (true, Some(first)) => first,
+            (true, None) => Step::new(together),
+            (false, first) => {
+                if let Some(first) = first {
+                    steps.push_front(first);
+                }
+                Step::new(together)
+            }
+        };
+        Self {
+            source,
+            request_id,
+            step,
+            later: steps,
+            answered: Vec::new(),
             selected: 0,
         }
+    }
+
+    /// Which step is in front, from 1, and how many there are.
+    pub(crate) fn step(&self) -> (usize, usize) {
+        let current = self.answered.len() + 1;
+        (current, current + self.later.len())
     }
 
     pub(crate) fn subagent_id(&self) -> Option<&SubagentId> {
@@ -128,21 +162,23 @@ impl ApprovalState {
         &self.request_id
     }
 
+    /// The calls of the step in front.
     pub fn calls(&self) -> &[ApprovalCall] {
-        &self.calls
+        &self.step.calls
     }
 
-    /// Each call on files outside the workspace, with its arguments.
+    /// Each of [`Self::calls`] that shows its arguments.
     pub(crate) fn previews(&self) -> impl Iterator<Item = (&ApprovalCall, &ArgumentPreview)> {
-        self.calls
+        self.step
+            .calls
             .iter()
-            .zip(&self.previews)
+            .zip(&self.step.previews)
             .filter_map(|(call, preview)| Some((call, preview.as_ref()?)))
     }
 
     /// The menu rows, in the order the engine offers the choices.
     pub fn actions(&self) -> &[ApprovalAction] {
-        &self.actions
+        &self.step.actions
     }
 
     pub fn selected(&self) -> usize {
@@ -150,20 +186,20 @@ impl ApprovalState {
     }
 
     pub fn selected_action(&self) -> ApprovalAction {
-        self.actions
+        self.actions()
             .get(self.selected)
             .copied()
             .unwrap_or(ApprovalAction::Reject)
     }
 
     pub(crate) fn move_selection(&mut self, delta: isize) {
-        let rows = self.actions.len().max(1) as isize;
+        let rows = self.actions().len().max(1) as isize;
         self.selected = (self.selected as isize + delta).rem_euclid(rows) as usize;
     }
 
     /// Returns `false`, leaving the selection alone, when there is no such row.
     pub(crate) fn select_row(&mut self, index: usize) -> bool {
-        let found = index < self.actions.len();
+        let found = index < self.actions().len();
         if found {
             self.selected = index;
         }
@@ -173,39 +209,51 @@ impl ApprovalState {
     /// Returns `false`, leaving the selection alone, when `action` is not
     /// offered.
     pub(crate) fn select(&mut self, action: ApprovalAction) -> bool {
-        self.actions
+        self.actions()
             .iter()
             .position(|offered| *offered == action)
             .is_some_and(|index| self.select_row(index))
     }
 
-    /// Resolve the selected action while keeping transcript mutation in the
-    /// coordinator. The decision mapping belongs to the approval state; the
-    /// coordinator still decides when the live rejection or cleared prompt is
-    /// installed beside the modal transition.
-    pub(crate) fn resolve(self) -> (ApprovalResolution, Option<LiveContent>) {
-        let action = self.selected_action();
-        let feedback = matches!(
-            action,
-            ApprovalAction::Reject | ApprovalAction::RejectWithFeedback
-        )
-        .then(|| rejected_approval(&self.calls));
-        let decision = match action {
+    /// Answer the step in front with the selected action while keeping
+    /// transcript mutation in the coordinator. The decision mapping belongs to
+    /// the approval state; the coordinator still decides when the live rejection
+    /// or cleared prompt is installed beside the modal transition.
+    pub(crate) fn resolve(mut self) -> ApprovalProgress {
+        let decision = match self.selected_action() {
             ApprovalAction::AllowOnce => ApprovalDecision::AllowOnce,
             ApprovalAction::AllowSession => ApprovalDecision::AllowSession,
             ApprovalAction::AllowWorkspace => ApprovalDecision::AllowWorkspace,
             ApprovalAction::Reject | ApprovalAction::RejectWithFeedback => ApprovalDecision::Deny,
         };
-        (
+        self.answered.push(AnsweredStep {
+            calls: self.step.calls,
+            decision,
+        });
+        if let Some(step) = self.later.pop_front() {
+            self.step = step;
+            self.selected = 0;
+            return ApprovalProgress::NextStep(self);
+        }
+        let feedback = self
+            .answered
+            .iter()
+            .find(|step| step.decision == ApprovalDecision::Deny)
+            .map(|step| rejected_approval(&step.calls));
+        let answers = match self.answered.as_slice() {
+            [only] => ApprovalAnswers::Together(only.decision),
+            _ => ApprovalAnswers::ByStep,
+        };
+        let decisions = self.answered.into_iter().flat_map(|step| {
+            let calls = step.calls.into_iter();
+            calls.map(move |call| (ToolCallId::from(call.id), step.decision))
+        });
+        ApprovalProgress::Resolved(
             ApprovalResolution {
                 source: self.source,
                 request_id: self.request_id,
-                decision,
-                call_ids: self
-                    .calls
-                    .into_iter()
-                    .map(|call| ToolCallId::from(call.id))
-                    .collect(),
+                answers,
+                decisions: decisions.collect(),
             },
             feedback,
         )
@@ -221,9 +269,16 @@ pub(crate) fn rejected_approval(calls: &[ApprovalCall]) -> LiveContent {
     };
     LiveContent::ApprovalRejected {
         name: call.name.clone(),
-        args: match call.external_files() {
-            Some(files) => rejected_files(&call.name, files),
-            None => call.args.clone(),
+        args: match (call.external_files(), call.mcp_tool()) {
+            (Some(files), _) => rejected_files(&call.name, files),
+            (None, Some(mcp)) => {
+                format!(
+                    "{} on the MCP server {}",
+                    mcp.shown_tool(),
+                    mcp.shown_server()
+                )
+            }
+            (None, None) => call.args.clone(),
         },
     }
 }
@@ -248,6 +303,14 @@ fn rejected_files(tool: &str, files: &ExternalFilesView) -> String {
 pub(crate) struct ApprovalResolution {
     pub(crate) source: ApprovalSource,
     pub(crate) request_id: String,
-    pub(crate) decision: ApprovalDecision,
-    pub(crate) call_ids: Vec<ToolCallId>,
+    pub(crate) answers: ApprovalAnswers,
+    /// One for every call of the request.
+    pub(crate) decisions: Vec<(ToolCallId, ApprovalDecision)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ApprovalAnswers {
+    /// The user gave one answer to the whole request.
+    Together(ApprovalDecision),
+    ByStep,
 }

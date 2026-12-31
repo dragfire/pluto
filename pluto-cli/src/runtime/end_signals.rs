@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use pluto_engine::mcp::McpManager;
+use pluto_engine::mcp::McpRuntime;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -140,7 +140,7 @@ impl EndSignals {
     ///
     /// The host cannot do that itself while its thread is blocked, as it is by a
     /// terminal that takes no more output.
-    pub fn limit_exit(&self, servers: &Arc<McpManager>) -> ExitLimit {
+    pub fn limit_exit(&self, servers: &Arc<McpRuntime>) -> ExitLimit {
         let signals = self.clone();
         let servers = Arc::downgrade(servers);
         ExitLimit(tokio::spawn(async move {
@@ -148,7 +148,7 @@ impl EndSignals {
             tokio::time::sleep(EXIT_LIMIT).await;
             tracing::warn!(?signal, "the orderly end took too long");
             if let Some(servers) = servers.upgrade() {
-                servers.shutdown().await;
+                servers.manager.shutdown().await;
             }
             std::process::exit(signal.exit_code());
         }))

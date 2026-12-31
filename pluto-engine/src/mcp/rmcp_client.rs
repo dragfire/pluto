@@ -422,3 +422,18 @@ fn handshake_error(error: ClientInitializeError, secrets: &KnownSecrets) -> McpE
 fn rejected(error: &ErrorData, secrets: &KnownSecrets) -> McpError {
     McpError::rejected(error.code.0, &secrets.hide(&error.message))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::is_library_log;
+
+    #[test]
+    fn every_module_of_the_library_and_nothing_else_is_its_log() {
+        for target in ["rmcp", "rmcp::service", "rmcp::transport::async_rw"] {
+            assert!(is_library_log(target), "{target}");
+        }
+        for target in ["", "rmc", "rmcp_other", "rmcp:x", module_path!()] {
+            assert!(!is_library_log(target), "{target}");
+        }
+    }
+}

@@ -1,5 +1,6 @@
 //! Starts the servers of a session and ends them with it.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,8 +14,9 @@ use super::process::ServerProcess;
 use super::rmcp_client::connect_streams;
 use super::secrets::KnownSecrets;
 use super::{
-    McpConnection, McpError, McpServerConfig, McpServerError, McpServerFailure, McpServerSet,
-    McpServerSource, McpSession, McpTransport, McpTransportKind, StdioServer,
+    EnvVarName, McpConfig, McpConnection, McpError, McpServerConfig, McpServerError,
+    McpServerFailure, McpServerSet, McpServerSource, McpSession, McpTransport, McpTransportKind,
+    StdioServer, merge_sources,
 };
 use crate::credentials::SecretString;
 use crate::tools::NamespaceId;
@@ -31,13 +33,61 @@ pub struct McpRuntimeInput {
     /// Without it nothing is started and no failure is reported.
     pub enabled: bool,
     pub servers: McpServerSet,
+    /// What the entries of the user name, also those that are not started. It
+    /// can be a secret, so `bash` must not see it.
+    pub named_variables: BTreeSet<EnvVarName>,
+}
+
+impl From<&McpConfig> for McpRuntimeInput {
+    fn from(config: &McpConfig) -> Self {
+        Self {
+            enabled: config.enabled,
+            servers: merge_sources([(McpServerSource::GlobalConfig, config.servers())]),
+            named_variables: config.named_variables(),
+        }
+    }
 }
 
 impl McpRuntimeInput {
+    /// The variables to keep from `bash`.
+    pub(crate) fn hidden_variables(&self) -> impl Iterator<Item = String> {
+        self.named_variables.iter().map(ToString::to_string)
+    }
+
     /// Whether a runtime with this input starts any server.
     pub fn starts_servers(&self) -> bool {
-        let mut servers = self.servers.servers.iter();
-        self.enabled && servers.any(|(_, server)| server.enabled())
+        self.starting().next().is_some()
+    }
+
+    fn starting(&self) -> impl Iterator<Item = &NamespaceId> {
+        self.servers
+            .servers
+            .iter()
+            .filter(|(_, server)| self.enabled && server.enabled())
+            .filter(|(_, server)| match server.transport() {
+                McpTransport::Stdio(_) => true,
+                McpTransport::StreamHttp(_) => false,
+            })
+            .map(|(_, server)| server.key())
+    }
+
+    /// What a host tells the user before a start, which can take as long as the
+    /// longest startup timeout. `None` if no server starts.
+    pub fn startup_notice(&self) -> Option<String> {
+        const NAMED: usize = 5;
+
+        let servers: Vec<_> = self.starting().map(NamespaceId::as_str).collect();
+        let named = servers.iter().take(NAMED).copied().collect::<Vec<_>>();
+        let named = named.join(", ");
+        match servers.len() {
+            0 => None,
+            1 => Some(format!("Starting the MCP server {named} ...")),
+            count if count <= NAMED => Some(format!("Starting the MCP servers {named} ...")),
+            count => Some(format!(
+                "Starting the MCP servers {named}, and {} more ...",
+                count - NAMED
+            )),
+        }
     }
 }
 
@@ -51,13 +101,25 @@ pub struct McpRuntime {
     pub servers: Vec<McpServerSession>,
     /// The entries that cannot be used, in the order of their names.
     pub failures: Vec<McpServerFailure>,
+    /// The servers that nobody wanted to start, in the order of their names.
+    pub(super) disabled: Vec<DisabledServer>,
 }
 
 #[derive(Debug)]
 pub struct McpServerSession {
     pub key: NamespaceId,
     pub source: McpServerSource,
+    pub transport: McpTransportKind,
+    /// Its tools are only here until they are in the tool registry.
     pub session: McpSession,
+    /// How many of its tools are in the tool registry.
+    pub registered: usize,
+}
+
+#[derive(Debug)]
+pub(super) struct DisabledServer {
+    pub(super) name: String,
+    pub(super) transport: Option<McpTransportKind>,
 }
 
 /// Owns the servers of one session, their processes included.
@@ -85,35 +147,63 @@ impl McpRuntime {
     /// Dropping the future kills what it has started.
     pub(crate) async fn start(input: McpRuntimeInput, workspace: &Path) -> Self {
         if !input.enabled {
-            return Self::default();
+            return Self::without_start(input.servers);
         }
         let user = UserEnvironment::of_this_process();
         Self::start_for(input.servers, workspace, &user).await
     }
 
-    async fn start_for(set: McpServerSet, workspace: &Path, user: &UserEnvironment) -> Self {
-        let enabled = set.servers.iter().filter(|(_, server)| server.enabled());
-        let started = join_all(enabled.map(async |(source, server)| {
-            let started = RunningServer::start(server, workspace, user).await;
-            (*source, server.key().clone(), started)
-        }));
-        let mut runtime = Self {
-            failures: set.failures.clone(),
+    /// Every entry is disabled, also one that could not be used.
+    fn without_start(set: McpServerSet) -> Self {
+        let servers = set.servers.iter().map(|(_, server)| DisabledServer {
+            name: server.key().to_string(),
+            transport: Some(server.transport().kind()),
+        });
+        let failures = set.failures.iter().map(|failure| DisabledServer {
+            name: failure.server().to_string(),
+            transport: failure.transport(),
+        });
+        let mut disabled: Vec<_> = servers.chain(failures).collect();
+        disabled.sort_by(|left, right| left.name.cmp(&right.name));
+        Self {
+            disabled,
             ..Self::default()
-        };
-        for (source, key, started) in started.await {
+        }
+    }
+
+    async fn start_for(set: McpServerSet, workspace: &Path, user: &UserEnvironment) -> Self {
+        let (enabled, disabled): (Vec<_>, Vec<_>) = set
+            .servers
+            .into_iter()
+            .partition(|(_, server)| server.enabled());
+        let started = join_all(enabled.iter().map(async |(source, server)| {
+            let started = RunningServer::start(server, workspace, user).await;
+            (*source, server, started)
+        }));
+        let mut runtime = Self::without_start(McpServerSet {
+            servers: disabled,
+            failures: Vec::new(),
+        });
+        runtime.failures = set.failures;
+        for (source, server, started) in started.await {
+            let key = server.key().clone();
+            let transport = server.transport().kind();
             match started {
                 Ok((server, session)) => {
                     runtime.manager.servers.push(server);
                     runtime.servers.push(McpServerSession {
                         key,
                         source,
+                        transport,
                         session,
+                        registered: 0,
                     });
                 }
                 Err(reason) => {
                     let failure = McpServerFailure::new(key.as_str(), [source], reason);
-                    runtime.failures.push(failure);
+                    runtime
+                        .failures
+                        .push(failure.with_transport(Some(transport)));
                 }
             }
         }

@@ -353,6 +353,10 @@ impl AcpState {
             approvals: DelegationSupport::Full,
         })
         .with_mcp(self.options.mcp.clone());
+        // The client cannot be told: it learns the session id only afterwards.
+        if let Some(notice) = self.options.mcp.startup_notice() {
+            tracing::info!("{notice}");
+        }
 
         tokio::select! {
             parts = runtime::build(&self.options.config, options) => parts.map_err(internal_error),

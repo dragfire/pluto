@@ -109,6 +109,8 @@ const FAST: &[Step] = &[
             "background_headless",
             "--test",
             "mcp_process",
+            "--test",
+            "mcp_tools",
         ],
     ),
     cargo(

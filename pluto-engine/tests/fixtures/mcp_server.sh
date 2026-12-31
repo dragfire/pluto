@@ -3,7 +3,11 @@
 #
 #   mcp_server.sh DIR NAME [BEHAVIOR]...
 #
-# It offers one tool, called NAME and described by $TOKEN, and reports in DIR:
+# It offers one tool, called NAME and described by $TOKEN, and reports in DIR
+# what is below. DIR/NAME.tools.json and DIR/NAME.answer.json replace the list of
+# its tools and the member of an answer that has the result of a call.
+#   NAME.calls           every request to call a tool, one in a line
+#   NAME.cancelled       every notice that a request is cancelled, one in a line
 #   NAME.server.PID      its process id and start time, once it is ready
 #   NAME.grandchild.PID  the same for the background process it starts
 #   NAME.listed          it has sent its tools
@@ -49,6 +53,7 @@ has flood-lines && { while :; do echo 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 has flood-endless && { tr '\0' x </dev/zero >&2; } &
 has stderr-secret && printf 'token %s\n' "$TOKEN" >&2
 
+calls=0
 while IFS= read -r line; do
     id=${line#*'"id":'}
     id=${id%%[,\}]*}
@@ -68,11 +73,26 @@ while IFS= read -r line; do
         ;;
     *'"method":"tools/list"'*)
         has silent-list && continue
-        reply "\"result\":{\"tools\":[{\"name\":\"$name\",\"description\":\"$TOKEN\",\"inputSchema\":{\"type\":\"object\"}}]}"
+        if [ -e "$dir/$name.tools.json" ]; then
+            reply "\"result\":{\"tools\":$(cat "$dir/$name.tools.json")}"
+        else
+            reply "\"result\":{\"tools\":[{\"name\":\"$name\",\"description\":\"$TOKEN\",\"inputSchema\":{\"type\":\"object\"}}]}"
+        fi
         report listed yes
         ;;
     *'"method":"tools/call"'*)
-        reply "\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"token $TOKEN\"}]}"
+        printf '%s\n' "$line" >>"$dir/$name.calls"
+        has exit-on-call && exit 4
+        calls=$((calls + 1))
+        has silent-first-call && [ "$calls" -eq 1 ] && continue
+        if [ -e "$dir/$name.answer.json" ]; then
+            reply "$(cat "$dir/$name.answer.json")"
+        else
+            reply "\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"token $TOKEN\"}]}"
+        fi
+        ;;
+    *'"method":"notifications/cancelled"'*)
+        printf '%s\n' "$line" >>"$dir/$name.cancelled"
         ;;
     esac
 done

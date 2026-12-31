@@ -7,6 +7,7 @@ use std::str::FromStr;
 use thiserror::Error;
 
 use crate::instructions::InstructionFailure;
+use crate::mcp::{McpServerState, McpServerStatus};
 use crate::skills::SkillFailure;
 
 /// Host-resolved directories for prompt and cache source paths. The engine never
@@ -163,6 +164,9 @@ pub struct RequestBudgetFailure {
 pub struct CapabilityReport {
     pub request_budget: Option<RequestBudgetFailure>,
     pub path_failures: Vec<PathSourceFailure>,
+    /// Every configured server as it was once the runtime was ready, also the
+    /// usable ones.
+    pub mcp: Vec<McpServerStatus>,
     pub instructions: Vec<InstructionFailure>,
     pub skills: Vec<SkillFailure>,
 }
@@ -186,6 +190,7 @@ impl CapabilityReport {
             .path_failures
             .iter()
             .map(|failure| format!("skipped read root {failure}"));
+        let servers = self.mcp.iter().filter_map(failed_server);
         let instructions = self
             .instructions
             .iter()
@@ -194,10 +199,15 @@ impl CapabilityReport {
             .skills
             .iter()
             .map(|failure| format!("{} skill {failure}", failure.kind.outcome()));
-        let mut lines = budget
+        let tools = self.mcp.iter().flat_map(missing_tools);
+        let mut failures = budget
             .chain(paths)
+            .chain(servers)
             .chain(instructions)
             .chain(skills)
+            .chain(tools);
+        let mut lines = failures
+            .by_ref()
             .take(REPORT_MAX_ITEMS)
             .map(|line| {
                 let mut line = line.replace(|c: char| c.is_control(), "?");
@@ -205,16 +215,40 @@ impl CapabilityReport {
                 line
             })
             .collect::<Vec<_>>();
-        let total = self.path_failures.len()
-            + self.instructions.len()
-            + self.skills.len()
-            + usize::from(self.request_budget.is_some());
-        let rest = total.saturating_sub(REPORT_MAX_ITEMS);
+        let rest = failures.count();
         if rest > 0 {
             lines.push(format!("and {rest} more"));
         }
         lines
     }
+}
+
+fn failed_server(server: &McpServerStatus) -> Option<String> {
+    match &server.state {
+        McpServerState::Failed(failure) => Some(format!("skipped {failure}")),
+        McpServerState::Connected { .. }
+        | McpServerState::Closed { .. }
+        | McpServerState::Disabled => None,
+    }
+}
+
+/// At most two lines for a server, however many of its tools are left out.
+fn missing_tools(server: &McpServerStatus) -> impl Iterator<Item = String> {
+    let skipped = server.skipped_tools.split_first().map(|(first, more)| {
+        let more = match more.len() {
+            0 => String::new(),
+            1 => " (and 1 more tool of this server)".to_string(),
+            more => format!(" (and {more} more tools of this server)"),
+        };
+        format!("skipped {first}{more}")
+    });
+    let partial = server.partial.as_ref().map(|reason| {
+        format!(
+            "MCP server `{}` may offer more tools than Pluto has read: {reason}",
+            server.name
+        )
+    });
+    skipped.into_iter().chain(partial)
 }
 
 /// Existing protected state roots (`~/.pluto` and `~/.visor`) computed from a
@@ -730,6 +764,70 @@ mod tests {
             "skipped skill /w/?skill: nothing follows the frontmatter"
         );
         assert_eq!(lines[20], "and 3 more");
+    }
+
+    #[test]
+    fn mcp_servers_are_reported_when_something_is_missing() {
+        use crate::mcp::{McpServerError, McpServerFailure, McpServerSource};
+        use crate::mcp::{McpToolError, McpToolFailure, McpTransportKind, PartialList};
+
+        let server = |name: &str, state| McpServerStatus {
+            name: name.to_string(),
+            transport: Some(McpTransportKind::Stdio),
+            state,
+            skipped_tools: Vec::new(),
+            partial: None,
+        };
+        let skipped = |count| {
+            let failure = |index| {
+                let name = format!("t{index}\u{1b}");
+                McpToolFailure::new("some".parse().unwrap(), &name, McpToolError::NoRoom)
+            };
+            (0..count).map(failure).collect::<Vec<_>>()
+        };
+        let reason = McpServerError::UnsupportedTransport(McpTransportKind::StreamHttp);
+        let failure = McpServerFailure::new("web", [McpServerSource::GlobalConfig], reason);
+        let mut some = server("some", McpServerState::Connected { tools: 1 });
+        some.skipped_tools = skipped(1);
+        some.partial = Some(PartialList::TooManyPages { max: 100 });
+        let report = |mcp| CapabilityReport {
+            mcp,
+            ..CapabilityReport::default()
+        };
+
+        let good = [
+            server("a", McpServerState::Connected { tools: 3 }),
+            server("b", McpServerState::Disabled),
+        ];
+        assert_eq!(report(good.to_vec()).warning_lines(), [""; 0]);
+
+        let failed = server("web", McpServerState::Failed(failure.clone()));
+        let lines = report(vec![good[0].clone(), some.clone(), failed.clone()]).warning_lines();
+        let [web, tool, partial] = &lines[..] else {
+            panic!("{lines:?}");
+        };
+        assert_eq!(*web, format!("skipped {failure}"));
+        assert!(
+            tool.starts_with("skipped tool `t0\\u{1b}` of MCP server `some`: "),
+            "{tool}"
+        );
+        assert!(!tool.contains("more tool"), "{tool}");
+        assert!(
+            partial.starts_with("MCP server `some` may offer more tools than Pluto has read: "),
+            "{partial}"
+        );
+
+        for (count, more) in [
+            (2, "(and 1 more tool of this server)"),
+            (500, "(and 499 more tools of this server)"),
+        ] {
+            some.skipped_tools = skipped(count);
+            let lines = report(vec![some.clone()]).warning_lines();
+            assert_eq!(lines.len(), 2);
+            assert!(lines[0].ends_with(more), "{lines:?}");
+        }
+        let lines = report(vec![failed; 24]).warning_lines();
+        assert_eq!((lines.len(), lines[20].as_str()), (21, "and 4 more"));
     }
 
     #[test]

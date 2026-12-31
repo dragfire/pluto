@@ -1,11 +1,13 @@
-//! What an approval of external files covers, in the words that every frontend
-//! shows. Nothing here decides anything.
+//! What an approval covers, in the words that every frontend shows. Nothing
+//! here decides anything.
 
 use std::path::Path;
 
-use super::approval::{ExternalFileView, ExternalFilesView};
-use crate::tools::{ExternalAction, ExternalReadGrant};
-use crate::visible::{non_ascii_characters, visible_argument, visible_path, visible_text};
+use super::approval::{ApprovalCall, ExternalFileView, ExternalFilesView, McpToolView};
+use crate::tools::{ExternalAction, ExternalReadGrant, NamespaceId};
+use crate::visible::{
+    non_ascii_characters, visible_argument, visible_json, visible_path, visible_text,
+};
 
 /// How many characters outside ASCII a note names before it only counts them.
 const NAMED_CHARACTERS: usize = 6;
@@ -111,6 +113,54 @@ impl ExternalReadGrant {
         format!(
             "Every read of {path}{inside}. Includes child agents. Lasts until the session closes."
         )
+    }
+}
+
+impl McpToolView {
+    pub fn shown_server(&self) -> &str {
+        self.server
+            .as_ref()
+            .map_or("(not known)", NamespaceId::as_str)
+    }
+
+    pub fn shown_tool(&self) -> String {
+        visible_argument(&self.tool)
+    }
+
+    /// What the user should know about the call that the names do not show.
+    pub fn notes(&self) -> Vec<String> {
+        let mut notes = vec!["The server runs it outside Pluto's sandbox.".to_string()];
+        notes.extend(look_alikes(&self.shown_tool()));
+        notes
+    }
+}
+
+/// The arguments of one call, cut to a size that a prompt can show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArgumentPreview {
+    pub text: String,
+    /// How much of the whole text `text` leaves out at its end.
+    pub missing_bytes: usize,
+}
+
+impl ArgumentPreview {
+    const MAX_BYTES: usize = 4096;
+}
+
+impl ApprovalCall {
+    /// The arguments as the tool reads them: of two equal keys only the last
+    /// one counts.
+    pub fn argument_preview(&self) -> ArgumentPreview {
+        let mut text = match serde_json::from_str(&self.args) {
+            Ok(value) => visible_json(&value),
+            Err(_) => visible_text(&self.args),
+        };
+        let whole = text.len();
+        text.truncate(text.floor_char_boundary(ArgumentPreview::MAX_BYTES));
+        ArgumentPreview {
+            missing_bytes: whole - text.len(),
+            text,
+        }
     }
 }
 
@@ -280,6 +330,55 @@ mod tests {
                  and 2 more"
             )
         );
+    }
+
+    fn mcp_call(tool: &str, arguments: &str) -> ApprovalCall {
+        let server = "docs".parse().unwrap();
+        ApprovalCall::for_mcp_tool("call", "mcp__docs__x", arguments, server, tool)
+    }
+
+    #[test]
+    fn an_mcp_call_names_its_server_and_the_name_the_server_uses() {
+        let call = mcp_call("find it\u{1b}[2J\u{202e}\u{430}", "{}");
+        let view = call.mcp_tool().unwrap();
+        assert_eq!(view.shown_server(), "docs");
+        assert_eq!(view.shown_tool(), "\"find it\\u{1b}[2J\\u{202e}\u{430}\"");
+        assert_eq!(
+            view.notes(),
+            [
+                "The server runs it outside Pluto's sandbox.",
+                "not ASCII: \u{430} U+0430"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_preview_shows_what_is_sent_and_how_much_is_missing() {
+        let preview = |arguments: &str| mcp_call("x", arguments).argument_preview();
+        let shown = preview(r#"{"b":"\u001b[2J\u202e","a":{"d":1,"c":2},"b":"last"}"#);
+        assert_eq!(
+            shown.text,
+            "{\n  \"a\": {\n    \"c\": 2,\n    \"d\": 1\n  },\n  \"b\": \"last\"\n}"
+        );
+        assert_eq!(shown.missing_bytes, 0);
+        let shown = preview(r#"{"a":"\u001b\u202e\n"}"#).text;
+        assert_eq!(shown, "{\n  \"a\": \"\\u001b\\u202e\\n\"\n}");
+        // The tool refuses these, but the user still reads no raw character.
+        assert_eq!(preview("{\u{1b}[2J").text, "{\\u{1b}[2J");
+
+        let around = preview(r#"{"a":""}"#).text.len();
+        for (length, missing) in [
+            (4096 - around, 0),
+            (4097 - around, 1),
+            (100_000, 95_904 + around),
+        ] {
+            let shown = preview(&format!("{{\"a\":\"{}\"}}", "x".repeat(length)));
+            assert_eq!(shown.missing_bytes, missing);
+            assert_eq!(shown.text.len(), 4096.min(around + length));
+        }
+        let shown = preview(&format!("{{\"a\":\"{}\"}}", "é".repeat(5000)));
+        assert!(shown.text.ends_with('é'));
+        assert_eq!(shown.text.len() + shown.missing_bytes, around + 10_000);
     }
 
     #[test]

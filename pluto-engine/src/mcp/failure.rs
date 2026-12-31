@@ -74,6 +74,7 @@ pub enum McpServerError {
 pub struct McpServerFailure {
     server: String,
     sources: BTreeSet<McpServerSource>,
+    transport: Option<McpTransportKind>,
     reason: McpServerError,
 }
 
@@ -88,12 +89,23 @@ impl McpServerFailure {
         Self {
             server: visible_excerpt(server, MAX_SHOWN_NAME_BYTES),
             sources: sources.into_iter().collect(),
+            transport: None,
             reason: reason.into(),
         }
     }
 
+    pub(super) fn with_transport(mut self, transport: Option<McpTransportKind>) -> Self {
+        self.transport = transport;
+        self
+    }
+
     pub fn server(&self) -> &str {
         &self.server
+    }
+
+    /// `None` if the entry does not say, or if there is more than one entry.
+    pub fn transport(&self) -> Option<McpTransportKind> {
+        self.transport
     }
 
     /// Where the server is configured.
@@ -130,6 +142,10 @@ pub enum McpToolError {
     NameTaken { exposed_name: String },
     #[error("`enabled_tools` names it, but the server does not offer it")]
     NotOffered,
+    #[error(
+        "a request to the model has no room for it; name the tools you need in `enabled_tools`"
+    )]
+    NoRoom,
 }
 
 /// Why a model provider would reject an input schema.
@@ -154,7 +170,7 @@ pub struct McpToolFailure {
 }
 
 impl McpToolFailure {
-    pub(super) fn new(
+    pub(crate) fn new(
         server: NamespaceId,
         wire_name: &str,
         reason: impl Into<McpToolError>,

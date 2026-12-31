@@ -1,0 +1,78 @@
+---
+source: pluto-cli/src/ui/components/external_approval/tests.rs
+expression: "golden(&screen, 80, 120)"
+---
+────────────────────────────────────────────────────────────────────────────────
+
+▸ Call MCP tool?
+
+Server: docs
+Tool: create_page
+  The server runs it outside Pluto's sandbox.
+
+Arguments:
+  │ {
+  │   "text": "a line of a long text\na line of a long text\na line of a long te
+  │ xt\na line of a long text\na line of a long text\na line of a long text\na l
+  │ ine of a long text\na line of a long text\na line of a long text\na line o
+  │ f a long text\na line of a long text\na line of a long text\na line of a lon
+  │ g text\na line of a long text\na line of a long text\na line of a long text\
+  │ na line of a long text\na line of a long text\na line of a long text\na lin
+  │ e of a long text\na line of a long text\na line of a long text\na line o
+  │ f a long text\na line of a long text\na line of a long text\na line of a lon
+  │ g text\na line of a long text\na line of a long text\na line of a long text\
+  │ na line of a long text\na line of a long text\na line of a long text\na lin
+  │ e of a long text\na line of a long text\na line of a long text\na line o
+  │ f a long text\na line of a long text\na line of a long text\na line of a lon
+  │ g text\na line of a long text\na line of a long text\na line of a long text\
+  │ na line of a long text\na line of a long text\na line of a long text\na lin
+  │ e of a long text\na line of a long text\na line of a long text\na line o
+  │ f a long text\na line of a long text\na line of a long text\na line of a lon
+  │ g text\na line of a long text\na line of a long text\na line of a long text\
+  │ na line of a long text\na line of a long text\na line of a long text\na lin
+  │ e of a long text\na line of a long text\na line of a long text\na line o
+  │ f a long text\na line of a long text\na line of a long text\na line of a lon
+  │ g text\na line of a long text\na line of a long text\na line of a long text\
+  │ na line of a long text\na line of a long text\na line of a long text\na lin
+  │ e of a long text\na line of a long text\na line of a long text\na line o
+  │ f a long text\na line of a long text\na line of a long text\na line of a lon
+  │ g text\na line of a long text\na line of a long text\na line of a long text\
+  │ na line of a long text\na line of a long text\na line of a long text\na lin
+  │ e of a long text\na line of a long text\na line of a long text\na line o
+  │ f a long text\na line of a long text\na line of a long text\na line of a lon
+  │ g text\na line of a long text\na line of a long text\na line of a long text\
+  │ na line of a long text\na line of a long text\na line of a long text\na lin
+  │ e of a long text\na line of a long text\na line of a long text\na line o
+  │ f a long text\na line of a long text\na line of a long text\na line of a lon
+  │ g text\na line of a long text\na line of a long text\na line of a long text\
+  │ na line of a long text\na line of a long text\na line of a long text\na lin
+  │ e of a long text\na line of a long text\na line of a long text\na line o
+  │ f a long text\na line of a long text\na line of a long text\na line of a lon
+  │ g text\na line of a long text\na line of a long text\na line of a long text\
+  │ na line of a long text\na line of a long text\na line of a long text\na lin
+  │ e of a long text\na line of a long text\na line of a long text\na line o
+  │ f a long text\na line of a long text\na line of a long text\na line of a lon
+  │ g text\na line of a long text\na line of a long text\na line of a long text\
+  │ na line of a long text\na line of a long text\na line of a long text\na lin
+  │ e of a long text\na line of a long text\na line of a long text\na line o
+  │ f a long text\na line of a long text\na line of a long text\na line of a lon
+  │ g text\na line of a long text\na line of a long text\na line of a long text\
+  │ na line of a long text\na line of a long text\na line of a long text\na lin
+  │ e of a long text\na line of a long text\na line of a long text\na line o
+  │ f a long text\na line of a long text\na line of a long text\na line of a lon
+  │ g text\na line of a long text\na line of a long text\na line of a long text\
+  │ na line of a long text\na line of a long text\na line of a long text\na lin
+  │ e of a long text\na line of a long text\na line of a long text\na line o
+  │ f a long text\na line of a long text\na line of a long text\na line of a lon
+  │ g text\na line of a long text\na line of a long text\na line of a long text\
+  │ na line of a long text\na line of a long text\na line of a long text\na lin
+  │ e of a long text\na line of a long text\na line of a 
+[truncated] 5141 more bytes
+
+▸ 1. Approve once
+     This call only.
+  2. Reject
+  3. Reject with feedback
+
+↑/↓ select · 1/2/3 choose · ↵ confirm
+────────────────────────────────────────────────────────────────────────────────

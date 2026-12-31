@@ -664,7 +664,7 @@ impl Screen {
     }
 }
 
-use crate::ui::modal::approval::{ApprovalResolution, ApprovalSource};
+use crate::ui::modal::approval::{ApprovalProgress, ApprovalResolution, ApprovalSource};
 
 impl Screen {
     pub fn clear_pending_approval(&mut self) {
@@ -678,9 +678,16 @@ impl Screen {
         self.promote_child_approval();
     }
 
+    /// `None` also if the same request goes on with its next step.
     pub(crate) fn confirm_approval(&mut self) -> Option<ApprovalResolution> {
         let approval = self.modals.take_approval()?;
-        let (resolution, feedback) = approval.resolve();
+        let (resolution, feedback) = match approval.resolve() {
+            ApprovalProgress::NextStep(approval) => {
+                self.modals.set_approval(approval);
+                return None;
+            }
+            ApprovalProgress::Resolved(resolution, feedback) => (resolution, feedback),
+        };
         match &resolution.source {
             ApprovalSource::Subagent(id) => self
                 .subagents

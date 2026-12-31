@@ -18,7 +18,7 @@ use crate::history::MessageId;
 use crate::providers::{ToolCall, ToolCallId};
 use crate::tools::{
     ExecutionGrant, ExecutionRequirement, ExternalFilesystemRequest, GrantResolution, GrantScope,
-    HostApprovalReason, ToolError,
+    HostApprovalReason, Tool, ToolError,
 };
 
 /// Why an answer was ignored. The open request, if any, keeps waiting.
@@ -76,12 +76,13 @@ impl WaitingCall {
     /// `None` if the call needs no approval.
     pub(super) fn new(
         call: &ToolCall,
+        tool: Option<&dyn Tool>,
         requirement: ExecutionRequirement,
         display: ReadScopeDisplay,
     ) -> Option<Self> {
         Some(Self {
             id: call.id.clone(),
-            shown: ApprovalCall::for_requirement(call, &requirement, display)?,
+            shown: ApprovalCall::for_requirement(call, tool, &requirement, display)?,
             requirement,
             answer: None,
         })

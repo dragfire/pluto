@@ -450,6 +450,38 @@ fn a_url_is_shown_as_its_origin() {
 }
 
 #[test]
+fn every_variable_that_any_entry_names_is_known() {
+    let config = load(
+        "[mcp]\nenabled = false\n\
+         [mcp.servers.good]\ntransport = \"stdio\"\ncommand = \"run\"\n\
+         args = [\"--key=${env:IN_ARGS}\"]\nenv = { A = \"${env:FIRST}-${env:SECOND}\" }\n\
+         [mcp.servers.disabled]\nenabled = false\ntransport = \"stdio\"\ncommand = \"run\"\n\
+         env = { A = \"${env:DISABLED}\", B = \"plain\", C = \"$HOME ${HOME}\" }\n\
+         [mcp.servers.web]\ntransport = \"http\"\nurl = \"https://example.com/${env:IN_URL}\"\n\
+         headers = { Authorization = \"Bearer ${env:IN_HEADERS}\" }\n\
+         [mcp.servers.broken]\ntransport = \"smoke-signals\"\nenvironment = { \"${env:IN_KEY}\" = 1 }\n\
+         nested = [{ deep = [\"${env:NESTED}\"] }]\nenv = { A = \"${env:BROKEN} ${env:\" }\n",
+    )
+    .unwrap();
+    let names = config.named_variables();
+    let names: Vec<_> = names.iter().map(ToString::to_string).collect();
+    assert_eq!(
+        names,
+        [
+            "BROKEN",
+            "DISABLED",
+            "FIRST",
+            "IN_ARGS",
+            "IN_HEADERS",
+            "IN_KEY",
+            "IN_URL",
+            "NESTED",
+            "SECOND"
+        ]
+    );
+}
+
+#[test]
 fn a_configured_reference_resolves_only_when_asked() {
     let server = server(
         "transport = \"stdio\"\ncommand = \"run\"\nenv = { A = \"${env:PLUTO_TEST_UNSET}\" }\n",

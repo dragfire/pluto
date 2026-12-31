@@ -5,7 +5,7 @@ use std::time::Instant as StdInstant;
 use serde_json::Map;
 
 use super::*;
-use crate::mcp::{McpCallResult, McpResultBlock, is_library_log};
+use crate::mcp::{McpCallResult, McpResultBlock, McpServerState, is_library_log};
 use crate::mcp_fixture::{FixtureProcess, McpFixture, link_shell, runtime_input};
 
 const SECRET: &str = "SECRET-of-the-server";
@@ -311,25 +311,93 @@ async fn nothing_starts_without_an_enabled_server() {
     let fixture = McpFixture::new();
     let workspace = tempfile::tempdir().unwrap();
     let broken = "[mcp.servers.broken]\ntransport = \"none\"\n".to_string();
-    let input = |enabled, entries: &[String]| McpRuntimeInput {
-        enabled,
-        servers: servers(entries),
+    let http =
+        "[mcp.servers.web]\ntransport = \"http\"\nurl = \"http://127.0.0.1:9\"\n".to_string();
+    let input = |entries: &[&String]| {
+        let entries: String = entries.iter().map(|entry| entry.as_str()).collect();
+        runtime_input(&entries)
     };
+    let none = "[mcp]\nenabled = false\n".to_string();
     let on = fixture.entry("a", "", "");
     let off = fixture.entry("a", "", "enabled = false");
-    for (input, failures) in [
-        (McpRuntimeInput::default(), 0),
-        (input(false, &[on.clone(), broken.clone()]), 0),
-        (input(true, &[off, broken]), 1),
+    let disabled = "a: disabled (stdio)";
+    for (input, expected) in [
+        (McpRuntimeInput::default(), &[][..]),
+        (
+            input(&[&none, &on, &broken]),
+            &[disabled, "broken: disabled (?)"],
+        ),
+        (
+            input(&[&off, &broken, &http]),
+            &[disabled, "broken: failed (?)", "web: failed (http)"],
+        ),
     ] {
         assert!(!input.starts_servers());
+        assert_eq!(input.startup_notice(), None);
         let runtime = McpRuntime::start(input, workspace.path()).await;
         assert!(runtime.servers.is_empty() && runtime.manager.servers.is_empty());
-        assert_eq!(runtime.failures.len(), failures);
+        assert_eq!(states(&runtime), expected);
         assert_eq!(runtime.manager.shutdown().await, []);
     }
     assert_eq!(fixture.processes("a.server"), []);
-    assert!(input(true, &[on]).starts_servers());
+    assert!(input(&[&on]).starts_servers());
+}
+
+/// Each server of the status as `name: state (transport)`.
+fn states(runtime: &McpRuntime) -> Vec<String> {
+    let state = |state: &McpServerState| match state {
+        McpServerState::Connected { tools } => format!("connected, {tools}"),
+        McpServerState::Closed { tools } => format!("closed, {tools}"),
+        McpServerState::Failed(_) => "failed".to_string(),
+        McpServerState::Disabled => "disabled".to_string(),
+    };
+    runtime
+        .status()
+        .iter()
+        .map(|server| {
+            let transport = server
+                .transport
+                .map_or_else(|| "?".to_string(), |kind| kind.to_string());
+            format!("{}: {} ({transport})", server.name, state(&server.state))
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn the_status_tells_a_closed_connection_from_an_open_one() {
+    let fixture = McpFixture::new();
+    let runtime = start_one(fixture.entry("a", "", "")).await;
+    assert_eq!(states(&runtime), ["a: connected, 0 (stdio)"]);
+
+    let server = fixture.wait_for("a.server", 1).remove(0);
+    server.signal("KILL");
+    let deadline = StdInstant::now() + Duration::from_secs(30);
+    while states(&runtime) != ["a: closed, 0 (stdio)"] {
+        assert!(StdInstant::now() < deadline, "{:?}", states(&runtime));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(runtime.manager.shutdown().await, []);
+}
+
+#[test]
+fn the_startup_notice_names_what_starts_and_only_counts_the_rest() {
+    let fixture = McpFixture::new();
+    let notice = |names: &str| {
+        let entries: String = names
+            .chars()
+            .map(|name| fixture.entry(&name.to_string(), "", ""))
+            .collect();
+        runtime_input(&entries).startup_notice().unwrap()
+    };
+    assert_eq!(notice("a"), "Starting the MCP server a ...");
+    assert_eq!(
+        notice("abcde"),
+        "Starting the MCP servers a, b, c, d, e ..."
+    );
+    assert_eq!(
+        notice("abcdefg"),
+        "Starting the MCP servers a, b, c, d, e, and 2 more ..."
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

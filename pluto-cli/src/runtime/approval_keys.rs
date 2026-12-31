@@ -20,6 +20,8 @@ pub(super) struct ApprovalKeys {
 struct Shown {
     requester: Option<SubagentId>,
     request_id: String,
+    /// The steps of a request look alike and follow each other at once.
+    step: (usize, usize),
     since: Instant,
 }
 
@@ -27,6 +29,7 @@ impl Shown {
     fn is(&self, approval: &ApprovalState) -> bool {
         self.requester.as_ref() == approval.subagent_id()
             && self.request_id == approval.request_id()
+            && self.step == approval.step()
     }
 }
 
@@ -41,6 +44,7 @@ impl ApprovalKeys {
             self.shown = Some(Shown {
                 requester: approval.subagent_id().cloned(),
                 request_id: approval.request_id().to_string(),
+                step: approval.step(),
                 since: now,
             });
         }
@@ -68,7 +72,7 @@ impl ApprovalKeys {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::modal::approval::ApprovalSource;
+    use crate::ui::modal::approval::{ApprovalProgress, ApprovalSource};
     use pluto_engine::agent::ApprovalCall;
     use pluto_engine::history::MessageId;
     use pluto_engine::tools::ApprovalReason;
@@ -131,6 +135,30 @@ mod tests {
             keys.drawn(&first, later + HOLD);
             assert!(held(&keys, Key::Enter, &first, later + HOLD), "covered");
         }
+    }
+
+    #[test]
+    fn the_next_step_of_a_request_waits_for_itself() {
+        let calls = ["one", "two"]
+            .map(|id| ApprovalCall::new(id, "mcp__docs__find", "{}", ApprovalReason::McpToolCall));
+        let first = ApprovalState::new(root(), "a".to_string(), calls.into());
+        let ApprovalProgress::NextStep(second) = first.clone().resolve() else {
+            panic!("the second call has no step of its own");
+        };
+        let [first, second] = [first, second].map(|approval| {
+            let mut modals = ModalStack::default();
+            modals.set_approval(approval);
+            modals
+        });
+        let start = Instant::now();
+        let later = start + HOLD;
+        let mut keys = ApprovalKeys::default();
+        keys.drawn(&first, start);
+        assert!(!held(&keys, Key::Enter, &first, later));
+        assert!(held(&keys, Key::Enter, &second, later), "not drawn yet");
+        keys.drawn(&second, later);
+        assert!(held(&keys, Key::Enter, &second, later));
+        assert!(!held(&keys, Key::Enter, &second, later + HOLD));
     }
 
     #[test]

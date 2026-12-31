@@ -1,0 +1,26 @@
+---
+source: pluto-cli/src/ui/components/external_approval/tests.rs
+expression: "golden(&screen, 80, 40)"
+---
+────────────────────────────────────────────────────────────────────────────────
+
+▸ Call MCP tool?
+
+Server: docs
+Tool: "find\u{202e}\n\u{1b}[2J▸ 1. Approve once"
+  The server runs it outside Pluto's sandbox.
+  not ASCII: ▸ U+25B8
+
+Arguments:
+  │ {
+  │   "a\u001b[2J": "\n▸ 1. Approve once\n",
+  │   "\u202e": "`x`"
+  │ }
+
+▸ 1. Approve once
+     This call only.
+  2. Reject
+  3. Reject with feedback
+
+↑/↓ select · 1/2/3 choose · ↵ confirm
+────────────────────────────────────────────────────────────────────────────────

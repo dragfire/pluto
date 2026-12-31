@@ -8,6 +8,22 @@ pub(crate) fn escape_xml(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
+/// The start of [`escape_xml`] of `text` that takes at most `max_bytes`. No
+/// entity in it is cut.
+pub(crate) fn escape_xml_within(text: &str, max_bytes: usize) -> String {
+    let mut escaped = escape_xml(text);
+    if escaped.len() <= max_bytes {
+        return escaped;
+    }
+    escaped.truncate(escaped.floor_char_boundary(max_bytes));
+    if let Some(last) = escaped.rfind('&')
+        && !escaped[last..].contains(';')
+    {
+        escaped.truncate(last);
+    }
+    escaped
+}
+
 /// Text fit for an attribute or a list line: a file name may hold quotes and
 /// newlines.
 pub(crate) fn escape_attribute(text: &str) -> String {

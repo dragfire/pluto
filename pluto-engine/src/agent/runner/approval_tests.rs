@@ -811,15 +811,36 @@ async fn one_answer_for_a_mixed_batch_is_checked_against_what_every_call_offers(
     session.assert_no_rules("session choice");
 
     let dir = tempfile::tempdir().unwrap();
-    let mut session = Session::asking(Route::Batch, dir.path(), mixed_batch()).await;
+    let without_mcp = vec![vec![probe("host", HOST), probe("read", READ)]];
+    let mut session = Session::asking(Route::Batch, dir.path(), without_mcp).await;
     let request = session.request().await;
     session
         .answer(Route::Batch, &request, ApprovalDecision::AllowOnce)
         .await;
     session.finish().await;
 
-    assert_eq!(session.ran(), ["host", "mcp", "plain", "read"]);
+    assert_eq!(session.ran(), ["host", "read"]);
     session.assert_no_rules("allow once");
+}
+
+#[tokio::test]
+async fn one_answer_never_allows_an_mcp_call_beside_another_call() {
+    let two_mcp_calls = vec![vec![probe("mcp", MCP), probe("other", MCP)]];
+    for turns in [mixed_batch(), two_mcp_calls] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::asking(Route::Batch, dir.path(), turns).await;
+        let request = session.request().await;
+        session
+            .answer(Route::Batch, &request, ApprovalDecision::AllowOnce)
+            .await;
+        session.finish().await;
+        let ran = session.ran();
+        assert!(ran.iter().all(|label| label == "plain"), "{ran:?}");
+        for call in &request.calls {
+            session.assert_refused(&call.id, REJECTED, "allow once");
+        }
+        session.assert_no_rules("allow once");
+    }
 }
 
 #[tokio::test]
@@ -1208,7 +1229,9 @@ fn open_request(call: &ToolCall, reason: ApprovalReason) -> PendingApproval {
     PendingApproval::new(
         MessageId::from(1),
         ToolCallId::from("request"),
-        vec![WaitingCall::new(call, requirement_for(reason), ReadScopeDisplay::Shown).unwrap()],
+        vec![
+            WaitingCall::new(call, None, requirement_for(reason), ReadScopeDisplay::Shown).unwrap(),
+        ],
     )
 }
 

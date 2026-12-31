@@ -506,6 +506,7 @@ pub struct Headless {
     workspace: tempfile::TempDir,
     output: tempfile::TempDir,
     extra_args: Vec<String>,
+    environment: Vec<(String, String)>,
     /// File-creation mask for the child, when a test needs the permissive one
     /// that hides a missing chmod.
     umask: Option<u32>,
@@ -537,6 +538,7 @@ impl Headless {
             workspace: tempfile::tempdir().expect("workspace"),
             output: tempfile::tempdir().expect("output"),
             extra_args: Vec::new(),
+            environment: Vec::new(),
             umask: None,
             max_model_requests: 8,
         }
@@ -607,6 +609,12 @@ impl Headless {
         self
     }
 
+    /// Set a variable for the run only.
+    pub fn env(mut self, name: &str, value: &str) -> Self {
+        self.environment.push((name.into(), value.into()));
+        self
+    }
+
     pub fn max_model_requests(mut self, limit: usize) -> Self {
         self.max_model_requests = limit;
         self
@@ -669,6 +677,7 @@ impl Headless {
                 self.max_model_requests.to_string(),
             ])
             .args(&self.extra_args)
+            .envs(self.environment)
             // The key is never used by the mock, but headless requires the
             // variable to exist.
             .env("PLUTO_MOCK_TEST_KEY", "unused")

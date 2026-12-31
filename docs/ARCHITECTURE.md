@@ -56,6 +56,9 @@ labeled explicitly as such — nothing here is aspirational unless marked.
 │    fs/         — ReadFile, WriteFile, EditFile, ListDirectory          │
 │    search.rs   — SearchFilesTool                                      │
 │    diff.rs     — diff rendering helper for edit_file output            │
+│    mcp.rs      — the tools of MCP servers                              │
+│                                                                         │
+│  mcp/            — starts MCP servers, talks to them, and ends them    │
 │                                                                         │
 │  runtime.rs      — builds providers, tools, policy, and runner wiring  │
 │  history.rs      — public session/history operations                  │
@@ -258,8 +261,8 @@ ToolRegistry (works out what the call needs again; the grant must be for exactly
 | `McpToolCall` | no | no | once, deny |
 | `ExternalFileRead`, `ExternalFileWrite` | yes | no | once, deny |
 
-No tool returns `McpToolCall`. The external file reasons are described in
-"External file requests" below.
+Every tool of an MCP server returns `McpToolCall`; see "MCP servers and their
+tools" below. The external file reasons are described in "External file requests".
 
 - `ApprovalOffer` (`agent/approval.rs`) is built from what the call needs and
   travels on each `ApprovalCall`. The reason alone gives the choices above. An
@@ -267,7 +270,8 @@ No tool returns `McpToolCall`. The external file reasons are described in
   declared `ReadScopeDisplay::Shown`, as the TUI and ACP do. Frontends MUST
   build their menus from the offer. One answer for
   several calls may be only a choice that all of them offer
-  (`ApprovalOffer::common`).
+  (`ApprovalOffer::common`). If one of the calls is an `McpToolCall`, that is
+  only "deny": such a call is allowed by an answer of its own.
 - `PendingApproval` (`agent/runner/approval.rs`) is the open request. Batch,
   per-call, and child answers, and a child withdrawal, all go through it before
   the state machine sees them.
@@ -411,9 +415,9 @@ escaped, and a path with a space or a quote is quoted. A note under the path
 names its other non-ASCII characters.
 
 - TUI (`ui/components/external_approval.rs`): used if any call of the request is
-  for external files. The layout gives it a row budget. It fits itself to that
-  budget by leaving out arguments first and paths last, it always keeps the
-  choices, and it says what is missing.
+  for external files or an MCP tool. The layout gives it a row budget. It fits
+  itself to that budget by leaving out arguments first and paths last, it always
+  keeps the choices, and it says what is missing.
 - ACP (`pluto-acp/src/external_files.rs`): the protocol defines the title and
   the option names as text for the user, so the action, the paths, and the
   coverage of each option are in those. The content and the locations repeat
@@ -425,6 +429,42 @@ scope next to the session choice.
 **Ledgers.** Read evidence, `/diff`, and trimming use the canonical path, and
 results show it in full. A result for an external file attaches no nested
 `AGENTS.md`.
+
+### MCP servers and their tools
+
+```text
+config.toml [mcp] ──> McpRuntimeInput ──> McpRuntime::start ──> McpRuntime
+  (host, merge_sources)                    (runtime.rs)          │ servers, failures
+                                                                 ▼
+ToolRegistry <── tools::mcp::register <── name_tools (fixed order, no name twice)
+```
+
+- `mcp/` holds the configuration, the processes, and the client. Only
+  `mcp/rmcp_client.rs` may name the `rmcp` crate, and `cargo xtask` checks that.
+  The rest of Pluto sees `McpConnection`.
+- `tools/mcp.rs` makes a `Tool` of each listed tool. Its origin is the namespace
+  of the server, so `ToolFilter` and `child_tools` need no rule for MCP.
+- The host builds `McpRuntimeInput`, and `runtime.rs` starts the servers before it
+  builds the runner. The set of tools does not change until the next build.
+- The host owns `RuntimeParts::mcp` and shuts it down with the session. A child
+  shares the tools and never starts or ends a server.
+- `AgentRunner::room_for_more_tools` limits the definitions, so a server cannot
+  make a model window too small for the session.
+- Failures travel in `CapabilityReport::mcp`, beside those of skills and
+  instructions. `McpRuntime::status` is what `/mcp` shows.
+
+What a server sends is not trusted. Its hints about a tool are not read. Its text
+reaches the model only inside `<untrusted_external_content>`, and the user only in
+visible characters. `is_library_log` marks the log events of `rmcp`, which can
+quote a server; every host that writes a log MUST drop them.
+
+A call is approved alone:
+
+| Frontend | A request with several calls |
+|---|---|
+| TUI | the calls that one answer may cover come first, then each MCP call as a step of its own (`ui/modal/approval.rs`) |
+| ACP | one permission request for each call, as for every tool |
+| `pluto run` | every call is denied, unless approval is automatic |
 
 ### Background shell jobs: session-runtime ownership
 
@@ -687,7 +727,7 @@ operation-owned delegation and host approvals.
 
 There is no broad `SecurityManager`, permission-profile hierarchy, or workspace-trust mode. The actual gates are:
 
-1. **`ToolFilter`** (`agent/spec.rs`, `pub enum ToolFilter { All, Subset(Vec<ToolPattern>), None }`) — a static, per-`AgentSpec` allowlist checked once, when the model's tool calls arrive. A `ToolPattern` is an exact exposed name, or `mcp__<namespace>__*`, which matches tools whose `Tool::origin` is that namespace and never looks at the name. `ToolFilter::admits` is the one predicate; `FilteredToolView`, dispatch validation, and `child_tools` all use it. No tool declares a namespace yet. It answers "may this agent type call this tool at all," not "should this specific invocation be allowed to touch this path/run this command." Calls outside the filter fault the whole turn (`run_loop`'s `LlmCompleted` handling, which turns a disallowed call into `LlmFailed`).
+1. **`ToolFilter`** (`agent/spec.rs`, `pub enum ToolFilter { All, Subset(Vec<ToolPattern>), None }`) — a static, per-`AgentSpec` allowlist checked once, when the model's tool calls arrive. A `ToolPattern` is an exact exposed name, or `mcp__<namespace>__*`, which matches tools whose `Tool::origin` is that namespace and never looks at the name. `ToolFilter::admits` is the one predicate; `FilteredToolView`, dispatch validation, and `child_tools` all use it. The namespace of an MCP tool is its server. It answers "may this agent type call this tool at all," not "should this specific invocation be allowed to touch this path/run this command." Calls outside the filter fault the whole turn (`run_loop`'s `LlmCompleted` handling, which turns a disallowed call into `LlmFailed`).
 2. **Path confinement** (`tools/context.rs`, `tools/reach.rs`) — enforced for
    every filesystem tool. A tool gets the files it acts on from the
    `FileAuthority` of its grant, never from its arguments alone. Without an
@@ -707,7 +747,8 @@ There is no broad `SecurityManager`, permission-profile hierarchy, or workspace-
    grant key.
 4. **Host approval and non-approving companions** — `execution = "host"` (and
    unavailable-sandbox calls) enters `AwaitingApproval`. The TUI shows the
-   exact arguments of the batch and takes one answer for it; ACP presents one
+   exact arguments of the batch and takes one answer for it, except that each
+   call of an MCP tool gets its own; ACP presents one
    permission request per exact call. Both show the choices the engine offers.
    Denial becomes a tool error so the model can recover, and sibling calls
    continue. Headless mode has no trusted human channel and always denies
@@ -716,6 +757,9 @@ There is no broad `SecurityManager`, permission-profile hierarchy, or workspace-
    otherwise has the user's OS authority. `bash_output` and `bash_kill`
    declare `ExecutionRequirement::Sandboxed`, never spawn processes, and
    never request host approval.
+
+An MCP server is a program with the user's own rights. None of these gates
+confines it. Approval covers the calls of its tools and nothing else it does.
 
 Net posture: filesystem tools are confined to the workspace, the read roots, and
 the external files that the user approves in the TUI or ACP; shell calls use
@@ -975,9 +1019,12 @@ and the options in the call's `ApprovalOffer`. An unknown option denies the
 call, and an option the call was not offered refuses it.
 
 The implementation advertises durable `session/load`, text prompt blocks, and
-file resource links, with no MCP or additional-directory support. Images,
-audio, embedded resources, MCP servers, and additional roots are rejected with
-`InvalidParams` rather than silently ignored. A file resource link is resolved
+file resource links, with no support for MCP servers or additional directories
+that the client sends. Images, audio, embedded resources, such MCP servers, and
+additional roots are rejected with `InvalidParams` rather than silently ignored.
+Each session starts the MCP servers of the user's own `config.toml`.
+
+A file resource link is resolved
 against the canonical session `cwd`; when the client advertises
 `fs.readTextFile`, Pluto requests the content from the client first so unsaved
 editor buffers are visible, then falls back to the workspace file if that
@@ -1000,7 +1047,7 @@ A provider instance is bound to one model and carries that model's capabilities 
 
 ## Configuration
 
-`pluto-engine/src/config.rs`'s `EngineConfig` (loaded from `~/.pluto/config.toml`) holds: `providers` (per-endpoint base URL/credential config), `models` (a catalog of selectable model entries, each naming a provider and a wire model id), `default_model`, `tools` (`ToolsConfig` — timeouts, output/file size limits), `agents` (user-defined `AgentSpec`s beyond the built-in `build`/`plan`; see also `~/.pluto/agents/*.md`, documented in `docs/AGENTS_AUTHORING.md`), and `log_level`. There is no `profiles`/`overrides` section in this struct — the old document's claim of "profiles, overrides" tools sections does not match the current shape of `EngineConfig`.
+`pluto-engine/src/config.rs`'s `EngineConfig` (loaded from `~/.pluto/config.toml`) holds: `providers` (per-endpoint base URL/credential config), `models` (a catalog of selectable model entries, each naming a provider and a wire model id), `default_model`, `tools` (`ToolsConfig` — timeouts, output/file size limits), `mcp` (`McpConfig` — MCP servers; one bad entry never fails the load), `agents` (user-defined `AgentSpec`s beyond the built-in `build`/`plan`; see also `~/.pluto/agents/*.md`, documented in `docs/AGENTS_AUTHORING.md`), and `log_level`. There is no `profiles`/`overrides` section in this struct — the old document's claim of "profiles, overrides" tools sections does not match the current shape of `EngineConfig`.
 
 Three files live in `~/.pluto`, and only the first is hand-authored:
 
@@ -1042,8 +1089,9 @@ onboarding. Closing the picker leaves refresh running; quitting aborts its tasks
 
 Anything not stated above as verified should not be assumed. In particular:
 there are no pre-declared argument-pattern policies, workspace trust levels,
-bundled container backend, approval for files outside the workspace, or
+bundled container backend, sandbox for MCP servers, or
 cross-process resume of an in-flight operation or background shell job. A TUI
-answer covers the exact retained batch, while an ACP answer covers one call.
+answer covers the exact retained batch, or one call of an MCP tool, while an ACP
+answer covers one call.
 Isolation is only as strong as the sandbox backend that actually runs the
 command.

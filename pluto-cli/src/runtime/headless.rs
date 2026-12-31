@@ -30,7 +30,7 @@ use crate::paths::HostPaths;
 use serde::Serialize;
 
 use super::end_signals::{EndSignal, EndSignals};
-use super::{report, session};
+use super::{report, session, start_with_notice};
 use crate::config::ensure_config_file;
 use crate::paths::StateLayout;
 
@@ -379,8 +379,8 @@ impl Recorder {
     }
 }
 
-pub async fn run(raw_args: &[String], mcp: McpRuntimeInput) -> i32 {
-    match run_inner(raw_args, mcp).await {
+pub async fn run(raw_args: &[String]) -> i32 {
+    match run_inner(raw_args).await {
         Ok(code) => code,
         Err(error) => {
             report(format_args!("pluto run: {error:#}"));
@@ -389,7 +389,7 @@ pub async fn run(raw_args: &[String], mcp: McpRuntimeInput) -> i32 {
     }
 }
 
-async fn run_inner(raw_args: &[String], mcp: McpRuntimeInput) -> Result<i32> {
+async fn run_inner(raw_args: &[String]) -> Result<i32> {
     let args = parse_args(raw_args)?;
     // The global root supplies config, credentials and the model cache.
     // `--state-dir` overrides only where this run's database lives.
@@ -441,6 +441,10 @@ async fn run_inner(raw_args: &[String], mcp: McpRuntimeInput) -> Result<i32> {
         config.tools.approval
     };
     let host_paths = HostPaths::from_home()?;
+    let mcp = McpRuntimeInput::from(&config.mcp);
+    let notice = mcp
+        .startup_notice()
+        .map(|notice| format!("pluto run: {notice}"));
     let mut runtime_options = HeadlessOptions::new(
         store,
         workspace,
@@ -495,12 +499,15 @@ async fn run_inner(raw_args: &[String], mcp: McpRuntimeInput) -> Result<i32> {
     let end_signals = EndSignals::listen(runtime_options.starts_mcp_servers());
     let parts = tokio::select! {
         signal = end_signals.received() => return Ok(signal.exit_code()),
-        parts = pluto_engine::runtime::build_headless(runtime_options) => parts?,
+        parts = start_with_notice(
+            notice,
+            pluto_engine::runtime::build_headless(runtime_options),
+        ) => parts?,
     };
     let warnings = parts.capability_report.warning_lines();
     let mut runtime_session = session::RuntimeSession::new(parts);
     // Before anything is written, because that can block.
-    let _exit_limit = end_signals.limit_exit(runtime_session.mcp_servers());
+    let _exit_limit = end_signals.limit_exit(runtime_session.mcp());
     // Straight to stderr: a `Notice` event is terminal here and would end the
     // run before the first model turn.
     for line in warnings {
@@ -2680,7 +2687,7 @@ api_key_env = "STALE_PROVIDER_KEY"
             events.display().to_string(),
         ];
 
-        assert_eq!(run_inner(&args, Default::default()).await.unwrap(), 0);
+        assert_eq!(run_inner(&args).await.unwrap(), 0);
         let requests = server.received_requests().await.unwrap();
         assert_eq!(requests.len(), 1, "unexpected requests: {requests:?}");
         assert_eq!(
@@ -2801,7 +2808,7 @@ max_output_size = 4000
             events.display().to_string(),
         ];
 
-        let code = run_inner(&args, Default::default()).await;
+        let code = run_inner(&args).await;
         unsafe { std::env::remove_var(key_name) };
         assert_eq!(code.unwrap(), 0);
 
@@ -2906,7 +2913,7 @@ max_output_size = 4000
             secret_name.to_string(),
         ];
 
-        assert_eq!(run_inner(&args, Default::default()).await.unwrap(), 0);
+        assert_eq!(run_inner(&args).await.unwrap(), 0);
         let recorded = fs::read_to_string(events).unwrap();
         assert!(recorded.contains("\"schema_version\":\"pluto.events/v6\""));
         assert!(recorded.contains("\"status\":\"completed\""));
@@ -2987,7 +2994,7 @@ data: [DONE]
             "--no-sandbox".to_string(),
         ];
 
-        assert_eq!(run_inner(&args, Default::default()).await.unwrap(), 0);
+        assert_eq!(run_inner(&args).await.unwrap(), 0);
         let recorded = fs::read_to_string(events).unwrap();
         assert!(recorded.contains("\"kind\":\"approval_denied\""));
         assert!(recorded.contains("\"sandbox_unavailable\""));

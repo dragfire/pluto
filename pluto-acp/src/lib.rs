@@ -5,8 +5,10 @@
 //! calls [`serve`]. The transport is stdin/stdout and stdout is reserved
 //! exclusively for ACP JSON-RPC frames.
 
+mod call_fields;
 mod event_map;
 mod external_files;
+mod mcp_call;
 mod session;
 mod state;
 
@@ -455,6 +457,8 @@ fn unknown_session(session_id: &str) -> AcpError {
 
 #[cfg(test)]
 mod approval_tests;
+#[cfg(all(test, unix))]
+mod mcp_call_tests;
 #[cfg(all(test, unix))]
 #[path = "../../pluto-engine/tests/support/mcp_fixture.rs"]
 pub mod mcp_fixture;
@@ -2354,7 +2358,7 @@ mod tests {
         server.verify().await;
     }
 
-    fn tool_calls_stream(calls: Vec<serde_json::Value>) -> String {
+    pub(super) fn tool_calls_stream(calls: Vec<serde_json::Value>) -> String {
         let event = serde_json::json!({
             "choices": [{
                 "index": 0,
@@ -2369,7 +2373,7 @@ mod tests {
         format!("data: {event}\n\ndata: {usage}\n\ndata: [DONE]\n\n")
     }
 
-    fn text_completion_stream(text: &str) -> String {
+    pub(super) fn text_completion_stream(text: &str) -> String {
         let chunk = serde_json::json!({
             "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": null}]
         });

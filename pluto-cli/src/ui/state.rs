@@ -21,7 +21,7 @@ use crate::ui::components::palette::PaletteBehavior;
 use crate::ui::components::transcript::TranscriptHistoryState;
 use crate::ui::contract::{Effects, Key, PlutoEvent, Reducer, UiCommand, UiEffect, UiEvent};
 use crate::ui::modal::Modal;
-use crate::ui::modal::approval::{ApprovalAction, ApprovalSource, ApprovalState};
+use crate::ui::modal::approval::{ApprovalAction, ApprovalAnswers, ApprovalSource, ApprovalState};
 use crate::ui::overlay::OverlayState;
 use crate::ui::screen::statusline::{StatusLineConfig, UiLayout};
 use crate::ui::screen::{Screen, selection::ModelSwitchError};
@@ -802,6 +802,12 @@ impl UiState {
                 self.model.note_model_refresh(&report);
                 Vec::new()
             }
+            UiCommand::McpServers(servers) => {
+                // Like `/context`, it can come while a turn is running.
+                self.model
+                    .on_progress(crate::ui::mcp_report::mcp_report(&servers));
+                Vec::new()
+            }
             UiCommand::Quit => vec![UiEffect::Quit],
         }
     }
@@ -824,25 +830,28 @@ fn confirm_approval(screen: &mut Screen) -> Effects {
     let Some(resolution) = screen.confirm_approval() else {
         return Vec::new();
     };
-    match resolution.source {
-        ApprovalSource::Subagent(id) => {
-            let request_id = pluto_engine::providers::ToolCallId::from(resolution.request_id);
-            let decisions = resolution
-                .call_ids
-                .into_iter()
-                .map(|call_id| (call_id, resolution.decision))
-                .collect();
+    match (resolution.source, resolution.answers) {
+        (ApprovalSource::Subagent(id), ApprovalAnswers::Together(_) | ApprovalAnswers::ByStep) => {
             vec![UiEffect::ResolveSubagentApproval {
                 id,
-                request_id,
-                decisions,
+                request_id: pluto_engine::providers::ToolCallId::from(resolution.request_id),
+                decisions: resolution.decisions,
             }]
         }
-        ApprovalSource::Root { issuing_message_id } => vec![UiEffect::ResolveApproval {
-            issuing_message_id,
-            request_id: resolution.request_id,
-            decision: resolution.decision,
-        }],
+        (ApprovalSource::Root { issuing_message_id }, ApprovalAnswers::Together(decision)) => {
+            vec![UiEffect::ResolveApproval {
+                issuing_message_id,
+                request_id: resolution.request_id,
+                decision,
+            }]
+        }
+        (ApprovalSource::Root { issuing_message_id }, ApprovalAnswers::ByStep) => {
+            vec![UiEffect::ResolveApprovalCalls {
+                issuing_message_id,
+                request_id: resolution.request_id,
+                decisions: resolution.decisions,
+            }]
+        }
     }
 }
 
@@ -1524,11 +1533,7 @@ mod tests {
 
     /// Press `keys` at an approval for `reasons` and return the decision sent
     /// by the last one, or `None` when the prompt is still open.
-    fn approval_answer(
-        reasons: &[ApprovalReason],
-        child: bool,
-        keys: &[Key],
-    ) -> Option<ApprovalDecision> {
+    fn state_asking_for(reasons: &[ApprovalReason], child: bool) -> (UiState, Option<SubagentId>) {
         let request = AgentEvent::ApprovalRequested {
             issuing_message_id: MessageId::from(1),
             request_id: "request".to_string(),
@@ -1540,15 +1545,23 @@ mod tests {
                 })
                 .collect(),
         };
-        let mut state = if child {
+        if child {
             let (mut state, ids) = state_with_live_children(1);
             child_inner(&mut state, &ids[0], request);
-            state
+            (state, Some(ids[0].clone()))
         } else {
             let mut state = UiState::new(test_registry());
             state.reduce(UiEvent::App(PlutoEvent::Agent(request)));
-            state
-        };
+            (state, None)
+        }
+    }
+
+    fn approval_answer(
+        reasons: &[ApprovalReason],
+        child: bool,
+        keys: &[Key],
+    ) -> Option<ApprovalDecision> {
+        let (mut state, _) = state_asking_for(reasons, child);
         let effects = keys
             .iter()
             .fold(Vec::new(), |_, key| state.reduce(UiEvent::Key(*key)));
@@ -1596,7 +1609,7 @@ mod tests {
             (
                 &[
                     ApprovalReason::SandboxUnavailable,
-                    ApprovalReason::McpToolCall,
+                    ApprovalReason::ExternalFileRead,
                 ],
                 short,
             ),
@@ -1612,6 +1625,61 @@ mod tests {
                 }
             }
             assert_eq!(approval_answer(reasons, false, &[Key::Esc]), Some(Deny));
+        }
+    }
+
+    #[test]
+    fn every_mcp_call_of_a_request_gets_an_answer_of_its_own() {
+        use ApprovalDecision::{AllowOnce, AllowSession, Deny};
+        let mcp = ApprovalReason::McpToolCall;
+        let bash = ApprovalReason::SandboxUnavailable;
+        // The commands come first, with one answer for all of them.
+        let decisions = |answers: &[(&str, ApprovalDecision)]| -> Vec<_> {
+            let answers = answers.iter();
+            answers.map(|(id, each)| ((*id).into(), *each)).collect()
+        };
+        for (reasons, keys, expected) in [
+            (
+                &[mcp, bash, mcp, bash][..],
+                &[Key::Char('2'), Key::Enter, Key::Esc][..],
+                decisions(&[
+                    ("call-1", AllowSession),
+                    ("call-3", AllowSession),
+                    ("call-0", AllowOnce),
+                    ("call-2", Deny),
+                ]),
+            ),
+            (
+                &[mcp, mcp],
+                &[Key::Char('n'), Key::Char('y')],
+                decisions(&[("call-0", Deny), ("call-1", AllowOnce)]),
+            ),
+        ] {
+            for child in [false, true] {
+                let (mut state, id) = state_asking_for(reasons, child);
+                let (last, earlier) = keys.split_last().unwrap();
+                for (index, key) in earlier.iter().enumerate() {
+                    assert_eq!(state.reduce(UiEvent::Key(*key)), []);
+                    let approval = state.screen().approval().unwrap();
+                    assert_eq!(approval.step(), (index + 2, keys.len()));
+                    assert_eq!(approval.selected(), 0);
+                }
+                let effects = state.reduce(UiEvent::Key(*last));
+                assert!(state.screen().approval().is_none());
+                let effect = match id {
+                    Some(id) => UiEffect::ResolveSubagentApproval {
+                        id,
+                        request_id: "request".into(),
+                        decisions: expected.clone(),
+                    },
+                    None => UiEffect::ResolveApprovalCalls {
+                        issuing_message_id: MessageId::from(1),
+                        request_id: "request".to_string(),
+                        decisions: expected.clone(),
+                    },
+                };
+                assert_eq!(effects, [effect]);
+            }
         }
     }
 
@@ -6644,7 +6712,7 @@ mod tests {
         }
     }
 
-    /// Headers are presentation-only. Six selectable session entries and
+    /// Headers are presentation-only. Eight selectable session entries and
     /// nine configure entries precede `/yolo`, so this fixed key sequence
     /// crosses the inserted headers and must dispatch the selected command,
     /// not the row above it.
@@ -6652,7 +6720,7 @@ mod tests {
     fn palette_root_selection_crosses_a_header_and_dispatches_the_selected_command() {
         let mut state = UiState::new(test_registry());
         state.screen_mut().set_input("/");
-        for _ in 0..16 {
+        for _ in 0..17 {
             state.reduce(UiEvent::Key(Key::Down));
         }
 
@@ -6731,9 +6799,9 @@ mod tests {
         let mut group_state = UiState::new(test_registry());
         group_state.screen_mut().set_input("/");
         group_state.reduce(UiEvent::Key(Key::Up));
-        group_state.reduce(UiEvent::Key(Key::Down));
-        group_state.reduce(UiEvent::Key(Key::Down));
-        group_state.reduce(UiEvent::Key(Key::Down));
+        for _ in 0..4 {
+            group_state.reduce(UiEvent::Key(Key::Down));
+        }
         assert_eq!(
             group_state.reduce(UiEvent::Key(Key::Enter)),
             vec![UiEffect::OpenResumePicker]

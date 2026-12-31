@@ -308,6 +308,7 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
     let deps = EffectDeps::new(EffectParts {
         runner: Arc::clone(&runner),
         subagents: subagent_runtime.clone(),
+        mcp: Arc::clone(runtime_session.mcp()),
         session_id: session_id.to_string(),
         catalog,
         workspace,
@@ -1327,6 +1328,7 @@ pub(crate) fn reduce_ui_message(
                 | UiCommand::DiffScanned(_)
                 | UiCommand::SubagentTranscriptLoaded { .. }
                 | UiCommand::SubagentActionFinished { .. }
+                | UiCommand::McpServers(_)
                 | UiCommand::ModelCatalogRefreshed(_) => PromptDispatch::SubmitToRunner,
             };
             (
@@ -1445,6 +1447,7 @@ mod tests {
         let deps = EffectDeps::new(EffectParts {
             runner,
             subagents: None,
+            mcp: Default::default(),
             session_id: "stream-cancel-regression".to_string(),
             catalog: ThemeCatalog::load(workspace.path()),
             workspace: workspace.path().to_path_buf(),
@@ -1595,6 +1598,7 @@ mod tests {
         let deps = EffectDeps::new(EffectParts {
             runner,
             subagents: None,
+            mcp: Default::default(),
             session_id: "idle-occupancy-refresh".to_string(),
             catalog: ThemeCatalog::load(workspace.path()),
             workspace: workspace.path().to_path_buf(),

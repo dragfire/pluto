@@ -1,15 +1,15 @@
 //! Pluto with MCP servers, in a process of its own.
 //!
-//! The program does not read any servers from the config. So a test binary that
-//! includes this file runs itself, and there the public entry point of Pluto
-//! with the servers of the test. The binary also needs `mcp_fixture` and
-//! `support` in its root.
+//! A test binary that includes this file runs itself, and there the public
+//! entry point of Pluto. So a test can tell the status that Pluto returned from
+//! the end by force, which exits with the same one. The binary also needs
+//! `mcp_fixture` and `support` in its root.
 
 use std::path::Path;
 
 use pluto_cli::runtime::run_with;
 
-use crate::mcp_fixture::{FixtureProcess, McpFixture, runtime_input};
+use crate::mcp_fixture::{FixtureProcess, McpFixture};
 use crate::support::IsolatedHome;
 
 /// Make the test binary run [`host`] and nothing else.
@@ -23,7 +23,7 @@ pub const SIGNALS: [i32; 3] = [libc::SIGHUP, libc::SIGINT, libc::SIGTERM];
 pub const STUBBORN: &str = "grandchild ignore-eof ignore-term";
 pub const LONG_STARTUP: &str = "startup_timeout_secs = 300";
 
-/// The process under test, with the servers and the arguments from its home.
+/// The process under test, with the arguments from its home.
 #[test]
 #[ignore = "the other tests run it as a process"]
 fn host() {
@@ -35,17 +35,42 @@ fn host() {
         .chain(args.lines())
         .map(String::from)
         .collect();
-    let servers = runtime_input(&read("servers.toml"));
     std::fs::write(home.join("pid"), std::process::id().to_string()).unwrap();
     let tokio = tokio::runtime::Runtime::new().unwrap();
-    let code = tokio.block_on(run_with(&args, servers));
+    let code = tokio.block_on(run_with(&args));
     std::fs::write(home.join("code"), code.to_string()).unwrap();
     std::process::exit(code);
 }
 
-/// Entries for `config.toml`, and the arguments in lines.
+/// A home whose configuration asks for the most detailed log.
+pub fn home_with_full_log(model_url: &str) -> IsolatedHome {
+    let home = IsolatedHome::openai(model_url);
+    let config = std::fs::read_to_string(home.path().join(".pluto/config.toml")).unwrap();
+    home.with_home_file(
+        ".pluto/config.toml",
+        &format!("log_level = \"trace\"\n{config}"),
+    )
+}
+
+/// All log files below the directory.
+pub fn logs(directory: &Path) -> String {
+    let mut text = String::new();
+    for entry in std::fs::read_dir(directory).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            text.push_str(&logs(&path));
+        } else if path.extension().is_some_and(|extension| extension == "log") {
+            text.push_str(&std::fs::read_to_string(path).unwrap());
+        }
+    }
+    text
+}
+
+/// Adds the servers to `config.toml`. `args` has one argument in each line.
 pub fn configure(home: &IsolatedHome, servers: &str, args: &str) {
-    std::fs::write(home.path().join("servers.toml"), servers).unwrap();
+    let path = home.path().join(".pluto/config.toml");
+    let config = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("{config}\n{servers}")).unwrap();
     std::fs::write(home.path().join("args"), args).unwrap();
 }
 

@@ -7,6 +7,8 @@ use thiserror::Error;
 
 use crate::credentials::SecretString;
 
+const REFERENCE_START: &str = "${env:";
+
 /// Where the value of an environment variable or a header comes from.
 ///
 /// A source keeps what it was built as. Only [`Self::from_config`] can make a
@@ -41,6 +43,14 @@ impl EnvVarName {
         valid.then(|| Self(name.to_string()))
     }
 
+    /// Every variable that `text` names as `${env:VAR}`, also inside other
+    /// text, where the name is not a reference that gets resolved.
+    pub(super) fn named_in(text: &str) -> impl Iterator<Item = Self> {
+        text.split(REFERENCE_START)
+            .skip(1)
+            .filter_map(|rest| Self::parse(rest.split_once('}')?.0))
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -57,7 +67,7 @@ impl ValueSource {
     /// reference only if the whole text is `${env:VAR}`.
     pub fn from_config(text: String) -> Self {
         let reference = text
-            .strip_prefix("${env:")
+            .strip_prefix(REFERENCE_START)
             .and_then(|rest| rest.strip_suffix('}'))
             .and_then(EnvVarName::parse);
         match reference {
@@ -130,6 +140,23 @@ mod tests {
                 ValueSource::Literal(text.into()),
                 "{text}"
             );
+        }
+    }
+
+    #[test]
+    fn a_name_is_found_also_where_it_is_no_reference() {
+        for (text, names) in [
+            ("${env:TOKEN}", &["TOKEN"][..]),
+            ("Bearer ${env:TOKEN}", &["TOKEN"]),
+            ("${env:A}:${env:B} ${env:_c}", &["A", "B", "_c"]),
+            ("${env:${env:A}}", &["A"]),
+            ("${env:A", &[]),
+            ("${env:}${env:1A}${env:A-B}", &[]),
+            ("TOKEN $TOKEN ${TOKEN}", &[]),
+        ] {
+            let found: Vec<_> = EnvVarName::named_in(text).collect();
+            let found: Vec<_> = found.iter().map(EnvVarName::as_str).collect();
+            assert_eq!(found, names, "{text}");
         }
     }
 

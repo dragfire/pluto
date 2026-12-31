@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use mcp_fixture::{FixtureProcess, McpFixture, until};
 use mcp_host::{
     HOST_ARGS, LONG_STARTUP, NO_MODEL, SIGNALS, STUBBORN, assert_terminal_status, both, configure,
-    for_each_signal, returned_code, run_args, send,
+    for_each_signal, home_with_full_log, logs, returned_code, run_args, send,
 };
 use mock_llm::{MockLlm, Turn};
 use serde_json::{Value, json};
@@ -354,6 +354,25 @@ fn an_acp_host_that_ignores_a_hangup_ends_with_its_input() {
     drop(client.input);
     host.assert_ends_with(0);
     assert_ended_on_request(&fixture);
+}
+
+#[test]
+fn no_log_level_shows_a_secret_of_an_acp_host() {
+    const SECRET: &str = "SECRET-in-the-entry";
+    let fixture = McpFixture::new();
+    let token = format!("env = {{ TOKEN = \"{SECRET}\" }}");
+    let entry = fixture.entry("a", "stderr-secret", &token);
+    let mut host = Host::start(home_with_full_log(NO_MODEL), &entry, "acp", None);
+    let mut client = AcpClient::of(&mut host);
+    client.new_session(host.workspace.path());
+    client.session_id();
+    drop(client.input);
+    host.assert_ends_with(0);
+
+    let logs = logs(host.home.path());
+    assert!(logs.contains("token <redacted>"), "{logs}");
+    assert!(logs.contains("TRACE") && logs.contains("Starting the MCP server a "));
+    assert!(!logs.contains(SECRET), "{logs}");
 }
 
 #[test]

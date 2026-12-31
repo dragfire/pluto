@@ -15,10 +15,10 @@ use crate::ui::command::{
     ACTIVITY_COMMAND, AGENT_SELECT_COMMAND, ArgumentSchema, BACKGROUND_JOBS_COMMAND, CLEAR_COMMAND,
     COMPACT_COMMAND, CONTEXT_COMMAND, CommandDescriptor, CommandId, CommandOrigin, CommandPath,
     CommandRegistry, CommandRegistryBuilder, DIFF_COMMAND, EXPAND_COMMAND, EnumSchema, EnumValue,
-    GroupDescriptor, GroupId, LAYOUT_COMMAND, MODEL_REFRESH_COMMAND, MODEL_SAVE_COMMAND,
-    MODEL_SELECT_COMMAND, PERMISSIONS_COMMAND, PROVIDER_ADD_COMMAND, PaletteAffordance,
-    PaletteGroup, PaletteRisk, QUIT_COMMAND, RESUME_COMMAND, RegistryError, STATUSLINE_COMMAND,
-    SUBAGENTS_COMMAND, THEME_SELECT_COMMAND, YOLO_COMMAND,
+    GroupDescriptor, GroupId, LAYOUT_COMMAND, MCP_COMMAND, MODEL_REFRESH_COMMAND,
+    MODEL_SAVE_COMMAND, MODEL_SELECT_COMMAND, PERMISSIONS_COMMAND, PROVIDER_ADD_COMMAND,
+    PaletteAffordance, PaletteGroup, PaletteRisk, QUIT_COMMAND, RESUME_COMMAND, RegistryError,
+    STATUSLINE_COMMAND, SUBAGENTS_COMMAND, THEME_SELECT_COMMAND, YOLO_COMMAND,
 };
 
 /// Theme entries, dark group first.
@@ -248,6 +248,12 @@ pub fn builtin_registry_with_providers(
             CONTEXT_COMMAND,
             &["context"],
             "show the latest request sizing and compaction pressure",
+            ArgumentSchema::None,
+        )?),
+        session(command(
+            MCP_COMMAND,
+            &["mcp"],
+            "show the MCP servers of this session",
             ArgumentSchema::None,
         )?),
         session(command(

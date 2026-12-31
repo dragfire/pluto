@@ -11,41 +11,32 @@ use pluto_engine::agent::{ApprovalCall, ExternalFilesView};
 use pluto_engine::tools::ExternalOperation;
 use pluto_engine::visible::{visible_path, visible_text};
 
+use crate::call_fields::{CallFields, code};
+
 pub(crate) const ALLOW_ONCE_NAME: &str = "Allow once";
 pub(crate) const ALLOW_SESSION_NAME: &str = "Allow for this session";
 
-/// The parts of a tool call that tell which files it is about.
-#[derive(Debug)]
-pub(crate) struct ExternalCallFields {
-    pub(crate) title: String,
-    pub(crate) kind: ToolKind,
-    pub(crate) content: Vec<ToolCallContent>,
-    pub(crate) locations: Vec<ToolCallLocation>,
-}
-
-impl ExternalCallFields {
-    /// `None` for a call that asks for something else.
-    pub(crate) fn of(call: &ApprovalCall) -> Option<Self> {
-        let files = call.external_files()?;
-        Some(Self {
-            title: title(&call.name, files),
-            kind: match files.operation() {
-                ExternalOperation::Read => ToolKind::Read,
-                ExternalOperation::Write => ToolKind::Edit,
-            },
-            content: vec![ToolCallContent::from(ContentBlock::Text(TextContent::new(
-                content(files),
-            )))],
-            // JSON has no way to name a path that is not UTF-8, and one such
-            // path would stop the whole request.
-            locations: files
-                .targets
-                .iter()
-                .filter(|file| file.path.to_str().is_some())
-                .map(|file| ToolCallLocation::new(file.path.clone()))
-                .collect(),
-        })
-    }
+/// `None` for a call that asks for something else.
+pub(crate) fn call_fields(call: &ApprovalCall) -> Option<CallFields> {
+    let files = call.external_files()?;
+    Some(CallFields {
+        title: title(&call.name, files),
+        kind: match files.operation() {
+            ExternalOperation::Read => ToolKind::Read,
+            ExternalOperation::Write => ToolKind::Edit,
+        },
+        content: vec![ToolCallContent::from(ContentBlock::Text(TextContent::new(
+            content(files),
+        )))],
+        // JSON has no way to name a path that is not UTF-8, and one such
+        // path would stop the whole request.
+        locations: files
+            .targets
+            .iter()
+            .filter(|file| file.path.to_str().is_some())
+            .map(|file| ToolCallLocation::new(file.path.clone()))
+            .collect(),
+    })
 }
 
 /// The name of the option that allows only this call.
@@ -100,22 +91,6 @@ fn content(files: &ExternalFilesView) -> String {
     text
 }
 
-/// A Markdown code span, so that no part of `text` turns into a link or into
-/// other markup.
-fn code(text: &str) -> String {
-    let longest_run = text
-        .split(|character| character != '`')
-        .map(str::len)
-        .max()
-        .unwrap_or(0);
-    let fence = "`".repeat(longest_run + 1);
-    if longest_run == 0 {
-        format!("{fence}{text}{fence}")
-    } else {
-        format!("{fence} {text} {fence}")
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,8 +112,8 @@ mod tests {
         ApprovalCall::for_external_files("id", name, "{}", files)
     }
 
-    fn shown(call: &ApprovalCall) -> (ExternalCallFields, String) {
-        let fields = ExternalCallFields::of(call).unwrap();
+    fn shown(call: &ApprovalCall) -> (CallFields, String) {
+        let fields = CallFields::of(call).unwrap();
         let [ToolCallContent::Content(content)] = fields.content.as_slice() else {
             panic!("{:?}", fields.content);
         };
@@ -231,6 +206,6 @@ mod tests {
     fn a_call_that_asks_for_something_else_is_left_alone() {
         let reason = pluto_engine::tools::ApprovalReason::SandboxUnavailable;
         let call = ApprovalCall::new("id", "bash", "{}", reason);
-        assert!(ExternalCallFields::of(&call).is_none());
+        assert!(CallFields::of(&call).is_none());
     }
 }

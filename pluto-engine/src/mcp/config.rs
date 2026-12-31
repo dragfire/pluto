@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use thiserror::Error;
 
-use super::{McpServerFailure, McpServerSource, ValueSource};
+use super::{EnvVarName, McpServerFailure, McpServerSource, ValueSource};
 use crate::credentials::SecretString;
 use crate::tools::{NamespaceId, NamespaceIdError};
 use crate::visible::visible_excerpt;
@@ -157,6 +157,15 @@ pub enum McpTransport {
     StreamHttp(HttpServer),
 }
 
+impl McpTransport {
+    pub fn kind(&self) -> McpTransportKind {
+        match self {
+            Self::Stdio(_) => McpTransportKind::Stdio,
+            Self::StreamHttp(_) => McpTransportKind::StreamHttp,
+        }
+    }
+}
+
 /// A server that Pluto starts as a child process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StdioServer {
@@ -198,14 +207,28 @@ impl McpConfig {
         for (name, RawServer(entry)) in &self.servers {
             match self.server(name, entry) {
                 Ok(server) => servers.push(server),
-                Err(reason) => failures.push(McpServerFailure::new(
-                    name,
-                    [McpServerSource::GlobalConfig],
-                    reason,
-                )),
+                Err(reason) => {
+                    let transport = entry.get("transport").and_then(toml::Value::as_str);
+                    let transport = transport.and_then(|name| name.parse().ok());
+                    let source = [McpServerSource::GlobalConfig];
+                    failures.push(
+                        McpServerFailure::new(name, source, reason).with_transport(transport),
+                    );
+                }
             }
         }
         (servers, failures)
+    }
+
+    /// Every variable that an entry names as `${env:VAR}`. Entries that are
+    /// disabled or cannot be used count too, and so does each place in them: a
+    /// name in the wrong one most likely still means a secret.
+    pub fn named_variables(&self) -> BTreeSet<EnvVarName> {
+        let mut names = BTreeSet::new();
+        for RawServer(entry) in self.servers.values() {
+            collect_named_variables(entry, &mut names);
+        }
+        names
     }
 
     fn server(&self, name: &str, entry: &toml::Value) -> Result<McpServerConfig, McpConfigError> {
@@ -261,6 +284,27 @@ impl McpConfig {
             startup_timeout,
             tool_timeout,
         })
+    }
+}
+
+fn collect_named_variables(value: &toml::Value, names: &mut BTreeSet<EnvVarName>) {
+    match value {
+        toml::Value::String(text) => names.extend(EnvVarName::named_in(text)),
+        toml::Value::Array(items) => {
+            for item in items {
+                collect_named_variables(item, names);
+            }
+        }
+        toml::Value::Table(table) => {
+            for (key, item) in table {
+                names.extend(EnvVarName::named_in(key));
+                collect_named_variables(item, names);
+            }
+        }
+        toml::Value::Integer(_)
+        | toml::Value::Float(_)
+        | toml::Value::Boolean(_)
+        | toml::Value::Datetime(_) => {}
     }
 }
 

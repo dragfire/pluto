@@ -21,6 +21,7 @@ pub mod contract;
 pub mod experiments;
 pub mod filter_list;
 pub mod frame;
+pub(crate) mod mcp_report;
 pub mod modal;
 pub mod model_picker;
 pub mod overlay;

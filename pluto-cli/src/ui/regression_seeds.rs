@@ -979,7 +979,7 @@ fn cancelling_file_argument_assembly_clears_the_preparation_receipt() {
 fn palette_group_headers_do_not_shift_reducer_selection() {
     let mut state = UiState::new(test_registry());
     state.screen_mut().set_input("/");
-    for _ in 0..16 {
+    for _ in 0..17 {
         state.reduce(UiEvent::Key(Key::Down));
     }
 
@@ -5849,15 +5849,24 @@ fn progress_beside_unresolved_compact_rail_renders_each_tool_result_once() {
 fn an_external_request_draws_in_a_pane_narrower_than_its_cut_mark() {
     let (done, drawn) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        for (width, height) in (3..=16).flat_map(|width| [(width, 8), (width, 12), (width, 20)]) {
-            let mut screen = Screen::new();
-            screen.on_event(AgentEvent::ApprovalRequested {
-                issuing_message_id: MessageId::from(1),
-                request_id: "external".into(),
-                calls: crate::ui::profile::external_approval_calls(),
-            });
-            let frame = view::layout(&screen, width, height, &Theme::dark());
-            done.send((width, height, frame.lines.len())).unwrap();
+        let [long, short] = crate::ui::test_utils::mcp_approval_calls();
+        let requests = [
+            crate::ui::profile::external_approval_calls(),
+            vec![long],
+            vec![short],
+        ];
+        for calls in requests {
+            for (width, height) in (3..=16).flat_map(|width| [(width, 8), (width, 12), (width, 20)])
+            {
+                let mut screen = Screen::new();
+                screen.on_event(AgentEvent::ApprovalRequested {
+                    issuing_message_id: MessageId::from(1),
+                    request_id: "external".into(),
+                    calls: calls.clone(),
+                });
+                let frame = view::layout(&screen, width, height, &Theme::dark());
+                done.send((width, height, frame.lines.len())).unwrap();
+            }
         }
     });
     let mut frames = 0;
@@ -5873,7 +5882,7 @@ fn an_external_request_draws_in_a_pane_narrower_than_its_cut_mark() {
             }
         }
     }
-    assert_eq!(frames, 42);
+    assert_eq!(frames, 3 * 42);
 }
 
 /// Opening, refreshing, and closing the `/bg` background job view while a compact

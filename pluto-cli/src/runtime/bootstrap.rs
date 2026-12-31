@@ -1,8 +1,10 @@
 use std::env;
+use std::io::IsTerminal;
 use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use crossterm::terminal::{Clear, ClearType};
 use dotenvy::dotenv;
 use pluto_engine::access::{ApprovalPrompts, ReadScopeDisplay};
 use pluto_engine::agent::{AgentCatalog, AgentSource};
@@ -18,7 +20,7 @@ use tracing_subscriber::util::SubscriberInitExt;
 
 use super::end_signals::EndSignals;
 use super::event_loop::{RunAppArgs, run_app};
-use super::session;
+use super::{session, start_with_notice};
 use crate::config::{
     CliConfig, ResumeTarget, agent_arg, agent_file_arg, ensure_config_file, resume_arg,
     sessions_arg,
@@ -38,9 +40,8 @@ use crate::ui::experiments::ExperimentNotice;
 use crate::ui::provider_setup::ProviderOption;
 use pluto_tui::theme::{Theme, ThemeCatalog};
 
-/// The interactive host. Returns the exit status. Each session in it starts
-/// these MCP servers for itself.
-pub(super) async fn run(args: Vec<String>, mcp: McpRuntimeInput) -> Result<i32> {
+/// The interactive host. Returns the exit status.
+pub(super) async fn run(args: Vec<String>) -> Result<i32> {
     dotenv().ok();
     if args
         .iter()
@@ -147,6 +148,8 @@ pub(super) async fn run(args: Vec<String>, mcp: McpRuntimeInput) -> Result<i32> 
     let mut resume_pending = resume_arg(&args)?;
     let mut fresh_pending: Option<SessionLaunch> = None;
     let mut first_iteration = true;
+    // Each session starts them for itself.
+    let mcp = McpRuntimeInput::from(&config.mcp);
     // For all sessions, so that a signal between two of them counts too.
     let mut end_signals = None;
     loop {
@@ -276,12 +279,25 @@ pub(super) async fn run(args: Vec<String>, mcp: McpRuntimeInput) -> Result<i32> 
         let refresh_service =
             super::models::refresh_service(&config, layout.models(), &credentials)?;
         runtime_options = runtime_options.with_mcp(mcp.clone());
-        let end_signals = end_signals
-            .get_or_insert_with(|| EndSignals::listen(runtime_options.starts_mcp_servers()));
+        let starts_servers = runtime_options.starts_mcp_servers();
+        let end_signals = end_signals.get_or_insert_with(|| EndSignals::listen(starts_servers));
+        let notice = if starts_servers {
+            mcp.startup_notice()
+        } else {
+            None
+        };
+        // The frame of the session before is still there, with the cursor in it.
+        let notice = notice.map(|notice| {
+            if first_iteration || !std::io::stderr().is_terminal() {
+                notice
+            } else {
+                format!("\r{}{notice}", Clear(ClearType::FromCursorDown))
+            }
+        });
         let runtime_parts = tokio::select! {
             biased;
             signal = end_signals.received() => return Ok(signal.exit_code()),
-            parts = runtime::build(&config, runtime_options) => parts?,
+            parts = start_with_notice(notice, runtime::build(&config, runtime_options)) => parts?,
         };
         let provider_state = super::onboarding::ProviderState::classify(&config, &runtime_parts);
         // The pickers select from what can be dialed, not from what the config
@@ -311,7 +327,7 @@ pub(super) async fn run(args: Vec<String>, mcp: McpRuntimeInput) -> Result<i32> 
         let auto_approve = runtime_parts.auto_approve;
         let capability_report = runtime_parts.capability_report.clone();
         let mut runtime_session = session::RuntimeSession::new(runtime_parts);
-        let _exit_limit = end_signals.limit_exit(runtime_session.mcp_servers());
+        let _exit_limit = end_signals.limit_exit(runtime_session.mcp());
         // One startup refresh per process is enough. It is started by the
         // event loop after the terminal bridge exists, so its report can be
         // applied to this session as well as persisted for the next launch.

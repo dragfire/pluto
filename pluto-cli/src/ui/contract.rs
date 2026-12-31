@@ -194,6 +194,8 @@ pub enum UiCommand {
         kind: SubagentActionKind,
         result: Result<(), String>,
     },
+    /// The MCP servers of the session, as they are now.
+    McpServers(Vec<pluto_engine::mcp::McpServerStatus>),
     /// A background model refresh completed. The event loop validates and
     /// publishes the resulting catalog at its safe turn boundary.
     ModelCatalogRefreshed(pluto_engine::models::RefreshReport),
@@ -241,6 +243,15 @@ pub enum UiEffect {
         request_id: String,
         decision: pluto_engine::agent::ApprovalDecision,
     },
+    /// Resolve every call of one request with an answer of its own.
+    ResolveApprovalCalls {
+        issuing_message_id: pluto_engine::history::MessageId,
+        request_id: String,
+        decisions: Vec<(
+            pluto_engine::providers::ToolCallId,
+            pluto_engine::agent::ApprovalDecision,
+        )>,
+    },
     /// Resolve the exact displayed tool calls for one child approval request.
     ResolveSubagentApproval {
         id: pluto_engine::identity::SubagentId,
@@ -250,6 +261,9 @@ pub enum UiEffect {
             pluto_engine::agent::ApprovalDecision,
         )>,
     },
+    /// Report the MCP servers of the session. The answer arrives as
+    /// [`UiCommand::McpServers`].
+    ShowMcpServers,
     /// Cancel only the visibly selected child or children. The engine keeps
     /// ownership of their actors and terminal persistence.
     CancelSubagents {

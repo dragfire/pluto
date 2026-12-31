@@ -26,7 +26,7 @@ impl ApprovalView {
         if approval
             .calls()
             .iter()
-            .any(|call| call.external_files().is_some())
+            .any(|call| call.external_files().is_some() || call.mcp_tool().is_some())
         {
             render_external_approval(approval, ctx, rows);
         } else {
@@ -55,6 +55,14 @@ pub(super) fn requester_line(
     )]))
 }
 
+/// Goes after a heading. Empty if the request is answered at once.
+pub(super) fn step_count(approval: &ApprovalState) -> String {
+    match approval.step() {
+        (_, 1) => String::new(),
+        (step, steps) => format!(" ({step} of {steps})"),
+    }
+}
+
 fn render_approval(approval: &ApprovalState, ctx: &mut ViewContext) {
     let width = ctx.width.max(1);
     ctx.push_line(rule(width, ctx.theme.status));
@@ -76,7 +84,10 @@ fn render_approval(approval: &ApprovalState, ctx: &mut ViewContext) {
     ctx.push(
         Region::Palette,
         vec![styled(
-            &truncate_plain(&format!("▸ {heading}"), width as usize),
+            &truncate_plain(
+                &format!("▸ {heading}{}", step_count(approval)),
+                width as usize,
+            ),
             ctx.theme.tool_call,
         )],
         None,

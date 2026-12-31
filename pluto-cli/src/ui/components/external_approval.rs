@@ -1,16 +1,19 @@
-//! Approval prompt for calls on files outside the workspace.
+//! Approval prompt for calls on files outside the workspace and for calls of MCP
+//! tools.
 //!
-//! The model chose the paths and the arguments, so all of them go through
-//! `pluto_engine::visible` first. A prompt that is taller than its room drops
-//! its least important parts and says what is missing. The choices stay.
+//! The model chose the paths and the arguments, and a server chose the name of
+//! its tool, so all of them go through `pluto_engine::visible` first. A prompt
+//! that is taller than its room drops its least important parts and says what is
+//! missing. The choices stay.
 
 use crate::ui::components::ViewContext;
 use crate::ui::components::approval::{
     BACKGROUND_NOTICE, action_row, command_details, key_hint, palette_line, requester_line, rule,
+    step_count,
 };
-use crate::ui::modal::approval::{ApprovalAction, ApprovalState, ArgumentPreview};
+use crate::ui::modal::approval::{ApprovalAction, ApprovalState};
 use crossterm::style::Color;
-use pluto_engine::agent::{ApprovalCall, ExternalFilesView};
+use pluto_engine::agent::{ApprovalCall, ArgumentPreview, ExternalFilesView, McpToolView};
 use pluto_engine::tools::{ExternalOperation, ExternalReadGrant};
 use pluto_engine::visible::visible_text;
 use pluto_tui::render::{RenderLine, Span};
@@ -55,7 +58,7 @@ enum Part {
     Asked,
     Requester,
     Note,
-    /// The path or the command that is to be approved.
+    /// The path, command, server, or tool that is to be approved.
     Item,
     Coverage,
     Summary,
@@ -94,6 +97,8 @@ struct Item {
 enum ItemKind {
     File,
     Command,
+    /// Of a server or a tool, with its label.
+    Name,
 }
 
 impl ItemKind {
@@ -101,6 +106,7 @@ impl ItemKind {
         match self {
             Self::File => DETAIL_INDENT,
             Self::Command => "  $ ",
+            Self::Name => "",
         }
     }
 }
@@ -111,13 +117,22 @@ struct Missing {
     scopes: bool,
     files: usize,
     commands: usize,
+    names: usize,
     details: usize,
     argument_rows: usize,
     argument_bytes: usize,
 }
 
+/// How many characters the shortened items leave out.
+#[derive(Debug, Default)]
+struct HiddenCharacters {
+    /// Of paths and commands.
+    items: usize,
+    names: usize,
+}
+
 impl Missing {
-    fn sentence(&self, hidden_characters: usize) -> Option<String> {
+    fn sentence(&self, hidden_characters: &HiddenCharacters) -> Option<String> {
         let mut parts = Vec::new();
         if self.scopes {
             parts.push("what the choices cover".to_string());
@@ -125,10 +140,16 @@ impl Missing {
         for (count, one, many) in [
             (self.files, "file", "files"),
             (self.commands, "command", "commands"),
+            (self.names, "name", "names"),
             (
-                hidden_characters,
+                hidden_characters.items,
                 "character of a path or command",
                 "characters of paths or commands",
+            ),
+            (
+                hidden_characters.names,
+                "character of a name",
+                "characters of names",
             ),
             (self.details, "line of details", "lines of details"),
             (
@@ -153,7 +174,7 @@ impl Missing {
 
     fn short_sentence(&self) -> String {
         let lines = self.details + self.argument_rows + usize::from(self.argument_bytes > 0);
-        match self.files + self.commands {
+        match self.files + self.commands + self.names {
             0 => format!("{lines} lines not shown"),
             items => format!("{items} items, {lines} lines not shown"),
         }
@@ -183,15 +204,16 @@ impl<'a> Prompt<'a> {
         let heading = prompt.prose(
             "▸ ",
             "  ",
-            &heading(approval.calls()),
+            &format!("{}{}", heading(approval.calls()), step_count(approval)),
             prompt.theme.tool_call,
         );
         prompt.push(Part::Heading, heading);
         for call in approval.calls() {
             prompt.blank();
-            match call.external_files() {
-                Some(files) => prompt.external_call(call, files),
-                None => prompt.other_call(call),
+            match (call.external_files(), call.mcp_tool()) {
+                (Some(files), _) => prompt.external_call(call, files),
+                (None, Some(tool)) => prompt.mcp_call(tool),
+                (None, None) => prompt.other_call(call),
             }
         }
         for (call, preview) in approval.previews() {
@@ -242,6 +264,15 @@ impl<'a> Prompt<'a> {
                 self.theme.foreground,
             );
             self.push(Part::Coverage, rows);
+        }
+    }
+
+    fn mcp_call(&mut self, tool: &McpToolView) {
+        self.item(ItemKind::Name, format!("Server: {}", tool.shown_server()));
+        self.item(ItemKind::Name, format!("Tool: {}", tool.shown_tool()));
+        for note in tool.notes() {
+            let rows = self.prose(DETAIL_INDENT, DETAIL_INDENT, &note, self.theme.status);
+            self.push(Part::Note, rows);
         }
     }
 
@@ -300,7 +331,7 @@ impl<'a> Prompt<'a> {
                 self.push(Part::Scope, rows);
             }
             ApprovalAction::AllowSession => self.session_scope(calls),
-            // No external file offers the first one, and the others allow
+            // No call shown here offers the first one, and the others allow
             // nothing.
             ApprovalAction::AllowWorkspace
             | ApprovalAction::Reject
@@ -447,15 +478,19 @@ impl<'a> Prompt<'a> {
     }
 
     fn missing_rows(&self) -> Vec<RenderLine> {
-        let hidden_characters = self
-            .blocks
-            .iter()
-            .filter_map(|block| match &block.short {
-                Short::Item(item) => Some(item.hidden_characters),
-                Short::None | Short::Rows(_) | Short::Bytes(_) => None,
-            })
-            .sum();
-        let Some(sentence) = self.missing.sentence(hidden_characters) else {
+        let mut hidden_characters = HiddenCharacters::default();
+        for block in &self.blocks {
+            match &block.short {
+                Short::Item(item) => match item.kind {
+                    ItemKind::File | ItemKind::Command => {
+                        hidden_characters.items += item.hidden_characters;
+                    }
+                    ItemKind::Name => hidden_characters.names += item.hidden_characters,
+                },
+                Short::None | Short::Rows(_) | Short::Bytes(_) => {}
+            }
+        }
+        let Some(sentence) = self.missing.sentence(&hidden_characters) else {
             return Vec::new();
         };
         let rows = self.prose("", "", &sentence, self.theme.status);
@@ -551,6 +586,7 @@ impl<'a> Prompt<'a> {
                 (_, Short::Item(item)) => match item.kind {
                     ItemKind::File => self.missing.files += 1,
                     ItemKind::Command => self.missing.commands += 1,
+                    ItemKind::Name => self.missing.names += 1,
                 },
                 (Part::Scope, _) => self.missing.scopes = true,
                 (_, Short::None | Short::Rows(_) | Short::Bytes(_)) => {
@@ -620,6 +656,9 @@ impl<'a> Prompt<'a> {
 }
 
 fn heading(calls: &[ApprovalCall]) -> String {
+    if calls.iter().any(|call| call.mcp_tool().is_some()) {
+        return "Call MCP tool?".to_string();
+    }
     let any = |operation| {
         calls
             .iter()

@@ -28,7 +28,7 @@ use pluto_engine::tools::subagent::{
 };
 use tokio::sync::mpsc;
 
-use crate::external_files::ExternalCallFields;
+use crate::call_fields::CallFields;
 use crate::session::{SessionRuntime, TurnEnd};
 use crate::state::SubagentReplayEntry;
 
@@ -962,11 +962,11 @@ impl EventForwarder {
         status: ToolCallStatus,
     ) -> Result<(), AcpError> {
         let id = AcpToolCallId::new(identity.id.clone());
-        let tool_call = match ExternalCallFields::of(call) {
-            Some(external) => AcpToolCall::new(id, external.title)
-                .kind(external.kind)
-                .content(external.content)
-                .locations(external.locations),
+        let tool_call = match CallFields::of(call) {
+            Some(shown) => AcpToolCall::new(id, shown.title)
+                .kind(shown.kind)
+                .content(shown.content)
+                .locations(shown.locations),
             None => AcpToolCall::new(id, format!("{} ({})", call.name, call.reason)),
         }
         .status(status)

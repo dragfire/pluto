@@ -7,6 +7,7 @@ use pluto_engine::config::EngineConfig;
 use pluto_engine::credentials;
 use pluto_engine::history::WorkspaceKey;
 use pluto_engine::identity::BackgroundTaskId;
+use pluto_engine::mcp::McpRuntime;
 use pluto_engine::models::{RefreshReason, RefreshScope, RefreshService};
 use pluto_engine::tools::subagent::{ApprovalRouteOutcome, SubagentError};
 use pluto_engine::tools::{ApprovalPolicy, BACKGROUND_DETAIL_OUTPUT_LINES, BackgroundUiSnapshot};
@@ -44,6 +45,7 @@ use std::time::SystemTime;
 pub(super) struct EffectDeps {
     runner: Arc<AgentRunner>,
     subagents: Option<SubagentRuntimeHandle>,
+    mcp: Arc<McpRuntime>,
     session_id: String,
     catalog: ThemeCatalog,
     workspace: PathBuf,
@@ -63,6 +65,7 @@ pub(super) struct EffectDeps {
 pub(super) struct EffectParts {
     pub(super) runner: Arc<AgentRunner>,
     pub(super) subagents: Option<SubagentRuntimeHandle>,
+    pub(super) mcp: Arc<McpRuntime>,
     pub(super) session_id: String,
     pub(super) catalog: ThemeCatalog,
     pub(super) workspace: PathBuf,
@@ -107,6 +110,7 @@ impl EffectDeps {
         let EffectParts {
             runner,
             subagents,
+            mcp,
             session_id,
             catalog,
             workspace,
@@ -118,6 +122,7 @@ impl EffectDeps {
         Self {
             runner,
             subagents,
+            mcp,
             session_id,
             catalog,
             workspace,
@@ -168,6 +173,23 @@ impl EffectDeps {
                 self.runner
                     .resolve_approval(issuing_message_id, request_id, decision)
                     .await?;
+                ExecutionOutcome::Continue
+            }
+            UiEffect::ResolveApprovalCalls {
+                issuing_message_id,
+                request_id,
+                decisions,
+            } => {
+                for (call_id, decision) in decisions {
+                    self.runner
+                        .resolve_approval_call(
+                            issuing_message_id,
+                            request_id.as_str(),
+                            call_id,
+                            decision,
+                        )
+                        .await?;
+                }
                 ExecutionOutcome::Continue
             }
             UiEffect::ResolveSubagentApproval {
@@ -411,6 +433,19 @@ impl EffectDeps {
             }
             UiEffect::OpenPermissionsPicker => {
                 self.spawn_grant_listing();
+                ExecutionOutcome::Continue
+            }
+            UiEffect::ShowMcpServers => {
+                let status = self.mcp.status();
+                let control = self.control.clone();
+                self.spawn("mcp_status", async move {
+                    deliver(
+                        &control,
+                        crate::ui::contract::UiCommand::McpServers(status),
+                        "MCP status",
+                    )
+                    .await;
+                });
                 ExecutionOutcome::Continue
             }
             UiEffect::OpenBackgroundJobs => {
@@ -1023,6 +1058,7 @@ mod tests {
         let deps = EffectDeps::new(EffectParts {
             runner: runner().await,
             subagents: None,
+            mcp: Default::default(),
             session_id: "s-1".to_string(),
             catalog: ThemeCatalog::load(workspace.path()),
             workspace: workspace.path().to_path_buf(),
@@ -1064,6 +1100,7 @@ mod tests {
         let deps = EffectDeps::new(EffectParts {
             runner: Arc::clone(&runner),
             subagents: None,
+            mcp: Default::default(),
             session_id: "s-1".to_string(),
             catalog: ThemeCatalog::load(root.path()),
             workspace: root.path().to_path_buf(),

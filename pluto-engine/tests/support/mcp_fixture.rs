@@ -10,7 +10,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use pluto_engine::config::EngineConfig;
-use pluto_engine::mcp::{McpRuntimeInput, McpServerSource, merge_sources};
+use pluto_engine::mcp::McpRuntimeInput;
 
 const SCRIPT: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -71,6 +71,37 @@ impl McpFixture {
 
     pub fn report(&self, report: &str) -> Option<String> {
         std::fs::read_to_string(self.path(report)).ok()
+    }
+
+    /// Replaces the tools of a server that has not started yet.
+    pub fn offer(&self, name: &str, tools: &serde_json::Value) {
+        let path = self.path(&format!("{name}.tools.json"));
+        std::fs::write(path, tools.to_string()).expect("write the tools");
+    }
+
+    /// Replaces what a server answers to a call: `member` is `result` or
+    /// `error`.
+    pub fn answer(&self, name: &str, member: &str, value: &serde_json::Value) {
+        let path = self.path(&format!("{name}.answer.json"));
+        std::fs::write(path, format!("\"{member}\":{value}")).expect("write the answer");
+    }
+
+    /// The lines that a server got for its calls, as it got them.
+    pub fn raw_calls(&self, name: &str) -> Vec<String> {
+        let calls = self.report(&format!("{name}.calls")).unwrap_or_default();
+        calls.lines().map(str::to_string).collect()
+    }
+
+    /// The tool and the arguments of every call that a server got.
+    pub fn calls(&self, name: &str) -> Vec<(String, serde_json::Value)> {
+        let parse = |line: String| {
+            let mut call: serde_json::Value = serde_json::from_str(&line).expect("a request");
+            let params = &mut call["params"];
+            let arguments = params["arguments"].take();
+            let tool = params["name"].as_str().expect("the name of a tool");
+            (tool.to_string(), arguments)
+        };
+        self.raw_calls(name).into_iter().map(parse).collect()
     }
 
     /// Lets a server with the behavior `wait` answer.
@@ -177,11 +208,7 @@ pub fn runtime_input(entries: &str) -> McpRuntimeInput {
     let directory = tempfile::tempdir().expect("a directory for the entries");
     let path = directory.path().join("config.toml");
     std::fs::write(&path, entries).expect("write the entries");
-    let mcp = EngineConfig::load(&path).expect("load the entries").mcp;
-    McpRuntimeInput {
-        enabled: mcp.enabled,
-        servers: merge_sources([(McpServerSource::GlobalConfig, mcp.servers())]),
-    }
+    McpRuntimeInput::from(&EngineConfig::load(&path).expect("load the entries").mcp)
 }
 
 /// Blocks until `check` has a result.

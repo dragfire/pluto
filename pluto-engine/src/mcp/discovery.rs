@@ -58,7 +58,7 @@ impl McpToolSpec {
     }
 
     #[cfg(test)]
-    pub(super) fn named(wire_name: &str, description: &str) -> Self {
+    pub(crate) fn named(wire_name: &str, description: &str) -> Self {
         Self {
             wire_name: wire_name.into(),
             description: description.into(),

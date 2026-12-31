@@ -2,9 +2,10 @@
 
 All built-in tools are registered by `pluto_engine::tools::build_registry`,
 except the [skill tools](#load_skill), which exist only when a skill loaded.
+[MCP servers](#tools-of-mcp-servers) add tools of their own.
 Built-in agents have code-defined access: `build` receives every tool, while
 `plan` receives `read_file`, `list_directory`, and `search_files` (and none of
-the shell or skill tools). Custom agents select tools with their
+the shell, skill, or MCP tools). Custom agents select tools with their
 `tools = "all" | "none" | [...]` setting. In a tool-name list, naming `"bash"`
 also allows its companions `bash_output` and `bash_kill`; each companion can
 also be named alone without `"bash"`.
@@ -586,6 +587,55 @@ link that leads out, regular files only. A protected path is refused, except
 under `~/.pluto/skills`. These reads count for nothing in the read and revision
 record, and attach no `AGENTS.md`.
 
+## Tools of MCP servers
+
+A tool of a server in [`[mcp]`](CONFIGURATION.md#mcp) is called
+`mcp__<server>__<tool>`. Characters that model providers refuse become `_`, and a
+name over 64 bytes is cut and ends in a digest. If a name is already taken, the
+tool is left out with a warning. The set of tools stays the same for the whole
+session.
+
+`build` has these tools, and `plan` never does. A custom agent gets them with
+`tools = "all"` or a [pattern](AGENTS_AUTHORING.md#tools-of-mcp-servers). A
+subagent uses the servers of its parent.
+
+**Approval.** Every call asks, also when a subagent makes it. One answer covers
+one call. There is no answer for the session or the workspace. The prompt shows
+the server, the name the server uses for the tool, and the arguments with sorted
+keys. Longer arguments are cut after 4 KiB, and the prompt says how much is
+missing. What a server says about its own tools, such as "read-only", changes
+nothing.
+
+`--yolo`, `/yolo`, and `approval = "auto_approve"` approve these calls. Without
+them `pluto run` denies every call at once.
+
+An approved call runs in the server, outside Pluto's sandbox. The rules for paths
+and files do not apply to it.
+
+**Result.** The model gets the text inside
+`<untrusted_external_content source="mcp:<server>:<tool>">`. `&`, `<`, and `>` in
+it are escaped, so a server cannot end the tag. A note replaces images, audio,
+and other binary content. The result fits `max_output_bytes` and says if it was
+cut. If the tool reports an error, the result says that too.
+
+A call that takes longer than `tool_timeout_secs` fails, and the server is told to
+stop it. The same happens if you cancel the turn. The server may have done the
+work anyway. The next call works as usual.
+
+| Limit | Value |
+|---|---|
+| Name of a tool, as the server spells it | 256 bytes |
+| Description of a tool | 4 KiB, then cut |
+| Input schema of a tool | 64 KiB |
+| Definitions of one server | 1 MiB |
+| Tools a server may list | 10,000, on at most 100 pages |
+| One message of a server | 16 MiB |
+
+Every request repeats the definitions. So together they take at most a quarter of
+the model's window, and never more than half of what the history could use. Tools
+that do not fit are left out with a warning. A server with large definitions takes
+no room from one with small ones.
+
 ## `web_search`
 
 Searches the configured external provider and returns source URLs,
@@ -690,6 +740,10 @@ option covers, and the content and the locations repeat it at length. A write
 offers `allow_once` and `deny`; a read may also offer `allow_session`.
 Cancelling the turn or closing the connection denies an open request.
 
+For a [tool of an MCP server](#tools-of-mcp-servers), the title names the tool and
+the server, and the content shows the arguments. The options are `allow_once` and
+`deny`.
+
 Permission responses are scoped to the originating session, the assistant
 message that made the call, the request id, and the call id. Unknown options,
 cancelled permission requests, and transport errors deny the call. An option
@@ -742,8 +796,9 @@ Configure the provider and credentials in Pluto's `~/.pluto/config.toml`; Zed
 does not supply the model configuration. Pluto v1 accepts text prompts and file
 resource links, plus empty MCP/additional-directory lists. File links are read
 through Zed when its `fs.readTextFile` capability is available, with a
-workspace-local fallback. Leave Zed MCP forwarding disabled for this entry
-until Pluto advertises that capability.
+workspace-local fallback. MCP servers come from
+[`[mcp]`](CONFIGURATION.md#mcp) in Pluto's own configuration. Leave Zed MCP
+forwarding disabled for this entry until Pluto advertises that capability.
 
 Smoke-test the connection by selecting `pluto` in Zed's agent panel, opening a
 project, and sending a short prompt. A tool requiring host access should show

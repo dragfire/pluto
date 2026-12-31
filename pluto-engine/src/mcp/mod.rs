@@ -19,6 +19,7 @@ mod secrets;
 #[cfg(test)]
 mod session_tests;
 mod sources;
+mod status;
 mod value;
 
 use std::fmt;
@@ -39,6 +40,7 @@ pub use manager::{McpManager, McpRuntime, McpRuntimeInput, McpServerSession};
 pub use names::{NamedMcpTool, exposed_tool_name, name_tools};
 pub use rmcp_client::is_library_log;
 pub use sources::{McpServerSet, McpServerSource, merge_sources};
+pub use status::{McpServerState, McpServerStatus};
 pub use value::{EnvVarName, ValueError, ValueSource};
 
 /// A server that has been connected and asked for its tools.

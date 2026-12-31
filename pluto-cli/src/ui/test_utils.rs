@@ -2,7 +2,8 @@
 //! `#[cfg(test)]`, so it never ships.
 
 use pluto_engine::agent::{
-    AgentEvent, BudgetKind, BudgetUsage, SubagentOccupancySnapshot, ToolBatchCall, ToolStatus,
+    AgentEvent, ApprovalCall, BudgetKind, BudgetUsage, SubagentOccupancySnapshot, ToolBatchCall,
+    ToolStatus,
 };
 use pluto_engine::history::{MessageId, ToolCallOccurrence};
 use pluto_engine::identity::SubagentId;
@@ -20,6 +21,20 @@ use crate::ui::screen::test_api::ScreenTestExt;
 /// masked.
 pub fn norm(s: &str) -> String {
     s.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// Two calls of MCP tools: one with more arguments than most panes hold, one
+/// with a name that needs many rows in a narrow one.
+pub fn mcp_approval_calls() -> [ApprovalCall; 2] {
+    let queries = serde_json::json!({ "queries": vec!["a longer line of text"; 60] });
+    let call = |id: &str, arguments: String, tool: &str| {
+        let server = "docs".parse().expect("the name of a server");
+        ApprovalCall::for_mcp_tool(id, "mcp__docs__x", arguments, server, tool)
+    };
+    [
+        call("mcp-long", queries.to_string(), "search"),
+        call("mcp-short", "{}".to_string(), &"\u{202e}name ".repeat(20)),
+    ]
 }
 
 /// A root turn with one working child that emitted `progress_items` notices,
@@ -140,6 +155,9 @@ pub enum Step {
     /// Ask for external files with more details than most panes hold (no-op
     /// while a request is open).
     AskForExternalFiles,
+    /// Ask for external files and two calls of MCP tools, which takes three
+    /// answers (no-op while a request is open).
+    AskForMcpTools,
     /// Answer the open approval request, if there is one.
     AnswerApproval,
     /// Open the full session view on the selected child. A no-op until
@@ -248,6 +266,7 @@ pub fn step_strategy() -> impl Strategy<Value = Step> {
         Just(Step::OpenPicker(PickerSurface::Session)).boxed(),
         Just(Step::OpenPicker(PickerSurface::Permissions)).boxed(),
         Just(Step::AskForExternalFiles).boxed(),
+        Just(Step::AskForMcpTools).boxed(),
         Just(Step::AnswerApproval).boxed(),
         Just(Step::OpenChildSession).boxed(),
         Just(Step::ChildOutput).boxed(),
@@ -634,12 +653,22 @@ pub fn apply(screen: &mut Screen, step: &Step, seq: usize, fixture: &mut Fixture
         Step::OpenPicker(surface) => open_picker(screen, *surface),
         // The transcript load is a runtime effect; the sweep keeps the live
         // child transcript, which is the case root cement can race.
-        Step::AskForExternalFiles if screen.modals().approval().is_some() => {}
+        Step::AskForExternalFiles | Step::AskForMcpTools
+            if screen.modals().approval().is_some() => {}
         Step::AskForExternalFiles => screen.on_event(AgentEvent::ApprovalRequested {
             issuing_message_id: pluto_engine::history::MessageId::from(1),
             request_id: format!("external-{seq}"),
             calls: crate::ui::profile::external_approval_calls(),
         }),
+        Step::AskForMcpTools => {
+            let mut calls = crate::ui::profile::external_approval_calls();
+            calls.extend(mcp_approval_calls());
+            screen.on_event(AgentEvent::ApprovalRequested {
+                issuing_message_id: pluto_engine::history::MessageId::from(1),
+                request_id: format!("mcp-{seq}"),
+                calls,
+            });
+        }
         Step::AnswerApproval => drop(screen.confirm_approval()),
         Step::OpenChildSession => drop(screen.open_child_session()),
         Step::ChildOutput if !fixture.child_spawned => {}

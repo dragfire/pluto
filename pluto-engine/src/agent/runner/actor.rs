@@ -1483,6 +1483,7 @@ impl AgentRunner {
                         GrantResolution::NeedsAsk(_) => {
                             waiting.extend(WaitingCall::new(
                                 call,
+                                self.tools.get(&call.name).as_deref(),
                                 requirement,
                                 self.execution_context.read_scope_display(),
                             ));

@@ -6,6 +6,7 @@ pub(crate) mod external;
 pub mod fs;
 pub mod grants;
 mod lookup;
+pub(crate) mod mcp;
 #[cfg(test)]
 pub(crate) mod namespace_tests;
 mod origin;
@@ -109,6 +110,18 @@ impl ApprovalReason {
                 true
             }
             Self::McpToolCall | Self::ExternalFileRead | Self::ExternalFileWrite => false,
+        }
+    }
+
+    /// Whether an answer that allows the call may cover no other call.
+    pub fn is_allowed_alone(self) -> bool {
+        match self {
+            Self::McpToolCall => true,
+            Self::ExplicitHostRequest
+            | Self::SandboxUnavailable
+            | Self::ExternalNetworkRequest
+            | Self::ExternalFileRead
+            | Self::ExternalFileWrite => false,
         }
     }
 }
@@ -658,6 +671,10 @@ pub trait Tool: Named + Send + Sync + fmt::Debug {
     /// Decides which namespace wildcards match this tool; its name never does.
     fn origin(&self) -> ToolOrigin {
         ToolOrigin::Native
+    }
+    /// What [`Tool::origin`] calls this tool. It can hold any character.
+    fn name_at_origin(&self) -> &str {
+        self.name()
     }
     fn write_capability(&self) -> WriteCapability {
         WriteCapability::ReadOnly

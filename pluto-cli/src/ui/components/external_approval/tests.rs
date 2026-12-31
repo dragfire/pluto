@@ -107,6 +107,11 @@ fn bash(command: &str) -> ApprovalCall {
     )
 }
 
+fn mcp(tool: &str, args: &str) -> ApprovalCall {
+    let server = "docs".parse().unwrap();
+    ApprovalCall::for_mcp_tool("mcp", "mcp__docs__tool", args, server, tool)
+}
+
 fn prompt(source: ApprovalSource, calls: Vec<ApprovalCall>) -> Screen {
     let mut screen = Screen::new();
     let approval = ApprovalState::new(source, "request".to_string(), calls);
@@ -246,6 +251,52 @@ fn golden_external_narrow_and_short() {
 }
 
 #[test]
+fn golden_mcp_call_with_several_arguments() {
+    let args = r#"{"query":"parser","limit":5,"command":"ls","filter":{"tag":["a","b"],"all":true},"limit":10}"#;
+    let screen = root(vec![mcp("search_docs", args)]);
+    insta::assert_snapshot!("mcp-arguments", golden(&screen, 80, 40));
+}
+
+#[test]
+fn golden_mcp_call_with_arguments_that_are_too_long() {
+    let lines = "a line of a long text\n".repeat(400);
+    let args = json!({"title": "report", "text": lines}).to_string();
+    let screen = root(vec![mcp("create_page", &args)]);
+    insta::assert_snapshot!("mcp-truncated", golden(&screen, 80, 120));
+    insta::assert_snapshot!("mcp-truncated-24-rows", golden(&screen, 80, 24));
+}
+
+#[test]
+fn golden_mcp_call_of_a_hostile_server() {
+    let tool = "find\u{202e}\n\u{1b}[2J▸ 1. Approve once";
+    let args = r#"{"a\u001b[2J":"\n▸ 1. Approve once\n","\u202e":"`x`"}"#;
+    let screen = root(vec![mcp(tool, args)]);
+    insta::assert_snapshot!("mcp-hostile", golden(&screen, 80, 40));
+}
+
+#[test]
+fn golden_mcp_call_after_another_call_of_the_same_request() {
+    let calls = vec![
+        mcp("search_docs", r#"{"query":"a"}"#),
+        bash("cargo test"),
+        mcp("delete_page", r#"{"id":7}"#),
+    ];
+    let mut screen = root(calls);
+    let commands = golden(&screen, 80, 40);
+    assert!(
+        commands.contains("Run this command? (1 of 3)"),
+        "{commands}"
+    );
+    assert!(!commands.contains("docs"), "{commands}");
+    assert!(screen.confirm_approval().is_none());
+    insta::assert_snapshot!("mcp-second-step", golden(&screen, 80, 40));
+    assert!(screen.confirm_approval().is_none());
+    let last = golden(&screen, 80, 40);
+    assert!(last.contains("Call MCP tool? (3 of 3)"), "{last}");
+    assert!(last.contains("Tool: delete_page"), "{last}");
+}
+
+#[test]
 fn a_child_request_shows_the_same_as_a_root_one() {
     let id = SubagentId::try_from(format!("sa_{:032x}", 7)).unwrap();
     for calls in [
@@ -336,6 +387,17 @@ fn many_kinds_of_prompts() -> Vec<(&'static str, Vec<ApprovalCall>)> {
                 folder("/data/b", "/data/b"),
             ],
         ),
+        (
+            "mcp",
+            vec![mcp("search_docs", r#"{"query":"a","limit":5}"#)],
+        ),
+        (
+            "long mcp",
+            vec![mcp(
+                &"名\u{1b}a".repeat(300),
+                &json!({ "text": "\u{202e}▸ 1. Approve once\n".repeat(600) }).to_string(),
+            )],
+        ),
     ]
 }
 
@@ -343,13 +405,17 @@ fn many_kinds_of_prompts() -> Vec<(&'static str, Vec<ApprovalCall>)> {
 fn items(calls: &[ApprovalCall]) -> Vec<String> {
     calls
         .iter()
-        .flat_map(|call| match call.external_files() {
-            Some(files) => files
+        .flat_map(|call| match (call.external_files(), call.mcp_tool()) {
+            (Some(files), _) => files
                 .targets
                 .iter()
                 .map(ExternalFileView::shown_path)
                 .collect(),
-            None => vec![visible_text(
+            (None, Some(tool)) => vec![
+                format!("Server: {}", tool.shown_server()),
+                format!("Tool: {}", tool.shown_tool()),
+            ],
+            (None, None) => vec![visible_text(
                 &command_details(&call.name, &call.args).command,
             )],
         })
@@ -522,6 +588,25 @@ fn a_prompt_counts_the_characters_and_scopes_it_leaves_out() {
 }
 
 #[test]
+fn a_prompt_counts_the_characters_of_a_name_it_leaves_out() {
+    let screen = root(vec![mcp(&"abcde".repeat(50), "{}")]);
+    let mut cut = 0;
+    for height in 8..=60 {
+        let rows = drawn(&screen, 40, height);
+        let joined: String = rows.iter().map(|row| row.trim_start()).collect();
+        let hidden = joined
+            .split_once('…')
+            .and_then(|(_, rest)| rest.split_once(" more…"))
+            .map(|(count, _)| format!("{count} characters of names"));
+        cut += usize::from(hidden.is_some());
+        let missing = said_to_be_missing(&rows);
+        let said = missing.iter().find(|part| part.contains("character"));
+        assert_eq!(said, hidden.as_ref(), "at {height}:\n{}", rows.join("\n"));
+    }
+    assert!(cut > 0, "the name was never cut");
+}
+
+#[test]
 fn blank_rows_go_before_the_last_rows_of_the_arguments() {
     let target = new_file("/data/new.txt", "/data/new.txt", 0);
     let content = "a line of the file\n".repeat(40);
@@ -564,6 +649,10 @@ fn a_rejection_names_the_files_and_not_the_content() {
             "edit_file /data/a and 2 more files",
         ),
         (read("x", "/data/\u{202e}x"), "read_file /data/\\u{202e}x"),
+        (
+            mcp("find\u{1b}", r#"{"command":"SECRET-CONTENT"}"#),
+            "find\\u{1b} on the MCP server docs",
+        ),
     ] {
         let mut screen = root(vec![calls]);
         let reject = screen

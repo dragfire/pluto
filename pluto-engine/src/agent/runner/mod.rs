@@ -63,6 +63,7 @@ use crate::config::{CompactionMode, ReasoningEffort, RetryConfig};
 use crate::context::SessionPromptSnapshot;
 use crate::history::{History, Message, MessageId, Role};
 use crate::instructions::Deliveries;
+use crate::mcp::McpRuntime;
 use crate::providers::{LlmProviderRegistry, ToolCall, ToolCallId};
 use crate::skills::{SKILL_TOOL_NAMES, SkillCatalog};
 use crate::store::{HistoryStore as _, WorkspaceKey};
@@ -257,6 +258,15 @@ impl AgentRunner {
 
     pub(crate) fn with_prompt_snapshot(mut self, snapshot: Arc<SessionPromptSnapshot>) -> Self {
         self.prompt_snapshot = snapshot;
+        self
+    }
+
+    /// Registers the tools of the MCP servers. They get only the room that the
+    /// rest of a request leaves, so this comes after
+    /// [`Self::with_prompt_snapshot`].
+    pub(crate) fn with_mcp_tools(mut self, mcp: &mut McpRuntime) -> Self {
+        let room = self.room_for_more_tools();
+        crate::tools::mcp::register(&mut self.tools, mcp, room);
         self
     }
 

@@ -24,10 +24,9 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use crate::call_fields::CallFields;
 use crate::event_map::EventForwarder;
-use crate::external_files::{
-    ALLOW_ONCE_NAME, ALLOW_SESSION_NAME, ExternalCallFields, once_name, session_name,
-};
+use crate::external_files::{ALLOW_ONCE_NAME, ALLOW_SESSION_NAME, once_name, session_name};
 
 /// Matches the TUI/headless graceful-shutdown bound. A forwarder parked on a
 /// client permission response must not hang server exit forever.
@@ -385,12 +384,12 @@ impl SessionRuntime {
         let fields = ToolCallUpdateFields::new()
             .status(ToolCallStatus::Pending)
             .raw_input(input);
-        let fields = match ExternalCallFields::of(call) {
-            Some(external) => fields
-                .title(external.title)
-                .kind(external.kind)
-                .content(external.content)
-                .locations(external.locations),
+        let fields = match CallFields::of(call) {
+            Some(shown) => fields
+                .title(shown.title)
+                .kind(shown.kind)
+                .content(shown.content)
+                .locations(shown.locations),
             None => fields.title(format!("{} ({})", call.name, call.reason)),
         };
         let tool_call =

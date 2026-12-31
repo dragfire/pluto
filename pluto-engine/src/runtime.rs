@@ -873,7 +873,10 @@ pub async fn build_headless(options: HeadlessOptions) -> Result<RuntimeParts> {
         .map(|(config, _)| tools::web_search::credential_environments(config))
         .unwrap_or_default();
     let mut excluded_environment = vec![options.api_key_env.clone()];
-    for environment in web_search_envs {
+    for environment in web_search_envs
+        .into_iter()
+        .chain(options.mcp.hidden_variables())
+    {
         if !excluded_environment.contains(&environment) {
             excluded_environment.push(environment);
         }
@@ -942,7 +945,7 @@ pub async fn build_headless(options: HeadlessOptions) -> Result<RuntimeParts> {
     );
     tools::skills::register(&mut tools, &prompt_snapshot.skills);
     install_background_observer(&execution_context, event_tx.clone());
-    let mcp = McpRuntime::start(options.mcp, execution_context.workspace_root()).await;
+    let mut mcp = McpRuntime::start(options.mcp, execution_context.workspace_root()).await;
     let runner = Arc::new(
         AgentRunner::new(
             Arc::clone(&options.history),
@@ -955,8 +958,10 @@ pub async fn build_headless(options: HeadlessOptions) -> Result<RuntimeParts> {
         )
         .with_retry_policy(options.retry)
         .with_prompt_snapshot(prompt_snapshot)
+        .with_mcp_tools(&mut mcp)
         .with_spec_resolver(resolver),
     );
+    capability_report.mcp = mcp.status();
     let ready = (|| {
         factory.attach_root(&runner);
         runner.install_subagent_runtime(Arc::new(supervisor.clone()))?;
@@ -1024,7 +1029,8 @@ pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<Run
     let (context_tokens, max_output_tokens) =
         ModelContext::for_model(context_limit, models.get(&active_model)).resolve();
 
-    let excluded_environment = credential_environment(config, &models);
+    let mut excluded_environment = credential_environment(config, &models);
+    excluded_environment.extend(mcp.hidden_variables());
     let mut policy = ExecutionPolicy::new(
         Duration::from_secs(config.tools.command_timeout_secs),
         config.tools.max_output_bytes,
@@ -1117,11 +1123,11 @@ pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<Run
     let prompt_snapshot = prompt_snapshot(loaded, loaded_skills, &mut capability_report);
     tools::skills::register(&mut tools, &prompt_snapshot.skills);
     install_background_observer(&execution_context, event_tx.clone());
-    let mcp = if offline {
-        McpRuntime::default()
-    } else {
-        McpRuntime::start(mcp, execution_context.workspace_root()).await
+    let mcp = McpRuntimeInput {
+        enabled: mcp.enabled && !offline,
+        ..mcp
     };
+    let mut mcp = McpRuntime::start(mcp, execution_context.workspace_root()).await;
     let runner = Arc::new(
         AgentRunner::new(
             Arc::clone(&history),
@@ -1134,6 +1140,7 @@ pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<Run
         )
         .with_spec_resolver(resolver)
         .with_prompt_snapshot(prompt_snapshot)
+        .with_mcp_tools(&mut mcp)
         // `[runtime.retry]` is read here as well as by headless runs: it is the
         // interactive session that hits provider faults, and a knob only
         // `pluto run` honored would be a trap.
@@ -1145,6 +1152,7 @@ pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<Run
                 .unwrap_or_default(),
         ),
     );
+    capability_report.mcp = mcp.status();
     let overflow = (|| {
         factory.attach_root(&runner);
         runner.install_subagent_runtime(Arc::new(supervisor.clone()))?;
@@ -1228,7 +1236,8 @@ fn sized_agent(
 }
 
 /// Every environment variable this process may authenticate with: provider
-/// credentials, including `api_key_env` overrides, and the web-search key.
+/// credentials, including `api_key_env` overrides, the web-search key, and what
+/// the entries of MCP servers name.
 ///
 /// One derivation, used by [`build`] and by [`reload_providers`], because two
 /// independent ones could leave a provider configured mid-session live with
@@ -1250,6 +1259,8 @@ pub fn credential_environment(
             }
         }
     }
+    let servers = config.mcp.named_variables();
+    names.extend(servers.iter().map(ToString::to_string));
     names
 }
 
@@ -1775,8 +1786,10 @@ mod tests {
                 let processes = both(&fixture);
                 let runtime = parts.mcp;
                 assert_eq!(runtime.servers[0].key.as_str(), "a");
-                assert_eq!(runtime.servers[0].session.tools.tools.len(), 1);
+                assert_eq!(runtime.servers[0].registered, 1);
                 assert_eq!(runtime.failures[0].server(), "b");
+                assert_eq!(parts.capability_report.mcp, runtime.status());
+                assert_eq!(parts.capability_report.warning_lines().len(), 1);
                 // The runner still lives: it does not own the servers.
                 assert!(processes.iter().all(FixtureProcess::is_alive));
                 assert_eq!(runtime.manager.shutdown().await, []);
@@ -1797,6 +1810,105 @@ mod tests {
             let parts = interactive(mcp, offline).await.unwrap();
             assert!(parts.mcp.servers.is_empty() && parts.mcp.failures.is_empty());
             assert_eq!(fixture.processes("a.server"), []);
+        }
+
+        /// Cargo sets these three for a test.
+        const CONTROL: &str = "CARGO_MANIFEST_DIR";
+        const NAMED: &str = "CARGO_PKG_NAME";
+        const NAMED_LATER: &str = "CARGO_PKG_VERSION";
+
+        /// Which of the three a command sees.
+        async fn visible_to_bash(runner: &AgentRunner) -> [bool; 3] {
+            use crate::tools::{ExecutionGrant, HostApprovalReason, Tool, bash::BashTool};
+
+            let names = [CONTROL, NAMED, NAMED_LATER];
+            let print = names.map(|name| format!("echo \"{name}=${{{name}-unset}}\""));
+            let arguments = serde_json::json!({ "command": print.join(";"), "execution": "host" });
+            let arguments = arguments.to_string();
+            let grant = ExecutionGrant::host_approved(HostApprovalReason::ExplicitHostRequest);
+            // The workspace of the runner is gone.
+            let folder = tempfile::tempdir().unwrap();
+            let policy = runner.execution_context().policy().clone();
+            let context = ExecutionContext::with_policy(folder.path().to_path_buf(), policy);
+            let output = BashTool.execute(&arguments, &context, grant).await;
+            let output = output.unwrap().content;
+            names.map(|name| {
+                assert!(output.contains(&format!("{name}=")), "{output}");
+                !output.contains(&format!("{name}=unset"))
+            })
+        }
+
+        #[tokio::test]
+        async fn what_an_entry_names_stays_hidden_from_bash_after_a_reload() {
+            let entry = |name| {
+                format!(
+                    "[mcp.servers.a]\nenabled = false\ntransport = \"stdio\"\ncommand = \"x\"\n\
+                     env = {{ TOKEN = \"${{env:{name}}}\" }}\n"
+                )
+            };
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("config.toml");
+            std::fs::write(&path, entry(NAMED_LATER)).unwrap();
+            let changed = EngineConfig::load(&path).unwrap();
+            let without_servers = interactive(McpRuntimeInput::default(), |options| options);
+            let runner = without_servers.await.unwrap().runner;
+            assert_eq!(visible_to_bash(&runner).await, [true; 3]);
+
+            for is_headless in [true, false] {
+                let mcp = input(&entry(NAMED));
+                let parts = if is_headless {
+                    headless(200_000, mcp).await.unwrap()
+                } else {
+                    interactive(mcp, |options| options).await.unwrap()
+                };
+                assert_eq!(visible_to_bash(&parts.runner).await, [true, false, true]);
+                // The entry has another name in it now.
+                let catalog = Arc::new(AgentCatalog::builder().with_builtins().build());
+                let credentials = Credentials::default();
+                let models = BTreeMap::new();
+                let reload =
+                    reload_providers(&changed, catalog, models, &credentials, None, 200_000).await;
+                parts.runner.reload_providers(
+                    reload.registry,
+                    reload.resolver,
+                    reload.credential_environment,
+                );
+                assert_eq!(visible_to_bash(&parts.runner).await, [true, false, false]);
+            }
+        }
+
+        #[tokio::test]
+        async fn a_server_with_huge_definitions_never_costs_the_session() {
+            let description = "x".repeat(4000);
+            let tools: Vec<_> = (0..100)
+                .map(|index| {
+                    serde_json::json!({
+                        "name": format!("tool-{index:03}"),
+                        "description": description,
+                        "inputSchema": { "type": "object" },
+                    })
+                })
+                .collect();
+            let mut registered = Vec::new();
+            for window in [8_000, 12_000, 16_000, 32_000, 64_000, 200_000, 1_000_000] {
+                let fixture = McpFixture::new();
+                fixture.offer("a", &tools.clone().into());
+                let without = headless(window, McpRuntimeInput::default()).await;
+                let with = headless(window, input(&fixture.entry("a", "", ""))).await;
+                assert_eq!(with.is_ok(), without.is_ok(), "{window}: {with:?}");
+                let Ok(parts) = with else { continue };
+                let server = &parts.mcp.servers[0];
+                assert_eq!(server.registered + server.session.tools.failures.len(), 100);
+                let lines = parts.capability_report.warning_lines();
+                assert_eq!(lines.is_empty(), server.registered == 100, "{lines:?}");
+                registered.push(server.registered);
+                parts.mcp.manager.shutdown().await;
+            }
+            assert!(
+                registered.is_sorted() && registered.len() >= 4,
+                "{registered:?}"
+            );
+            assert_eq!((registered[0], registered.last()), (0, Some(&100)));
         }
 
         #[tokio::test]

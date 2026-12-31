@@ -1,5 +1,5 @@
-//! The MCP servers of the interactive host end with their session, on every way
-//! out of it.
+//! The MCP servers of the interactive host: their tools, and that they end with
+//! their session on every way out of it.
 
 #![cfg(unix)]
 
@@ -21,9 +21,10 @@ use std::time::{Duration, Instant};
 use mcp_fixture::{FixtureProcess, McpFixture, until};
 use mcp_host::{
     HOST_ARGS, LONG_STARTUP, NO_MODEL, STUBBORN, assert_terminal_status, both, configure,
-    for_each_signal, returned_code, run_args, send,
+    for_each_signal, home_with_full_log, logs, returned_code, run_args, send,
 };
 use mock_llm::{MockLlm, Turn};
+use serde_json::json;
 use support::{IsolatedHome, LaunchSpec, TmuxSession, require_tmux};
 
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -31,12 +32,7 @@ const SECRET: &str = "SECRET-in-the-entry";
 const NEVER_MS: u64 = 300_000;
 
 fn home(model_url: &str, entry: &str, args: &str) -> IsolatedHome {
-    let home = IsolatedHome::openai(model_url);
-    let config = std::fs::read_to_string(home.path().join(".pluto/config.toml")).unwrap();
-    let home = home.with_home_file(
-        ".pluto/config.toml",
-        &format!("log_level = \"trace\"\n{config}"),
-    );
+    let home = home_with_full_log(model_url);
     configure(&home, entry, args);
     home
 }
@@ -122,19 +118,6 @@ fn assert_all_ended_on_request(fixture: &McpFixture, sessions: usize) {
     assert!(servers.iter().all(|server| ended.contains(server)));
 }
 
-fn logs(directory: &Path) -> String {
-    let mut text = String::new();
-    for entry in std::fs::read_dir(directory).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            text.push_str(&logs(&path));
-        } else if path.extension().is_some_and(|extension| extension == "log") {
-            text.push_str(&std::fs::read_to_string(path).unwrap());
-        }
-    }
-    text
-}
-
 #[test]
 fn resuming_and_quitting_end_the_servers_and_no_log_level_shows_a_secret() {
     if !require_tmux("MCP servers across /resume") {
@@ -162,6 +145,75 @@ fn resuming_and_quitting_end_the_servers_and_no_log_level_shows_a_secret() {
     assert!(logs.contains("token <redacted>"), "{logs}");
     assert!(logs.contains("TRACE"));
     assert!(!logs.contains(SECRET), "{logs}");
+}
+
+#[test]
+fn every_call_is_asked_about_and_the_status_of_each_server_can_be_shown() {
+    if !require_tmux("MCP tools and /mcp") {
+        return;
+    }
+    let call = |turn: Turn, query: &str| turn.calling("mcp__a__a", query, json!({ "q": query }));
+    let mock = MockLlm::serving_in_order(&[
+        call(call(Turn::text(""), "FIRST"), "SECOND"),
+        Turn::text("ONE_DONE"),
+        call(Turn::text(""), "THIRD"),
+        Turn::text("TWO_DONE"),
+    ]);
+    let fixture = McpFixture::new();
+    let token = format!("env = {{ TOKEN = \"{SECRET}\" }}");
+    let tools = "enabled_tools = [\"a\", \"absent\"]";
+    let entries = fixture.entry("a", "", tools) + &fixture.entry("b", "refuse", &token);
+    let workspace = tempfile::tempdir().unwrap();
+    let home = home(&mock.api_base_url(), &entries, "");
+    let session = launch(&home, workspace.path());
+    let expect = |what: &str, shown: &[&str]| {
+        let settled =
+            |pane: &str| shown.iter().all(|text| pane.contains(text)) && !pane.contains("Thinking");
+        let pane = session.capture_until(TIMEOUT, settled);
+        assert!(settled(&pane), "{what}:\n{pane}");
+        assert!(!pane.contains(SECRET), "{pane}");
+        pane
+    };
+    let submit = |text: &str| {
+        session.send_text(text).unwrap();
+        session.send_enter().unwrap();
+    };
+    let query = |query: &str| ("a".to_string(), json!({ "q": query }));
+
+    expect("the start", &["│ ❯", "skipped MCP server `b`"]);
+    submit("go");
+    let first = expect(
+        "the first call",
+        &["Call MCP tool? (1 of 2)", "Approve once"],
+    );
+    assert!(first.contains("\"q\": \"FIRST\"") && !first.contains("for this session"));
+    session.answer_approval("1").unwrap();
+    let second = expect("the second call", &["Call MCP tool? (2 of 2)"]);
+    assert!(second.contains("\"q\": \"SECOND\""), "{second}");
+    session.answer_approval("2").unwrap();
+    expect("the end of the first turn", &["ONE_DONE", "│ ❯"]);
+    assert_eq!(fixture.calls("a"), [query("FIRST")]);
+
+    submit("again");
+    expect("a later call", &["Call MCP tool?", "\"q\": \"THIRD\""]);
+    assert_eq!(fixture.calls("a").len(), 1);
+    session.answer_approval("1").unwrap();
+    expect("the end of the second turn", &["TWO_DONE", "│ ❯"]);
+    assert_eq!(fixture.calls("a"), [query("FIRST"), query("THIRD")]);
+
+    submit("/mcp");
+    let connected = "a (stdio): connected, 1 tool";
+    // The warning at the start words it differently.
+    let skipped = "skipped tool `absent`: ";
+    expect("the status", &[connected, skipped, "b (stdio): failed: "]);
+    let server = fixture.wait_for("a.server", 1).remove(0);
+    server.signal("KILL");
+    server.wait_for_end();
+    submit("/mcp");
+    expect("a closed connection", &["a (stdio): connection closed"]);
+    assert_eq!(mock.requests().len(), 4, "/mcp asked the model");
+    quit(&session);
+    assert!(!logs(home.path()).contains(SECRET));
 }
 
 #[test]

@@ -25,8 +25,8 @@ struct AcpArgs {
     help: bool,
 }
 
-/// Returns the exit status. Each session starts these MCP servers for itself.
-pub async fn run(args: &[String], mcp: McpRuntimeInput) -> Result<i32> {
+/// Returns the exit status.
+pub async fn run(args: &[String]) -> Result<i32> {
     let parsed = parse_args(args)?;
     if parsed.help {
         print_help();
@@ -85,6 +85,8 @@ pub async fn run(args: &[String], mcp: McpRuntimeInput) -> Result<i32> {
     let history = Arc::new(History::connect(layout.db()).await?);
     let host_paths = HostPaths::from_home()?;
 
+    // Each session starts them for itself.
+    let mcp = McpRuntimeInput::from(&config.mcp);
     let end_signals = EndSignals::listen(mcp.starts_servers());
     let options = pluto_acp::AcpServeOptions {
         config,
@@ -181,8 +183,9 @@ fn print_help() {
     println!();
     println!("Runs the Agent Client Protocol server over stdin/stdout.");
     println!(
-        "Prompt input accepts text and file resource links; MCP servers and additional directories are unsupported."
+        "Prompt input accepts text and file resource links. MCP servers come from ~/.pluto/config.toml;"
     );
+    println!("servers that the client sends and additional directories are unsupported.");
 }
 
 #[cfg(test)]

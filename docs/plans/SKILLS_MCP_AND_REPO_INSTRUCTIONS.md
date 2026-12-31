@@ -2,12 +2,12 @@
 
 ## Status
 
-**Phases 1 to 4 and slices 5.1 and 5.2 are implemented.**
+**Phases 1 to 5 are implemented.**
 This plan defines the approved design and implementation gates. The `rmcp`
 3.17.1 and ACP schema 1.5.0 adapter details were checked against their pinned
 source. The path policy applies in the TUI, `pluto run`, and ACP. The
 instruction-precedence rule names only what exists. The skill list and
-`load_skill` results rank skill text themselves; Phase 5 adds MCP output. An oversized selection stops `pluto run`, but the TUI and
+`load_skill` results rank skill text themselves. An oversized selection stops `pluto run`, but the TUI and
 ACP start with a warning so the user can change it.
 
 ## Summary and verified current gaps

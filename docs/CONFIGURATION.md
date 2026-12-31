@@ -510,6 +510,76 @@ and `~/.claude/skills`. It **cannot** read `~/.pluto/skills`, because
 To run a skill's scripts inside the sandbox, keep the skill outside
 `~/.pluto`.
 
+## `[mcp]`
+
+MCP servers whose tools the agents can call. Pluto starts them with each
+session, in the TUI, `pluto run`, and `pluto acp`, and ends them with it.
+
+```toml
+[mcp.servers.docs]
+transport = "stdio"
+command = "npx"
+args = ["-y", "@example/docs-server"]
+env = { DOCS_TOKEN = "${env:DOCS_TOKEN}" }
+```
+
+**A server is a program that runs with your own rights, outside Pluto's
+sandbox.** It can read and change whatever you can. Approval covers the calls of
+its tools, not what the program does by itself. Add only servers you trust.
+
+| Key in `[mcp]` | Meaning | Default |
+|---|---|---|
+| `enabled` | `false` starts no server | `true` |
+| `startup_timeout_secs` | time for a server to start and list its tools | `15` |
+| `tool_timeout_secs` | time for one tool call | `120` |
+
+| Key in `[mcp.servers.<name>]` | Meaning |
+|---|---|
+| `transport` | required; only `"stdio"` works so far |
+| `command` | required; a program on your `PATH`, or a path. A relative path starts at the workspace |
+| `args` | its arguments |
+| `env` | variables for the server only |
+| `enabled` | `false` keeps the entry but does not start it |
+| `enabled_tools` | the only tools to use, by the server's own names; unset means all |
+| `startup_timeout_secs`, `tool_timeout_secs` | instead of the ones in `[mcp]` |
+
+A name has 1 to 32 letters, digits, `_`, or `-`.
+
+Pluto supports the protocol versions 2024-11-05, 2025-03-26, 2025-06-18, and
+2025-11-25. An entry with `transport = "http"` is checked but reported as not
+supported yet. Pluto reads servers only from this file: not from a repository,
+and not from an ACP client.
+
+**Environment.** A server gets the values in `env` and these variables of yours:
+`HOME`, `LANG`, the standard `LC_*` names, `LOGNAME`, `PATH`, `SHELL`, `TEMP`,
+`TERM`, `TMP`, `TMPDIR`, `USER`, `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`, and
+`XDG_DATA_HOME`. It gets nothing else. Its working directory is the workspace.
+
+**Secrets.** Write `"${env:VAR}"` as the whole value to pass on your variable
+`VAR`. If it is not set, the server fails. `bash` cannot see a variable that any
+entry names this way, also if the server is disabled or failed. That holds for
+`PATH` and `HOME` too, so do not name those. Pluto keeps the values out of its
+logs and messages. It does **not** hide:
+
+- what a server puts into a tool result or a description; the model gets it;
+- a secret written into this file as plain text; a command approved for the host
+  can read the file.
+
+**Start and failures.** Pluto waits until every server is ready or its time is
+up. The TUI and `pluto run` say so on stderr; `pluto acp` writes it to the log.
+A server or tool that cannot be used is left out with a warning, and the session
+starts without it. The TUI and ACP show the warning in the session, and
+`pluto run` on stderr. If a server ends later, its calls fail until you restart
+the session; Pluto does not reconnect.
+
+`/mcp` shows each configured server: its transport, whether it is connected and
+with how many tools, why it failed, and the tools that were left out.
+
+Mock and offline runs start no server.
+
+[TOOLS.md](TOOLS.md#tools-of-mcp-servers) has the names, the approval, and the
+limits of the tools.
+
 ## `[tools]`
 
 Limits and guardrails for the agent's tool calls:
