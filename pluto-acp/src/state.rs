@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use agent_client_protocol::schema::v1::ClientCapabilities;
 use agent_client_protocol::{ConnectionTo, Error as AcpError};
-use futures::future::join_all;
 use pluto_engine::access::{ApprovalPrompts, ReadScopeDisplay};
 pub(crate) use pluto_engine::history::SubagentPageEntry as SubagentReplayEntry;
 use pluto_engine::history::{
@@ -72,8 +71,8 @@ pub struct AcpState {
     options: AcpServeOptions,
     sessions: Arc<std::sync::Mutex<HashMap<String, SessionSlot>>>,
     client_capabilities: tokio::sync::Mutex<Option<ClientCapabilities>>,
-    /// The starts that run beside the connection.
-    session_starts: TaskTracker,
+    /// The starts that run beside the connection, and the shutdowns.
+    session_tasks: TaskTracker,
     shutdown: CancellationToken,
 }
 
@@ -83,7 +82,7 @@ impl AcpState {
             options,
             sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),
             client_capabilities: tokio::sync::Mutex::new(None),
-            session_starts: TaskTracker::new(),
+            session_tasks: TaskTracker::new(),
             shutdown: CancellationToken::new(),
         }
     }
@@ -215,6 +214,7 @@ impl AcpState {
         Ok((session, SessionReplay { entries, subagents }))
     }
 
+    /// Ends all sessions. If a call is dropped, another one waits for the rest.
     pub async fn shutdown(&self) {
         self.shutdown.cancel();
         let sessions: Vec<Arc<SessionRuntime>> = {
@@ -233,11 +233,12 @@ impl AcpState {
                 })
                 .collect()
         };
-        let ready = join_all(sessions.into_iter().map(|session| async move {
-            session.shutdown().await;
-        }));
-        self.session_starts.close();
-        tokio::join!(ready, self.session_starts.wait());
+        for session in sessions {
+            self.session_tasks
+                .spawn(async move { session.shutdown().await });
+        }
+        self.session_tasks.close();
+        self.session_tasks.wait().await;
     }
 
     /// Runs the request that starts a session.
@@ -252,7 +253,7 @@ impl AcpState {
         if !self.options.mcp.starts_servers() {
             return start.await;
         }
-        self.session_starts.spawn(async move {
+        self.session_tasks.spawn(async move {
             if let Err(error) = start.await {
                 tracing::debug!(%error, "the client did not get the outcome of a session start");
             }

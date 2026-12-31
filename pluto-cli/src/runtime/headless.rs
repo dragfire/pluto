@@ -29,8 +29,8 @@ use pluto_engine::tools::{ALL_APPROVAL_REASONS, ApprovalPolicy, ApprovalReason, 
 use crate::paths::HostPaths;
 use serde::Serialize;
 
-use super::interrupt::interrupted;
-use super::session;
+use super::end_signals::{EndSignal, EndSignals};
+use super::{report, session};
 use crate::config::ensure_config_file;
 use crate::paths::StateLayout;
 
@@ -379,11 +379,11 @@ impl Recorder {
     }
 }
 
-pub async fn run(raw_args: &[String]) -> i32 {
-    match run_inner(raw_args, McpRuntimeInput::default()).await {
+pub async fn run(raw_args: &[String], mcp: McpRuntimeInput) -> i32 {
+    match run_inner(raw_args, mcp).await {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("pluto run: {error:#}");
+            report(format_args!("pluto run: {error:#}"));
             1
         }
     }
@@ -492,49 +492,70 @@ async fn run_inner(raw_args: &[String], mcp: McpRuntimeInput) -> Result<i32> {
             sandbox_runner.args.clone(),
         )?;
     }
-    let starts_mcp_servers = runtime_options.starts_mcp_servers();
+    let end_signals = EndSignals::listen(runtime_options.starts_mcp_servers());
     let parts = tokio::select! {
+        signal = end_signals.received() => return Ok(signal.exit_code()),
         parts = pluto_engine::runtime::build_headless(runtime_options) => parts?,
-        () = interrupted(starts_mcp_servers) => return Ok(130),
     };
+    let warnings = parts.capability_report.warning_lines();
+    let mut runtime_session = session::RuntimeSession::new(parts);
+    // Before anything is written, because that can block.
+    let _exit_limit = end_signals.limit_exit(runtime_session.mcp_servers());
     // Straight to stderr: a `Notice` event is terminal here and would end the
     // run before the first model turn.
-    for line in parts.capability_report.warning_lines() {
-        eprintln!("pluto run: {line}");
+    for line in warnings {
+        report(format_args!("pluto run: {line}"));
     }
-    let mut runtime_session = session::RuntimeSession::new(parts);
     let outcome = run_session(
         &mut runtime_session,
-        &history,
-        &workspace_key,
-        &events_path,
-        runtime,
-        prompt,
-        args.diff,
+        &end_signals,
+        PromptRun {
+            history,
+            workspace_key,
+            events_path,
+            runtime,
+            prompt,
+            diff: args.diff,
+        },
     )
     .await;
     runtime_session.shutdown_mcp().await;
     outcome
 }
 
+struct PromptRun {
+    history: Arc<History>,
+    workspace_key: WorkspaceKey,
+    events_path: PathBuf,
+    runtime: ResolvedRuntime,
+    prompt: String,
+    diff: Option<String>,
+}
+
 /// Runs the prompt and stops the actor and its children, but not the MCP
 /// servers.
 async fn run_session(
     runtime_session: &mut session::RuntimeSession,
-    history: &History,
-    workspace_key: &WorkspaceKey,
-    events_path: &Path,
-    runtime: ResolvedRuntime,
-    prompt: String,
-    diff: Option<String>,
+    end_signals: &EndSignals,
+    run: PromptRun,
 ) -> Result<i32> {
+    let PromptRun {
+        history,
+        workspace_key,
+        events_path,
+        runtime,
+        prompt,
+        diff,
+    } = run;
     let runner = Arc::clone(runtime_session.runner());
     let subagents = runtime_session.subagents().cloned();
     let mut event_rx = runtime_session.take_event_rx()?;
     let input_rx = runtime_session.take_input_rx()?;
     let session_id = uuid::Uuid::new_v4().to_string();
-    history.register_session(&session_id, workspace_key).await?;
-    let mut recorder = Recorder::create(events_path, session_id.clone(), runtime)?;
+    history
+        .register_session(&session_id, &workspace_key)
+        .await?;
+    let mut recorder = Recorder::create(&events_path, session_id.clone(), runtime)?;
     recorder.record(EventData::SessionStarted)?;
     recorder.record(EventData::UserPrompt {
         content: prompt.clone(),
@@ -549,6 +570,7 @@ async fn run_session(
     let mut child_scopes = HashMap::new();
     let mut terminal_status = None;
     let mut record_final_diff = false;
+    let mut cancelled_by = None;
 
     let run_result = async {
         loop {
@@ -559,13 +581,13 @@ async fn run_session(
                         Ok(Err(error)) => format!("agent loop failed: {error:#}"),
                         Err(error) => format!("agent loop task failed: {error}"),
                     };
-                    eprintln!("pluto infrastructure: {message}");
+                    report(format_args!("pluto infrastructure: {message}"));
                     recorder.record(EventData::Error { message })?;
                     terminal_status = Some("infrastructure_failure");
                     return Ok(1);
                 }
-                signal = tokio::signal::ctrl_c() => {
-                    signal.context("unable to install cancellation handler")?;
+                signal = end_signals.prompt_cancelled(), if cancelled_by.is_none() => {
+                    cancelled_by = Some(signal?);
                     runner.cancel().await?;
                 }
                 event = event_rx.recv() => {
@@ -661,7 +683,7 @@ async fn run_session(
                             .await?;
                         }
                         AgentEvent::BudgetWarning(warning) => {
-                            eprintln!("pluto: {}", warning.message());
+                            report(format_args!("pluto: {}", warning.message()));
                             recorder.record(EventData::Warning {
                                 warning: warning.as_str(),
                                 message: warning.message(),
@@ -673,10 +695,10 @@ async fn run_session(
                         // "the task needs more budget" without parsing prose, and
                         // exit code 3 says the same thing to a shell.
                         AgentEvent::BudgetExhausted { kind, limit, usage } => {
-                            eprintln!(
+                            report(format_args!(
                                 "pluto: stopped after exhausting its {} budget ({limit})",
                                 kind.label()
-                            );
+                            ));
                             recorder.record(EventData::BudgetExhausted {
                                 budget: kind.as_str(),
                                 limit,
@@ -695,7 +717,8 @@ async fn run_session(
                         }
                         AgentEvent::PromptTurnCancelled => {
                             terminal_status = Some("cancelled");
-                            return Ok(130);
+                            let signal = cancelled_by.unwrap_or(EndSignal::Interrupt);
+                            return Ok(signal.exit_code());
                         }
                         // Headless is launched with one agent on one model and
                         // never switches, so these cannot occur here.
@@ -712,7 +735,7 @@ async fn run_session(
                         // stdout. The reason goes to stderr so the run does not
                         // exit 0 with no explanation anywhere.
                         AgentEvent::Notice(message) => {
-                            eprintln!("pluto: {message}");
+                            report(format_args!("pluto: {message}"));
                             terminal_status = Some("completed");
                             return Ok(0);
                         }
@@ -720,7 +743,7 @@ async fn run_session(
                         // from an active turn. They must not terminate a
                         // headless run before the model's actual response.
                         AgentEvent::Progress(message) => {
-                            eprintln!("pluto: {message}");
+                            report(format_args!("pluto: {message}"));
                             recorder.record(EventData::Progress { message })?;
                         }
                         // Waiting for owned children and ending that wait are
@@ -728,29 +751,29 @@ async fn run_session(
                         // boundaries in the headless event log.
                         AgentEvent::ChildrenWaitStarted => {
                             let message = "Waiting for subagents".to_string();
-                            eprintln!("pluto: {message}");
+                            report(format_args!("pluto: {message}"));
                             recorder.record(EventData::Progress { message })?;
                         }
                         AgentEvent::ChildrenWaitEnded => {
                             let message = "Finished waiting for subagents".to_string();
-                            eprintln!("pluto: {message}");
+                            report(format_args!("pluto: {message}"));
                             recorder.record(EventData::Progress { message })?;
                         }
                         // Nonterminal, exactly like `Progress`: compaction happens
                         // inside a turn that is still waiting for the model.
                         AgentEvent::ContextCompacting => {
-                            eprintln!("pluto: Summarizing context…");
+                            report("pluto: Summarizing context…");
                             recorder.record(EventData::ContextCompacting)?;
                         }
                         AgentEvent::ContextCompacted {
                             reclaimed_bytes,
                             covered_entries,
                         } => {
-                            eprintln!(
+                            report(format_args!(
                                 "pluto: Context summarized ({covered_entries} entries, \
                                  {} KB reclaimed)",
                                 reclaimed_bytes / 1024
-                            );
+                            ));
                             recorder.record(EventData::ContextCompacted {
                                 reclaimed_bytes,
                                 covered_entries,
@@ -762,10 +785,10 @@ async fn run_session(
                             dropped,
                         } => {
                             let message = reason.message();
-                            eprintln!(
+                            report(format_args!(
                                 "pluto: context summarization failed — {message}; trimmed instead \
                                  (elided {elided}, dropped {dropped})"
-                            );
+                            ));
                             recorder.record(EventData::ContextCompactionFailed {
                                 reason,
                                 message,
@@ -774,7 +797,7 @@ async fn run_session(
                             })?;
                         }
                         AgentEvent::Error(message) => {
-                            eprintln!("pluto agent: {message}");
+                            report(format_args!("pluto agent: {message}"));
                             recorder.record(EventData::Error { message })?;
                             terminal_status = Some("faulted");
                             return Ok(2);
@@ -2976,140 +2999,5 @@ data: [DONE]
                 .is_some_and(|entry| entry.file_name() == "retained")
         }));
         unsafe { std::env::remove_var(secret_name) };
-    }
-
-    #[cfg(unix)]
-    mod mcp {
-        use super::*;
-        use crate::mcp_fixture::{FixtureProcess, McpFixture, runtime_input};
-
-        const KEY: &str = "PLUTO_HEADLESS_MCP_TEST_KEY";
-
-        struct Run {
-            root: tempfile::TempDir,
-            model: MockServer,
-            args: Vec<String>,
-            _home: IsolatedHome,
-        }
-
-        /// A run whose model answers after `delay`.
-        async fn run(delay: Duration) -> Run {
-            let home = isolated_home();
-            let model = MockServer::start().await;
-            let body = concat!(
-                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},",
-                "\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
-            );
-            let answer = ResponseTemplate::new(200)
-                .insert_header("content-type", "text/event-stream")
-                .set_body_string(body)
-                .set_delay(delay);
-            let mock = Mock::given(method("POST")).respond_with(answer);
-            mock.mount(&model).await;
-            // SAFETY: HOME_LOCK is held, and only these tests read the variable.
-            unsafe { std::env::set_var(KEY, "test-key") };
-
-            let root = tempfile::tempdir().unwrap();
-            let path = |name: &str| root.path().join(name).display().to_string();
-            fs::create_dir_all(path("workspace")).unwrap();
-            fs::write(path("prompt.md"), "finish").unwrap();
-            let args = [
-                ["--prompt-file", &path("prompt.md")],
-                ["--workspace", &path("workspace")],
-                ["--state-dir", &path("state")],
-                ["--events", &path("events.jsonl")],
-                ["--model", "test-model"],
-                ["--base-url", &format!("{}/v1", model.uri())],
-                ["--api-key-env", KEY],
-            ];
-            let args = args.concat().into_iter().map(String::from).collect();
-            Run {
-                root,
-                model,
-                args,
-                _home: home,
-            }
-        }
-
-        /// The server and its background process.
-        fn both(fixture: &McpFixture) -> Vec<FixtureProcess> {
-            let mut processes = fixture.wait_for("a.server", 1);
-            processes.extend(fixture.wait_for("a.grandchild", 1));
-            processes
-        }
-
-        fn assert_ended_on_request(fixture: &McpFixture) {
-            let processes = both(fixture);
-            assert!(!processes.iter().any(FixtureProcess::is_alive));
-            assert_eq!(fixture.processes("a.ended"), processes[..1]);
-        }
-
-        #[tokio::test]
-        async fn a_run_ends_its_servers() {
-            let run = run(Duration::ZERO).await;
-            let fixture = McpFixture::new();
-            let servers = runtime_input(&fixture.entry("a", "grandchild", ""));
-            assert_eq!(run_inner(&run.args, servers).await.unwrap(), 0);
-            assert_ended_on_request(&fixture);
-        }
-
-        #[tokio::test]
-        async fn an_error_before_the_prompt_ends_the_servers() {
-            let run = run(Duration::ZERO).await;
-            fs::create_dir(run.root.path().join("events.jsonl")).unwrap();
-            let fixture = McpFixture::new();
-            let servers = runtime_input(&fixture.entry("a", "grandchild", ""));
-            let error = run_inner(&run.args, servers).await.unwrap_err();
-            assert!(error.to_string().contains("event file"), "{error:#}");
-            assert_ended_on_request(&fixture);
-        }
-
-        /// Interrupts this process from the time that `ready` says so.
-        async fn interrupted_run(
-            run: &Run,
-            servers: McpRuntimeInput,
-            ready: impl AsyncFn() -> bool,
-        ) -> i32 {
-            let interrupt = async {
-                loop {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    if ready().await {
-                        // SAFETY: the run has a handler for this signal.
-                        unsafe { libc::raise(libc::SIGINT) };
-                    }
-                }
-            };
-            let interrupted = async {
-                tokio::select! {
-                    code = run_inner(&run.args, servers) => code.unwrap(),
-                    () = interrupt => unreachable!(),
-                }
-            };
-            let limit = Duration::from_secs(30);
-            tokio::time::timeout(limit, interrupted).await.unwrap()
-        }
-
-        #[tokio::test]
-        async fn an_interrupt_while_the_servers_start_leaves_no_process() {
-            let run = run(Duration::ZERO).await;
-            let fixture = McpFixture::new();
-            let behavior = "silent ignore-term ignore-eof grandchild";
-            let entry = fixture.entry("a", behavior, "startup_timeout_secs = 300");
-            let started = async || !fixture.processes("a.server").is_empty();
-            let code = interrupted_run(&run, runtime_input(&entry), started).await;
-            assert_eq!(code, 130);
-            both(&fixture).iter().for_each(FixtureProcess::wait_for_end);
-            assert!(run.model.received_requests().await.unwrap().is_empty());
-        }
-
-        #[tokio::test]
-        async fn an_interrupted_run_ends_its_servers() {
-            let run = run(Duration::from_secs(300)).await;
-            let fixture = McpFixture::new();
-            let servers = runtime_input(&fixture.entry("a", "grandchild", ""));
-            let asked = async || !run.model.received_requests().await.unwrap().is_empty();
-            assert_eq!(interrupted_run(&run, servers, asked).await, 130);
-            assert_ended_on_request(&fixture);
-        }
     }
 }

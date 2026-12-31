@@ -6,8 +6,10 @@ use anyhow::{Context, Result, bail};
 use dotenvy::dotenv;
 use pluto_engine::config::EngineConfig;
 use pluto_engine::history::History;
+use pluto_engine::mcp::McpRuntimeInput;
 
 use super::bootstrap;
+use super::end_signals::EndSignals;
 use crate::config::{agent_arg, agent_file_arg, model_arg};
 use crate::paths::{HostPaths, StateLayout};
 use crate::state::CliState;
@@ -23,11 +25,12 @@ struct AcpArgs {
     help: bool,
 }
 
-pub async fn run(args: &[String]) -> Result<()> {
+/// Returns the exit status. Each session starts these MCP servers for itself.
+pub async fn run(args: &[String], mcp: McpRuntimeInput) -> Result<i32> {
     let parsed = parse_args(args)?;
     if parsed.help {
         print_help();
-        return Ok(());
+        return Ok(0);
     }
 
     dotenv().ok();
@@ -82,7 +85,8 @@ pub async fn run(args: &[String]) -> Result<()> {
     let history = Arc::new(History::connect(layout.db()).await?);
     let host_paths = HostPaths::from_home()?;
 
-    pluto_acp::serve(pluto_acp::AcpServeOptions {
+    let end_signals = EndSignals::listen(mcp.starts_servers());
+    let options = pluto_acp::AcpServeOptions {
         config,
         catalog,
         history,
@@ -94,9 +98,20 @@ pub async fn run(args: &[String]) -> Result<()> {
         credentials,
         protected_roots: host_paths.protected_roots,
         prompt_sources: host_paths.prompt_sources,
-        mcp: Default::default(),
-    })
-    .await
+        mcp,
+    };
+    let stop = async {
+        end_signals.received().await;
+    };
+    let outcome = pluto_acp::serve(options, stop).await;
+    if let Some(signal) = end_signals.arrived() {
+        // A client that sends one may have closed its pipes already.
+        if let Err(error) = outcome {
+            tracing::warn!(%error, ?signal, "the connection failed before a signal");
+        }
+        return Ok(signal.exit_code());
+    }
+    outcome.map(|()| 0)
 }
 
 fn parse_args(args: &[String]) -> Result<AcpArgs> {

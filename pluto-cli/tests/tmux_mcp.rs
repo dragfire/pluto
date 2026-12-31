@@ -5,63 +5,57 @@
 
 #[path = "../../pluto-engine/tests/support/mcp_fixture.rs"]
 pub mod mcp_fixture;
+#[path = "support/mcp_host.rs"]
+pub mod mcp_host;
 #[path = "support/mock_llm.rs"]
 mod mock_llm;
 pub mod support;
 
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use mcp_fixture::{FixtureProcess, McpFixture, runtime_input};
+use mcp_fixture::{FixtureProcess, McpFixture, until};
+use mcp_host::{
+    HOST_ARGS, LONG_STARTUP, NO_MODEL, STUBBORN, assert_terminal_status, both, configure,
+    for_each_signal, returned_code, run_args, send,
+};
 use mock_llm::{MockLlm, Turn};
-use pluto_cli::runtime::run_tui_with;
 use support::{IsolatedHome, LaunchSpec, TmuxSession, require_tmux};
 
 const TIMEOUT: Duration = Duration::from_secs(20);
 const SECRET: &str = "SECRET-in-the-entry";
-/// For a session that is never prompted.
-const NO_MODEL: &str = "http://127.0.0.1:9/v1";
-/// Runs [`host`] in a process of its own.
-const HOST_ARGS: [&str; 4] = ["host", "--exact", "--ignored", "--nocapture"];
-
-/// The process under test. It is the public entry point of the interactive host,
-/// with the servers and the arguments from files, because the host does not read
-/// any servers from the config.
-#[test]
-#[ignore = "the other tests in this file run it as a process"]
-fn host() {
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
-    let servers = std::fs::read_to_string(home.join("servers.toml")).unwrap();
-    let args = std::fs::read_to_string(home.join("args")).unwrap();
-    let args = args.lines().map(String::from).collect();
-    std::fs::write(home.join("pid"), std::process::id().to_string()).unwrap();
-    let tokio = tokio::runtime::Runtime::new().unwrap();
-    let outcome = tokio.block_on(run_tui_with(args, runtime_input(&servers)));
-    if let Err(error) = &outcome {
-        eprintln!("pluto: {error:#}");
-    }
-    std::process::exit(outcome.is_err().into());
-}
+const NEVER_MS: u64 = 300_000;
 
 fn home(model_url: &str, entry: &str, args: &str) -> IsolatedHome {
     let home = IsolatedHome::openai(model_url);
     let config = std::fs::read_to_string(home.path().join(".pluto/config.toml")).unwrap();
-    home.with_home_file(
+    let home = home.with_home_file(
         ".pluto/config.toml",
         &format!("log_level = \"trace\"\n{config}"),
-    )
-    .with_home_file("servers.toml", entry)
-    .with_home_file("args", args)
+    );
+    configure(&home, entry, args);
+    home
 }
 
 fn launch(home: &IsolatedHome, workspace: &Path) -> TmuxSession {
+    launch_after("", home, workspace)
+}
+
+/// Runs a shell command in the process first.
+fn launch_after(command: &str, home: &IsolatedHome, workspace: &Path) -> TmuxSession {
+    let host = std::env::current_exe().unwrap().display().to_string();
+    let script = format!("{command}\nexec \"$@\"");
+    let mut args = ["-c", &script, "sh", &host].map(String::from).to_vec();
+    args.extend(HOST_ARGS.map(String::from));
     TmuxSession::start(
         home.clone(),
         LaunchSpec {
-            binary: &std::env::current_exe().unwrap(),
-            args: HOST_ARGS.map(String::from).to_vec(),
+            binary: Path::new("/bin/sh"),
+            args,
             workspace,
             width: 100,
             height: 30,
@@ -82,8 +76,30 @@ fn quit(session: &TmuxSession) {
     assert_eq!(session.wait_for_exit(TIMEOUT), Ok(0));
 }
 
-fn both(fixture: &McpFixture) -> [FixtureProcess; 2] {
-    ["a.server", "a.grandchild"].map(|role| fixture.wait_for(role, 1).remove(0))
+fn prompt_a_silent_model(session: &TmuxSession, model: &MockLlm) {
+    let before = model.requests().len();
+    session.send_text("hello").unwrap();
+    session.send_enter().unwrap();
+    until("a request to the model", || {
+        (model.requests().len() > before).then_some(())
+    });
+}
+
+/// Asks the model for `FIRST_REPLY` and leaves the session for itself.
+fn prompt_and_resume(session: &TmuxSession) {
+    session.send_text("hello").unwrap();
+    session.send_enter().unwrap();
+    session.capture_until(TIMEOUT, |pane| {
+        pane.contains("FIRST_REPLY") && !pane.contains("Thinking")
+    });
+    session.send_text("/resume").unwrap();
+    session.send_enter().unwrap();
+    session.capture_until(TIMEOUT, |pane| pane.contains("Resume a past session"));
+    session.send_enter().unwrap();
+}
+
+fn silent_model() -> MockLlm {
+    MockLlm::serving(&[Turn::text("late").wait_for_disconnect(NEVER_MS)])
 }
 
 /// Once a second session runs, only its processes are alive.
@@ -134,16 +150,7 @@ fn resuming_and_quitting_end_the_servers_and_no_log_level_shows_a_secret() {
     wait_for_composer(&session);
     let first = both(&fixture);
     assert!(first.iter().all(FixtureProcess::is_alive));
-    session.send_text("hello").unwrap();
-    session.send_enter().unwrap();
-    session.capture_until(TIMEOUT, |pane| {
-        pane.contains("FIRST_REPLY") && !pane.contains("Thinking")
-    });
-
-    session.send_text("/resume").unwrap();
-    session.send_enter().unwrap();
-    session.capture_until(TIMEOUT, |pane| pane.contains("Resume a past session"));
-    session.send_enter().unwrap();
+    prompt_and_resume(&session);
     session.capture_until(TIMEOUT, |pane| !pane.contains("Resume a past session"));
     assert_replaced(&fixture, &first);
     wait_for_composer(&session);
@@ -186,47 +193,323 @@ fn a_plan_handoff_to_a_new_session_ends_the_servers_of_the_old_one() {
 }
 
 #[test]
-fn an_interrupt_ends_the_servers_while_they_start_and_while_the_session_runs() {
-    if !require_tmux("MCP servers and SIGINT") {
+fn a_signal_ends_the_session_and_its_servers_and_restores_the_terminal() {
+    if !require_tmux("MCP servers and signals") {
         return;
     }
-    let workspace = tempfile::tempdir().unwrap();
+    for_each_signal(|signal| {
+        let fixture = McpFixture::new();
+        let workspace = tempfile::tempdir().unwrap();
+        let home = home(NO_MODEL, &fixture.entry("a", STUBBORN, ""), "");
+        let session = launch(&home, workspace.path());
+        wait_for_composer(&session);
+        let processes = both(&fixture);
+        send(home.path(), signal).unwrap();
+        assert_eq!(session.wait_for_exit(TIMEOUT), Ok(128 + signal));
+        assert_eq!(returned_code(home.path()), Some(128 + signal));
+        assert!(!processes.iter().any(FixtureProcess::is_alive));
 
-    let fixture = McpFixture::new();
-    let behavior = "silent ignore-term ignore-eof grandchild";
-    let entry = fixture.entry("a", behavior, "startup_timeout_secs = 300");
-    let session = launch(&home(NO_MODEL, &entry, ""), workspace.path());
-    let processes = both(&fixture);
-    processes[0].signal_parent("INT");
-    assert_eq!(session.wait_for_exit(TIMEOUT), Ok(1));
-    let pane = session.capture();
-    let message = "pluto: interrupted while the MCP servers were starting";
-    assert!(pane.contains(message), "{pane}");
-    processes.iter().for_each(FixtureProcess::wait_for_end);
-
-    let fixture = McpFixture::new();
-    let entry = fixture.entry("a", "grandchild", "");
-    let session = launch(&home(NO_MODEL, &entry, ""), workspace.path());
-    wait_for_composer(&session);
-    both(&fixture)[0].signal_parent("INT");
-    assert_eq!(session.wait_for_exit(TIMEOUT), Ok(0));
-    assert_all_ended_on_request(&fixture, 1);
+        let terminal = std::fs::File::open(terminal(&session)).unwrap();
+        let settings = Command::new("stty").arg("-a").stdin(terminal).output();
+        let settings = String::from_utf8(settings.unwrap().stdout).unwrap();
+        assert!(settings.contains(" icanon"), "{settings}");
+    });
 }
 
 #[test]
-fn without_servers_an_interrupt_still_ends_the_process_itself() {
-    if !require_tmux("SIGINT without MCP servers") {
+fn a_signal_ends_a_session_whose_servers_are_starting() {
+    if !require_tmux("starting MCP servers and signals") {
         return;
     }
+    for_each_signal(|signal| {
+        let fixture = McpFixture::new();
+        let workspace = tempfile::tempdir().unwrap();
+        let entry = fixture.entry("a", &format!("silent {STUBBORN}"), LONG_STARTUP);
+        let home = home(NO_MODEL, &entry, "");
+        let session = launch(&home, workspace.path());
+        let processes = both(&fixture);
+        send(home.path(), signal).unwrap();
+        assert_eq!(session.wait_for_exit(TIMEOUT), Ok(128 + signal));
+        assert_eq!(returned_code(home.path()), Some(128 + signal));
+        processes.iter().for_each(FixtureProcess::wait_for_end);
+    });
+}
+
+#[test]
+fn without_servers_every_signal_keeps_its_effect() {
+    if !require_tmux("signals without MCP servers") {
+        return;
+    }
+    for_each_signal(|signal| {
+        let workspace = tempfile::tempdir().unwrap();
+        let home = home(NO_MODEL, "", "");
+        let session = launch(&home, workspace.path());
+        wait_for_composer(&session);
+        send(home.path(), signal).unwrap();
+        assert_eq!(session.wait_for_exit(TIMEOUT), Ok(128 + signal));
+        assert_eq!(returned_code(home.path()), None);
+    });
+}
+
+#[test]
+fn a_signal_during_the_end_of_one_session_ends_pluto_before_the_next_one() {
+    if !require_tmux("MCP servers and a signal during /resume") {
+        return;
+    }
+    let mock = MockLlm::serving(&[Turn::text("FIRST_REPLY")]);
+    let fixture = McpFixture::new();
     let workspace = tempfile::tempdir().unwrap();
-    let home = home(NO_MODEL, "", "");
+    let entry = fixture.entry("a", "ignore-eof report-term", "");
+    let home = home(&mock.api_base_url(), &entry, "");
     let session = launch(&home, workspace.path());
     wait_for_composer(&session);
-    let pid = std::fs::read_to_string(home.path().join("pid")).unwrap();
-    // SAFETY: `kill` touches no memory, and the host has not ended.
-    assert_eq!(unsafe { libc::kill(pid.parse().unwrap(), libc::SIGINT) }, 0);
-    // As a shell reports a process that a signal has ended.
-    assert_eq!(session.wait_for_exit(TIMEOUT), Ok(128 + libc::SIGINT));
+    prompt_and_resume(&session);
+    // The first session is ending from here on.
+    let server = fixture.wait_for("a.ended", 1);
+    // More of them neither shorten nor change the end.
+    for signal in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
+        send(home.path(), signal).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(session.wait_for_exit(TIMEOUT), Ok(128 + libc::SIGTERM));
+    assert_eq!(fixture.processes("a.terminated"), server);
+    assert_eq!(fixture.processes("a.server"), server);
+}
+
+#[test]
+fn a_signal_after_the_end_of_one_session_ends_pluto_before_the_next_one() {
+    if !require_tmux("MCP servers and a signal after /resume") {
+        return;
+    }
+    let mock = MockLlm::serving(&[Turn::text("FIRST_REPLY")]);
+    let fixture = McpFixture::new();
+    let workspace = tempfile::tempdir().unwrap();
+    let entry = fixture.entry("a", "grandchild", "");
+    let home = home(&mock.api_base_url(), &entry, "");
+    let session = launch(&home, workspace.path());
+    wait_for_composer(&session);
+    // Pluto reads this file between two sessions, and a pipe holds it there.
+    let path = home.path().join(".pluto/credentials.toml");
+    let name = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+    // SAFETY: the name is a string that ends with a zero byte.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    prompt_and_resume(&session);
+    let pipe = until("Pluto to read its credentials", || {
+        let mut options = std::fs::File::options();
+        options.write(true).custom_flags(libc::O_NONBLOCK);
+        options.open(&path).ok()
+    });
+    assert_all_ended_on_request(&fixture, 1);
+    send(home.path(), libc::SIGTERM).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    std::fs::remove_file(&path).unwrap();
+    drop(pipe);
+    assert_eq!(session.wait_for_exit(TIMEOUT), Ok(128 + libc::SIGTERM));
+    assert_eq!(fixture.processes("a.server").len(), 1);
+}
+
+/// A closed terminal sends the hangup itself. It also fails all input and
+/// output.
+fn assert_ends_with_its_terminal(session: &TmuxSession, home: &IsolatedHome) {
+    session.run_checked(&["kill-server"]).unwrap();
+    let code = until("the end of Pluto", || returned_code(home.path()));
+    assert_eq!(code, 128 + libc::SIGHUP);
+}
+
+#[test]
+fn a_closed_terminal_ends_the_session_and_its_servers() {
+    if !require_tmux("MCP servers and a closed terminal") {
+        return;
+    }
+    // Without a turn nothing is drawn, so only the signal tells.
+    for has_turn in [false, true] {
+        let model = silent_model();
+        let fixture = McpFixture::new();
+        let workspace = tempfile::tempdir().unwrap();
+        let entry = fixture.entry("a", "grandchild", "");
+        let home = home(&model.api_base_url(), &entry, "");
+        let session = launch(&home, workspace.path());
+        wait_for_composer(&session);
+        if has_turn {
+            prompt_a_silent_model(&session, &model);
+        }
+        assert_ends_with_its_terminal(&session, &home);
+        assert_all_ended_on_request(&fixture, 1);
+    }
+}
+
+#[test]
+fn a_closed_terminal_ends_a_session_whose_servers_are_starting() {
+    if !require_tmux("starting MCP servers and a closed terminal") {
+        return;
+    }
+    let fixture = McpFixture::new();
+    let workspace = tempfile::tempdir().unwrap();
+    let entry = fixture.entry("a", &format!("silent {STUBBORN}"), LONG_STARTUP);
+    let home = home(NO_MODEL, &entry, "");
+    let session = launch(&home, workspace.path());
+    let processes = both(&fixture);
+    assert_ends_with_its_terminal(&session, &home);
+    processes.iter().for_each(FixtureProcess::wait_for_end);
+}
+
+#[test]
+fn a_closed_terminal_cancels_a_run_and_ends_its_servers() {
+    if !require_tmux("`pluto run` and a closed terminal") {
+        return;
+    }
+    let model = silent_model();
+    let fixture = McpFixture::new();
+    let workspace = tempfile::tempdir().unwrap();
+    let home = IsolatedHome::openai(&model.api_base_url());
+    configure(
+        &home,
+        &fixture.entry("a", "grandchild", ""),
+        &run_args(&home),
+    );
+    let session = launch(&home, workspace.path());
+    until("a request to the model", || {
+        (!model.requests().is_empty()).then_some(())
+    });
+    assert_ends_with_its_terminal(&session, &home);
+    assert_terminal_status(&home, "cancelled");
+    assert_all_ended_on_request(&fixture, 1);
+}
+
+fn terminal(session: &TmuxSession) -> String {
+    let args = ["display-message", "-p", "-t", &session.pane, "#{pane_tty}"];
+    let output = session.run_checked(&args).unwrap();
+    String::from_utf8(output.stdout).unwrap().trim().into()
+}
+
+/// A terminal that is still there but takes no more output, until this is
+/// dropped.
+struct BlockedTerminal {
+    tmux: libc::pid_t,
+}
+
+impl BlockedTerminal {
+    fn of(session: &TmuxSession) -> Self {
+        let path = terminal(session);
+        let output = session.run_checked(&["display-message", "-p", "#{pid}"]);
+        let tmux = String::from_utf8(output.unwrap().stdout).unwrap();
+        let blocked = Self {
+            tmux: tmux.trim().parse().unwrap(),
+        };
+        blocked.send(libc::SIGSTOP);
+        let mut terminal = std::fs::File::options()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(path)
+            .unwrap();
+        let full = loop {
+            if let Err(error) = terminal.write(&[b'.'; 64]) {
+                break error;
+            }
+        };
+        assert_eq!(full.kind(), std::io::ErrorKind::WouldBlock);
+        blocked
+    }
+
+    fn send(&self, signal: i32) {
+        // SAFETY: `kill` touches no memory. The process is the tmux server of
+        // this test, which ends only after this.
+        assert_eq!(unsafe { libc::kill(self.tmux, signal) }, 0);
+    }
+}
+
+impl Drop for BlockedTerminal {
+    fn drop(&mut self) {
+        self.send(libc::SIGCONT);
+    }
+}
+
+#[test]
+fn a_terminal_that_takes_no_more_output_delays_the_end_but_does_not_stop_it() {
+    if !require_tmux("MCP servers and a blocked terminal") {
+        return;
+    }
+    let model = MockLlm::serving_in_order(&[
+        Turn::text("FIRST_REPLY"),
+        Turn::text("late").wait_for_disconnect(NEVER_MS),
+    ]);
+    let fixture = McpFixture::new();
+    let workspace = tempfile::tempdir().unwrap();
+    let entry = fixture.entry("a", STUBBORN, "");
+    let home = home(&model.api_base_url(), &entry, "");
+    let session = launch(&home, workspace.path());
+    wait_for_composer(&session);
+    // What limits the end of the first session must not end the second one.
+    prompt_and_resume(&session);
+    session.capture_until(TIMEOUT, |pane| !pane.contains("Resume a past session"));
+    fixture.wait_for("a.server", 2);
+    wait_for_composer(&session);
+    // The spinner of a turn is drawn all the time.
+    prompt_a_silent_model(&session, &model);
+    let blocked = BlockedTerminal::of(&session);
+    std::thread::sleep(Duration::from_secs(1));
+    assert_ends_by_force(&session, &home, &fixture, blocked);
+}
+
+#[test]
+fn a_run_that_cannot_write_its_warnings_still_ends_on_a_signal() {
+    if !require_tmux("`pluto run` and a blocked terminal") {
+        return;
+    }
+    let fixture = McpFixture::new();
+    let workspace = tempfile::tempdir().unwrap();
+    let home = IsolatedHome::openai(NO_MODEL);
+    let config = std::fs::read_to_string(home.path().join(".pluto/config.toml")).unwrap();
+    let missing = "\n[access]\nextra_read_roots = [\"/no/such/folder\"]\n";
+    let home = home.with_home_file(".pluto/config.toml", &(config + missing));
+    let entry = fixture.entry("a", &format!("wait {STUBBORN}"), LONG_STARTUP);
+    configure(&home, &entry, &run_args(&home));
+    let session = launch(&home, workspace.path());
+    both(&fixture);
+    let blocked = BlockedTerminal::of(&session);
+    fixture.release("a");
+    // Long enough for the startup to end. An earlier signal would end Pluto in
+    // the orderly way.
+    std::thread::sleep(Duration::from_secs(2));
+    assert_ends_by_force(&session, &home, &fixture, blocked);
+}
+
+fn assert_ends_by_force(
+    session: &TmuxSession,
+    home: &IsolatedHome,
+    fixture: &McpFixture,
+    blocked: BlockedTerminal,
+) {
+    send(home.path(), libc::SIGTERM).unwrap();
+    // Not `wait_for_exit`, which asks tmux for the pane if it fails.
+    let deadline = Instant::now() + Duration::from_secs(45);
+    while !session.exit_status_exists() {
+        assert!(Instant::now() < deadline, "Pluto is still running");
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    for role in ["a.server", "a.grandchild"] {
+        let processes = fixture.processes(role);
+        assert!(!processes.iter().any(FixtureProcess::is_alive), "{role}");
+    }
+    drop(blocked);
+    assert_eq!(session.wait_for_exit(TIMEOUT), Ok(128 + libc::SIGTERM));
+    // Its thread never got to the end.
+    assert_eq!(returned_code(home.path()), None);
+}
+
+#[test]
+fn a_session_that_ignored_a_hangup_from_the_start_survives_it() {
+    if !require_tmux("MCP servers and an ignored SIGHUP") {
+        return;
+    }
+    let fixture = McpFixture::new();
+    let workspace = tempfile::tempdir().unwrap();
+    let home = home(NO_MODEL, &fixture.entry("a", "grandchild", ""), "");
+    let session = launch_after("trap '' HUP", &home, workspace.path());
+    wait_for_composer(&session);
+    send(home.path(), libc::SIGHUP).unwrap();
+    quit(&session);
+    assert_all_ended_on_request(&fixture, 1);
 }
 
 #[test]
@@ -268,7 +551,7 @@ fn a_server_sees_its_input_end_if_pluto_is_killed() {
     let session = launch(&home, workspace.path());
     wait_for_composer(&session);
     let server = fixture.wait_for("a.server", 1).remove(0);
-    server.signal_parent("KILL");
+    send(home.path(), libc::SIGKILL).unwrap();
     server.wait_for_end();
     assert_eq!(fixture.processes("a.ended"), [server]);
 }

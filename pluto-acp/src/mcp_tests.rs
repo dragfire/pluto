@@ -154,6 +154,30 @@ async fn a_shutdown_waits_for_a_session_that_is_still_starting() {
     assert!(has_ended.load(Ordering::Acquire));
 }
 
+/// A client can close its end first and send a signal if that takes too long.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_during_the_end_of_a_connection_does_not_cut_it_short() {
+    let fixture = McpFixture::new();
+    let workspace = tempfile::tempdir().unwrap();
+    let agent =
+        PlutoAcpAgent::new(options(&fixture.entry("a", "ignore-eof report-term", "")).await);
+    let (server, client) = Channel::duplex();
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let served = tokio::spawn(agent.serve_until(server, async { stopped.await.unwrap() }));
+    let run = Client.builder().connect_with(client, async |connection| {
+        let new = NewSessionRequest::new(workspace.path());
+        connection.send_request(new).block_task().await
+    });
+    run.await.unwrap();
+    started(&fixture, "a.ended").await;
+    stop.send(()).unwrap();
+    ended(served).await.unwrap();
+    let servers = fixture.processes("a.server");
+    assert_gone(&servers);
+    // Dropping the servers would end them too, but without asking.
+    assert_eq!(fixture.processes("a.terminated"), servers);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_transport_that_fails_ends_the_servers() {
     let fixture = McpFixture::new();

@@ -6,11 +6,26 @@ use std::ffi::{OsStr, OsString};
 use super::{StdioServer, ValueError};
 use crate::credentials::SecretString;
 
-/// What a server gets of the user's environment, beside every `LC_*` variable.
-/// Anything else can hold a credential and has to be named in the entry.
-const INHERITED: [&str; 13] = [
+/// What a server gets of the user's environment. Anything else can hold a
+/// credential and has to be named in the entry. That includes other `LC_`
+/// names: people use them to send values through `ssh`, which often accepts
+/// all of them.
+const INHERITED: [&str; 26] = [
     "HOME",
     "LANG",
+    "LC_ADDRESS",
+    "LC_ALL",
+    "LC_COLLATE",
+    "LC_CTYPE",
+    "LC_IDENTIFICATION",
+    "LC_MEASUREMENT",
+    "LC_MESSAGES",
+    "LC_MONETARY",
+    "LC_NAME",
+    "LC_NUMERIC",
+    "LC_PAPER",
+    "LC_TELEPHONE",
+    "LC_TIME",
     "LOGNAME",
     "PATH",
     "SHELL",
@@ -49,10 +64,9 @@ impl UserEnvironment {
     }
 
     fn inherited(&self) -> impl Iterator<Item = (&OsString, &OsString)> {
-        self.0.iter().filter(|(name, _)| {
-            name.to_str()
-                .is_some_and(|name| INHERITED.contains(&name) || name.starts_with("LC_"))
-        })
+        self.0
+            .iter()
+            .filter(|(name, _)| name.to_str().is_some_and(|name| INHERITED.contains(&name)))
     }
 }
 
@@ -123,8 +137,19 @@ mod tests {
         let inherited = [
             "HOME",
             "LANG",
+            "LC_ADDRESS",
             "LC_ALL",
+            "LC_COLLATE",
             "LC_CTYPE",
+            "LC_IDENTIFICATION",
+            "LC_MEASUREMENT",
+            "LC_MESSAGES",
+            "LC_MONETARY",
+            "LC_NAME",
+            "LC_NUMERIC",
+            "LC_PAPER",
+            "LC_TELEPHONE",
+            "LC_TIME",
             "LOGNAME",
             "PATH",
             "SHELL",
@@ -142,7 +167,9 @@ mod tests {
             "GITHUB_TOKEN",
             "HOMEBREW_GITHUB_API_TOKEN",
             "LANGUAGE",
-            "LCX",
+            "LC_",
+            "LC_ALL_",
+            "LC_GITHUB_TOKEN",
             "LD_PRELOAD",
             "MY_LC_ALL",
             "NODE_OPTIONS",

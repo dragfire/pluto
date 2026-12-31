@@ -156,17 +156,6 @@ impl FixtureProcess {
             .is_some_and(|(state, started)| !state.starts_with('Z') && started == self.started)
     }
 
-    /// Signals the process that started this one, which has to be alive.
-    pub fn signal_parent(&self, name: &str) {
-        assert!(self.is_alive(), "{self:?} has ended");
-        let output = Command::new("ps")
-            .args(["-o", "ppid=", "-p", &self.pid.to_string()])
-            .output()
-            .expect("run ps");
-        let parent = String::from_utf8_lossy(&output.stdout);
-        signal(parent.trim().parse().expect("a process id"), name);
-    }
-
     /// Blocks until it has ended.
     pub fn wait_for_end(&self) {
         until(&format!("the end of {self:?}"), || {
@@ -175,16 +164,12 @@ impl FixtureProcess {
     }
 
     pub fn signal(&self, name: &str) {
-        signal(self.pid, name);
+        assert!(self.pid > 1, "{self:?} is no process of a test");
+        let status = Command::new("kill")
+            .args([&format!("-{name}"), &self.pid.to_string()])
+            .status();
+        assert!(status.is_ok(), "run kill: {status:?}");
     }
-}
-
-fn signal(pid: i32, name: &str) {
-    assert!(pid > 1, "{pid} is no process of a test");
-    let status = Command::new("kill")
-        .args([&format!("-{name}"), &pid.to_string()])
-        .status();
-    assert!(status.is_ok(), "run kill: {status:?}");
 }
 
 /// What a host passes on for these entries of `config.toml`.

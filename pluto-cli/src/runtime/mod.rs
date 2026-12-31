@@ -3,9 +3,9 @@ mod approval_keys;
 mod bootstrap;
 mod config;
 mod effects;
+mod end_signals;
 pub(crate) mod event_loop;
 mod headless;
-mod interrupt;
 pub mod models;
 pub(crate) mod onboarding;
 pub mod providers;
@@ -13,10 +13,19 @@ mod reload;
 pub(crate) mod renderer;
 mod session;
 
-pub use bootstrap::{run as run_tui, run_with as run_tui_with};
+use std::fmt::Display;
+use std::io::Write;
+
+use pluto_engine::mcp::McpRuntimeInput;
 
 pub async fn run() -> i32 {
     let args = std::env::args().collect::<Vec<_>>();
+    run_with(&args, McpRuntimeInput::default()).await
+}
+
+/// Pluto with these arguments, of which the first is the program. Each session
+/// starts these MCP servers for itself. Returns the exit status.
+pub async fn run_with(args: &[String], mcp: McpRuntimeInput) -> i32 {
     if args
         .get(1)
         .is_some_and(|arg| arg == "--version" || arg == "-V")
@@ -25,7 +34,7 @@ pub async fn run() -> i32 {
         return 0;
     }
     if args.get(1).is_some_and(|arg| arg == "run") {
-        return headless::run(&args[2..]).await;
+        return headless::run(&args[2..], mcp).await;
     }
     if args.get(1).is_some_and(|arg| arg == "models") {
         return models::run(&args[2..]).await;
@@ -36,20 +45,22 @@ pub async fn run() -> i32 {
     if args.get(1).is_some_and(|arg| arg == "config") {
         return config::run(&args[2..]);
     }
-    if args.get(1).is_some_and(|arg| arg == "acp") {
-        return match acp::run(&args[2..]).await {
-            Ok(()) => 0,
-            Err(error) => {
-                eprintln!("pluto acp: {error:#}");
-                1
-            }
-        };
-    }
-    match run_tui().await {
-        Ok(()) => 0,
-        Err(error) => {
-            eprintln!("pluto: {error:#}");
-            1
-        }
+    let (name, outcome) = if args.get(1).is_some_and(|arg| arg == "acp") {
+        ("pluto acp", acp::run(&args[2..], mcp).await)
+    } else {
+        let args = args.iter().skip(1).cloned().collect();
+        ("pluto", bootstrap::run(args, mcp).await)
+    };
+    outcome.unwrap_or_else(|error| {
+        report(format_args!("{name}: {error:#}"));
+        1
+    })
+}
+
+/// Writes a line to stderr. `eprintln!` panics if the terminal is gone, which
+/// would skip the rest of an orderly end.
+fn report(line: impl Display) {
+    if let Err(error) = writeln!(std::io::stderr(), "{line}") {
+        tracing::debug!(%error, "could not write to stderr");
     }
 }

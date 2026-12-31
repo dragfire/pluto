@@ -1,4 +1,5 @@
 use pluto_tui::input::translate_key;
+use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,7 +16,7 @@ use pluto_engine::tools::subagent::{ChildCleanupOutcome, CleanupIncompleteReason
 use tokio::sync::{mpsc, watch};
 
 use super::effects::{EffectDeps, EffectParts, ExecutionOutcome, HostState};
-use super::interrupt::interrupted;
+use super::end_signals::EndSignals;
 use super::renderer::{ActiveRenderer, FrameRequest};
 use super::session::RuntimeSession;
 use crate::config::CliConfig;
@@ -40,9 +41,8 @@ pub(super) struct RunAppArgs<'a> {
     /// Shut down once the event loop has ended. The caller has to do it if
     /// [`run_app`] returns an error.
     pub(super) runtime_session: &'a mut RuntimeSession,
-    /// Whether SIGINT quits like the user does. Set if it no longer ends the
-    /// process.
-    pub(super) quit_on_interrupt: bool,
+    /// One of these quits like the user does.
+    pub(super) end_signals: &'a EndSignals,
     pub(super) session_id: &'a str,
     pub(super) db: &'a Arc<History>,
     pub(super) cli_config: &'a CliConfig,
@@ -132,7 +132,7 @@ enum LoopTimer {
 pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch>> {
     let RunAppArgs {
         runtime_session,
-        quit_on_interrupt,
+        end_signals,
         session_id,
         db,
         cli_config,
@@ -372,7 +372,6 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
     // through it, the bootstrap) restarts on the chosen session. Declared
     // outside the loop body because the loop's last act reads it back.
     let mut resume_next: Option<SessionLaunch> = None;
-    let mut interrupt = std::pin::pin!(interrupted(quit_on_interrupt));
 
     let result = async {
         let mut resize_frames = tokio::time::interval_at(
@@ -498,7 +497,9 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
                 } => {
                     (false, ExecutionOutcome::Continue, LoopTimer::FollowupRecheck)
                 }
-                () = &mut interrupt => (false, ExecutionOutcome::Quit, LoopTimer::None),
+                _ = end_signals.received() => {
+                    (false, ExecutionOutcome::Quit, LoopTimer::None)
+                }
                 else => break,
             };
 
@@ -712,11 +713,12 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
         mocked,
     );
     // Always printed, hint or none — see `exit_epilogue`. Ends in a newline, so
-    // the line-buffered stdout flushes it without an explicit flush.
-    print!(
-        "{}",
-        exit_epilogue(host.renderer.rows_below_cursor(), hint.as_deref())
-    );
+    // the line-buffered stdout flushes it without an explicit flush. `print!`
+    // would panic if the terminal is gone.
+    let epilogue = exit_epilogue(host.renderer.rows_below_cursor(), hint.as_deref());
+    if let Err(error) = std::io::stdout().write_all(epilogue.as_bytes()) {
+        tracing::warn!(%error, "could not write below the last frame");
+    }
     result?;
     bracketed_paste_result?;
     raw_mode_result?;

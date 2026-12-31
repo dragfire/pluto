@@ -16,8 +16,8 @@ use tracing_subscriber::fmt::format::FmtSpan;
 use tracing_subscriber::layer::{Layer, SubscriberExt};
 use tracing_subscriber::util::SubscriberInitExt;
 
+use super::end_signals::EndSignals;
 use super::event_loop::{RunAppArgs, run_app};
-use super::interrupt::interrupted;
 use super::session;
 use crate::config::{
     CliConfig, ResumeTarget, agent_arg, agent_file_arg, ensure_config_file, resume_arg,
@@ -38,20 +38,16 @@ use crate::ui::experiments::ExperimentNotice;
 use crate::ui::provider_setup::ProviderOption;
 use pluto_tui::theme::{Theme, ThemeCatalog};
 
-pub async fn run() -> Result<()> {
+/// The interactive host. Returns the exit status. Each session in it starts
+/// these MCP servers for itself.
+pub(super) async fn run(args: Vec<String>, mcp: McpRuntimeInput) -> Result<i32> {
     dotenv().ok();
-    run_with(env::args().skip(1).collect(), McpRuntimeInput::default()).await
-}
-
-/// The interactive host with these arguments. Each session in it starts these
-/// MCP servers for itself.
-pub async fn run_with(args: Vec<String>, mcp: McpRuntimeInput) -> Result<()> {
     if args
         .iter()
         .any(|arg| arg == "--profile-renderers" || arg == "--profile-resize")
     {
         ui::profile::run_resize_profiler()?;
-        return Ok(());
+        return Ok(0);
     }
 
     let enable_console = args.iter().any(|arg| arg == "--verbose");
@@ -90,7 +86,8 @@ pub async fn run_with(args: Vec<String>, mcp: McpRuntimeInput) -> Result<()> {
     };
 
     if sessions_arg(&args) {
-        return print_sessions(&db).await;
+        print_sessions(&db).await?;
+        return Ok(0);
     }
 
     let cli_config = load_cli_config(&config_path);
@@ -150,6 +147,8 @@ pub async fn run_with(args: Vec<String>, mcp: McpRuntimeInput) -> Result<()> {
     let mut resume_pending = resume_arg(&args)?;
     let mut fresh_pending: Option<SessionLaunch> = None;
     let mut first_iteration = true;
+    // For all sessions, so that a signal between two of them counts too.
+    let mut end_signals = None;
     loop {
         // Resolved after the store is open, since both listing and "latest"
         // also need it.
@@ -277,12 +276,12 @@ pub async fn run_with(args: Vec<String>, mcp: McpRuntimeInput) -> Result<()> {
         let refresh_service =
             super::models::refresh_service(&config, layout.models(), &credentials)?;
         runtime_options = runtime_options.with_mcp(mcp.clone());
-        let starts_mcp_servers = runtime_options.starts_mcp_servers();
+        let end_signals = end_signals
+            .get_or_insert_with(|| EndSignals::listen(runtime_options.starts_mcp_servers()));
         let runtime_parts = tokio::select! {
+            biased;
+            signal = end_signals.received() => return Ok(signal.exit_code()),
             parts = runtime::build(&config, runtime_options) => parts?,
-            () = interrupted(starts_mcp_servers) => {
-                anyhow::bail!("interrupted while the MCP servers were starting")
-            }
         };
         let provider_state = super::onboarding::ProviderState::classify(&config, &runtime_parts);
         // The pickers select from what can be dialed, not from what the config
@@ -312,6 +311,7 @@ pub async fn run_with(args: Vec<String>, mcp: McpRuntimeInput) -> Result<()> {
         let auto_approve = runtime_parts.auto_approve;
         let capability_report = runtime_parts.capability_report.clone();
         let mut runtime_session = session::RuntimeSession::new(runtime_parts);
+        let _exit_limit = end_signals.limit_exit(runtime_session.mcp_servers());
         // One startup refresh per process is enough. It is started by the
         // event loop after the terminal bridge exists, so its report can be
         // applied to this session as well as persisted for the next launch.
@@ -323,7 +323,7 @@ pub async fn run_with(args: Vec<String>, mcp: McpRuntimeInput) -> Result<()> {
 
         let next = run_app(RunAppArgs {
             runtime_session: &mut runtime_session,
-            quit_on_interrupt: starts_mcp_servers,
+            end_signals,
             session_id: &session_id,
             db: &db,
             cli_config: &cli_config,
@@ -361,6 +361,13 @@ pub async fn run_with(args: Vec<String>, mcp: McpRuntimeInput) -> Result<()> {
             // An error before the event loop skips the shutdown in `run_app`.
             runtime_session.shutdown().await;
         }
+        if let Some(signal) = end_signals.arrived() {
+            // After a hangup the error is only that the terminal is gone.
+            if let Err(error) = next {
+                tracing::warn!(%error, ?signal, "the session ended with an error after a signal");
+            }
+            return Ok(signal.exit_code());
+        }
 
         match next? {
             Some(SessionLaunch::Resume { session_id }) => {
@@ -371,7 +378,7 @@ pub async fn run_with(args: Vec<String>, mcp: McpRuntimeInput) -> Result<()> {
                 fresh_pending = Some(launch);
                 resume_pending = None;
             }
-            None => return Ok(()),
+            None => return Ok(0),
         }
     }
 }

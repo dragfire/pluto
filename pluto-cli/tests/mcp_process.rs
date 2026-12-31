@@ -1,0 +1,369 @@
+//! The MCP servers of `pluto run` and `pluto acp` end with the process, on every
+//! way out of it. `tmux_mcp.rs` has the interactive host.
+
+#![cfg(unix)]
+
+#[path = "../../pluto-engine/tests/support/mcp_fixture.rs"]
+pub mod mcp_fixture;
+#[path = "support/mcp_host.rs"]
+pub mod mcp_host;
+#[path = "support/mock_llm.rs"]
+mod mock_llm;
+pub mod support;
+
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::Path;
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
+
+use mcp_fixture::{FixtureProcess, McpFixture, until};
+use mcp_host::{
+    HOST_ARGS, LONG_STARTUP, NO_MODEL, SIGNALS, STUBBORN, assert_terminal_status, both, configure,
+    for_each_signal, returned_code, run_args, send,
+};
+use mock_llm::{MockLlm, Turn};
+use serde_json::{Value, json};
+use support::IsolatedHome;
+
+/// Less than what Pluto gives itself before it ends by force.
+const TIMEOUT: Duration = Duration::from_secs(18);
+const NEVER_MS: u64 = 300_000;
+
+struct Host {
+    home: IsolatedHome,
+    process: Child,
+    workspace: tempfile::TempDir,
+}
+
+impl Host {
+    /// `ignored` is a signal that the process ignores from its start.
+    fn start(home: IsolatedHome, servers: &str, args: &str, ignored: Option<i32>) -> Self {
+        configure(&home, servers, args);
+        let workspace = tempfile::tempdir().unwrap();
+        let mut host = Command::new(std::env::current_exe().unwrap());
+        host.args(HOST_ARGS)
+            .current_dir(workspace.path())
+            .env("HOME", home.path())
+            .env("PLUTO_TEST_API_KEY", "test-key")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        // SAFETY: `signal` may be called between fork and exec. A shell starts
+        // background jobs with SIGINT ignored, so the tests set every signal.
+        unsafe {
+            host.pre_exec(move || {
+                for signal in SIGNALS {
+                    let effect = match ignored {
+                        Some(ignored) if ignored == signal => libc::SIG_IGN,
+                        _ => libc::SIG_DFL,
+                    };
+                    if libc::signal(signal, effect) == libc::SIG_ERR {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+        let process = host.spawn().unwrap();
+        Self {
+            home,
+            process,
+            workspace,
+        }
+    }
+
+    /// `pluto run` with a prompt.
+    fn run(model_url: &str, servers: &str) -> Self {
+        Self::run_ignoring(None, model_url, servers)
+    }
+
+    fn run_ignoring(ignored: Option<i32>, model_url: &str, servers: &str) -> Self {
+        let home = IsolatedHome::openai(model_url);
+        let args = run_args(&home);
+        Self::start(home, servers, &args, ignored)
+    }
+
+    fn acp(model_url: &str, servers: &str) -> Self {
+        Self::start(IsolatedHome::openai(model_url), servers, "acp", None)
+    }
+
+    fn send(&self, signal: i32) {
+        send(self.home.path(), signal).unwrap();
+    }
+
+    fn wait(&mut self) -> ExitStatus {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            if let Some(status) = self.process.try_wait().unwrap() {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "Pluto is still running");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Fails unless Pluto returned this status itself.
+    fn assert_ends_with(&mut self, code: i32) {
+        let status = self.wait();
+        assert_eq!(returned_code(self.home.path()), Some(code), "{status}");
+        assert_eq!(status.code(), Some(code));
+    }
+
+    fn assert_is_killed_by(&mut self, signal: i32) {
+        assert_eq!(self.wait().signal(), Some(signal));
+        assert_eq!(returned_code(self.home.path()), None);
+    }
+
+    fn assert_terminal_status(&self, expected: &str) {
+        assert_terminal_status(&self.home, expected);
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        self.process.kill().ok();
+        self.process.wait().ok();
+    }
+}
+
+struct AcpClient {
+    input: ChildStdin,
+    output: BufReader<ChildStdout>,
+}
+
+impl AcpClient {
+    fn of(host: &mut Host) -> Self {
+        Self {
+            input: host.process.stdin.take().unwrap(),
+            output: BufReader::new(host.process.stdout.take().unwrap()),
+        }
+    }
+
+    fn request(&mut self, id: u32, method: &str, params: Value) {
+        let request = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        writeln!(self.input, "{request}").unwrap();
+    }
+
+    fn new_session(&mut self, workspace: &Path) {
+        self.request(
+            1,
+            "session/new",
+            json!({ "cwd": workspace, "mcpServers": [] }),
+        );
+    }
+
+    /// Waits for the answer to [`Self::new_session`].
+    fn session_id(&mut self) -> String {
+        loop {
+            let mut line = String::new();
+            assert!(self.output.read_line(&mut line).unwrap() > 0, "Pluto ended");
+            // The test harness writes to the same output, not always whole lines.
+            let message = line.find('{').map_or("null", |start| &line[start..]);
+            let message: Value = serde_json::from_str(message).unwrap();
+            if let Some(id) = message["result"]["sessionId"].as_str() {
+                return id.to_string();
+            }
+        }
+    }
+
+    fn prompt(&mut self, session_id: &str) {
+        let prompt = json!([{ "type": "text", "text": "finish" }]);
+        let params = json!({ "sessionId": session_id, "prompt": prompt });
+        self.request(2, "session/prompt", params);
+    }
+}
+
+fn silent_model() -> MockLlm {
+    MockLlm::serving(&[Turn::text("late").wait_for_disconnect(NEVER_MS)])
+}
+
+fn wait_for_a_request(model: &MockLlm) {
+    until("a request to the model", || {
+        (!model.requests().is_empty()).then_some(())
+    });
+}
+
+fn assert_gone(processes: &[FixtureProcess]) {
+    for process in processes {
+        assert!(!process.is_alive(), "{process:?} is alive");
+    }
+}
+
+fn assert_ended_on_request(fixture: &McpFixture) {
+    let processes = both(fixture);
+    assert_gone(&processes);
+    assert_eq!(fixture.processes("a.ended"), processes[..1]);
+}
+
+#[test]
+fn a_run_ends_its_servers() {
+    let model = MockLlm::serving(&[Turn::text("done")]);
+    let fixture = McpFixture::new();
+    let mut run = Host::run(&model.api_base_url(), &fixture.entry("a", "grandchild", ""));
+    run.assert_ends_with(0);
+    run.assert_terminal_status("completed");
+    assert_ended_on_request(&fixture);
+}
+
+#[test]
+fn an_error_before_the_prompt_ends_the_servers_of_a_run() {
+    let fixture = McpFixture::new();
+    let home = IsolatedHome::openai(NO_MODEL);
+    let args = run_args(&home);
+    std::fs::create_dir(home.path().join("events.jsonl")).unwrap();
+    let mut run = Host::start(home, &fixture.entry("a", "grandchild", ""), &args, None);
+    run.assert_ends_with(1);
+    assert_ended_on_request(&fixture);
+}
+
+#[test]
+fn a_signal_cancels_a_run_and_ends_its_servers() {
+    for_each_signal(|signal| {
+        let model = silent_model();
+        let fixture = McpFixture::new();
+        let mut run = Host::run(&model.api_base_url(), &fixture.entry("a", STUBBORN, ""));
+        wait_for_a_request(&model);
+        run.send(signal);
+        run.assert_ends_with(128 + signal);
+        run.assert_terminal_status("cancelled");
+        assert_gone(&both(&fixture));
+    });
+}
+
+#[test]
+fn a_signal_ends_a_run_whose_servers_are_starting() {
+    for_each_signal(|signal| {
+        let fixture = McpFixture::new();
+        let entry = fixture.entry("a", &format!("silent {STUBBORN}"), LONG_STARTUP);
+        let mut run = Host::run(NO_MODEL, &entry);
+        let processes = both(&fixture);
+        run.send(signal);
+        run.assert_ends_with(128 + signal);
+        assert!(!run.home.path().join("events.jsonl").exists());
+        processes.iter().for_each(FixtureProcess::wait_for_end);
+    });
+}
+
+#[test]
+fn more_signals_neither_shorten_nor_change_the_end_of_a_run() {
+    let model = silent_model();
+    let fixture = McpFixture::new();
+    let servers = fixture.entry("a", "grandchild ignore-eof report-term", "");
+    let mut run = Host::run(&model.api_base_url(), &servers);
+    wait_for_a_request(&model);
+    run.send(libc::SIGTERM);
+    fixture.wait_for("a.ended", 1);
+    for signal in SIGNALS {
+        run.send(signal);
+    }
+    run.assert_ends_with(128 + libc::SIGTERM);
+    let processes = both(&fixture);
+    assert_gone(&processes);
+    assert_eq!(fixture.processes("a.terminated"), processes[..1]);
+}
+
+#[test]
+fn a_signal_that_was_ignored_at_the_start_stays_ignored() {
+    for_each_signal(|signal| {
+        // Long enough for a signal that is not ignored to cancel the run.
+        let model = MockLlm::serving(&[Turn::text("done").delay_ms(2_000)]);
+        let fixture = McpFixture::new();
+        let entry = fixture.entry("a", "grandchild", "");
+        let mut run = Host::run_ignoring(Some(signal), &model.api_base_url(), &entry);
+        wait_for_a_request(&model);
+        run.send(signal);
+        run.assert_ends_with(0);
+        run.assert_terminal_status("completed");
+        assert_ended_on_request(&fixture);
+    });
+}
+
+#[test]
+fn a_run_goes_on_if_its_error_output_is_gone() {
+    let model = MockLlm::serving(&[Turn::text("").http_error(400)]);
+    let mut run = Host::run(&model.api_base_url(), "");
+    drop(run.process.stderr.take());
+    run.assert_ends_with(2);
+    run.assert_terminal_status("faulted");
+}
+
+#[test]
+fn without_servers_a_run_handles_only_an_interrupt() {
+    for_each_signal(|signal| {
+        let model = silent_model();
+        let mut run = Host::run(&model.api_base_url(), "");
+        wait_for_a_request(&model);
+        run.send(signal);
+        if signal == libc::SIGINT {
+            run.assert_ends_with(130);
+            run.assert_terminal_status("cancelled");
+        } else {
+            run.assert_is_killed_by(signal);
+        }
+    });
+}
+
+#[test]
+fn a_signal_ends_an_acp_host_and_its_servers() {
+    for_each_signal(|signal| {
+        let model = silent_model();
+        let fixture = McpFixture::new();
+        let mut host = Host::acp(&model.api_base_url(), &fixture.entry("a", STUBBORN, ""));
+        let mut client = AcpClient::of(&mut host);
+        client.new_session(host.workspace.path());
+        let session_id = client.session_id();
+        client.prompt(&session_id);
+        wait_for_a_request(&model);
+        host.send(signal);
+        fixture.wait_for("a.ended", 1);
+        // The server is stubborn, so these arrive before the end.
+        for later in SIGNALS {
+            host.send(later);
+        }
+        host.assert_ends_with(128 + signal);
+        assert_gone(&both(&fixture));
+    });
+}
+
+#[test]
+fn a_signal_ends_an_acp_host_whose_servers_are_starting() {
+    for_each_signal(|signal| {
+        let fixture = McpFixture::new();
+        let entry = fixture.entry("a", &format!("silent {STUBBORN}"), LONG_STARTUP);
+        let mut host = Host::acp(NO_MODEL, &entry);
+        let mut client = AcpClient::of(&mut host);
+        client.new_session(host.workspace.path());
+        let processes = both(&fixture);
+        host.send(signal);
+        host.assert_ends_with(128 + signal);
+        processes.iter().for_each(FixtureProcess::wait_for_end);
+    });
+}
+
+#[test]
+fn an_acp_host_that_ignores_a_hangup_ends_with_its_input() {
+    let fixture = McpFixture::new();
+    let entry = fixture.entry("a", "grandchild", "");
+    let home = IsolatedHome::openai(NO_MODEL);
+    let mut host = Host::start(home, &entry, "acp", Some(libc::SIGHUP));
+    let mut client = AcpClient::of(&mut host);
+    client.new_session(host.workspace.path());
+    client.session_id();
+    host.send(libc::SIGHUP);
+    drop(client.input);
+    host.assert_ends_with(0);
+    assert_ended_on_request(&fixture);
+}
+
+#[test]
+fn without_servers_a_signal_kills_an_acp_host() {
+    for_each_signal(|signal| {
+        let mut host = Host::acp(NO_MODEL, "");
+        let mut client = AcpClient::of(&mut host);
+        client.new_session(host.workspace.path());
+        client.session_id();
+        host.send(signal);
+        host.assert_is_killed_by(signal);
+    });
+}

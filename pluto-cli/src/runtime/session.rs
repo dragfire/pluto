@@ -134,7 +134,7 @@ impl ShutdownReport {
 pub struct RuntimeSession {
     runner: Arc<AgentRunner>,
     subagents: Option<SubagentRuntimeHandle>,
-    mcp: McpManager,
+    mcp: Arc<McpManager>,
     event_rx: Option<mpsc::Receiver<AgentEvent>>,
     input_rx: Option<mpsc::Receiver<AgentInput>>,
     cancel_tx: watch::Sender<bool>,
@@ -177,7 +177,7 @@ impl RuntimeSession {
         Self {
             runner: parts.runner,
             subagents: parts.subagents,
-            mcp: parts.mcp.manager,
+            mcp: Arc::new(parts.mcp.manager),
             event_rx: Some(parts.event_rx),
             input_rx: Some(parts.input_rx),
             cancel_tx: watch::Sender::new(false),
@@ -200,6 +200,10 @@ impl RuntimeSession {
 
     pub fn subagents(&self) -> Option<&SubagentRuntimeHandle> {
         self.subagents.as_ref()
+    }
+
+    pub fn mcp_servers(&self) -> &Arc<McpManager> {
+        &self.mcp
     }
 
     /// Takes the event channel's receiving half. `None` on a second call —

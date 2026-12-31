@@ -1861,8 +1861,8 @@ Domain `McpConnection` stdio connection creation in `mcp/rmcp_client.rs`:
       fixed names: `PATH`, `HOME`, `USER`, `LOGNAME`, `TMPDIR`, `TEMP`, `TMP`,
       `SHELL`, `LANG`, `TERM`, plus on Windows `SystemRoot`, `WINDIR`,
       `COMSPEC`, `PATHEXT`, `APPDATA`, and `LOCALAPPDATA` (needed by Node/npx
-      tooling). For `LC_*`: iterate parent env keys with exact `LC_` prefix
-      and copy (locale-only prefix, documented). For XDG: copy ONLY the three
+      tooling). For `LC_*`: copy ONLY the 13 standard locale names, because
+      people send other values through `ssh` as `LC_*`. For XDG: copy ONLY the three
       exact names `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME` (no
       open-ended `XDG_*` prefix such as `XDG_RUNTIME_DIR`). Never pass wildcard
       prefixes like `AWS_*`, `GITHUB_*`, or provider credential variables.

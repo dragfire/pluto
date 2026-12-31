@@ -62,13 +62,14 @@ pub struct AcpServeOptions {
     pub mcp: McpRuntimeInput,
 }
 
-/// Serve ACP over the process stdio transport until stdin closes.
+/// Serve ACP over the process stdio transport until stdin closes or `stop`
+/// resolves. Both end all sessions first.
 ///
 /// Standard output is owned by the ACP transport. Callers must direct all
 /// logging and diagnostics to stderr or files before invoking this function.
-pub async fn serve(options: AcpServeOptions) -> anyhow::Result<()> {
+pub async fn serve(options: AcpServeOptions, stop: impl Future<Output = ()>) -> anyhow::Result<()> {
     PlutoAcpAgent::new(options)
-        .connect_to(agent_client_protocol::Stdio::new())
+        .serve_until(agent_client_protocol::Stdio::new(), stop)
         .await?;
     Ok(())
 }
@@ -86,15 +87,27 @@ impl PlutoAcpAgent {
     pub fn new(options: AcpServeOptions) -> Self {
         Self { options }
     }
+
+    async fn serve_until(
+        self,
+        client: impl ConnectTo<Agent>,
+        stop: impl Future<Output = ()>,
+    ) -> AcpResult<()> {
+        let state = Arc::new(AcpState::new(self.options));
+        let outcome = tokio::select! {
+            outcome = build_agent(Arc::clone(&state)).connect_to(client) => outcome,
+            () = stop => Ok(()),
+        };
+        // `on_close` does not run if the transport fails, and does not finish if
+        // `stop` resolves meanwhile.
+        state.shutdown().await;
+        outcome
+    }
 }
 
 impl ConnectTo<Client> for PlutoAcpAgent {
     async fn connect_to(self, client: impl ConnectTo<Agent>) -> AcpResult<()> {
-        let state = Arc::new(AcpState::new(self.options));
-        let outcome = build_agent(Arc::clone(&state)).connect_to(client).await;
-        // `on_close` does not run if the transport fails.
-        state.shutdown().await;
-        outcome
+        self.serve_until(client, std::future::pending()).await
     }
 }
 

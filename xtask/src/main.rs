@@ -107,6 +107,8 @@ const FAST: &[Step] = &[
             "resume_workspace_scope",
             "--test",
             "background_headless",
+            "--test",
+            "mcp_process",
         ],
     ),
     cargo(
