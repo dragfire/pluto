@@ -134,5 +134,11 @@ fn stages(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, end_to_end, stages);
+fn program_status(c: &mut Criterion) {
+    c.bench_function("program-status/unchanged", |bencher| {
+        bencher.iter(|| pluto_cli::ui::profile::profile_program_status_workload(black_box(10_000)));
+    });
+}
+
+criterion_group!(benches, end_to_end, stages, program_status);
 criterion_main!(benches);

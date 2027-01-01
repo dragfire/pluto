@@ -1,7 +1,7 @@
 //! The pre-build decision screen for project MCP servers.
 
 use std::collections::BTreeSet;
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Stdout};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -14,6 +14,8 @@ use pluto_engine::mcp::{
     HttpServer, McpServerConfig, McpTransport, McpTransportKind, StdioServer, ValueSource,
 };
 use pluto_engine::visible::{visible_argument, visible_text};
+use pluto_tui::backend::{Backend, ClearMode, CrosstermBackend, TerminalCommand};
+use pluto_tui::program_status::{Kind, State};
 use pluto_tui::render::{Attributes, Region, RenderLine, encode_line};
 use pluto_tui::text::{styled, wrap_text};
 use pluto_tui::theme::Theme;
@@ -627,10 +629,13 @@ async fn prompt_loop(
 ) -> Result<ProjectTrustPromptResult> {
     let mut state = PromptState::new(servers, Instant::now());
     let mut events = EventStream::new();
+    // Dropping it clears the status, whichever way the prompt ends.
+    let mut backend = CrosstermBackend::new();
+    report_blocked(&mut backend);
     loop {
         let (width, height) =
             crossterm::terminal::size().context("could not read terminal size")?;
-        draw(&mut state, width, height, theme)?;
+        draw(&mut backend, &mut state, width, height, theme)?;
         tokio::select! {
             signal = end_signals.received() => return Ok(ProjectTrustPromptResult::Interrupted(signal.exit_code())),
             event = events.next() => {
@@ -646,10 +651,22 @@ async fn prompt_loop(
     }
 }
 
-fn draw(state: &mut PromptState, width: u16, height: u16, theme: &Theme) -> Result<()> {
-    use pluto_tui::backend::{Backend, ClearMode, CrosstermBackend, TerminalCommand};
+fn report_blocked(backend: &mut CrosstermBackend<Stdout>) {
+    let sent = crate::ui::program_status::report(State::Blocked(Kind::Permission))
+        .map_err(std::io::Error::other)
+        .and_then(|report| backend.program_status(report));
+    if let Err(error) = sent {
+        tracing::debug!(%error, "could not send terminal program status");
+    }
+}
 
-    let mut backend = CrosstermBackend::new();
+fn draw(
+    backend: &mut CrosstermBackend<Stdout>,
+    state: &mut PromptState,
+    width: u16,
+    height: u16,
+    theme: &Theme,
+) -> Result<()> {
     backend.command(TerminalCommand::MoveTo { column: 0, row: 0 })?;
     backend.command(TerminalCommand::Clear(ClearMode::FromCursorDown))?;
     for (row, line) in state.render(width, height, theme).into_iter().enumerate() {

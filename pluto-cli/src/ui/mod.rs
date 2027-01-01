@@ -28,6 +28,7 @@ pub mod overlay;
 pub mod permissions_picker;
 pub mod plan;
 pub mod profile;
+pub(crate) mod program_status;
 pub mod provider_setup;
 pub mod screen;
 pub mod session_picker;

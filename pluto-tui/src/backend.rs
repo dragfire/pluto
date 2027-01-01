@@ -92,14 +92,14 @@ pub trait Backend {
 #[derive(Debug)]
 pub struct CrosstermBackend<W: Write> {
     out: BufWriter<W>,
+    synchronized: bool,
+    status: Option<crate::program_status::Report>,
 }
 
 impl CrosstermBackend<std::io::Stdout> {
     /// Production: bound to the real terminal.
     pub fn new() -> Self {
-        Self {
-            out: BufWriter::new(std::io::stdout()),
-        }
+        Self::with_writer(std::io::stdout())
     }
 }
 
@@ -115,6 +115,42 @@ impl<W: Write> CrosstermBackend<W> {
     pub fn with_writer(writer: W) -> Self {
         Self {
             out: BufWriter::new(writer),
+            synchronized: false,
+            status: None,
+        }
+    }
+
+    /// Emit outside a frame transaction, retaining cleanup for unwinding exits.
+    pub fn program_status(&mut self, report: crate::program_status::Report) -> std::io::Result<()> {
+        if self.synchronized {
+            return Err(std::io::Error::other(
+                "status requested during synchronized update",
+            ));
+        }
+        self.status = Some(report);
+        if let Some(report) = &self.status {
+            self.out.write_all(report.as_bytes())?;
+        }
+        self.out.flush()
+    }
+
+    pub fn clear_program_status(&mut self) -> std::io::Result<()> {
+        if let Some(report) = self.status.take() {
+            if self.synchronized {
+                self.out.write_all(b"\x1b[?2026l")?;
+                self.synchronized = false;
+            }
+            self.out.write_all(report.clear_bytes())?;
+            self.out.flush()?;
+        }
+        Ok(())
+    }
+}
+
+impl<W: Write> Drop for CrosstermBackend<W> {
+    fn drop(&mut self) {
+        if let Err(error) = self.clear_program_status() {
+            tracing::debug!(%error, "could not clear terminal program status");
         }
     }
 }
@@ -135,10 +171,12 @@ impl<W: Write> Backend for CrosstermBackend<W> {
         use crossterm::{cursor, queue, terminal};
         match command {
             TerminalCommand::BeginSynchronizedUpdate => {
+                self.synchronized = true;
                 queue!(self.out, terminal::BeginSynchronizedUpdate)?
             }
             TerminalCommand::EndSynchronizedUpdate => {
-                queue!(self.out, terminal::EndSynchronizedUpdate)?
+                queue!(self.out, terminal::EndSynchronizedUpdate)?;
+                self.synchronized = false;
             }
             TerminalCommand::HideCursor => queue!(self.out, cursor::Hide)?,
             TerminalCommand::ShowCursor => queue!(self.out, cursor::Show)?,
@@ -205,7 +243,7 @@ mod encoder_tests {
             backend.write(line).unwrap();
         }
         backend.flush().unwrap();
-        let bytes = backend.out.into_inner().unwrap();
+        let bytes = std::mem::take(backend.out.get_mut());
         String::from_utf8_lossy(&bytes).into_owned()
     }
 

@@ -1,5 +1,5 @@
 use pluto_tui::input::translate_key;
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -286,6 +286,10 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
         initial_selection,
         cli_state,
     );
+    let report_status = std::io::stdout().is_terminal();
+    if report_status {
+        host.renderer.report_status(&state);
+    }
     if let Err(error) = host
         .renderer
         .render(&mut state, width, height, FrameRequest::Update)
@@ -384,6 +388,10 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
         let mut pending_model_refresh: Option<pluto_engine::models::RefreshReport> = None;
 
         loop {
+            // This boundary also runs after branches that defer or omit a frame.
+            if report_status {
+                host.renderer.report_status(&state);
+            }
             let resize_deadline = host
                 .renderer
                 .resize_deadline()
@@ -620,6 +628,8 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
         Ok::<(), anyhow::Error>(())
     }
     .await;
+
+    host.renderer.finish_status();
 
     // Runs whether the loop above returned via `Quit` or an error: either way
     // the actor/bridge/tick tasks this function spawned need a defined end

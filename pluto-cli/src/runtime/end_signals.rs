@@ -1,5 +1,4 @@
-//! The signals that end a host in an orderly way while it runs MCP servers.
-//! Their default effect would leave the servers behind.
+//! Signals that end a host while allowing terminal and server cleanup.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -80,15 +79,14 @@ fn is_ignored(signal: i32) -> bool {
 /// change nothing.
 #[derive(Debug, Clone)]
 pub(super) struct EndSignals {
-    /// `None` without servers: then no signal has been touched.
+    /// `None` when the host does not request orderly signal cleanup.
     first: Option<watch::Receiver<Option<EndSignal>>>,
 }
 
 impl EndSignals {
-    /// Call it once, before any server starts. Without servers it does nothing.
-    pub fn listen(starts_mcp_servers: bool) -> Self {
-        // No local server can run on other systems.
-        if !starts_mcp_servers || cfg!(not(unix)) {
+    /// Call once before starting resources that need cleanup on signals.
+    pub fn listen(requires_cleanup: bool) -> Self {
+        if !requires_cleanup || cfg!(not(unix)) {
             return Self { first: None };
         }
         let (sender, first) = watch::channel(None);

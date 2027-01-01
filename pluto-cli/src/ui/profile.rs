@@ -39,6 +39,32 @@ use pluto_tui::render::{Region, RenderFrame, RenderIntent, RenderLine, ReplaySco
 use pluto_tui::term::VirtualTerminal;
 use pluto_tui::theme::{Theme, ThemeCatalog};
 
+/// Repeated unchanged states through the production status comparison and backend.
+pub fn profile_program_status_workload(iterations: usize) -> Result<()> {
+    let registry = builtin_registry(
+        &ThemeCatalog::load(std::path::Path::new(".")),
+        &std::collections::BTreeMap::new(),
+        &[],
+    )?;
+    let mut state = UiState::new(Arc::new(registry));
+    let mut renderer = ActiveRenderer::with_backend(
+        pluto_tui::backend::CrosstermBackend::with_writer(std::io::sink()),
+        Theme::dark(),
+        80,
+        24,
+        Position::new(0, 0),
+        None,
+    );
+    renderer.report_status(&state);
+    state.reduce(UiEvent::Paste("profile status".into()));
+    state.reduce(UiEvent::Key(Key::Enter));
+    renderer.report_status(&state);
+    for _ in 0..iterations {
+        renderer.report_status(std::hint::black_box(&state));
+    }
+    Ok(())
+}
+
 fn set_input_with_registry(
     screen: &mut Screen,
     input: impl Into<String>,

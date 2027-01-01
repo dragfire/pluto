@@ -506,9 +506,33 @@ impl TmuxSession {
         spec: LaunchSpec<'_>,
         ui_experiments: &str,
     ) -> Result<Self, String> {
+        Self::start_with_recording(home, spec, ui_experiments, None)
+    }
+
+    /// Attach tmux's raw output pipe before allowing Pluto to start.
+    pub fn start_recording(
+        home: IsolatedHome,
+        spec: LaunchSpec<'_>,
+        output: &Path,
+    ) -> Result<Self, String> {
+        Self::start_with_recording(home, spec, "", Some(output))
+    }
+
+    fn start_with_recording(
+        home: IsolatedHome,
+        spec: LaunchSpec<'_>,
+        ui_experiments: &str,
+        output: Option<&Path>,
+    ) -> Result<Self, String> {
         let launch_id = NEXT_SOCKET.fetch_add(1, Ordering::Relaxed);
         let status_path = home.path().join(format!("pluto-exit-status-{launch_id}"));
         let command = tmux_launch_command(home.path(), &spec, ui_experiments, &status_path);
+        let gate = format!("pluto-output-ready-{launch_id}");
+        let command = if output.is_some() {
+            format!("tmux wait-for {}; {command}", shell_quote(&gate))
+        } else {
+            command
+        };
         let socket = format!("pluto-test-{}-{}", std::process::id(), launch_id);
         let mut session = Self {
             permitted_failures: std::sync::Mutex::new(Vec::new()),
@@ -549,6 +573,16 @@ impl TmuxSession {
             .ok_or_else(|| format!("tmux reported no window/pane id: {ids:?}"))?;
         session.window = window.to_string();
         session.pane = pane.to_string();
+        if let Some(output) = output {
+            session.run_checked(&[
+                "pipe-pane",
+                "-O",
+                "-t",
+                &session.pane,
+                &format!("cat > {}", shell_quote_path(output)),
+            ])?;
+            session.run_checked(&["wait-for", "-S", &gate])?;
+        }
         Ok(session)
     }
 

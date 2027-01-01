@@ -11,6 +11,9 @@ use pluto_tui::geometry::{Position, Size, inline_content_width};
 use pluto_tui::render::{FrameOutcome, ReflowOutcome, RenderFrame, RenderIntent};
 use pluto_tui::theme::Theme;
 
+#[cfg(test)]
+mod program_status_tests;
+
 /// The active render pipeline. Built from the new `FrameCompiler` +
 /// `FrameDriver` path only.
 ///
@@ -38,6 +41,7 @@ pub(crate) struct ActiveRenderer<B: Backend = CrosstermBackend<std::io::Stdout>>
     /// terminal. Settled history is append-only, so ordinary frames can skip
     /// formatting it until one of these facts changes.
     rendered_history: Option<RenderedHistory>,
+    last_status: Option<pluto_tui::program_status::State>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -292,6 +296,32 @@ impl ActiveRenderer<CrosstermBackend<std::io::Stdout>> {
     }
 }
 
+impl<W: std::io::Write> ActiveRenderer<CrosstermBackend<W>> {
+    pub(crate) fn report_status(&mut self, state: &UiState) {
+        let status = crate::ui::program_status::status(state);
+        if self.last_status == Some(status) {
+            return;
+        }
+        let report = match crate::ui::program_status::report(status) {
+            Ok(report) => report,
+            Err(error) => {
+                tracing::debug!(%error, "could not encode terminal program status");
+                return;
+            }
+        };
+        match self.driver.backend_mut().program_status(report) {
+            Ok(()) => self.last_status = Some(status),
+            Err(error) => tracing::debug!(%error, "could not send terminal program status"),
+        }
+    }
+
+    pub(super) fn finish_status(&mut self) {
+        if let Err(error) = self.driver.backend_mut().clear_program_status() {
+            tracing::debug!(%error, "could not clear terminal program status");
+        }
+    }
+}
+
 impl<B: Backend<Error = std::io::Error>> ActiveRenderer<B> {
     /// Build one over a given backend.
     ///
@@ -316,6 +346,7 @@ impl<B: Backend<Error = std::io::Error>> ActiveRenderer<B> {
             resize_reflow_max_rows,
             reconstruction_entries: 0,
             rendered_history: None,
+            last_status: None,
         }
     }
 

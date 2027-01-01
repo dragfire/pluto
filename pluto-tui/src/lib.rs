@@ -8,6 +8,7 @@ pub mod geometry;
 pub mod input;
 #[cfg(feature = "markdown")]
 pub mod markdown;
+pub mod program_status;
 pub mod render;
 pub mod sanitize;
 pub mod term;

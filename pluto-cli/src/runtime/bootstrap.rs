@@ -55,7 +55,7 @@ struct ProjectMcpContext<'a> {
     can_prompt: bool,
     may_start: bool,
     theme: &'a Theme,
-    end_signals: &'a mut Option<EndSignals>,
+    end_signals: &'a EndSignals,
 }
 
 async fn project_mcp_input(context: ProjectMcpContext<'_>) -> Result<ProjectMcpAdmission> {
@@ -103,40 +103,31 @@ async fn project_mcp_input(context: ProjectMcpContext<'_>) -> Result<ProjectMcpA
         })
         .collect::<BTreeSet<_>>();
     let needs_prompt = can_prompt && !pending_names.is_empty();
-    if end_signals.is_none() && needs_prompt {
-        *end_signals = Some(EndSignals::listen(true));
-    }
-    if needs_prompt {
-        let signals = end_signals
-            .as_ref()
-            .context("MCP approval needs an active signal listener")?;
-        if let Some(prompt) =
-            super::project_mcp::prompt(project.servers(), &pending_names, theme, signals).await?
-        {
-            match prompt {
-                super::project_mcp::ProjectTrustPromptResult::Interrupted(code) => {
-                    return Ok(ProjectMcpAdmission::Exit(code));
-                }
-                super::project_mcp::ProjectTrustPromptResult::Chosen(decisions) => {
-                    apply_project_trust_decisions(
-                        &project,
-                        decisions,
-                        &workspace_name,
-                        &mut approved,
-                        session_approvals,
-                        |updates| {
-                            CliState::record_mcp_project_trust(state_path, &workspace_name, updates)
-                        },
-                    )?;
-                }
+    if needs_prompt
+        && let Some(prompt) =
+            super::project_mcp::prompt(project.servers(), &pending_names, theme, end_signals)
+                .await?
+    {
+        match prompt {
+            super::project_mcp::ProjectTrustPromptResult::Interrupted(code) => {
+                return Ok(ProjectMcpAdmission::Exit(code));
+            }
+            super::project_mcp::ProjectTrustPromptResult::Chosen(decisions) => {
+                apply_project_trust_decisions(
+                    &project,
+                    decisions,
+                    &workspace_name,
+                    &mut approved,
+                    session_approvals,
+                    |updates| {
+                        CliState::record_mcp_project_trust(state_path, &workspace_name, updates)
+                    },
+                )?;
             }
         }
     }
     let input =
         McpRuntimeInput::with_project(&config.mcp, project, approved)?.with_enabled(may_start);
-    if end_signals.is_none() && may_start && input.starts_servers() {
-        *end_signals = Some(EndSignals::listen(true));
-    }
     Ok(ProjectMcpAdmission::Ready(input))
 }
 
@@ -417,6 +408,7 @@ pub(super) async fn run(args: Vec<String>) -> Result<i32> {
         let refresh_service =
             super::models::refresh_service(&config, layout.models(), &credentials)?;
 
+        let end_signals = end_signals.get_or_insert_with(|| EndSignals::listen(true));
         let mcp = match project_mcp_input(ProjectMcpContext {
             config: &config,
             workspace: &workspace,
@@ -429,7 +421,7 @@ pub(super) async fn run(args: Vec<String>) -> Result<i32> {
                 && std::io::stdout().is_terminal(),
             may_start: mock_mode.is_none(),
             theme: &initial_theme,
-            end_signals: &mut end_signals,
+            end_signals,
         })
         .await?
         {
@@ -439,11 +431,6 @@ pub(super) async fn run(args: Vec<String>) -> Result<i32> {
 
         runtime_options = runtime_options.with_mcp(mcp.clone());
         let starts_servers = runtime_options.starts_mcp_servers();
-        if end_signals.is_none() && starts_servers {
-            end_signals = Some(EndSignals::listen(true));
-        }
-        let no_server_signals = EndSignals::listen(false);
-        let end_signals = end_signals.as_ref().unwrap_or(&no_server_signals);
         let notice = if starts_servers {
             mcp.startup_notice()
         } else {
@@ -1389,7 +1376,6 @@ mod tests {
         )
         .expect("save project approval");
         let mut session_approvals = BTreeSet::new();
-        let mut end_signals = None;
         let theme = Theme::dark();
 
         let ProjectMcpAdmission::Ready(input) = project_mcp_input(ProjectMcpContext {
@@ -1401,7 +1387,7 @@ mod tests {
             can_prompt: false,
             may_start: false,
             theme: &theme,
-            end_signals: &mut end_signals,
+            end_signals: &super::EndSignals::listen(false),
         })
         .await
         .expect("mock project MCP input") else {
@@ -1411,6 +1397,5 @@ mod tests {
         assert!(!input.starts_servers());
         assert_eq!(input.startup_notice(), None);
         assert_eq!(input.untrusted_project_servers().count(), 0);
-        assert!(end_signals.is_none());
     }
 }

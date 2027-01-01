@@ -43,21 +43,46 @@ fn launch(home: &IsolatedHome, workspace: &Path) -> TmuxSession {
 
 /// Runs a shell command in the process first.
 fn launch_after(command: &str, home: &IsolatedHome, workspace: &Path) -> TmuxSession {
+    start(command, home, workspace, None)
+}
+
+/// Also writes all that the terminal gets to a file.
+fn launch_recording(home: &IsolatedHome, workspace: &Path, output: &Path) -> TmuxSession {
+    start("", home, workspace, Some(output))
+}
+
+/// The program status reports in a recording, without their fixed texts.
+fn reported_states(output: &Path) -> Vec<String> {
+    let bytes = std::fs::read(output).unwrap();
+    let text = String::from_utf8_lossy(&bytes);
+    let reports = text.split("\x1b]7501;state=").skip(1);
+    reports
+        .map(|report| report.split_once(":app=pluto").unwrap().0.to_string())
+        .collect()
+}
+
+fn start(
+    command: &str,
+    home: &IsolatedHome,
+    workspace: &Path,
+    output: Option<&Path>,
+) -> TmuxSession {
     let host = std::env::current_exe().unwrap().display().to_string();
     let script = format!("{command}\nexec \"$@\"");
     let mut args = ["-c", &script, "sh", &host].map(String::from).to_vec();
     args.extend(HOST_ARGS.map(String::from));
-    TmuxSession::start(
-        home.clone(),
-        LaunchSpec {
-            binary: Path::new("/bin/sh"),
-            args,
-            workspace,
-            width: 100,
-            height: 30,
-            linger_after_exit: true,
-        },
-    )
+    let spec = LaunchSpec {
+        binary: Path::new("/bin/sh"),
+        args,
+        workspace,
+        width: 100,
+        height: 30,
+        linger_after_exit: true,
+    };
+    match output {
+        Some(output) => TmuxSession::start_recording(home.clone(), spec, output),
+        None => TmuxSession::start(home.clone(), spec),
+    }
     .expect("start the host")
 }
 
@@ -301,13 +326,17 @@ fn escape_skips_project_servers_and_continues_the_session() {
     let workspace = tempfile::tempdir().unwrap();
     write_project(workspace.path(), &fixture, "/bin/sh");
     let home = home(NO_MODEL, "", "");
-    let session = launch(&home, workspace.path());
+    let output = home.path().join("raw-output");
+    let session = launch_recording(&home, workspace.path(), &output);
     wait_for_project_prompt(&session, "/bin/sh");
     wait_until_project_prompt_takes_keys(&session);
+    assert_eq!(reported_states(&output), ["blocked:kind=permission"]);
     session.send_escape().unwrap();
     wait_for_composer(&session);
     assert_eq!(fixture.processes("docs.server"), []);
     quit(&session);
+    let states = ["blocked:kind=permission", "clear", "idle", "clear"];
+    assert_eq!(reported_states(&output), states);
 }
 
 #[test]
@@ -319,7 +348,8 @@ fn a_signal_during_project_approval_restores_the_terminal() {
     let workspace = tempfile::tempdir().unwrap();
     write_project(workspace.path(), &fixture, "/bin/sh");
     let home = home(NO_MODEL, "", "");
-    let session = launch(&home, workspace.path());
+    let output = home.path().join("raw-output");
+    let session = launch_recording(&home, workspace.path(), &output);
     wait_for_project_prompt(&session, "/bin/sh");
     send(home.path(), libc::SIGTERM).unwrap();
     assert_eq!(session.wait_for_exit(TIMEOUT), Ok(128 + libc::SIGTERM));
@@ -333,6 +363,8 @@ fn a_signal_during_project_approval_restores_the_terminal() {
         .unwrap();
     let settings = String::from_utf8(settings.stdout).unwrap();
     assert!(settings.contains(" icanon"), "{settings}");
+    let states = ["blocked:kind=permission", "clear"];
+    assert_eq!(reported_states(&output), states);
 }
 
 #[test]
@@ -505,7 +537,7 @@ fn a_signal_ends_a_session_whose_servers_are_starting() {
 }
 
 #[test]
-fn without_servers_every_signal_keeps_its_effect() {
+fn without_servers_every_signal_cleans_up_the_tui() {
     if !require_tmux("signals without MCP servers") {
         return;
     }
@@ -516,7 +548,7 @@ fn without_servers_every_signal_keeps_its_effect() {
         wait_for_composer(&session);
         send(home.path(), signal).unwrap();
         assert_eq!(session.wait_for_exit(TIMEOUT), Ok(128 + signal));
-        assert_eq!(returned_code(home.path()), None);
+        assert_eq!(returned_code(home.path()), Some(128 + signal));
     });
 }
 

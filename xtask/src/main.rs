@@ -23,7 +23,8 @@ mod terminal_compare;
 /// the production encoder into a bare pane, to measure the terminal behaviours
 /// `VirtualTerminal` claims. It belongs here because it needs tmux, not because
 /// it is slow.
-const CLI_TERMINAL_TESTS: [&str; 8] = [
+const CLI_TERMINAL_TESTS: [&str; 9] = [
+    "tmux_program_status",
     "tmux_access",
     "tmux_interrupts",
     "tmux_mcp",

@@ -19,6 +19,13 @@ pub enum BusyState {
     Cancelling,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TurnOutcome {
+    Idle,
+    Done,
+    Error,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TurnState {
     tick: usize,
@@ -27,6 +34,7 @@ pub(crate) struct TurnState {
     /// long time before emitting the first reasoning chunk.
     reasoning_started_tick: Option<usize>,
     busy: BusyState,
+    outcome: TurnOutcome,
     /// Turn-relative tick of the latest provider chunk or model-request start.
     /// A request restart after child waiting refreshes this clock; tools and
     /// child lifecycle events do not, so a quiet model wait remains visible.
@@ -39,6 +47,7 @@ impl TurnState {
             tick: 0,
             reasoning_started_tick: None,
             busy: BusyState::Idle,
+            outcome: TurnOutcome::Idle,
             model_updated_tick: None,
         }
     }
@@ -61,6 +70,10 @@ impl TurnState {
         self.busy
     }
 
+    pub(crate) fn outcome(&self) -> TurnOutcome {
+        self.outcome
+    }
+
     #[cfg(test)]
     pub(crate) fn set_busy(&mut self, busy: BusyState) {
         self.busy = busy;
@@ -81,13 +94,15 @@ impl TurnState {
     }
 
     pub(crate) fn begin_turn(&mut self) {
+        self.outcome = TurnOutcome::Idle;
         self.tick = 0;
         self.reasoning_started_tick = None;
         self.model_updated_tick = None;
         self.busy = BusyState::Busy;
     }
 
-    pub(crate) fn finish_turn(&mut self) {
+    pub(crate) fn finish_turn(&mut self, outcome: TurnOutcome) {
+        self.outcome = outcome;
         self.reasoning_started_tick = None;
         self.model_updated_tick = None;
         self.busy = BusyState::Idle;
@@ -148,7 +163,7 @@ impl Screen {
 mod tests {
     use std::time::Duration;
 
-    use super::{BusyState, TurnState};
+    use super::{BusyState, TurnOutcome, TurnState};
     use crate::ui::contract::TICK_INTERVAL;
 
     #[test]
@@ -202,7 +217,7 @@ mod tests {
         assert_eq!(turn.busy(), BusyState::Cancelling);
         assert_eq!(turn.tick(), 1);
 
-        turn.finish_turn();
+        turn.finish_turn(TurnOutcome::Idle);
 
         assert_eq!(turn.busy(), BusyState::Idle);
         assert_eq!(turn.reasoning_started(), None);

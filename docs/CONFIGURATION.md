@@ -22,6 +22,14 @@ migrate` prints what such a file would grant, and imports it with `--yes`.
 Everything in the file is optional; this document is the reference for what
 the template summarizes.
 
+## Terminal status
+
+The TUI reports its state using OSC 7501 when stdout is a terminal.
+Supporting terminals can show idle, working, approval, setup, completion, and failure.
+Reports contain only fixed messages. User and model text is never sent.
+Reports are cleared on exit. Other terminals ignore them. There is no setting.
+`pluto run` and `pluto acp` do not send these reports.
+
 ## Providers and models
 
 A `[providers.<name>]` section is an **endpoint**: where to reach an

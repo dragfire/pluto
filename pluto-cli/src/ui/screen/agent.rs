@@ -9,6 +9,7 @@ use crate::ui::plan::{PlanExtractError, extract_plan_artifact};
 use crate::ui::toolview;
 
 use super::Screen;
+use super::turn::TurnOutcome;
 use crate::ui::transcript::{ActivityDetail, ActivityState, LiveContent, ToolCallPreparation};
 
 impl Screen {
@@ -157,9 +158,10 @@ impl Screen {
             | AgentEvent::AgentSwitchQueued { .. }
             | AgentEvent::AgentSwitchRejected { .. } => {}
             AgentEvent::Subagent { .. } => {}
-            AgentEvent::BudgetExhausted { kind, limit, usage } => {
-                self.cement_terminal(LiveContent::BudgetExhausted { kind, limit, usage })
-            }
+            AgentEvent::BudgetExhausted { kind, limit, usage } => self.cement_terminal(
+                LiveContent::BudgetExhausted { kind, limit, usage },
+                TurnOutcome::Done,
+            ),
             AgentEvent::BudgetWarning(warning) => self
                 .transcript
                 .cement(LiveContent::Notice(warning.message().to_string())),
@@ -318,7 +320,7 @@ impl Screen {
         self.context.finish_compaction();
         self.end_turn();
         self.settle_task_list_if_ready();
-        self.turn.finish_turn();
+        self.turn.finish_turn(TurnOutcome::Done);
         self.settle_approval_after_root_turn();
     }
 
@@ -327,7 +329,7 @@ impl Screen {
         self.end_turn();
         self.transcript
             .cement(LiveContent::Notice("Interrupted by user".to_string()));
-        self.turn.finish_turn();
+        self.turn.finish_turn(TurnOutcome::Idle);
         self.settle_approval_after_root_turn();
     }
 
@@ -339,7 +341,7 @@ impl Screen {
     /// whether they survive their own recovery is the inconsistency this pair
     /// exists to remove.
     pub fn on_error(&mut self, message: String) {
-        self.cement_terminal(LiveContent::Error(message));
+        self.cement_terminal(LiveContent::Error(message), TurnOutcome::Error);
     }
 
     /// A notice ends the turn, so it clears the same in-flight state
@@ -348,7 +350,7 @@ impl Screen {
     /// aborted without ever reporting a result would otherwise keep rendering
     /// as running under a turn that is over.
     pub fn on_notice(&mut self, message: String) {
-        self.cement_terminal(LiveContent::Notice(message));
+        self.cement_terminal(LiveContent::Notice(message), TurnOutcome::Done);
     }
 
     /// Deliberately not `cement_terminal`: a progress message (including a
@@ -365,12 +367,12 @@ impl Screen {
     /// The one path every terminal turn-status event takes. Extracted so a
     /// variant that renders differently cannot also clear differently: what a
     /// turn ending normally clears is a routing decision, not a rendering one.
-    fn cement_terminal(&mut self, content: LiveContent) {
+    fn cement_terminal(&mut self, content: LiveContent, outcome: TurnOutcome) {
         self.context.finish_compaction();
         self.settle_live_region();
         self.transcript.cement(content);
         self.transcript.end_turn_dispatch();
-        self.turn.finish_turn();
+        self.turn.finish_turn(outcome);
         self.settle_approval_after_root_turn();
     }
 
