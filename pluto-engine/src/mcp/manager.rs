@@ -15,9 +15,9 @@ use super::process::ServerProcess;
 use super::rmcp_client::{connect_http, connect_streams};
 use super::secrets::KnownSecrets;
 use super::{
-    EnvVarName, HttpServer, McpConfig, McpConnection, McpError, McpServerConfig, McpServerError,
-    McpServerFailure, McpServerSet, McpServerSource, McpSession, McpTransport, McpTransportKind,
-    StdioServer, merge_sources,
+    EnvVarName, HttpServer, McpConfig, McpConnection, McpError, McpFingerprintError,
+    McpProjectConfig, McpServerConfig, McpServerError, McpServerFailure, McpServerSet,
+    McpServerSource, McpSession, McpTransport, McpTransportKind, StdioServer, merge_sources,
 };
 use crate::credentials::SecretString;
 use crate::tools::NamespaceId;
@@ -31,12 +31,10 @@ const STDERR_WAIT: Duration = Duration::from_millis(200);
 /// The servers of one runtime, as its host knows them. The default has none.
 #[derive(Debug, Clone, Default)]
 pub struct McpRuntimeInput {
-    /// Without it nothing is started and no failure is reported.
-    pub enabled: bool,
-    pub servers: McpServerSet,
-    /// What the entries of the user name, also those that are not started. It
-    /// can be a secret, so `bash` must not see it.
-    pub named_variables: BTreeSet<EnvVarName>,
+    enabled: bool,
+    servers: McpServerSet,
+    named_variables: BTreeSet<EnvVarName>,
+    untrusted: Vec<UntrustedServer>,
 }
 
 impl From<&McpConfig> for McpRuntimeInput {
@@ -45,11 +43,88 @@ impl From<&McpConfig> for McpRuntimeInput {
             enabled: config.enabled,
             servers: merge_sources([(McpServerSource::GlobalConfig, config.servers())]),
             named_variables: config.named_variables(),
+            untrusted: Vec::new(),
         }
     }
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct UntrustedServer {
+    pub(super) name: String,
+    pub(super) transport: McpTransportKind,
+}
+
 impl McpRuntimeInput {
+    /// Admits project servers only when their in-memory configuration matches
+    /// an approval bound to the same server name.
+    pub fn with_project(
+        config: &McpConfig,
+        project: McpProjectConfig,
+        approved: impl IntoIterator<Item = (String, String)>,
+    ) -> Result<Self, McpFingerprintError> {
+        let approved: BTreeSet<_> = approved.into_iter().collect();
+        let (global_servers, global_failures) = config.servers();
+        let all = merge_sources([
+            (
+                McpServerSource::GlobalConfig,
+                (global_servers, global_failures),
+            ),
+            (
+                McpServerSource::ProjectFile,
+                (project.servers().to_vec(), project.failures().to_vec()),
+            ),
+        ]);
+        let mut servers = Vec::new();
+        let mut untrusted = Vec::new();
+        let mut named_variables = config.named_variables();
+        for (source, server) in all.servers {
+            match source {
+                McpServerSource::GlobalConfig => servers.push((source, server)),
+                McpServerSource::ProjectFile => {
+                    let name = server.key().as_str().to_string();
+                    let fingerprint = server.trust_fingerprint()?;
+                    let is_approved = approved.contains(&(name.clone(), fingerprint));
+                    if is_approved {
+                        named_variables.extend(server.named_variables());
+                    }
+                    if is_approved || !server.enabled() {
+                        servers.push((source, server));
+                    } else {
+                        untrusted.push(UntrustedServer {
+                            name,
+                            transport: server.transport().kind(),
+                        });
+                    }
+                }
+                McpServerSource::AcpSession => {
+                    named_variables.extend(server.named_variables());
+                    servers.push((source, server));
+                }
+            }
+        }
+        Ok(Self {
+            enabled: config.enabled,
+            servers: McpServerSet {
+                servers,
+                failures: all.failures,
+            },
+            named_variables,
+            untrusted,
+        })
+    }
+
+    /// Restricts this input without overriding a disabled MCP configuration.
+    pub fn with_enabled(mut self, enabled: bool) -> Self {
+        self.enabled &= enabled;
+        self
+    }
+
+    pub fn untrusted_project_servers(&self) -> impl Iterator<Item = (&str, McpTransportKind)> {
+        self.untrusted
+            .iter()
+            .map(|server| (server.name.as_str(), server.transport))
+    }
+
     /// The variables to keep from `bash`.
     pub(crate) fn hidden_variables(&self) -> impl Iterator<Item = String> {
         self.named_variables.iter().map(ToString::to_string)
@@ -101,6 +176,7 @@ pub struct McpRuntime {
     pub failures: Vec<McpServerFailure>,
     /// The servers that nobody wanted to start, in the order of their names.
     pub(super) disabled: Vec<DisabledServer>,
+    pub(super) untrusted: Vec<UntrustedServer>,
 }
 
 #[derive(Debug)]
@@ -155,14 +231,18 @@ impl McpRuntime {
     /// Dropping the future kills what it has started.
     pub(crate) async fn start(input: McpRuntimeInput, workspace: &Path) -> Self {
         if !input.enabled {
-            return Self::without_start(input.servers);
+            return Self::without_start(input.servers, input.untrusted, true);
         }
         let user = UserEnvironment::of_this_process();
-        Self::start_for(input.servers, workspace, &user).await
+        Self::start_for(input.servers, input.untrusted, workspace, &user).await
     }
 
     /// Every entry is disabled, also one that could not be used.
-    fn without_start(set: McpServerSet) -> Self {
+    fn without_start(
+        set: McpServerSet,
+        untrusted: Vec<UntrustedServer>,
+        treat_untrusted_as_disabled: bool,
+    ) -> Self {
         let servers = set.servers.iter().map(|(_, server)| DisabledServer {
             name: server.key().to_string(),
             transport: Some(server.transport().kind()),
@@ -171,15 +251,35 @@ impl McpRuntime {
             name: failure.server().to_string(),
             transport: failure.transport(),
         });
-        let mut disabled: Vec<_> = servers.chain(failures).collect();
+        let (project_disabled, untrusted) = if treat_untrusted_as_disabled {
+            (
+                untrusted
+                    .into_iter()
+                    .map(|server| DisabledServer {
+                        name: server.name,
+                        transport: Some(server.transport),
+                    })
+                    .collect::<Vec<_>>(),
+                Vec::new(),
+            )
+        } else {
+            (Vec::new(), untrusted)
+        };
+        let mut disabled: Vec<_> = servers.chain(failures).chain(project_disabled).collect();
         disabled.sort_by(|left, right| left.name.cmp(&right.name));
         Self {
             disabled,
+            untrusted,
             ..Self::default()
         }
     }
 
-    async fn start_for(set: McpServerSet, workspace: &Path, user: &UserEnvironment) -> Self {
+    async fn start_for(
+        set: McpServerSet,
+        untrusted: Vec<UntrustedServer>,
+        workspace: &Path,
+        user: &UserEnvironment,
+    ) -> Self {
         let (enabled, disabled): (Vec<_>, Vec<_>) = set
             .servers
             .into_iter()
@@ -188,10 +288,14 @@ impl McpRuntime {
             let started = RunningServer::start(server, workspace, user).await;
             (*source, server, started)
         }));
-        let mut runtime = Self::without_start(McpServerSet {
-            servers: disabled,
-            failures: Vec::new(),
-        });
+        let mut runtime = Self::without_start(
+            McpServerSet {
+                servers: disabled,
+                failures: Vec::new(),
+            },
+            untrusted,
+            false,
+        );
         runtime.failures = set.failures;
         for (source, server, started) in started.await {
             let key = server.key().clone();

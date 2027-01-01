@@ -1123,10 +1123,7 @@ pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<Run
     let prompt_snapshot = prompt_snapshot(loaded, loaded_skills, &mut capability_report);
     tools::skills::register(&mut tools, &prompt_snapshot.skills);
     install_background_observer(&execution_context, event_tx.clone());
-    let mcp = McpRuntimeInput {
-        enabled: mcp.enabled && !offline,
-        ..mcp
-    };
+    let mcp = mcp.with_enabled(!offline);
     let mut mcp = McpRuntime::start(mcp, execution_context.workspace_root()).await;
     let runner = Arc::new(
         AgentRunner::new(
@@ -1819,10 +1816,21 @@ mod tests {
 
         /// Which of the three a command sees.
         async fn visible_to_bash(runner: &AgentRunner) -> [bool; 3] {
+            let names = [CONTROL, NAMED, NAMED_LATER];
+            let output = bash_environment(runner, &names).await;
+            names.map(|name| {
+                assert!(output.contains(&format!("{name}=")), "{output}");
+                !output.contains(&format!("{name}=unset"))
+            })
+        }
+
+        async fn bash_environment(runner: &AgentRunner, names: &[&str]) -> String {
             use crate::tools::{ExecutionGrant, HostApprovalReason, Tool, bash::BashTool};
 
-            let names = [CONTROL, NAMED, NAMED_LATER];
-            let print = names.map(|name| format!("echo \"{name}=${{{name}-unset}}\""));
+            let print = names
+                .iter()
+                .map(|name| format!("echo \"{name}=${{{name}-unset}}\""))
+                .collect::<Vec<_>>();
             let arguments = serde_json::json!({ "command": print.join(";"), "execution": "host" });
             let arguments = arguments.to_string();
             let grant = ExecutionGrant::host_approved(HostApprovalReason::ExplicitHostRequest);
@@ -1831,11 +1839,7 @@ mod tests {
             let policy = runner.execution_context().policy().clone();
             let context = ExecutionContext::with_policy(folder.path().to_path_buf(), policy);
             let output = BashTool.execute(&arguments, &context, grant).await;
-            let output = output.unwrap().content;
-            names.map(|name| {
-                assert!(output.contains(&format!("{name}=")), "{output}");
-                !output.contains(&format!("{name}=unset"))
-            })
+            output.unwrap().content
         }
 
         #[tokio::test]
@@ -1875,6 +1879,45 @@ mod tests {
                 );
                 assert_eq!(visible_to_bash(&parts.runner).await, [true, false, false]);
             }
+        }
+
+        #[tokio::test]
+        async fn project_variables_are_hidden_only_after_admission_even_if_start_fails() {
+            let fixture = McpFixture::new();
+            let workspace = tempfile::tempdir().unwrap();
+            let missing_command = workspace.path().join("missing-project-mcp");
+            let mut unapproved = fixture.project_stdio_entry("unapproved", "");
+            unapproved["env"] = serde_json::json!({
+                "TOKEN": format!("${{env:{CONTROL}}}")
+            });
+            let project = serde_json::json!({
+                "mcpServers": {
+                    "approved": {
+                        "command": missing_command,
+                        "env": { "TOKEN": format!("${{env:{NAMED}}}") }
+                    },
+                    "unapproved": unapproved
+                }
+            });
+            std::fs::write(workspace.path().join(".mcp.json"), project.to_string()).unwrap();
+            let defaults = EngineConfig::default().mcp;
+            let project = crate::mcp::McpProjectConfig::read(workspace.path(), &defaults);
+            let approved = project.servers()[0].trust_fingerprint().unwrap();
+            let input = McpRuntimeInput::with_project(
+                &defaults,
+                project,
+                [("approved".to_string(), approved)],
+            )
+            .unwrap();
+            let parts = interactive(input, |options| options).await.unwrap();
+
+            assert_eq!(parts.mcp.failures[0].server(), "approved");
+            assert_eq!(fixture.processes("unapproved.server"), []);
+            let output = bash_environment(&parts.runner, &["PATH", "HOME", CONTROL, NAMED]).await;
+            assert!(output.contains(&format!("PATH={}", std::env::var("PATH").unwrap())));
+            assert!(output.contains(&format!("HOME={}", std::env::var("HOME").unwrap())));
+            assert!(output.contains(&format!("{CONTROL}={}", std::env::var(CONTROL).unwrap())));
+            assert!(output.contains(&format!("{NAMED}=unset")));
         }
 
         #[tokio::test]

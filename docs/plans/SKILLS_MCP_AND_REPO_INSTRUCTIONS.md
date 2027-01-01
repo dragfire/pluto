@@ -2,7 +2,9 @@
 
 ## Status
 
-**Phases 1 to 6 are implemented.**
+**Phases 1 to 6 and slice 7.1 are implemented.** Slice 7.1 has no `/mcp trust` and
+no `/mcp revoke`: the prompt before a session approves, and deleting an entry
+under `mcp_project_trust` in `state.toml` withdraws.
 This plan defines the approved design and implementation gates. The `rmcp`
 3.17.1 and ACP schema 1.5.0 adapter details were checked against their pinned
 source. The path policy applies in the TUI, `pluto run`, and ACP. The
@@ -1404,7 +1406,8 @@ pub enum EnvValueSource {
   -> `EnvRef { var }`; any other string -> `LiteralSecret` (partial strings like
   `"prefix-${env:X}"` are treated as `LiteralSecret`, never substring-expanded).
   One exception: in `headers` of `config.toml` a reference may stand inside other
-  text, as in `"Bearer ${env:X}"`. Slice 7.1 decides this for `.mcp.json`.
+  text, as in `"Bearer ${env:X}"`. The same holds for `.mcp.json`, where any
+  other `${` makes the entry unusable.
 - ACP `mcpServers` converter constructs **only** `EnvValueSource::LiteralSecret`
   directly from ACP `EnvVariable` / `HttpHeader` values — ACP conversion code
   never calls the `${env:...}` parser and never produces `EnvRef`. Thus a

@@ -6,6 +6,10 @@ mod effects;
 mod end_signals;
 pub(crate) mod event_loop;
 mod headless;
+mod project_mcp;
+pub(crate) use project_mcp::{
+    ProjectMcpProfileMetrics, profile_workload as profile_project_mcp_workload,
+};
 pub mod models;
 pub(crate) mod onboarding;
 pub mod providers;

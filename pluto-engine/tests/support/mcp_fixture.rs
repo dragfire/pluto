@@ -65,6 +65,18 @@ impl McpFixture {
         )
     }
 
+    pub fn project_stdio_entry(&self, name: &str, behaviors: &str) -> serde_json::Value {
+        serde_json::json!({
+            "command": "/bin/sh",
+            "args": [
+                SCRIPT,
+                self.reports.path().display().to_string(),
+                name,
+                behaviors,
+            ]
+        })
+    }
+
     fn path(&self, report: &str) -> PathBuf {
         self.reports.path().join(report)
     }

@@ -15,6 +15,7 @@ mod process;
 #[cfg(not(unix))]
 #[path = "process_unsupported.rs"]
 mod process;
+mod project;
 mod rmcp_client;
 mod secrets;
 #[cfg(test)]
@@ -30,8 +31,8 @@ use async_trait::async_trait;
 use serde_json::{Map, Value};
 
 pub use config::{
-    HttpServer, McpConfig, McpConfigError, McpServerConfig, McpSettingsError, McpTransport,
-    McpTransportKind, ServerUrl, StdioServer,
+    HttpServer, McpConfig, McpConfigError, McpFingerprintError, McpServerConfig, McpSettingsError,
+    McpTransport, McpTransportKind, ServerUrl, StdioServer,
 };
 pub use discovery::{McpToolList, McpToolSpec, PartialList};
 pub use failure::{
@@ -39,6 +40,7 @@ pub use failure::{
 };
 pub use manager::{McpManager, McpRuntime, McpRuntimeInput, McpServerSession};
 pub use names::{NamedMcpTool, exposed_tool_name, name_tools};
+pub use project::McpProjectConfig;
 pub use rmcp_client::is_library_log;
 pub use sources::{McpServerSet, McpServerSource, merge_sources};
 pub use status::{McpServerState, McpServerStatus};

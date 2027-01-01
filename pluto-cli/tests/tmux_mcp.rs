@@ -24,7 +24,7 @@ use mcp_host::{
     for_each_signal, home_with_full_log, logs, returned_code, run_args, send,
 };
 use mock_llm::{MockLlm, Turn};
-use serde_json::json;
+use serde_json::{Value, json};
 use support::{IsolatedHome, LaunchSpec, TmuxSession, require_tmux};
 
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -63,6 +63,80 @@ fn launch_after(command: &str, home: &IsolatedHome, workspace: &Path) -> TmuxSes
 
 fn wait_for_composer(session: &TmuxSession) {
     session.capture_until(TIMEOUT, |pane| pane.contains("│ ❯"));
+}
+
+fn project_stdio_entry(fixture: &McpFixture, command: &str) -> Value {
+    let mut entry = fixture.project_stdio_entry("docs", "");
+    entry["command"] = json!(command);
+    entry
+}
+
+fn write_project(workspace: &Path, fixture: &McpFixture, command: &str) {
+    std::fs::write(
+        workspace.join(".mcp.json"),
+        json!({ "mcpServers": { "docs": project_stdio_entry(fixture, command) } }).to_string(),
+    )
+    .unwrap();
+}
+
+fn wait_for_project_prompt(session: &TmuxSession, command: &str) -> String {
+    let pane = session.capture_until(TIMEOUT, |pane| {
+        pane.contains("Project MCP servers need your approval")
+            && pane.contains("docs (stdio)")
+            && pane.contains(&format!("command: {command}"))
+    });
+    assert!(
+        pane.contains("Allow only after reading all details."),
+        "{pane}"
+    );
+    pane
+}
+
+fn read_all_project_details(session: &TmuxSession) {
+    loop {
+        let before = session.capture_pane(false);
+        if !before.contains("More details below.")
+            && !before.contains("More details above and below.")
+        {
+            return;
+        }
+        session.send_key("PageDown").unwrap();
+        let after = session.capture_until(TIMEOUT, |pane| pane != before);
+        assert_ne!(
+            after, before,
+            "PageDown did not move through project details"
+        );
+    }
+}
+
+fn wait_until_project_prompt_takes_keys(session: &TmuxSession) {
+    let started = Instant::now();
+    let pane = session.capture_until(TIMEOUT, |pane| {
+        pane.contains("Project MCP servers need your approval")
+            && started.elapsed() >= Duration::from_millis(600)
+    });
+    assert!(
+        pane.contains("Project MCP servers need your approval"),
+        "{pane}"
+    );
+}
+
+fn allow_project_server_always(session: &TmuxSession, command: &str) {
+    wait_for_project_prompt(session, command);
+    wait_until_project_prompt_takes_keys(session);
+    read_all_project_details(session);
+    session.send_key("Right").unwrap();
+    session.capture_until(TIMEOUT, |pane| pane.contains("allow until Pluto exits"));
+    session.send_key("Right").unwrap();
+    session.capture_until(TIMEOUT, |pane| {
+        pane.contains("always allow in this workspace")
+    });
+    session.send_enter().unwrap();
+    session.capture_until(TIMEOUT, |pane| {
+        pane.contains("docs: always allow in this workspace")
+    });
+    session.send_enter().unwrap();
+    wait_for_composer(session);
 }
 
 fn quit(session: &TmuxSession) {
@@ -116,6 +190,149 @@ fn assert_all_ended_on_request(fixture: &McpFixture, sessions: usize) {
     }
     let ended = fixture.processes("a.ended");
     assert!(servers.iter().all(|server| ended.contains(server)));
+}
+
+#[test]
+fn always_allow_is_reused_by_the_next_process_for_the_same_entry() {
+    if !require_tmux("project MCP approval persistence") {
+        return;
+    }
+    let fixture = McpFixture::new();
+    let workspace = tempfile::tempdir().unwrap();
+    write_project(workspace.path(), &fixture, "/bin/sh");
+    let home = home(NO_MODEL, "", "");
+
+    let first = launch(&home, workspace.path());
+    allow_project_server_always(&first, "/bin/sh");
+    let started = fixture.wait_for("docs.server", 1);
+    quit(&first);
+    assert!(!started[0].is_alive());
+
+    let second = launch(&home, workspace.path());
+    wait_for_composer(&second);
+    assert!(
+        !second
+            .capture_pane(false)
+            .contains("Project MCP servers need your approval")
+    );
+    let processes = fixture.wait_for("docs.server", 2);
+    assert_eq!(
+        processes
+            .iter()
+            .filter(|process| process.is_alive())
+            .count(),
+        1
+    );
+    quit(&second);
+    assert!(!processes.iter().any(FixtureProcess::is_alive));
+    let ended = fixture.processes("docs.ended");
+    assert!(processes.iter().all(|process| ended.contains(process)));
+}
+
+#[test]
+fn a_changed_command_asks_again_and_does_not_start_from_the_old_approval() {
+    if !require_tmux("project MCP approval fingerprint") {
+        return;
+    }
+    let fixture = McpFixture::new();
+    let workspace = tempfile::tempdir().unwrap();
+    write_project(workspace.path(), &fixture, "/bin/sh");
+    let home = home(NO_MODEL, "", "");
+
+    let first = launch(&home, workspace.path());
+    allow_project_server_always(&first, "/bin/sh");
+    let old = fixture.wait_for("docs.server", 1);
+    quit(&first);
+    assert!(!old[0].is_alive());
+
+    write_project(workspace.path(), &fixture, "/bin/bash");
+    let second = launch(&home, workspace.path());
+    let pane = wait_for_project_prompt(&second, "/bin/bash");
+    assert!(pane.contains("argument 0:"), "{pane}");
+    assert_eq!(fixture.processes("docs.server").len(), 1);
+    wait_until_project_prompt_takes_keys(&second);
+    second.send_escape().unwrap();
+    wait_for_composer(&second);
+    assert_eq!(fixture.processes("docs.server").len(), 1);
+    quit(&second);
+}
+
+#[test]
+fn plan_handoff_reads_a_changed_project_file_and_asks_again() {
+    if !require_tmux("project MCP approval after a plan handoff") {
+        return;
+    }
+    let mock = MockLlm::serving_in_order(&[
+        Turn::text("## Implementation Plan\n\n1. Update the runtime.\n"),
+        Turn::text("HANDOFF_DONE"),
+    ]);
+    let fixture = McpFixture::new();
+    let workspace = tempfile::tempdir().unwrap();
+    write_project(workspace.path(), &fixture, "/bin/sh");
+    let home = home(&mock.api_base_url(), "", "--agent\nplan");
+    let session = launch(&home, workspace.path());
+    allow_project_server_always(&session, "/bin/sh");
+    fixture.wait_for("docs.server", 1);
+
+    session.send_text("make a plan").unwrap();
+    session.send_enter().unwrap();
+    session.capture_until(TIMEOUT, |pane| {
+        pane.contains("Implementation plan is ready")
+    });
+    write_project(workspace.path(), &fixture, "/bin/bash");
+    session.send_text("2").unwrap();
+    let pane = wait_for_project_prompt(&session, "/bin/bash");
+    assert!(pane.contains("argument 0:"), "{pane}");
+    assert_eq!(fixture.processes("docs.server").len(), 1);
+    wait_until_project_prompt_takes_keys(&session);
+    session.send_escape().unwrap();
+    let pane = session.capture_until(TIMEOUT, |pane| pane.contains("HANDOFF_DONE"));
+    assert!(pane.contains("HANDOFF_DONE"), "{pane}");
+    assert_eq!(fixture.processes("docs.server").len(), 1);
+    quit(&session);
+}
+
+#[test]
+fn escape_skips_project_servers_and_continues_the_session() {
+    if !require_tmux("skipping project MCP approval") {
+        return;
+    }
+    let fixture = McpFixture::new();
+    let workspace = tempfile::tempdir().unwrap();
+    write_project(workspace.path(), &fixture, "/bin/sh");
+    let home = home(NO_MODEL, "", "");
+    let session = launch(&home, workspace.path());
+    wait_for_project_prompt(&session, "/bin/sh");
+    wait_until_project_prompt_takes_keys(&session);
+    session.send_escape().unwrap();
+    wait_for_composer(&session);
+    assert_eq!(fixture.processes("docs.server"), []);
+    quit(&session);
+}
+
+#[test]
+fn a_signal_during_project_approval_restores_the_terminal() {
+    if !require_tmux("signals during project MCP approval") {
+        return;
+    }
+    let fixture = McpFixture::new();
+    let workspace = tempfile::tempdir().unwrap();
+    write_project(workspace.path(), &fixture, "/bin/sh");
+    let home = home(NO_MODEL, "", "");
+    let session = launch(&home, workspace.path());
+    wait_for_project_prompt(&session, "/bin/sh");
+    send(home.path(), libc::SIGTERM).unwrap();
+    assert_eq!(session.wait_for_exit(TIMEOUT), Ok(128 + libc::SIGTERM));
+    assert_eq!(returned_code(home.path()), Some(128 + libc::SIGTERM));
+    assert_eq!(fixture.processes("docs.server"), []);
+    let terminal = std::fs::File::open(terminal(&session)).unwrap();
+    let settings = Command::new("stty")
+        .arg("-a")
+        .stdin(terminal)
+        .output()
+        .unwrap();
+    let settings = String::from_utf8(settings.stdout).unwrap();
+    assert!(settings.contains(" icanon"), "{settings}");
 }
 
 #[test]

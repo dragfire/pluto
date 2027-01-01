@@ -32,7 +32,7 @@ fn user() -> UserEnvironment {
 
 async fn start(entries: &[String]) -> McpRuntime {
     let workspace = tempfile::tempdir().unwrap();
-    McpRuntime::start_for(servers(entries), workspace.path(), &user()).await
+    McpRuntime::start_for(servers(entries), Vec::new(), workspace.path(), &user()).await
 }
 
 /// One server, which has to start.
@@ -85,7 +85,8 @@ async fn a_server_runs_in_the_workspace_and_offers_its_tools() {
     for command in ["/bin/sh", "sh", "./serve", "bin/serve"] {
         let fixture = McpFixture::new();
         let entry = fixture.entry_with_command(command, "a", "directory", "");
-        let runtime = McpRuntime::start_for(servers(&[entry]), workspace.path(), &user()).await;
+        let runtime =
+            McpRuntime::start_for(servers(&[entry]), Vec::new(), workspace.path(), &user()).await;
         assert_eq!(runtime.failures, [], "{command}");
         let [server] = runtime.servers.as_slice() else {
             panic!("{command}: {:?}", runtime.servers);
@@ -351,6 +352,7 @@ fn states(runtime: &McpRuntime) -> Vec<String> {
         McpServerState::Unreached { tools } => format!("unreached, {tools}"),
         McpServerState::Failed(_) => "failed".to_string(),
         McpServerState::Disabled => "disabled".to_string(),
+        McpServerState::Untrusted => "untrusted".to_string(),
     };
     runtime
         .status()
@@ -362,6 +364,246 @@ fn states(runtime: &McpRuntime) -> Vec<String> {
             format!("{}: {} ({transport})", server.name, state(&server.state))
         })
         .collect()
+}
+
+fn write_project(workspace: &Path, servers: serde_json::Value) -> McpProjectConfig {
+    std::fs::write(
+        workspace.join(".mcp.json"),
+        serde_json::json!({ "mcpServers": servers }).to_string(),
+    )
+    .unwrap();
+    McpProjectConfig::read(workspace, &McpConfig::default())
+}
+
+fn project_stdio_entry(fixture: &McpFixture, name: &str) -> serde_json::Value {
+    fixture.project_stdio_entry(name, "")
+}
+
+#[tokio::test]
+async fn only_an_exact_name_and_fingerprint_approval_starts_project_stdio() {
+    let fixture = McpFixture::new();
+    let workspace = tempfile::tempdir().unwrap();
+    let project = write_project(
+        workspace.path(),
+        serde_json::json!({
+            "docs": project_stdio_entry(&fixture, "docs")
+        }),
+    );
+    assert_eq!(project.failures(), []);
+    let server = &project.servers()[0];
+    let fingerprint = server.trust_fingerprint().unwrap();
+
+    for approved in [
+        Vec::new(),
+        vec![("docs".to_string(), "0".repeat(64))],
+        vec![("another-name".to_string(), fingerprint.clone())],
+    ] {
+        let input = McpRuntimeInput::with_project(&McpConfig::default(), project.clone(), approved)
+            .unwrap();
+        let runtime = McpRuntime::start(input, workspace.path()).await;
+        assert_eq!(
+            fixture.processes("docs.server"),
+            [],
+            "unapproved server started"
+        );
+        assert!(runtime.servers.is_empty());
+        assert_eq!(states(&runtime), ["docs: untrusted (stdio)"]);
+        assert_eq!(runtime.manager.shutdown().await, []);
+    }
+
+    let input = McpRuntimeInput::with_project(
+        &McpConfig::default(),
+        project,
+        [("docs".to_string(), fingerprint)],
+    )
+    .unwrap();
+    let runtime = McpRuntime::start(input, workspace.path()).await;
+    assert_eq!(names(&runtime), ["docs"]);
+    assert_eq!(fixture.wait_for("docs.server", 1).len(), 1);
+    assert_eq!(runtime.manager.shutdown().await, []);
+}
+
+#[tokio::test]
+async fn an_unapproved_project_server_does_not_execute_its_command() {
+    let workspace = tempfile::tempdir().unwrap();
+    let marker = workspace.path().join("unapproved-command-ran");
+    let project = write_project(
+        workspace.path(),
+        serde_json::json!({
+            "docs": {
+                "command": "/bin/sh",
+                "args": ["-c", "touch \"$1\"", "sh", marker.display().to_string()],
+                "startup_timeout_secs": 1
+            }
+        }),
+    );
+    let fingerprint = project.servers()[0].trust_fingerprint().unwrap();
+    for approved in [
+        Vec::new(),
+        vec![("docs".to_string(), "0".repeat(64))],
+        vec![("another-name".to_string(), fingerprint)],
+    ] {
+        let input = McpRuntimeInput::with_project(&McpConfig::default(), project.clone(), approved)
+            .unwrap();
+
+        let runtime = McpRuntime::start(input, workspace.path()).await;
+
+        assert!(!marker.exists());
+        assert_eq!(states(&runtime), ["docs: untrusted (stdio)"]);
+        assert_eq!(runtime.manager.shutdown().await, []);
+    }
+}
+
+#[tokio::test]
+async fn unapproved_or_mismatched_project_http_entries_make_no_connection() {
+    use crate::mcp_http::{HttpFixture, Server};
+
+    let http = HttpFixture::serving(Server::default());
+    let workspace = tempfile::tempdir().unwrap();
+    let project = write_project(
+        workspace.path(),
+        serde_json::json!({ "remote": { "url": http.url() } }),
+    );
+    let fingerprint = project.servers()[0].trust_fingerprint().unwrap();
+    for approved in [
+        Vec::new(),
+        vec![("remote".to_string(), "f".repeat(64))],
+        vec![("elsewhere".to_string(), fingerprint.clone())],
+    ] {
+        let input = McpRuntimeInput::with_project(&McpConfig::default(), project.clone(), approved)
+            .unwrap();
+        let runtime = McpRuntime::start(input, workspace.path()).await;
+        assert!(runtime.servers.is_empty());
+        assert!(http.requests().is_empty());
+        assert_eq!(runtime.manager.shutdown().await, []);
+    }
+
+    let input = McpRuntimeInput::with_project(
+        &McpConfig::default(),
+        project,
+        [("remote".to_string(), fingerprint)],
+    )
+    .unwrap();
+    let runtime = McpRuntime::start(input, workspace.path()).await;
+    assert_eq!(runtime.servers.len(), 1);
+    assert_eq!(http.received("initialize").len(), 1);
+    assert_eq!(runtime.manager.shutdown().await, []);
+}
+
+#[tokio::test]
+async fn disabled_project_input_reports_disabled_without_an_untrusted_warning() {
+    let workspace = tempfile::tempdir().unwrap();
+    let project = write_project(
+        workspace.path(),
+        serde_json::json!({ "docs": { "command": "/no/such/project-mcp-command" } }),
+    );
+    let disabled: McpConfig = toml::from_str("enabled = false\n").unwrap();
+    for (config, offline) in [(disabled, false), (McpConfig::default(), true)] {
+        let input = McpRuntimeInput::with_project(&config, project.clone(), Vec::new()).unwrap();
+        let input = if offline {
+            input.with_enabled(false)
+        } else {
+            input
+        };
+        assert!(!input.starts_servers());
+        assert_eq!(input.startup_notice(), None);
+
+        let runtime = McpRuntime::start(input, workspace.path()).await;
+        assert_eq!(runtime.status().len(), 1);
+        assert_eq!(runtime.status()[0].name, "docs");
+        assert_eq!(runtime.status()[0].state, McpServerState::Disabled);
+        assert!(runtime.untrusted.is_empty());
+        assert!(runtime.failures.is_empty());
+    }
+
+    let disabled: McpConfig = toml::from_str("enabled = false\n").unwrap();
+    let input = McpRuntimeInput::with_project(&disabled, project, Vec::new())
+        .unwrap()
+        .with_enabled(true);
+    assert!(!input.starts_servers());
+
+    let disabled_with_server: McpConfig = toml::from_str(
+        "enabled = false\n[servers.docs]\ntransport = \"stdio\"\ncommand = \"run\"\n",
+    )
+    .unwrap();
+    let input = McpRuntimeInput::from(&disabled_with_server).with_enabled(true);
+    assert!(!input.starts_servers());
+}
+
+#[tokio::test]
+async fn only_approved_project_references_are_hidden_after_a_start_failure() {
+    const UNAPPROVED: &str = "PLUTO_UNAPPROVED_PROJECT_MCP_TEST_VAR";
+    const APPROVED: &str = "PLUTO_APPROVED_PROJECT_MCP_TEST_VAR";
+    let workspace = tempfile::tempdir().unwrap();
+    let project = write_project(
+        workspace.path(),
+        serde_json::json!({
+            "unapproved": {
+                "command": "run",
+                "env": { "TOKEN": format!("${{env:{UNAPPROVED}}}") }
+            },
+            "approved": {
+                "command": "no-such-project-mcp-command",
+                "env": { "TOKEN": format!("${{env:{APPROVED}}}") }
+            }
+        }),
+    );
+    let fingerprint = project.servers()[0].trust_fingerprint().unwrap();
+    let input = McpRuntimeInput::with_project(
+        &McpConfig::default(),
+        project,
+        [("approved".to_string(), fingerprint)],
+    )
+    .unwrap();
+    let hidden: Vec<_> = input.hidden_variables().collect();
+    assert_eq!(hidden, [APPROVED]);
+    assert!(!hidden.contains(&"PATH".to_string()));
+    assert!(!hidden.contains(&"HOME".to_string()));
+    let runtime = McpRuntime::start(input, workspace.path()).await;
+    assert_eq!(runtime.failures.len(), 1);
+    assert_eq!(runtime.failures[0].server(), "approved");
+    assert_eq!(runtime.manager.shutdown().await, []);
+}
+
+#[test]
+fn a_project_name_also_used_in_config_toml_is_rejected_and_offered_no_approval() {
+    let fixture = McpFixture::new();
+    let workspace = tempfile::tempdir().unwrap();
+    let config_dir = tempfile::tempdir().unwrap();
+    let config_path = config_dir.path().join("config.toml");
+    std::fs::write(
+        &config_path,
+        "[mcp.servers.docs]\ntransport = \"stdio\"\ncommand = \"run\"\nenv = { TOKEN = \"${env:GLOBAL_MCP_TEST_SECRET}\" }\n",
+    )
+    .unwrap();
+    let config = crate::config::EngineConfig::load(&config_path).unwrap();
+    let project = write_project(
+        workspace.path(),
+        serde_json::json!({
+            "docs": {
+                "command": "run",
+                "env": { "TOKEN": "${env:PROJECT_MCP_TEST_SECRET}" }
+            }
+        }),
+    );
+    let fingerprint = project.servers()[0].trust_fingerprint().unwrap();
+    let input =
+        McpRuntimeInput::with_project(&config.mcp, project, [("docs".to_string(), fingerprint)])
+            .unwrap();
+    assert!(!input.starts_servers());
+    assert_eq!(input.untrusted_project_servers().count(), 0);
+    assert_eq!(
+        input.hidden_variables().collect::<Vec<_>>(),
+        ["GLOBAL_MCP_TEST_SECRET"]
+    );
+    assert!(
+        input
+            .servers
+            .failures
+            .iter()
+            .any(|failure| matches!(failure.reason(), McpServerError::DuplicateKey))
+    );
+    assert_eq!(fixture.processes("docs.server"), []);
 }
 
 #[tokio::test]

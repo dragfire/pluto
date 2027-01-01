@@ -433,9 +433,10 @@ results show it in full. A result for an external file attaches no nested
 ### MCP servers and their tools
 
 ```text
-config.toml [mcp] ──> McpRuntimeInput ──> McpRuntime::start ──> McpRuntime
-  (host, merge_sources)                    (runtime.rs)          │ servers, failures
-                                                                 ▼
+config.toml [mcp] ─────┐
+                       ├─> McpRuntimeInput ─> McpRuntime::start ─> McpRuntime
+.mcp.json + approval ──┘    (host, admission)     (runtime.rs)       │
+                                                                       ▼
 ToolRegistry <── tools::mcp::register <── name_tools (fixed order, no name twice)
 ```
 
@@ -451,12 +452,20 @@ ToolRegistry <── tools::mcp::register <── name_tools (fixed order, no na
   stream on which a server sends by itself. Only the forgotten session closes the
   connection. The library MUST NOT set up a new session after a 404: it would
   send the failed message again.
-- Header values are read as `ValueSource` templates. Only the reader of
-  `config.toml` makes one, so a value from elsewhere stays literal.
+- Configuration readers make `ValueSource` references. Values supplied by an
+  ACP client stay literal.
 - `tools/mcp.rs` makes a `Tool` of each listed tool. Its origin is the namespace
   of the server, so `ToolFilter` and `child_tools` need no rule for MCP.
-- The host builds `McpRuntimeInput`, and `runtime.rs` starts the servers before it
-  builds the runner. The set of tools does not change until the next build.
+- The host reads the workspace-root `.mcp.json` once per session. The engine
+  admits an entry only when its name and versioned fingerprint match an
+  approval. The fingerprint covers the configured command, arguments, values,
+  URL, enabled tools, and timeouts. It does not cover the contents of a file
+  that the command runs.
+- Project variable names enter the environment filter only after approval.
+  Unapproved entries appear in capability reports and `/mcp`, and cannot start
+  or connect. The host builds `McpRuntimeInput`, and `runtime.rs` starts its
+  servers before it builds the runner. The set of tools does not change until
+  the next build.
 - The host owns `RuntimeParts::mcp` and shuts it down with the session. A child
   shares the tools and never starts or ends a server.
 - `AgentRunner::room_for_more_tools` limits the definitions, so a server cannot
@@ -1034,7 +1043,10 @@ The implementation advertises durable `session/load`, text prompt blocks, and
 file resource links, with no support for MCP servers or additional directories
 that the client sends. Images, audio, embedded resources, such MCP servers, and
 additional roots are rejected with `InvalidParams` rather than silently ignored.
-Each session starts the MCP servers of the user's own `config.toml`.
+Each session starts servers from the user's `config.toml`. Project servers
+come from that session's workspace-root `.mcp.json` and need a matching
+approval. ACP's `--trust-project-mcp` flag admits all valid project entries
+for the process; ACP client-supplied servers remain unsupported.
 
 A file resource link is resolved
 against the canonical session `cwd`; when the client advertises

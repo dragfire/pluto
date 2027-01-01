@@ -3,6 +3,7 @@
 use std::ffi::OsString;
 use std::fmt;
 
+use serde::Serialize;
 use thiserror::Error;
 
 use crate::credentials::SecretString;
@@ -94,6 +95,48 @@ impl fmt::Display for EnvVarName {
 }
 
 impl ValueSource {
+    /// Variables this configured value reads, if any.
+    pub fn referenced_variables(&self) -> Vec<&EnvVarName> {
+        match self {
+            Self::Literal(_) => Vec::new(),
+            Self::Env(variable) => vec![variable],
+            Self::Template(ValueTemplate(parts)) => parts
+                .iter()
+                .filter_map(|part| match part {
+                    Part::Text(_) => None,
+                    Part::Env(variable) => Some(variable),
+                })
+                .collect(),
+        }
+    }
+
+    /// Whether part of the configured value is text from the file.
+    pub fn has_written_text(&self) -> bool {
+        match self {
+            Self::Literal(_) => true,
+            Self::Env(_) => false,
+            Self::Template(ValueTemplate(parts)) => {
+                parts.iter().any(|part| matches!(part, Part::Text(_)))
+            }
+        }
+    }
+
+    pub(super) fn fingerprint_input(&self) -> FingerprintValue<'_> {
+        match self {
+            Self::Literal(value) => FingerprintValue::Literal(value.expose()),
+            Self::Env(variable) => FingerprintValue::Env(variable.as_str()),
+            Self::Template(ValueTemplate(parts)) => FingerprintValue::Template(
+                parts
+                    .iter()
+                    .map(|part| match part {
+                        Part::Text(text) => TemplatePart::Text(text.expose()),
+                        Part::Env(variable) => TemplatePart::Env(variable.as_str()),
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
     /// Reads a value that the user wrote in a configuration file. It is a
     /// reference only if the whole text is `${env:VAR}`.
     pub fn from_config(text: String) -> Self {
@@ -192,6 +235,21 @@ impl ValueSource {
             }
         }
     }
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum FingerprintValue<'a> {
+    Literal(&'a str),
+    Env(&'a str),
+    Template(Vec<TemplatePart<'a>>),
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum TemplatePart<'a> {
+    Text(&'a str),
+    Env(&'a str),
 }
 
 #[cfg(test)]

@@ -226,6 +226,10 @@ impl CapabilityReport {
 fn failed_server(server: &McpServerStatus) -> Option<String> {
     match &server.state {
         McpServerState::Failed(failure) => Some(format!("skipped {failure}")),
+        McpServerState::Untrusted => Some(format!(
+            "skipped MCP server `{}` from .mcp.json: not approved (`pluto run` and `pluto acp` need --trust-project-mcp)",
+            server.name
+        )),
         McpServerState::Connected { .. }
         | McpServerState::Closed { .. }
         | McpServerState::Unreached { .. }
@@ -803,11 +807,22 @@ mod tests {
         assert_eq!(report(good.to_vec()).warning_lines(), [""; 0]);
 
         let failed = server("web", McpServerState::Failed(failure.clone()));
-        let lines = report(vec![good[0].clone(), some.clone(), failed.clone()]).warning_lines();
-        let [web, tool, partial] = &lines[..] else {
+        let untrusted = server("project", McpServerState::Untrusted);
+        let lines = report(vec![
+            good[0].clone(),
+            some.clone(),
+            failed.clone(),
+            untrusted,
+        ])
+        .warning_lines();
+        let [web, project, tool, partial] = &lines[..] else {
             panic!("{lines:?}");
         };
         assert_eq!(*web, format!("skipped {failure}"));
+        assert_eq!(
+            *project,
+            "skipped MCP server `project` from .mcp.json: not approved (`pluto run` and `pluto acp` need --trust-project-mcp)"
+        );
         assert!(
             tool.starts_with("skipped tool `t0\\u{1b}` of MCP server `some`: "),
             "{tool}"

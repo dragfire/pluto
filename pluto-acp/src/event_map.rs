@@ -2085,11 +2085,11 @@ mod tests {
                 active_model: "lmstudio".to_string(),
                 context_limit: Some(32_000),
                 auto_approve: false,
+                trust_project_mcp: false,
                 models: BTreeMap::new(),
                 credentials: Credentials::default(),
                 protected_roots: Vec::new(),
                 prompt_sources: Default::default(),
-                mcp: Default::default(),
             };
             let state = Arc::new(crate::AcpState::new(options));
             let (server_transport, client_transport) = Channel::duplex();

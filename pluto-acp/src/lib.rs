@@ -30,7 +30,6 @@ use pluto_engine::agent::AgentCatalog;
 use pluto_engine::config::{EngineConfig, ModelDescriptor};
 use pluto_engine::credentials::Credentials;
 use pluto_engine::history::History;
-use pluto_engine::mcp::McpRuntimeInput;
 
 pub use session::TurnEnd;
 pub use state::AcpState;
@@ -50,6 +49,8 @@ pub struct AcpServeOptions {
     pub active_model: String,
     pub context_limit: Option<u32>,
     pub auto_approve: bool,
+    /// Trusts every valid project MCP server in each session's workspace.
+    pub trust_project_mcp: bool,
     /// The merged model catalog used to bind provider instances to model ids.
     /// The host owns loading the cache because the engine does not own paths.
     pub models: BTreeMap<String, ModelDescriptor>,
@@ -60,8 +61,6 @@ pub struct AcpServeOptions {
     /// them because neither this library nor the engine looks for a home.
     pub protected_roots: Vec<PathBuf>,
     pub prompt_sources: PromptSourcePaths,
-    /// The MCP servers that each session starts for itself.
-    pub mcp: McpRuntimeInput,
 }
 
 /// Serve ACP over the process stdio transport until stdin closes or `stop`
@@ -489,11 +488,11 @@ mod tests {
             active_model: String::new(),
             context_limit: Some(32_000),
             auto_approve: false,
+            trust_project_mcp: false,
             models: BTreeMap::new(),
             credentials: Credentials::default(),
             protected_roots: Vec::new(),
             prompt_sources: Default::default(),
-            mcp: Default::default(),
         }
     }
 
@@ -752,11 +751,11 @@ mod tests {
             active_model: "lmstudio".to_string(),
             context_limit: Some(32_000),
             auto_approve: false,
+            trust_project_mcp: false,
             models: BTreeMap::new(),
             credentials: Credentials::default(),
             protected_roots: Vec::new(),
             prompt_sources: Default::default(),
-            mcp: Default::default(),
         };
 
         let (server_transport, client_transport) = Channel::duplex();
@@ -1004,11 +1003,11 @@ mod tests {
             active_model: "lmstudio".to_string(),
             context_limit: Some(32_000),
             auto_approve: false,
+            trust_project_mcp: false,
             models: BTreeMap::new(),
             credentials: Credentials::default(),
             protected_roots: Vec::new(),
             prompt_sources: Default::default(),
-            mcp: Default::default(),
         };
 
         let (server_transport, client_transport) = Channel::duplex();
@@ -1325,11 +1324,11 @@ mod tests {
             active_model: "lmstudio".to_string(),
             context_limit: Some(32_000),
             auto_approve: false,
+            trust_project_mcp: false,
             models: BTreeMap::new(),
             credentials: Credentials::default(),
             protected_roots: Vec::new(),
             prompt_sources: Default::default(),
-            mcp: Default::default(),
         };
 
         let (server_transport, client_transport) = Channel::duplex();
@@ -1554,11 +1553,11 @@ mod tests {
             active_model: "lmstudio".to_string(),
             context_limit: Some(32_000),
             auto_approve: false,
+            trust_project_mcp: false,
             models: BTreeMap::new(),
             credentials: Credentials::default(),
             protected_roots: Vec::new(),
             prompt_sources: Default::default(),
-            mcp: Default::default(),
         };
 
         let (server_transport, client_transport) = Channel::duplex();
@@ -1769,11 +1768,11 @@ mod tests {
             active_model: "lmstudio".to_string(),
             context_limit: Some(32_000),
             auto_approve: false,
+            trust_project_mcp: false,
             models: BTreeMap::new(),
             credentials: Credentials::default(),
             protected_roots: Vec::new(),
             prompt_sources: Default::default(),
-            mcp: Default::default(),
         };
 
         let (server_transport, client_transport) = Channel::duplex();
@@ -2269,11 +2268,11 @@ mod tests {
             active_model: "lmstudio".to_string(),
             context_limit: Some(32_000),
             auto_approve: false,
+            trust_project_mcp: false,
             models: BTreeMap::new(),
             credentials: Credentials::default(),
             protected_roots: Vec::new(),
             prompt_sources: Default::default(),
-            mcp: Default::default(),
         };
 
         let (server_transport, client_transport) = Channel::duplex();

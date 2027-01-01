@@ -66,6 +66,8 @@ impl McpError {
 pub enum McpServerError {
     #[error(transparent)]
     Config(#[from] McpConfigError),
+    #[error("{0}")]
+    ProjectFile(&'static str),
     #[error("the name is used in more than one place, so none of these servers is started")]
     DuplicateKey,
     #[error("the `{0}` transport is not supported yet")]
@@ -135,6 +137,9 @@ impl McpServerFailure {
 
 impl fmt::Display for McpServerFailure {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if matches!(&self.reason, McpServerError::ProjectFile(_)) {
+            return write!(formatter, "project .mcp.json {}", self.reason);
+        }
         write!(formatter, "MCP server `{}` (", self.server)?;
         for (index, source) in self.sources.iter().enumerate() {
             let separator = if index == 0 { "" } else { ", " };

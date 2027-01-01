@@ -12,7 +12,7 @@ use pluto_engine::history::{Message, Role, WorkspaceKey};
 use tokio::task::JoinHandle;
 
 use super::*;
-use crate::mcp_fixture::{FixtureProcess, McpFixture, runtime_input};
+use crate::mcp_fixture::{FixtureProcess, McpFixture};
 use crate::tests::test_options;
 
 /// Far less than the startup timeout of the servers here.
@@ -20,10 +20,26 @@ const SOON: Duration = Duration::from_secs(20);
 const LONG_STARTUP: &str = "startup_timeout_secs = 300";
 
 async fn options(entry: &str) -> AcpServeOptions {
-    AcpServeOptions {
-        mcp: runtime_input(entry),
-        ..test_options().await
-    }
+    let mut options = test_options().await;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.toml");
+    std::fs::write(&path, entry).unwrap();
+    options.config.mcp = pluto_engine::config::EngineConfig::load(&path).unwrap().mcp;
+    options
+}
+
+fn project_stdio_entry(fixture: &McpFixture, name: &str) -> serde_json::Value {
+    fixture.project_stdio_entry(name, "")
+}
+
+fn write_project(workspace: &std::path::Path, fixture: &McpFixture, name: &str) {
+    let servers =
+        serde_json::Map::from_iter([(name.to_string(), project_stdio_entry(fixture, name))]);
+    std::fs::write(
+        workspace.join(".mcp.json"),
+        serde_json::json!({ "mcpServers": servers }).to_string(),
+    )
+    .unwrap();
 }
 
 fn serve_over_channel(options: AcpServeOptions) -> (JoinHandle<AcpResult<()>>, Channel) {
@@ -206,4 +222,45 @@ async fn a_transport_that_fails_ends_the_servers() {
     assert_gone(&processes);
     // Dropping the servers would end them too, but without asking.
     assert_eq!(fixture.processes("a.ended"), processes[..1]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn project_servers_are_scoped_to_each_session_and_need_the_process_flag() {
+    for trust_project_mcp in [false, true] {
+        let fixture = McpFixture::new();
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        write_project(first.path(), &fixture, "first");
+        write_project(second.path(), &fixture, "second");
+        let options = AcpServeOptions {
+            trust_project_mcp,
+            ..test_options().await
+        };
+        let (served, client) = serve_over_channel(options);
+        let sessions = Client
+            .builder()
+            .connect_with(client, async |connection| {
+                connection
+                    .send_request(NewSessionRequest::new(first.path()))
+                    .block_task()
+                    .await?;
+                let first_processes = fixture.processes("first.server");
+                assert_eq!(first_processes.len(), usize::from(trust_project_mcp));
+
+                connection
+                    .send_request(NewSessionRequest::new(second.path()))
+                    .block_task()
+                    .await?;
+                let second_processes = fixture.processes("second.server");
+                assert_eq!(second_processes.len(), usize::from(trust_project_mcp));
+                Ok((first_processes, second_processes))
+            })
+            .await
+            .unwrap();
+        ended(served).await.unwrap();
+        if trust_project_mcp {
+            assert_gone(&sessions.0);
+            assert_gone(&sessions.1);
+        }
+    }
 }

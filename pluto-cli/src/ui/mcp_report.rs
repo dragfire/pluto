@@ -51,8 +51,17 @@ fn state_line(server: &McpServerStatus) -> String {
             "could not be reached at the last attempt, {}; the next call tries again",
             tool_count(*tools)
         ),
+        McpServerState::Failed(failure)
+            if matches!(
+                failure.reason(),
+                pluto_engine::mcp::McpServerError::ProjectFile(_)
+            ) =>
+        {
+            return format!("  {failure}");
+        }
         McpServerState::Failed(failure) => format!("failed: {}", failure.reason()),
         McpServerState::Disabled => "disabled".to_string(),
+        McpServerState::Untrusted => "not approved from .mcp.json".to_string(),
     };
     format!("  {}{transport}: {state}", server.name)
 }
@@ -109,6 +118,7 @@ mod tests {
                 transport: Some(McpTransportKind::StreamHttp),
                 ..server("zed", McpServerState::Unreached { tools: 2 })
             },
+            server("project", McpServerState::Untrusted),
         ];
         assert_eq!(
             mcp_report(&servers),
@@ -119,7 +129,7 @@ mod tests {
              old: disabled\n  \
              web (http): failed: the session could not be started: the server cannot be reached\n  \
              zed (http): could not be reached at the last attempt, 2 tools; the next call tries \
-             again"
+             again\n  project (stdio): not approved from .mcp.json"
         );
         assert!(mcp_report(&[]).starts_with("No MCP servers are configured."));
     }
@@ -132,5 +142,21 @@ mod tests {
         assert_eq!(report.lines().last(), Some("  and 3 more"));
         let report = mcp_report(&servers[..MAX_SERVERS]);
         assert_eq!(report.lines().last(), Some("  a (stdio): disabled"));
+    }
+
+    #[test]
+    fn a_project_file_failure_names_the_file_once() {
+        let failure = McpServerFailure::new(
+            ".mcp.json",
+            [McpServerSource::ProjectFile],
+            McpServerError::ProjectFile("must have an object at its root"),
+        );
+        let report = mcp_report(&[server(".mcp.json", McpServerState::Failed(failure))]);
+        assert_eq!(
+            report,
+            "MCP servers:\n  project .mcp.json must have an object at its root"
+        );
+        assert_eq!(report.matches(".mcp.json").count(), 1);
+        assert!(!report.contains("MCP server `.mcp.json`"));
     }
 }

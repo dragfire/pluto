@@ -2412,6 +2412,15 @@ pub fn run_resize_profiler() -> Result<()> {
         &std::collections::BTreeMap::new(),
         &[],
     )?);
+    let project_mcp: crate::runtime::ProjectMcpProfileMetrics =
+        crate::runtime::profile_project_mcp_workload();
+    println!(
+        "project MCP approval prompt: renders={} elapsed={:.1}ms rows={} bytes={}",
+        project_mcp.renders,
+        project_mcp.elapsed.as_secs_f64() * 1e3,
+        project_mcp.rows,
+        project_mcp.payload_bytes,
+    );
     let cancellation = profile_stream_cancellation_workload(Arc::clone(&registry), 192)?;
     println!(
         "source-backed stream cancellation: frames={} deferred-chunks={} queued={:.1}ms \
@@ -2576,6 +2585,14 @@ mod tests {
         profile_subagent_picker_workload, profile_theme_switch_workload,
     };
     use crate::ui::command::test_registry;
+
+    #[test]
+    fn project_mcp_approval_profile_covers_scrolling_and_rendering() {
+        let metrics = crate::runtime::profile_project_mcp_workload();
+        assert_eq!(metrics.renders, 96);
+        assert!(metrics.rows > 0);
+        assert!(metrics.payload_bytes > 0);
+    }
 
     #[test]
     fn narrow_band_profile_counts_scroll_repair_commands() {

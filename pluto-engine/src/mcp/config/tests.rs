@@ -17,7 +17,11 @@ fn load(body: &str) -> Result<McpConfig, ConfigError> {
 
 /// The only server of a file with this entry.
 fn server(entry: &str) -> Result<McpServerConfig, McpConfigError> {
-    let (mut servers, mut failures) = load(&format!("[mcp.servers.one]\n{entry}"))
+    server_named("one", entry)
+}
+
+fn server_named(name: &str, entry: &str) -> Result<McpServerConfig, McpConfigError> {
+    let (mut servers, mut failures) = load(&format!("[mcp.servers.{name}]\n{entry}"))
         .unwrap()
         .servers();
     match (servers.pop(), failures.pop()) {
@@ -578,6 +582,246 @@ fn a_variable_that_every_server_gets_is_not_hidden_from_bash() {
     let names = config.named_variables();
     let names: Vec<_> = names.iter().map(ToString::to_string).collect();
     assert_eq!(names, ["LC_TOKEN", "PATH_TOKEN"]);
+}
+
+#[test]
+fn a_trust_fingerprint_covers_each_bound_field_and_has_a_stable_encoding() {
+    let tools = BTreeSet::from(["read".to_string()]);
+    let base = TrustFingerprintInput {
+        version: 1,
+        name: "docs",
+        transport: "stdio",
+        command: Some("runner"),
+        args: vec!["a b"],
+        env: BTreeMap::from([("TOKEN", FingerprintValue::Env("TOKEN"))]),
+        url: Some("https://example.test/mcp?key=x"),
+        headers: BTreeMap::from([("authorization", FingerprintValue::Literal("Bearer x"))]),
+        enabled_tools: Some(&tools),
+        startup_timeout_secs: 12,
+        tool_timeout_secs: 34,
+    };
+    let fingerprint = fingerprint_input(&base).unwrap();
+    assert_eq!(fingerprint.len(), 64);
+    assert!(
+        fingerprint
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    );
+    assert_eq!(
+        fingerprint,
+        "18a5e4cf90351bbbf25a7d976093ca3d7dcc38c1af9e790d3dec10df31835102"
+    );
+
+    let mut changed = base.clone();
+    changed.version = 2;
+    assert_ne!(fingerprint_input(&changed).unwrap(), fingerprint, "version");
+    let mut changed = base.clone();
+    changed.name = "other";
+    assert_ne!(fingerprint_input(&changed).unwrap(), fingerprint, "name");
+    let mut changed = base.clone();
+    changed.transport = "http";
+    assert_ne!(
+        fingerprint_input(&changed).unwrap(),
+        fingerprint,
+        "transport"
+    );
+    let mut changed = base.clone();
+    changed.command = Some("another-runner");
+    assert_ne!(fingerprint_input(&changed).unwrap(), fingerprint, "command");
+    let mut changed = base.clone();
+    changed.args = vec!["a", "b"];
+    assert_ne!(
+        fingerprint_input(&changed).unwrap(),
+        fingerprint,
+        "arguments"
+    );
+    let mut changed = base.clone();
+    changed.env = BTreeMap::from([("OTHER", FingerprintValue::Env("TOKEN"))]);
+    assert_ne!(
+        fingerprint_input(&changed).unwrap(),
+        fingerprint,
+        "environment name"
+    );
+    let mut changed = base.clone();
+    changed.env = BTreeMap::from([("TOKEN", FingerprintValue::Literal("TOKEN"))]);
+    assert_ne!(
+        fingerprint_input(&changed).unwrap(),
+        fingerprint,
+        "environment value"
+    );
+    let mut changed = base.clone();
+    changed.url = Some("https://example.test/mcp?key=y");
+    assert_ne!(fingerprint_input(&changed).unwrap(), fingerprint, "URL");
+    let mut changed = base.clone();
+    changed.headers = BTreeMap::from([("x-token", FingerprintValue::Literal("Bearer x"))]);
+    assert_ne!(
+        fingerprint_input(&changed).unwrap(),
+        fingerprint,
+        "header name"
+    );
+    let mut changed = base.clone();
+    changed.headers = BTreeMap::from([("authorization", FingerprintValue::Literal("Bearer y"))]);
+    assert_ne!(
+        fingerprint_input(&changed).unwrap(),
+        fingerprint,
+        "header value"
+    );
+    let other_tools = BTreeSet::from(["write".to_string()]);
+    let mut changed = base.clone();
+    changed.enabled_tools = Some(&other_tools);
+    assert_ne!(
+        fingerprint_input(&changed).unwrap(),
+        fingerprint,
+        "enabled tools"
+    );
+    let mut changed = base.clone();
+    changed.startup_timeout_secs += 1;
+    assert_ne!(
+        fingerprint_input(&changed).unwrap(),
+        fingerprint,
+        "startup timeout"
+    );
+    let mut changed = base.clone();
+    changed.tool_timeout_secs += 1;
+    assert_ne!(
+        fingerprint_input(&changed).unwrap(),
+        fingerprint,
+        "tool timeout"
+    );
+}
+
+#[test]
+fn trust_fingerprints_follow_each_checked_server_field() {
+    let base = concat!(
+        "transport = \"stdio\"\n",
+        "command = \"runner\"\n",
+        "args = [\"a b\"]\n",
+        "env = { TOKEN = \"literal\" }\n",
+        "enabled_tools = [\"read\"]\n",
+        "startup_timeout_secs = 12\n",
+        "tool_timeout_secs = 34\n",
+    );
+    let fingerprint = server(base).unwrap().trust_fingerprint().unwrap();
+    for (field, changed) in [
+        ("name", server_named("other", base).unwrap()),
+        (
+            "command",
+            server(&base.replace("runner", "other-runner")).unwrap(),
+        ),
+        (
+            "arguments",
+            server(&base.replace("[\"a b\"]", "[\"a\", \"b\"]")).unwrap(),
+        ),
+        (
+            "environment name",
+            server(&base.replace("TOKEN =", "OTHER =")).unwrap(),
+        ),
+        (
+            "environment value",
+            server(&base.replace("= \"literal\"", "= \"different\"")).unwrap(),
+        ),
+        (
+            "enabled tools",
+            server(&base.replace("[\"read\"]", "[\"write\"]")).unwrap(),
+        ),
+        (
+            "startup timeout",
+            server(&base.replace("startup_timeout_secs = 12", "startup_timeout_secs = 13"))
+                .unwrap(),
+        ),
+        (
+            "tool timeout",
+            server(&base.replace("tool_timeout_secs = 34", "tool_timeout_secs = 35")).unwrap(),
+        ),
+    ] {
+        assert_ne!(changed.trust_fingerprint().unwrap(), fingerprint, "{field}");
+    }
+
+    let http = "transport = \"http\"\nurl = \"https://example.test/mcp?key=x\"\nheaders = { Authorization = \"Bearer x\" }\n";
+    let http_fingerprint = server(http).unwrap().trust_fingerprint().unwrap();
+    for (field, changed) in [
+        (
+            "transport",
+            server("transport = \"stdio\"\ncommand = \"runner\"").unwrap(),
+        ),
+        ("URL", server(&http.replace("key=x", "key=y")).unwrap()),
+        (
+            "header name",
+            server(&http.replace("Authorization", "X-Token")).unwrap(),
+        ),
+        (
+            "header value",
+            server(&http.replace("Bearer x", "Bearer y")).unwrap(),
+        ),
+    ] {
+        assert_ne!(
+            changed.trust_fingerprint().unwrap(),
+            http_fingerprint,
+            "{field}"
+        );
+    }
+}
+
+#[test]
+fn enabled_and_the_current_value_of_a_referenced_variable_are_not_fingerprinted() {
+    use crate::mcp::environment::{ServerEnvironment, UserEnvironment};
+
+    let enabled = server(
+        "transport = \"stdio\"\ncommand = \"run\"\nenv = { TOKEN = \"${env:MY_TOKEN}\" }\nenabled = true",
+    )
+    .unwrap();
+    let disabled = server(
+        "transport = \"stdio\"\ncommand = \"run\"\nenv = { TOKEN = \"${env:MY_TOKEN}\" }\nenabled = false",
+    )
+    .unwrap();
+    assert_ne!(enabled.enabled(), disabled.enabled());
+    assert_eq!(
+        enabled.trust_fingerprint().unwrap(),
+        disabled.trust_fingerprint().unwrap()
+    );
+    let McpTransport::Stdio(stdio) = enabled.transport() else {
+        panic!("{enabled:?}");
+    };
+    let first = ServerEnvironment::resolve(
+        stdio,
+        &UserEnvironment::from_pairs(&[("MY_TOKEN", "first")]),
+    )
+    .unwrap();
+    let second = ServerEnvironment::resolve(
+        stdio,
+        &UserEnvironment::from_pairs(&[("MY_TOKEN", "second")]),
+    )
+    .unwrap();
+    assert_ne!(
+        first.configured_values().next().unwrap().expose(),
+        second.configured_values().next().unwrap().expose()
+    );
+    assert_eq!(
+        enabled.trust_fingerprint().unwrap(),
+        disabled.trust_fingerprint().unwrap()
+    );
+}
+
+#[test]
+fn a_literal_reference_spelling_and_a_reference_have_different_fingerprints() {
+    let literal_source = ValueSource::Literal("${env:X}".into());
+    let reference_source = ValueSource::from_config("${env:X}".into());
+    let literal = literal_source.fingerprint_input();
+    let reference = reference_source.fingerprint_input();
+    assert_ne!(
+        serde_json::to_vec(&literal).unwrap(),
+        serde_json::to_vec(&reference).unwrap()
+    );
+}
+
+#[test]
+fn argument_boundaries_change_the_fingerprint() {
+    let one = server("transport = \"stdio\"\ncommand = \"run\"\nargs = [\"a b\"]").unwrap();
+    let two = server("transport = \"stdio\"\ncommand = \"run\"\nargs = [\"a\", \"b\"]").unwrap();
+    assert_ne!(
+        one.trust_fingerprint().unwrap(),
+        two.trust_fingerprint().unwrap()
+    );
 }
 
 #[test]

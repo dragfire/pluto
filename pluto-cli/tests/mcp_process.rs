@@ -26,6 +26,9 @@ use mcp_host::{
 };
 use mcp_http::{HttpFixture, HttpRequest, Server, Wire};
 use mock_llm::{MockLlm, Turn};
+use pluto_engine::config::EngineConfig;
+use pluto_engine::history::WorkspaceKey;
+use pluto_engine::mcp::McpProjectConfig;
 use serde_json::{Value, json};
 use support::IsolatedHome;
 
@@ -37,13 +40,25 @@ struct Host {
     home: IsolatedHome,
     process: Child,
     workspace: tempfile::TempDir,
+    expected_state: Option<Vec<u8>>,
 }
 
 impl Host {
     /// `ignored` is a signal that the process ignores from its start.
     fn start(home: IsolatedHome, servers: &str, args: &str, ignored: Option<i32>) -> Self {
+        Self::start_with_workspace(home, servers, args, ignored, |_, _| None)
+    }
+
+    fn start_with_workspace(
+        home: IsolatedHome,
+        servers: &str,
+        args: &str,
+        ignored: Option<i32>,
+        prepare: impl FnOnce(&Path, &IsolatedHome) -> Option<Vec<u8>>,
+    ) -> Self {
         configure(&home, servers, args);
         let workspace = tempfile::tempdir().unwrap();
+        let expected_state = prepare(workspace.path(), &home);
         let mut host = Command::new(std::env::current_exe().unwrap());
         host.args(HOST_ARGS)
             .current_dir(workspace.path())
@@ -73,6 +88,7 @@ impl Host {
             home,
             process,
             workspace,
+            expected_state,
         }
     }
 
@@ -120,6 +136,25 @@ impl Host {
 
     fn assert_terminal_status(&self, expected: &str) {
         assert_terminal_status(&self.home, expected);
+    }
+
+    fn assert_state_unchanged(&self) {
+        let expected = self
+            .expected_state
+            .as_deref()
+            .expect("the test wrote a state file");
+        assert_eq!(
+            std::fs::read(self.home.path().join(".pluto/state.toml")).unwrap(),
+            expected
+        );
+    }
+
+    fn stderr(&mut self) -> String {
+        let mut output = String::new();
+        if let Some(mut stderr) = self.process.stderr.take() {
+            std::io::Read::read_to_string(&mut stderr, &mut output).unwrap();
+        }
+        output
     }
 }
 
@@ -199,6 +234,32 @@ fn assert_ended_on_request(fixture: &McpFixture) {
     assert_eq!(fixture.processes("a.ended"), processes[..1]);
 }
 
+fn project_stdio_entry(fixture: &McpFixture, name: &str) -> Value {
+    fixture.project_stdio_entry(name, "")
+}
+
+fn run_with_project(model_url: &str, extra_args: &str, fixture: &McpFixture) -> Host {
+    let home = IsolatedHome::openai(model_url);
+    let args = format!("{}\n{extra_args}", run_args(&home));
+    Host::start_with_workspace(home, "", &args, None, |workspace, home| {
+        let project_text = json!({
+            "mcpServers": {
+                "docs": project_stdio_entry(fixture, "docs")
+            }
+        })
+        .to_string();
+        std::fs::write(workspace.join(".mcp.json"), &project_text).unwrap();
+        let project = McpProjectConfig::read(workspace, &EngineConfig::default().mcp);
+        let fingerprint = project.servers()[0].trust_fingerprint().unwrap();
+        let workspace_key = WorkspaceKey::new(workspace);
+        let state = format!(
+            "recent_models = [\"saved\"]\n\n[mcp_project_trust.\"{workspace_key}\"]\ndocs = {{ fingerprint = \"{fingerprint}\", approved_at_unix = 7 }}\n"
+        );
+        std::fs::write(home.path().join(".pluto/state.toml"), &state).unwrap();
+        Some(state.into_bytes())
+    })
+}
+
 #[test]
 fn a_run_ends_its_servers() {
     let model = MockLlm::serving(&[Turn::text("done")]);
@@ -207,6 +268,129 @@ fn a_run_ends_its_servers() {
     run.assert_ends_with(0);
     run.assert_terminal_status("completed");
     assert_ended_on_request(&fixture);
+}
+
+#[test]
+fn run_skips_project_servers_without_the_flag_even_with_yolo_and_saved_trust() {
+    for extra_args in ["", "--yolo"] {
+        let model = MockLlm::serving(&[Turn::text("done")]);
+        let fixture = McpFixture::new();
+        let mut run = run_with_project(&model.api_base_url(), extra_args, &fixture);
+        run.assert_ends_with(0);
+        run.assert_terminal_status("completed");
+        assert_eq!(fixture.processes("docs.server"), []);
+        let skipped = "skipped MCP server `docs` from .mcp.json: not approved";
+        let stderr = run.stderr();
+        assert!(stderr.contains(skipped), "{stderr}");
+        run.assert_state_unchanged();
+    }
+}
+
+#[test]
+fn run_uses_project_servers_with_the_flag_without_saving_trust() {
+    let model = MockLlm::serving(&[Turn::text("done")]);
+    let fixture = McpFixture::new();
+    let mut run = run_with_project(&model.api_base_url(), "--trust-project-mcp", &fixture);
+    run.assert_ends_with(0);
+    run.assert_terminal_status("completed");
+    let processes = fixture.wait_for("docs.server", 1);
+    assert_gone(&processes);
+    assert!(!run.stderr().contains("use --trust-project-mcp"));
+    run.assert_state_unchanged();
+}
+
+#[test]
+fn acp_uses_each_session_workspace_and_ignores_saved_trust_without_its_flag() {
+    for trust_project_mcp in [false, true] {
+        let fixture = McpFixture::new();
+        let home = IsolatedHome::openai(NO_MODEL);
+        let second = tempfile::tempdir().unwrap();
+        let args = if trust_project_mcp {
+            "acp\n--trust-project-mcp"
+        } else {
+            "acp"
+        };
+        let mut host = Host::start_with_workspace(home, "", args, None, |first, home| {
+            let first_project = json!({
+                "mcpServers": {
+                    "first": project_stdio_entry(&fixture, "first")
+                }
+            })
+            .to_string();
+            let second_project = json!({
+                "mcpServers": {
+                    "second": project_stdio_entry(&fixture, "second")
+                }
+            })
+            .to_string();
+            std::fs::write(first.join(".mcp.json"), first_project).unwrap();
+            std::fs::write(second.path().join(".mcp.json"), second_project).unwrap();
+            let defaults = EngineConfig::default().mcp;
+            let first_config = McpProjectConfig::read(first, &defaults);
+            let second_config = McpProjectConfig::read(second.path(), &defaults);
+            let first_fingerprint = first_config.servers()[0].trust_fingerprint().unwrap();
+            let second_fingerprint = second_config.servers()[0].trust_fingerprint().unwrap();
+            let state = format!(
+                "[mcp_project_trust.\"{}\"]\nfirst = {{ fingerprint = \"{first_fingerprint}\", approved_at_unix = 1 }}\n\n[mcp_project_trust.\"{}\"]\nsecond = {{ fingerprint = \"{second_fingerprint}\", approved_at_unix = 1 }}\n",
+                WorkspaceKey::new(first),
+                WorkspaceKey::new(second.path()),
+            );
+            std::fs::write(home.path().join(".pluto/state.toml"), &state).unwrap();
+            Some(state.into_bytes())
+        });
+        let mut client = AcpClient::of(&mut host);
+        client.new_session(host.workspace.path());
+        client.session_id();
+        assert_eq!(
+            fixture.processes("first.server").len(),
+            usize::from(trust_project_mcp)
+        );
+        client.new_session(second.path());
+        client.session_id();
+        assert_eq!(
+            fixture.processes("second.server").len(),
+            usize::from(trust_project_mcp)
+        );
+        drop(client.input);
+        host.assert_ends_with(0);
+        if trust_project_mcp {
+            assert_gone(&fixture.processes("first.server"));
+            assert_gone(&fixture.processes("second.server"));
+        }
+        host.assert_state_unchanged();
+    }
+}
+
+#[test]
+fn a_signal_ends_project_servers_in_an_acp_host_with_the_flag() {
+    let fixture = McpFixture::new();
+    let home = IsolatedHome::openai(NO_MODEL);
+    let mut host = Host::start_with_workspace(
+        home,
+        "",
+        "acp\n--trust-project-mcp",
+        None,
+        |workspace, _| {
+            std::fs::write(
+                workspace.join(".mcp.json"),
+                json!({
+                    "mcpServers": {
+                        "docs": project_stdio_entry(&fixture, "docs")
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            None
+        },
+    );
+    let mut client = AcpClient::of(&mut host);
+    client.new_session(host.workspace.path());
+    client.session_id();
+    let processes = fixture.wait_for("docs.server", 1);
+    host.send(libc::SIGTERM);
+    host.assert_ends_with(128 + libc::SIGTERM);
+    assert_gone(&processes);
 }
 
 #[test]

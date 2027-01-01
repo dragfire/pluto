@@ -558,8 +558,63 @@ call.** Add only servers you trust.
 A name has 1 to 32 letters, digits, `_`, or `-`.
 
 Pluto supports the protocol versions 2024-11-05, 2025-03-26, 2025-06-18, and
-2025-11-25. Pluto reads servers only from this file: not from a repository or
-`.mcp.json`, and not from an ACP client.
+2025-11-25. Pluto reads global servers from this file. It also reads
+`<workspace>/.mcp.json` for the current session. It does not search parent or
+child folders. ACP clients cannot send servers in this version.
+
+### Project `.mcp.json`
+
+This file is JSON. Put entries under `mcpServers`:
+
+```json
+{
+  "mcpServers": {
+    "docs": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "@example/docs-server"],
+      "env": { "DOCS_TOKEN": "${env:DOCS_TOKEN}" }
+    },
+    "search": {
+      "type": "http",
+      "url": "https://example.com/mcp",
+      "headers": { "Authorization": "Bearer ${env:SEARCH_TOKEN}" }
+    }
+  }
+}
+```
+
+`type` can be `stdio`, `http`, or `streamable-http`. Without `type`, a lone
+`command` means `stdio`, and a lone `url` means `http`. Both or neither is an
+error. `args`, `env`, and `headers` follow the rules above. `enabled`,
+`enabled_tools`, `startup_timeout_secs`, and `tool_timeout_secs` also work.
+Timeouts use the `[mcp]` defaults when omitted. Unknown fields and unsupported
+transports make that entry unusable. Other entries still work.
+
+Pluto does not expand `${VAR}` or `${VAR:-default}` in this file. Use
+`${env:NAME}` as the whole value in `env`, or inside `headers`. A reference in
+`command`, `args`, or `url`, or inside other text in an `env` value, makes the
+entry unusable. Pluto does not read a named variable until that entry is
+approved.
+
+The TUI shows every unapproved entry before the session starts. Choose Skip,
+Allow until Pluto exits, or Always allow in this workspace, then press Enter.
+Esc skips all entries. Approval covers the entry shown, not the files its
+command runs. A script named by the command can change without another
+question. Changes to the command, arguments, environment or headers, URL,
+enabled tools, or timeouts require approval again. Changing `enabled` does not.
+Names used by both `config.toml` and `.mcp.json` are rejected in both files.
+
+`pluto run` and `pluto acp` do not ask and do not use approvals saved by the
+TUI. They skip project servers and report `--trust-project-mcp` unless you
+pass that flag. The flag uses every valid project entry for that process only.
+It is independent of `--yolo`; neither flag implies the other. MCP tool calls
+still follow the usual approval policy.
+
+Always allow entries are stored in `~/.pluto/state.toml`, under
+`mcp_project_trust` and the workspace key. To withdraw one approval, delete
+that server's entry from the matching workspace table. Removing the file or
+changing its server name does not reuse the old approval.
 
 **Environment.** A `stdio` server gets the values in `env` and these variables of
 yours: `HOME`, `LANG`, the standard `LC_*` names, `LOGNAME`, `PATH`, `SHELL`,

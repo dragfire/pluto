@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::env;
 use std::io::IsTerminal;
 use std::path::Path;
@@ -10,7 +11,7 @@ use pluto_engine::access::{ApprovalPrompts, ReadScopeDisplay};
 use pluto_engine::agent::{AgentCatalog, AgentSource};
 use pluto_engine::config::EngineConfig;
 use pluto_engine::history::{History, SessionSelector, SubagentRecord, WorkspaceKey};
-use pluto_engine::mcp::{McpRuntimeInput, is_library_log};
+use pluto_engine::mcp::{McpProjectConfig, McpRuntimeInput, is_library_log};
 use pluto_engine::runtime::{self, RuntimeOptions};
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::filter::{EnvFilter, filter_fn};
@@ -39,6 +40,144 @@ use crate::ui::contract::SessionLaunch;
 use crate::ui::experiments::ExperimentNotice;
 use crate::ui::provider_setup::ProviderOption;
 use pluto_tui::theme::{Theme, ThemeCatalog};
+
+enum ProjectMcpAdmission {
+    Ready(McpRuntimeInput),
+    Exit(i32),
+}
+
+struct ProjectMcpContext<'a> {
+    config: &'a EngineConfig,
+    workspace: &'a Path,
+    workspace_key: &'a WorkspaceKey,
+    state_path: &'a Path,
+    session_approvals: &'a mut BTreeSet<(String, String, String)>,
+    can_prompt: bool,
+    may_start: bool,
+    theme: &'a Theme,
+    end_signals: &'a mut Option<EndSignals>,
+}
+
+async fn project_mcp_input(context: ProjectMcpContext<'_>) -> Result<ProjectMcpAdmission> {
+    let ProjectMcpContext {
+        config,
+        workspace,
+        workspace_key,
+        state_path,
+        session_approvals,
+        can_prompt,
+        may_start,
+        theme,
+        end_signals,
+    } = context;
+    let project = McpProjectConfig::read(workspace, &config.mcp);
+    let state = CliState::load(state_path);
+    let workspace_name = workspace_key.to_string();
+    let candidates = project
+        .trust_candidates(&config.mcp)
+        .map(|server| {
+            server
+                .trust_fingerprint()
+                .map(|fingerprint| (server, fingerprint))
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut approved = BTreeSet::new();
+    for (server, fingerprint) in &candidates {
+        let name = server.key().as_str();
+        let persisted =
+            state.mcp_project_fingerprint(workspace, name) == Some(fingerprint.as_str());
+        let in_session = session_approvals.contains(&(
+            workspace_name.clone(),
+            name.to_string(),
+            fingerprint.clone(),
+        ));
+        if persisted || in_session {
+            approved.insert((name.to_string(), fingerprint.clone()));
+        }
+    }
+    let pending_names = candidates
+        .iter()
+        .filter_map(|(server, fingerprint)| {
+            let name = server.key().as_str();
+            (!approved.contains(&(name.to_string(), fingerprint.clone()))).then(|| name.to_string())
+        })
+        .collect::<BTreeSet<_>>();
+    let needs_prompt = can_prompt && !pending_names.is_empty();
+    if end_signals.is_none() && needs_prompt {
+        *end_signals = Some(EndSignals::listen(true));
+    }
+    if needs_prompt {
+        let signals = end_signals
+            .as_ref()
+            .context("MCP approval needs an active signal listener")?;
+        if let Some(prompt) =
+            super::project_mcp::prompt(project.servers(), &pending_names, theme, signals).await?
+        {
+            match prompt {
+                super::project_mcp::ProjectTrustPromptResult::Interrupted(code) => {
+                    return Ok(ProjectMcpAdmission::Exit(code));
+                }
+                super::project_mcp::ProjectTrustPromptResult::Chosen(decisions) => {
+                    apply_project_trust_decisions(
+                        &project,
+                        decisions,
+                        &workspace_name,
+                        &mut approved,
+                        session_approvals,
+                        |updates| {
+                            CliState::record_mcp_project_trust(state_path, &workspace_name, updates)
+                        },
+                    )?;
+                }
+            }
+        }
+    }
+    let input =
+        McpRuntimeInput::with_project(&config.mcp, project, approved)?.with_enabled(may_start);
+    if end_signals.is_none() && may_start && input.starts_servers() {
+        *end_signals = Some(EndSignals::listen(true));
+    }
+    Ok(ProjectMcpAdmission::Ready(input))
+}
+
+fn apply_project_trust_decisions(
+    project: &McpProjectConfig,
+    decisions: Vec<(String, super::project_mcp::ProjectTrustChoice)>,
+    workspace_name: &str,
+    approved: &mut BTreeSet<(String, String)>,
+    session_approvals: &mut BTreeSet<(String, String, String)>,
+    save: impl FnOnce(&[(String, String)]) -> Result<()>,
+) -> Result<()> {
+    let mut persistent = Vec::new();
+    for (name, choice) in decisions {
+        if choice == super::project_mcp::ProjectTrustChoice::Skip {
+            continue;
+        }
+        let server = project
+            .servers()
+            .iter()
+            .find(|server| server.key().as_str() == name)
+            .context("approved project MCP entry disappeared from its snapshot")?;
+        let fingerprint = server.trust_fingerprint()?;
+        approved.insert((name.clone(), fingerprint.clone()));
+        session_approvals.insert((
+            workspace_name.to_string(),
+            name.clone(),
+            fingerprint.clone(),
+        ));
+        if choice == super::project_mcp::ProjectTrustChoice::Always {
+            persistent.push((name, fingerprint));
+        }
+    }
+    if !persistent.is_empty()
+        && let Err(error) = save(&persistent)
+    {
+        super::report(format_args!(
+            "warning: could not save project MCP approvals; they will last only until Pluto exits: {error:#}"
+        ));
+    }
+    Ok(())
+}
 
 /// The interactive host. Returns the exit status.
 pub(super) async fn run(args: Vec<String>) -> Result<i32> {
@@ -148,8 +287,7 @@ pub(super) async fn run(args: Vec<String>) -> Result<i32> {
     let mut resume_pending = resume_arg(&args)?;
     let mut fresh_pending: Option<SessionLaunch> = None;
     let mut first_iteration = true;
-    // Each session starts them for itself.
-    let mcp = McpRuntimeInput::from(&config.mcp);
+    let mut session_project_approvals = BTreeSet::<(String, String, String)>::new();
     // For all sessions, so that a signal between two of them counts too.
     let mut end_signals = None;
     loop {
@@ -278,9 +416,34 @@ pub(super) async fn run(args: Vec<String>) -> Result<i32> {
         let credentials = pluto_engine::credentials::load(layout.credentials());
         let refresh_service =
             super::models::refresh_service(&config, layout.models(), &credentials)?;
+
+        let mcp = match project_mcp_input(ProjectMcpContext {
+            config: &config,
+            workspace: &workspace,
+            workspace_key: &workspace_key,
+            state_path: &layout.state(),
+            session_approvals: &mut session_project_approvals,
+            can_prompt: config.mcp.enabled
+                && mock_mode.is_none()
+                && std::io::stdin().is_terminal()
+                && std::io::stdout().is_terminal(),
+            may_start: mock_mode.is_none(),
+            theme: &initial_theme,
+            end_signals: &mut end_signals,
+        })
+        .await?
+        {
+            ProjectMcpAdmission::Ready(input) => input,
+            ProjectMcpAdmission::Exit(code) => return Ok(code),
+        };
+
         runtime_options = runtime_options.with_mcp(mcp.clone());
         let starts_servers = runtime_options.starts_mcp_servers();
-        let end_signals = end_signals.get_or_insert_with(|| EndSignals::listen(starts_servers));
+        if end_signals.is_none() && starts_servers {
+            end_signals = Some(EndSignals::listen(true));
+        }
+        let no_server_signals = EndSignals::listen(false);
+        let end_signals = end_signals.as_ref().unwrap_or(&no_server_signals);
         let notice = if starts_servers {
             mcp.startup_notice()
         } else {
@@ -802,9 +965,11 @@ fn log_filter<S: tracing::Subscriber>(directives: &str) -> impl Layer<S> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AgentCatalog, AppliedTheme, CliConfig, CliState, EngineConfig, Path, Theme, ThemeCatalog,
-        ThemeSelection, initial_agent, resolve_initial_theme, startup_refresh_requested,
+        AgentCatalog, AppliedTheme, CliConfig, CliState, EngineConfig, Path, ProjectMcpAdmission,
+        ProjectMcpContext, Theme, ThemeCatalog, ThemeSelection, apply_project_trust_decisions,
+        initial_agent, project_mcp_input, resolve_initial_theme, startup_refresh_requested,
     };
+    use std::collections::BTreeSet;
 
     /// The scripted-session half of this rule moved to
     /// `event_loop::live_model_discovery`, which gates every trigger rather
@@ -1157,5 +1322,95 @@ mod tests {
         )
         .expect("falls back");
         assert_eq!(resolved, "build");
+    }
+
+    #[test]
+    fn failed_project_trust_save_keeps_approval_until_exit() {
+        use pluto_engine::mcp::{McpConfig, McpProjectConfig};
+
+        let workspace = tempfile::tempdir().expect("workspace");
+        std::fs::write(
+            workspace.path().join(".mcp.json"),
+            r#"{"mcpServers":{"docs":{"command":"/no/such/project-command"}}}"#,
+        )
+        .expect("project config");
+        let project = McpProjectConfig::read(workspace.path(), &McpConfig::default());
+        let server = &project.servers()[0];
+        let fingerprint = server.trust_fingerprint().expect("fingerprint");
+        let workspace_name = "workspace-key";
+        let mut approved = BTreeSet::new();
+        let mut session_approvals = BTreeSet::new();
+
+        apply_project_trust_decisions(
+            &project,
+            vec![(
+                "docs".to_string(),
+                crate::runtime::project_mcp::ProjectTrustChoice::Always,
+            )],
+            workspace_name,
+            &mut approved,
+            &mut session_approvals,
+            |_| anyhow::bail!("state file unavailable"),
+        )
+        .expect("a failed save still admits this process's choice");
+
+        assert!(approved.contains(&("docs".to_string(), fingerprint.clone())));
+        assert!(session_approvals.contains(&(
+            workspace_name.to_string(),
+            "docs".to_string(),
+            fingerprint.clone(),
+        )));
+        let input = super::McpRuntimeInput::with_project(&McpConfig::default(), project, approved)
+            .expect("admitted input");
+        assert!(input.starts_servers());
+    }
+
+    #[tokio::test]
+    async fn mock_mode_disables_previously_approved_project_servers() {
+        use pluto_engine::mcp::McpProjectConfig;
+
+        let workspace = tempfile::tempdir().expect("workspace");
+        std::fs::write(
+            workspace.path().join(".mcp.json"),
+            r#"{"mcpServers":{"docs":{"command":"run"}}}"#,
+        )
+        .expect("project config");
+        let config = EngineConfig::default();
+        let project = McpProjectConfig::read(workspace.path(), &config.mcp);
+        let fingerprint = project.servers()[0]
+            .trust_fingerprint()
+            .expect("fingerprint");
+        let workspace_key = pluto_engine::history::WorkspaceKey::new(workspace.path());
+        let state_path = workspace.path().join("state.toml");
+        CliState::record_mcp_project_trust(
+            &state_path,
+            &workspace_key.to_string(),
+            &[("docs".to_string(), fingerprint)],
+        )
+        .expect("save project approval");
+        let mut session_approvals = BTreeSet::new();
+        let mut end_signals = None;
+        let theme = Theme::dark();
+
+        let ProjectMcpAdmission::Ready(input) = project_mcp_input(ProjectMcpContext {
+            config: &config,
+            workspace: workspace.path(),
+            workspace_key: &workspace_key,
+            state_path: &state_path,
+            session_approvals: &mut session_approvals,
+            can_prompt: false,
+            may_start: false,
+            theme: &theme,
+            end_signals: &mut end_signals,
+        })
+        .await
+        .expect("mock project MCP input") else {
+            panic!("mock mode must continue without a prompt");
+        };
+
+        assert!(!input.starts_servers());
+        assert_eq!(input.startup_notice(), None);
+        assert_eq!(input.untrusted_project_servers().count(), 0);
+        assert!(end_signals.is_none());
     }
 }

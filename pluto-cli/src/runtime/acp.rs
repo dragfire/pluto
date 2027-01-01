@@ -21,6 +21,7 @@ struct AcpArgs {
     model: Option<String>,
     context_limit: Option<u32>,
     yolo: bool,
+    trust_project_mcp: bool,
     verbose: bool,
     help: bool,
 }
@@ -87,7 +88,7 @@ pub async fn run(args: &[String]) -> Result<i32> {
 
     // Each session starts them for itself.
     let mcp = McpRuntimeInput::from(&config.mcp);
-    let end_signals = EndSignals::listen(mcp.starts_servers());
+    let end_signals = EndSignals::listen(mcp.starts_servers() || parsed.trust_project_mcp);
     let options = pluto_acp::AcpServeOptions {
         config,
         catalog,
@@ -96,11 +97,11 @@ pub async fn run(args: &[String]) -> Result<i32> {
         active_model,
         context_limit,
         auto_approve: parsed.yolo,
+        trust_project_mcp: parsed.trust_project_mcp,
         models: model_descriptors,
         credentials,
         protected_roots: host_paths.protected_roots,
         prompt_sources: host_paths.prompt_sources,
-        mcp,
     };
     let stop = async {
         end_signals.received().await;
@@ -124,6 +125,7 @@ fn parse_args(args: &[String]) -> Result<AcpArgs> {
         match flag.as_str() {
             "--help" | "-h" => parsed.help = true,
             "--yolo" => parsed.yolo = true,
+            "--trust-project-mcp" => parsed.trust_project_mcp = true,
             "--verbose" => parsed.verbose = true,
             "--agent" | "--agent-file" | "--model" | "--context-limit" => {
                 let value = args
@@ -178,14 +180,16 @@ fn parse_context_limit(value: &str) -> Result<u32> {
 
 fn print_help() {
     println!(
-        "Usage: pluto acp [--agent NAME] [--agent-file PATH] [--model ID] [--context-limit TOKENS] [--yolo] [--verbose]"
+        "Usage: pluto acp [--agent NAME] [--agent-file PATH] [--model ID] [--context-limit TOKENS] [--yolo] [--trust-project-mcp] [--verbose]"
     );
     println!();
     println!("Runs the Agent Client Protocol server over stdin/stdout.");
     println!(
-        "Prompt input accepts text and file resource links. MCP servers come from ~/.pluto/config.toml;"
+        "Prompt input accepts text and file resource links. MCP servers come from ~/.pluto/config.toml and each session's cwd/.mcp.json;"
     );
-    println!("servers that the client sends and additional directories are unsupported.");
+    println!(
+        "project servers need --trust-project-mcp for this process. The flag is independent of --yolo. Servers that the client sends and additional directories are unsupported."
+    );
 }
 
 #[cfg(test)]
@@ -213,5 +217,18 @@ mod tests {
                 .context_limit,
             Some(32_000)
         );
+    }
+
+    #[test]
+    fn trust_project_mcp_is_valueless_and_independent_of_yolo() {
+        let parsed = parse_args(&args(&["--trust-project-mcp", "--agent", "build"]))
+            .expect("valid trust flag");
+        assert!(parsed.trust_project_mcp);
+        assert!(!parsed.yolo);
+        assert_eq!(parsed.agent.as_deref(), Some("build"));
+
+        let parsed = parse_args(&args(&["--yolo"])).expect("valid yolo flag");
+        assert!(parsed.yolo);
+        assert!(!parsed.trust_project_mcp);
     }
 }

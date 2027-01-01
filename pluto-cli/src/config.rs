@@ -120,8 +120,10 @@ enabled = true
 # default_max_results = 5
 
 # MCP servers whose tools the agents can call. A server is a program that runs
-# with your own rights, outside Pluto's sandbox, or a service at a URL. Each
-# tool call asks first.
+# with your own rights, outside Pluto's sandbox, or a service at a URL. Servers
+# here are your configuration. The TUI asks before starting entries from the
+# workspace's .mcp.json; `pluto run` and `pluto acp` skip them unless you pass
+# --trust-project-mcp.
 # [mcp.servers.docs]             # example of a program
 # transport = "stdio"
 # command = "npx"

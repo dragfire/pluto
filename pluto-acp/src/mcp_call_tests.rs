@@ -14,7 +14,7 @@ use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 use super::*;
-use crate::mcp_fixture::{McpFixture, runtime_input};
+use crate::mcp_fixture::McpFixture;
 use crate::tests::{test_options, text_completion_stream, tool_calls_stream};
 
 const LIMIT: Duration = Duration::from_secs(60);
@@ -80,14 +80,13 @@ async fn options(model: &MockServer, entries: &str) -> AcpServeOptions {
     let config = format!(
         "[agent]\nactive = \"build\"\nactive_provider = \"lmstudio\"\n\n\
          [providers.lmstudio]\nmodel = \"fixture\"\nbase_url = \"{}\"\n\n\
-         [tools]\nsandbox = \"off\"\n",
+         [tools]\nsandbox = \"off\"\n\n{entries}",
         model.uri()
     );
     std::fs::write(&path, config).unwrap();
     AcpServeOptions {
         config: EngineConfig::load(&path).unwrap(),
         active_model: "lmstudio".to_string(),
-        mcp: runtime_input(entries),
         ..test_options().await
     }
 }

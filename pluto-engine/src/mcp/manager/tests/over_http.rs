@@ -875,7 +875,8 @@ async fn a_header_value_is_read_when_the_server_starts() {
     let user = UserEnvironment::from_pairs(&[("TWO_LINES", "SECRET-first\nsecond")]);
     let entry = fixture.entry("a", "headers = { X-A = \"${env:TWO_LINES}\" }");
     let workspace = tempfile::tempdir().unwrap();
-    let runtime = McpRuntime::start_for(servers(&[entry]), workspace.path(), &user).await;
+    let runtime =
+        McpRuntime::start_for(servers(&[entry]), Vec::new(), workspace.path(), &user).await;
     let [failure] = runtime.failures.as_slice() else {
         panic!("{:?}", runtime.failures);
     };
@@ -980,7 +981,8 @@ fn no_secret_of_an_http_server_is_in_an_error_a_log_or_debug_output() {
             ]);
             let set = servers(&entries);
             let workspace = tempfile::tempdir().unwrap();
-            let runtime = McpRuntime::start_for(set.clone(), workspace.path(), &user).await;
+            let runtime =
+                McpRuntime::start_for(set.clone(), Vec::new(), workspace.path(), &user).await;
 
             assert_eq!(names(&runtime), ["a"]);
             let error = call(&runtime).await.unwrap_err();

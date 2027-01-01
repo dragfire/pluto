@@ -9,6 +9,7 @@ pub(crate) use pluto_engine::history::SubagentPageEntry as SubagentReplayEntry;
 use pluto_engine::history::{
     IdentifiedHistoryEntry, MAX_SUBAGENT_PAGE_SIZE, SessionSelector, WorkspaceKey,
 };
+use pluto_engine::mcp::{McpProjectConfig, McpRuntimeInput};
 use pluto_engine::runtime::{self, RuntimeOptions};
 use pluto_engine::tools::subagent::{DelegationCapability, DelegationSupport};
 use tokio_util::sync::CancellationToken;
@@ -250,7 +251,9 @@ impl AcpState {
         &self,
         start: impl Future<Output = Result<(), AcpError>> + Send + 'static,
     ) -> Result<(), AcpError> {
-        if !self.options.mcp.starts_servers() {
+        if !McpRuntimeInput::from(&self.options.config.mcp).starts_servers()
+            && !self.options.trust_project_mcp
+        {
             return start.await;
         }
         self.session_tasks.spawn(async move {
@@ -332,6 +335,23 @@ impl AcpState {
         &self,
         workspace: PathBuf,
     ) -> Result<pluto_engine::runtime::RuntimeParts, AcpError> {
+        let project = McpProjectConfig::read(&workspace, &self.options.config.mcp);
+        let approved = if self.options.trust_project_mcp {
+            project
+                .servers()
+                .iter()
+                .map(|server| {
+                    server
+                        .trust_fingerprint()
+                        .map(|fingerprint| (server.key().to_string(), fingerprint))
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(internal_error)?
+        } else {
+            Vec::new()
+        };
+        let mcp = McpRuntimeInput::with_project(&self.options.config.mcp, project, approved)
+            .map_err(internal_error)?;
         let options = RuntimeOptions::new(
             Arc::clone(&self.options.history),
             workspace,
@@ -352,9 +372,9 @@ impl AcpState {
         .with_delegation_capability(DelegationCapability {
             approvals: DelegationSupport::Full,
         })
-        .with_mcp(self.options.mcp.clone());
+        .with_mcp(mcp.clone());
         // The client cannot be told: it learns the session id only afterwards.
-        if let Some(notice) = self.options.mcp.startup_notice() {
+        if let Some(notice) = mcp.startup_notice() {
             tracing::info!("{notice}");
         }
 
@@ -407,11 +427,11 @@ mod tests {
             active_model: String::new(),
             context_limit: Some(32_000),
             auto_approve,
+            trust_project_mcp: false,
             models: std::collections::BTreeMap::new(),
             credentials: pluto_engine::credentials::Credentials::default(),
             protected_roots: Vec::new(),
             prompt_sources: Default::default(),
-            mcp: Default::default(),
         })
     }
 

@@ -35,6 +35,7 @@ pub enum McpServerState {
     },
     Failed(McpServerFailure),
     Disabled,
+    Untrusted,
 }
 
 impl McpRuntime {
@@ -55,7 +56,18 @@ impl McpRuntime {
             skipped_tools: Vec::new(),
             partial: None,
         });
-        let mut servers: Vec<_> = connected.chain(failed).chain(disabled).collect();
+        let untrusted = self.untrusted.iter().map(|server| McpServerStatus {
+            name: server.name.clone(),
+            transport: Some(server.transport),
+            state: McpServerState::Untrusted,
+            skipped_tools: Vec::new(),
+            partial: None,
+        });
+        let mut servers: Vec<_> = connected
+            .chain(failed)
+            .chain(disabled)
+            .chain(untrusted)
+            .collect();
         servers.sort_by(|left, right| left.name.cmp(&right.name));
         servers
     }

@@ -16,7 +16,7 @@ use pluto_engine::config::{EngineConfig, ModelDescriptor};
 use pluto_engine::history::SubagentMode;
 use pluto_engine::history::{History, WorkspaceKey};
 use pluto_engine::identity::SubagentId;
-use pluto_engine::mcp::McpRuntimeInput;
+use pluto_engine::mcp::{McpProjectConfig, McpRuntimeInput};
 use pluto_engine::providers;
 use pluto_engine::providers::ToolCallId;
 use pluto_engine::runtime::HeadlessOptions;
@@ -92,6 +92,8 @@ struct RunArgs {
     /// window. Same precedence as the interactive setting: a stated intent
     /// outranks the catalog.
     context_limit: Option<u32>,
+    trust_project_mcp: bool,
+    help: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -391,6 +393,10 @@ pub async fn run(raw_args: &[String]) -> i32 {
 
 async fn run_inner(raw_args: &[String]) -> Result<i32> {
     let args = parse_args(raw_args)?;
+    if args.help {
+        print_help();
+        return Ok(0);
+    }
     // The global root supplies config, credentials and the model cache.
     // `--state-dir` overrides only where this run's database lives.
     let global = StateLayout::from_home()?;
@@ -441,7 +447,21 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
         config.tools.approval
     };
     let host_paths = HostPaths::from_home()?;
-    let mcp = McpRuntimeInput::from(&config.mcp);
+    let project = McpProjectConfig::read(&workspace, &config.mcp);
+    let approved = if args.trust_project_mcp {
+        project
+            .servers()
+            .iter()
+            .map(|server| {
+                server
+                    .trust_fingerprint()
+                    .map(|fingerprint| (server.key().to_string(), fingerprint))
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?
+    } else {
+        Vec::new()
+    };
+    let mcp = McpRuntimeInput::with_project(&config.mcp, project, approved)?;
     let notice = mcp
         .startup_notice()
         .map(|notice| format!("pluto run: {notice}"));
@@ -1572,6 +1592,16 @@ fn parse_args(args: &[String]) -> Result<RunArgs> {
             index += 1;
             continue;
         }
+        if flag == "--trust-project-mcp" {
+            parsed.trust_project_mcp = true;
+            index += 1;
+            continue;
+        }
+        if flag == "--help" || flag == "-h" {
+            parsed.help = true;
+            index += 1;
+            continue;
+        }
         // Valueless, like `--yolo`: handled before the value lookup below so it
         // cannot swallow the next flag.
         if flag == "--no-sandbox" {
@@ -1627,6 +1657,18 @@ fn parse_args(args: &[String]) -> Result<RunArgs> {
         index += 2;
     }
     Ok(parsed)
+}
+
+fn print_help() {
+    println!(
+        "Usage: pluto run --prompt-file PATH --workspace PATH --state-dir PATH --events PATH [OPTIONS]"
+    );
+    println!(
+        "  --trust-project-mcp  Use all valid MCP servers in <workspace>/.mcp.json for this run only."
+    );
+    println!(
+        "  --yolo               Auto-approve tool calls. This does not trust project MCP servers."
+    );
 }
 
 fn resolve_runtime(
@@ -2529,6 +2571,23 @@ mod tests {
         .unwrap();
         assert!(parsed.yolo);
         assert_eq!(parsed.model.as_deref(), Some("test-model"));
+    }
+
+    #[test]
+    fn trust_project_mcp_is_valueless_and_independent_of_yolo() {
+        let parsed = parse_args(&[
+            "--trust-project-mcp".to_string(),
+            "--model".to_string(),
+            "test-model".to_string(),
+        ])
+        .unwrap();
+        assert!(parsed.trust_project_mcp);
+        assert!(!parsed.yolo);
+        assert_eq!(parsed.model.as_deref(), Some("test-model"));
+
+        let parsed = parse_args(&["--yolo".to_string()]).unwrap();
+        assert!(parsed.yolo);
+        assert!(!parsed.trust_project_mcp);
     }
 
     /// An API root must reach the same endpoint here as it does in the TUI.

@@ -10,11 +10,13 @@ use std::time::Duration;
 
 use reqwest::Url;
 use reqwest::header::{HeaderName, HeaderValue};
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use super::environment::is_inherited;
+use super::value::FingerprintValue;
 use super::{EnvVarName, McpServerFailure, McpServerSource, ValueSource};
 use crate::credentials::SecretString;
 use crate::tools::{NamespaceId, NamespaceIdError};
@@ -72,6 +74,12 @@ pub enum McpSettingsError {
     ZeroTimeout(&'static str),
 }
 
+#[derive(Debug, Error)]
+#[error("could not serialize MCP trust fingerprint")]
+pub enum McpFingerprintError {
+    Serialize(#[from] serde_json::Error),
+}
+
 /// Which transport an entry asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McpTransportKind {
@@ -113,8 +121,14 @@ pub enum McpConfigError {
     WrongType(&'static str),
     #[error("unknown transport; use `stdio` or `http`")]
     UnknownTransport,
+    #[error("unsupported transport; use `stdio` or `http`")]
+    UnsupportedProjectTransport,
+    #[error("`${{` in `{0}` is not expanded; use `${{env:NAME}}` in an env value or header")]
+    InvalidProjectReference(&'static str),
     #[error("`{0}` is missing")]
     Missing(&'static str),
+    #[error("either `type` or exactly one of `command` and `url` is required")]
+    MissingOrAmbiguousTransport,
     #[error("`{0}` must not be empty")]
     Empty(&'static str),
     #[error("`{key}` cannot be used with the `{transport}` transport")]
@@ -192,11 +206,16 @@ pub struct HttpServer {
     url: ServerUrl,
     /// By lowercase name.
     headers: BTreeMap<String, ValueSource>,
+    /// With the names exactly as written in the configuration file.
+    configured_headers: BTreeMap<String, ValueSource>,
 }
 
 /// A URL that can hold a key in its user info, path, or query.
 #[derive(Clone, PartialEq, Eq)]
-pub struct ServerUrl(Url);
+pub struct ServerUrl {
+    parsed: Url,
+    configured: String,
+}
 
 impl McpConfig {
     pub(crate) fn validate(&self) -> Result<(), McpSettingsError> {
@@ -248,7 +267,6 @@ impl McpConfig {
     }
 
     fn server(&self, name: &str, entry: &toml::Value) -> Result<McpServerConfig, McpConfigError> {
-        let key = name.parse()?;
         let toml::Value::Table(entry) = entry else {
             return Err(McpConfigError::NotATable);
         };
@@ -266,6 +284,136 @@ impl McpConfig {
         let tool_timeout = entry.timeout("tool_timeout_secs", self.tool_timeout_secs)?;
         entry.finish()?;
 
+        self.checked_server(
+            name,
+            ServerFields {
+                transport,
+                command,
+                args,
+                env,
+                url,
+                headers,
+                enabled,
+                enabled_tools,
+                startup_timeout,
+                tool_timeout,
+            },
+        )
+    }
+
+    pub(super) fn project_server(
+        &self,
+        name: &str,
+        fields: &BTreeMap<String, serde_json::Value>,
+    ) -> Result<McpServerConfig, McpConfigError> {
+        const ALLOWED: [&str; 10] = [
+            "type",
+            "command",
+            "args",
+            "env",
+            "url",
+            "headers",
+            "enabled",
+            "enabled_tools",
+            "startup_timeout_secs",
+            "tool_timeout_secs",
+        ];
+        if let Some(unknown) = fields.keys().find(|key| !ALLOWED.contains(&key.as_str())) {
+            return Err(McpConfigError::UnknownKey(visible_excerpt(
+                unknown,
+                MAX_SHOWN_KEY_BYTES,
+            )));
+        }
+
+        let explicit_type = project_string(fields, "type")?;
+        let command_present = fields.contains_key("command");
+        let url_present = fields.contains_key("url");
+        let transport = match explicit_type {
+            Some(name) => name
+                .parse::<McpTransportKind>()
+                .map_err(|error| match error {
+                    McpConfigError::UnknownTransport => McpConfigError::UnsupportedProjectTransport,
+                    other => other,
+                })?,
+            None => match (command_present, url_present) {
+                (true, false) => McpTransportKind::Stdio,
+                (false, true) => McpTransportKind::StreamHttp,
+                _ => return Err(McpConfigError::MissingOrAmbiguousTransport),
+            },
+        };
+
+        let command = project_string(fields, "command")?.map(ToOwned::to_owned);
+        let args = project_strings(fields, "args")?.unwrap_or_default();
+        let env = project_string_map(fields, "env")?.unwrap_or_default();
+        let url = project_string(fields, "url")?.map(ToOwned::to_owned);
+        let headers = project_string_map(fields, "headers")?.unwrap_or_default();
+        let enabled = project_bool(fields, "enabled")?;
+        let enabled_tools =
+            project_strings(fields, "enabled_tools")?.map(|names| names.into_iter().collect());
+        let startup_timeout =
+            project_timeout(fields, "startup_timeout_secs", self.startup_timeout_secs)?;
+        let tool_timeout = project_timeout(fields, "tool_timeout_secs", self.tool_timeout_secs)?;
+
+        if let Some(command) = command.as_deref() {
+            reject_project_reference("command", command)?;
+        }
+        for argument in &args {
+            reject_project_reference("args", argument)?;
+        }
+        for value in env.values() {
+            if value.contains("${")
+                && !matches!(ValueSource::from_config(value.clone()), ValueSource::Env(_))
+            {
+                return Err(McpConfigError::InvalidProjectReference("env"));
+            }
+        }
+        if let Some(url) = url.as_deref() {
+            reject_project_reference("url", url)?;
+        }
+        for value in headers.values() {
+            if contains_non_env_expansion(value)
+                || (value.contains("${")
+                    && ValueSource::from_header_config(value.clone()).is_none())
+            {
+                return Err(McpConfigError::InvalidProjectReference("headers"));
+            }
+        }
+
+        self.checked_server(
+            name,
+            ServerFields {
+                transport: Some(transport.to_string()),
+                command,
+                args,
+                env,
+                url,
+                headers,
+                enabled,
+                enabled_tools,
+                startup_timeout,
+                tool_timeout,
+            },
+        )
+    }
+
+    fn checked_server(
+        &self,
+        name: &str,
+        fields: ServerFields,
+    ) -> Result<McpServerConfig, McpConfigError> {
+        let ServerFields {
+            transport,
+            command,
+            args,
+            env,
+            url,
+            headers,
+            enabled,
+            enabled_tools,
+            startup_timeout,
+            tool_timeout,
+        } = fields;
+        let key = name.parse()?;
         let kind: McpTransportKind = transport
             .ok_or(McpConfigError::Missing("transport"))?
             .parse()?;
@@ -303,6 +451,99 @@ impl McpConfig {
     }
 }
 
+fn project_string<'a>(
+    fields: &'a BTreeMap<String, serde_json::Value>,
+    key: &'static str,
+) -> Result<Option<&'a str>, McpConfigError> {
+    fields
+        .get(key)
+        .map(|value| value.as_str().ok_or(McpConfigError::WrongType(key)))
+        .transpose()
+}
+
+fn project_strings(
+    fields: &BTreeMap<String, serde_json::Value>,
+    key: &'static str,
+) -> Result<Option<Vec<String>>, McpConfigError> {
+    let Some(value) = fields.get(key) else {
+        return Ok(None);
+    };
+    let Some(items) = value.as_array() else {
+        return Err(McpConfigError::WrongType(key));
+    };
+    items
+        .iter()
+        .map(|item| {
+            item.as_str()
+                .map(ToOwned::to_owned)
+                .ok_or(McpConfigError::WrongType(key))
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
+}
+
+fn project_string_map(
+    fields: &BTreeMap<String, serde_json::Value>,
+    key: &'static str,
+) -> Result<Option<BTreeMap<String, String>>, McpConfigError> {
+    let Some(value) = fields.get(key) else {
+        return Ok(None);
+    };
+    let Some(entries) = value.as_object() else {
+        return Err(McpConfigError::WrongType(key));
+    };
+    entries
+        .iter()
+        .map(|(name, value)| {
+            value
+                .as_str()
+                .map(|value| (name.clone(), value.to_string()))
+                .ok_or(McpConfigError::WrongType(key))
+        })
+        .collect::<Result<BTreeMap<_, _>, _>>()
+        .map(Some)
+}
+
+fn project_bool(
+    fields: &BTreeMap<String, serde_json::Value>,
+    key: &'static str,
+) -> Result<Option<bool>, McpConfigError> {
+    fields
+        .get(key)
+        .map(|value| value.as_bool().ok_or(McpConfigError::WrongType(key)))
+        .transpose()
+}
+
+fn project_timeout(
+    fields: &BTreeMap<String, serde_json::Value>,
+    key: &'static str,
+    default: u64,
+) -> Result<Duration, McpConfigError> {
+    let Some(value) = fields.get(key) else {
+        return Ok(Duration::from_secs(default));
+    };
+    let secs = value.as_u64().ok_or(McpConfigError::WrongType(key))?;
+    if secs == 0 {
+        Err(McpConfigError::ZeroTimeout(key))
+    } else {
+        Ok(Duration::from_secs(secs))
+    }
+}
+
+fn reject_project_reference(key: &'static str, text: &str) -> Result<(), McpConfigError> {
+    if text.contains("${") {
+        Err(McpConfigError::InvalidProjectReference(key))
+    } else {
+        Ok(())
+    }
+}
+
+fn contains_non_env_expansion(text: &str) -> bool {
+    text.split("${")
+        .skip(1)
+        .any(|reference| !reference.starts_with("env:"))
+}
+
 fn collect_named_variables(value: &toml::Value, names: &mut BTreeSet<EnvVarName>) {
     match value {
         toml::Value::String(text) => names.extend(EnvVarName::named_in(text)),
@@ -326,6 +567,19 @@ fn collect_named_variables(value: &toml::Value, names: &mut BTreeSet<EnvVarName>
 
 /// The keys of a server entry that have not been read yet.
 struct Entry(toml::Table);
+
+struct ServerFields {
+    transport: Option<String>,
+    command: Option<String>,
+    args: Vec<String>,
+    env: BTreeMap<String, String>,
+    url: Option<String>,
+    headers: BTreeMap<String, String>,
+    enabled: Option<bool>,
+    enabled_tools: Option<BTreeSet<String>>,
+    startup_timeout: Duration,
+    tool_timeout: Duration,
+}
 
 impl Entry {
     fn take<T: DeserializeOwned>(
@@ -359,6 +613,63 @@ impl Entry {
 }
 
 impl McpServerConfig {
+    pub fn trust_fingerprint(&self) -> Result<String, McpFingerprintError> {
+        let McpServerConfig {
+            key,
+            transport,
+            enabled: _,
+            enabled_tools,
+            startup_timeout,
+            tool_timeout,
+        } = self;
+        let (transport_name, command, args, env, url, headers) = match transport {
+            McpTransport::Stdio(stdio) => {
+                let StdioServer { command, args, env } = stdio;
+                (
+                    "stdio",
+                    Some(command.as_str()),
+                    args.iter().map(SecretString::expose).collect(),
+                    fingerprint_values(env),
+                    None,
+                    BTreeMap::new(),
+                )
+            }
+            McpTransport::StreamHttp(http) => {
+                let HttpServer {
+                    url,
+                    headers: _,
+                    configured_headers,
+                } = http;
+                let ServerUrl {
+                    parsed: _,
+                    configured,
+                } = url;
+                (
+                    "http",
+                    None,
+                    Vec::new(),
+                    BTreeMap::new(),
+                    Some(configured.as_str()),
+                    fingerprint_values(configured_headers),
+                )
+            }
+        };
+        let input = TrustFingerprintInput {
+            version: 1,
+            name: key.as_str(),
+            transport: transport_name,
+            command,
+            args,
+            env,
+            url,
+            headers,
+            enabled_tools: enabled_tools.as_ref(),
+            startup_timeout_secs: startup_timeout.as_secs(),
+            tool_timeout_secs: tool_timeout.as_secs(),
+        };
+        fingerprint_input(&input)
+    }
+
     pub fn key(&self) -> &NamespaceId {
         &self.key
     }
@@ -385,6 +696,53 @@ impl McpServerConfig {
     pub fn tool_timeout(&self) -> Duration {
         self.tool_timeout
     }
+
+    pub(super) fn named_variables(&self) -> BTreeSet<EnvVarName> {
+        let sources = match &self.transport {
+            McpTransport::Stdio(server) => server.env.values().collect::<Vec<_>>(),
+            McpTransport::StreamHttp(server) => server.headers.values().collect::<Vec<_>>(),
+        };
+        sources
+            .into_iter()
+            .flat_map(ValueSource::referenced_variables)
+            .filter(|name| !is_inherited(name.as_str()))
+            .cloned()
+            .collect()
+    }
+}
+
+fn fingerprint_input(input: &TrustFingerprintInput<'_>) -> Result<String, McpFingerprintError> {
+    let bytes = serde_json::to_vec(input)?;
+    let digest = Sha256::digest(bytes);
+    let mut fingerprint = String::with_capacity(64);
+    for byte in digest {
+        fingerprint.push_str(&format!("{byte:02x}"));
+    }
+    Ok(fingerprint)
+}
+
+fn fingerprint_values<'a>(
+    values: &'a BTreeMap<String, ValueSource>,
+) -> BTreeMap<&'a str, FingerprintValue<'a>> {
+    values
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.fingerprint_input()))
+        .collect()
+}
+
+#[derive(Clone, Serialize)]
+struct TrustFingerprintInput<'a> {
+    version: u8,
+    name: &'a str,
+    transport: &'static str,
+    command: Option<&'a str>,
+    args: Vec<&'a str>,
+    env: BTreeMap<&'a str, FingerprintValue<'a>>,
+    url: Option<&'a str>,
+    headers: BTreeMap<&'a str, FingerprintValue<'a>>,
+    enabled_tools: Option<&'a BTreeSet<String>>,
+    startup_timeout_secs: u64,
+    tool_timeout_secs: u64,
 }
 
 impl StdioServer {
@@ -436,14 +794,19 @@ impl StdioServer {
 
 impl HttpServer {
     fn new(url: &str, configured: BTreeMap<String, String>) -> Result<Self, McpConfigError> {
-        let url = Url::parse(url).map_err(|_| McpConfigError::InvalidUrl)?;
-        if !matches!(url.scheme(), "http" | "https") {
+        if url.contains('\0') {
+            return Err(McpConfigError::Nul("url"));
+        }
+        let configured_url = url.to_string();
+        let parsed = Url::parse(url).map_err(|_| McpConfigError::InvalidUrl)?;
+        if !matches!(parsed.scheme(), "http" | "https") {
             return Err(McpConfigError::UnsupportedUrlScheme);
         }
         let mut headers = BTreeMap::new();
-        for (name, value) in configured {
+        let mut configured_headers = BTreeMap::new();
+        for (configured_name, value) in configured {
             // The name is not shown: it may be a whole `Name: value` line.
-            let name = HeaderName::try_from(name)
+            let name = HeaderName::try_from(configured_name.as_str())
                 .map_err(|_| McpConfigError::InvalidHeaderName)?
                 .as_str()
                 .to_string();
@@ -458,16 +821,24 @@ impl HttpServer {
             {
                 return Err(McpConfigError::InvalidHeaderValue(name));
             }
-            if headers.insert(name.clone(), value).is_some() {
+            if headers.insert(name.clone(), value.clone()).is_some() {
                 return Err(McpConfigError::DuplicateHeader(name));
             }
+            configured_headers.insert(configured_name, value);
         }
-        let url = ServerUrl(url);
+        let url = ServerUrl {
+            parsed,
+            configured: configured_url,
+        };
         let has_credentials = !headers.is_empty() || url.has_user_info();
-        if has_credentials && url.0.scheme() == "http" && !url.is_loopback() {
+        if has_credentials && url.parsed.scheme() == "http" && !url.is_loopback() {
             return Err(McpConfigError::Unencrypted);
         }
-        Ok(Self { url, headers })
+        Ok(Self {
+            url,
+            headers,
+            configured_headers,
+        })
     }
 
     pub fn url(&self) -> &ServerUrl {
@@ -477,17 +848,38 @@ impl HttpServer {
     pub fn headers(&self) -> &BTreeMap<String, ValueSource> {
         &self.headers
     }
+
+    pub fn configured_headers(&self) -> &BTreeMap<String, ValueSource> {
+        &self.configured_headers
+    }
 }
 
 impl ServerUrl {
     /// The whole URL. Do not put it into an error or a log.
     pub fn expose(&self) -> &str {
-        self.0.as_str()
+        self.parsed.as_str()
+    }
+
+    /// The origin and path, without user info, query, or fragment.
+    pub fn approval_display(&self) -> String {
+        format!(
+            "{}{}",
+            self.parsed.origin().ascii_serialization(),
+            self.parsed.path()
+        )
+    }
+
+    pub fn has_user_info(&self) -> bool {
+        !self.parsed.username().is_empty() || self.parsed.password().is_some()
+    }
+
+    pub fn has_query(&self) -> bool {
+        self.parsed.query().is_some()
     }
 
     /// Whether the server is on this machine.
     pub(super) fn is_loopback(&self) -> bool {
-        let Some(host) = self.0.host_str() else {
+        let Some(host) = self.parsed.host_str() else {
             return false;
         };
         let address = host.trim_start_matches('[').trim_end_matches(']');
@@ -497,15 +889,14 @@ impl ServerUrl {
                 .is_ok_and(|address| address.is_loopback())
     }
 
-    fn has_user_info(&self) -> bool {
-        !self.0.username().is_empty() || self.0.password().is_some()
-    }
-
     /// The parts that can be a key.
     pub(super) fn secrets(&self) -> impl Iterator<Item = SecretString> {
-        let user_info = [Some(self.0.username()), self.0.password()];
-        let path = self.0.path_segments().into_iter().flatten();
-        let query = self.0.query_pairs().map(|(_, value)| value.into_owned());
+        let user_info = [Some(self.parsed.username()), self.parsed.password()];
+        let path = self.parsed.path_segments().into_iter().flatten();
+        let query = self
+            .parsed
+            .query_pairs()
+            .map(|(_, value)| value.into_owned());
         user_info
             .into_iter()
             .flatten()
@@ -518,7 +909,7 @@ impl ServerUrl {
 /// Scheme, host, and port. Hosted servers also put keys into the path.
 impl fmt::Display for ServerUrl {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0.origin().ascii_serialization())
+        formatter.write_str(&self.parsed.origin().ascii_serialization())
     }
 }
 
