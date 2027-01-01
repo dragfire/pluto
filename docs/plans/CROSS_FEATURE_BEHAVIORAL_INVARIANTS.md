@@ -240,7 +240,7 @@ contract crosses that boundary.
 ## Follow-on invariant families
 
 Apply the same method only as their implementation work reaches the matching
-slice in `docs/plans/SKILLS_MCP_AND_REPO_INSTRUCTIONS.md`. These are future
+slice in `docs/plans/done/SKILLS_MCP_AND_REPO_INSTRUCTIONS.md`. These are future
 examples, not current accepted contracts.
 
 | Main plan phase | Candidate cross-feature invariant | Independent comparison and likely boundary |
