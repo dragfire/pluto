@@ -54,6 +54,43 @@ pub(super) fn extra_report_fields(replacement_count: usize) -> serde_json::Value
     serde_json::json!({ "replacement_count": replacement_count })
 }
 
+pub(super) fn append_changed_since_note(
+    report: String,
+    paths: Vec<String>,
+    is_batch: bool,
+) -> String {
+    if paths.is_empty() {
+        return report;
+    }
+    let note = if is_batch {
+        format!(
+            "These files changed since this session last read or wrote them: {}.",
+            paths.join(", ")
+        )
+    } else {
+        "The file changed since this session last read or wrote it.".to_string()
+    };
+    let mut value: serde_json::Value = serde_json::from_str(&report).unwrap_or_else(|error| {
+        tracing::warn!(%error, "edit_file could not parse its report to append a revision note");
+        serde_json::json!({ "report_unavailable": report.clone() })
+    });
+    if let Some(object) = value.as_object_mut() {
+        if let Some(existing) = object
+            .get("note")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+        {
+            object.insert(
+                "note".to_string(),
+                serde_json::json!(format!("{existing} {note}")),
+            );
+        } else {
+            object.insert("note".to_string(), serde_json::json!(note));
+        }
+    }
+    value.to_string()
+}
+
 /// A preview's report: the diff the edit *would* produce, with the fields that
 /// would be lies attached to an unwritten file removed.
 ///
@@ -99,8 +136,8 @@ pub(super) fn preview_report(
         object.insert(
             "note".to_string(),
             serde_json::json!(
-                "Preview only — the file is unchanged and this session has not been shown the \
-                 post-image. Re-send the identical request without preview to apply it."
+                "Preview only — nothing was written. Re-send the identical request without \
+                 preview to apply it."
             ),
         );
     }

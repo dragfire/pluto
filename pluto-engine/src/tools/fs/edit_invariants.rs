@@ -81,9 +81,8 @@ fn edits_for(chosen: &[usize]) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// A workspace whose limits are large enough that the size cap is never what
-/// this sweep is measuring, with the file already read so the freshness gate is
-/// satisfied.
+/// A workspace whose limits are large enough that the size cap is not measured.
+/// The read seeds a record so this sweep also checks conditional carry-forward.
 fn seeded(text: &str) -> (TempDir, ExecutionContext, std::path::PathBuf) {
     let (root, ctx) = context(1 << 20, 1 << 20);
     let path = root.path().join("subject");
@@ -291,19 +290,16 @@ proptest! {
         }
     }
 
-    /// The freshness gate holds for every input: an unread file is never
-    /// editable, however well-formed the batch is.
+    /// Unique anchors apply against current bytes without creating evidence.
     #[test]
-    fn an_unread_file_is_never_editable((text, ids) in file_with_tokens()) {
-        // Deliberately not `seeded`: no read, so no ledger entry.
+    fn an_unread_file_accepts_unique_anchors_without_recording_the_edit((text, ids) in file_with_tokens()) {
         let (_root, ctx) = context(1 << 20, 1 << 20);
         let path = _root.path().join("subject");
         fs::write(&path, &text).unwrap();
-        let before = fs::read(&path).unwrap();
 
-        let error = run_edit(&ctx, &path, edits_for(&ids)).unwrap_err();
-        prop_assert!(error.contains("has not been read in this session"), "{error}");
-        prop_assert_eq!(fs::read(&path).unwrap(), before);
+        prop_assert!(run_edit(&ctx, &path, edits_for(&ids)).is_ok());
+        prop_assert_eq!(fs::read_to_string(&path).unwrap(), oracle(&text, &ids));
+        prop_assert!(ctx.previous_read(&path).is_none());
     }
     /// Overlap reporting is exhaustive: every hunk caught in an overlap is
     /// named. `windows(2)` over the sorted spans would detect that *an* overlap

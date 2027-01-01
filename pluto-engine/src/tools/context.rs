@@ -200,64 +200,13 @@ impl Default for ExecutionPolicy {
     }
 }
 
-/// What this session knows about one path.
-///
-/// Two facts, deliberately separate, because a single "has been read" bit
-/// answers two different questions wrongly. `digest`/`lines` are *revision
-/// evidence*: Pluto scanned the file through EOF and knows what it hashed to,
-/// which is what makes an anchor-based mutation safe. `visible` is *content
-/// visibility*: the complete current contents were actually delivered into the
-/// conversation, which is the only thing that licenses answering a later read
-/// with "unchanged since you read it" instead of the bytes.
-///
-/// A ranged read with `include_metadata` produces the first without the second.
-/// Conflating them either blocks a legitimate edit or suppresses content the
-/// model has never seen; the second is the worse failure, because it looks like
-/// a successful read.
+/// The revision this session last recorded for one path.
 #[derive(Debug, Clone)]
 pub struct ReadRecord {
     pub digest: String,
-    pub lines: usize,
-    pub visible: bool,
 }
 
-/// What a call establishes about a path when it records into the ledger.
-///
-/// Separate from [`ReadRecord`] because the *carried* case is not a value a
-/// caller can state — it depends on what the ledger already held — so it cannot
-/// be a bare `visible: bool` parameter without every call site reimplementing
-/// the lookup.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReadEvidence<'a> {
-    /// The complete current contents reached the model: a natural whole-file
-    /// read, or a write whose full text the caller authored.
-    Whole,
-    /// Pluto walked the file to EOF and knows the revision, but the model was
-    /// shown only part of it. `include_metadata` on a ranged read.
-    ///
-    /// This never *removes* visibility that the same bytes already had — a read
-    /// cannot make the session forget what it was shown. It only declines to
-    /// grant visibility the file does not already have, and loses it when the
-    /// digest moved, because then the visible bytes are not these bytes.
-    RevisionOnly,
-    /// The caller authored the change and therefore knows the post-image as
-    /// well as a read would have told it — but only as well as it knew the
-    /// pre-image. Visibility carries forward rather than being claimed: an
-    /// append to a file never read whole must not assert that the bytes it
-    /// never saw are now visible.
-    ///
-    /// `pre_image` is the digest of what the mutation actually started from,
-    /// and carrying is conditional on it matching what was visible. Without
-    /// that check the carry is transitive through content nobody saw: read a
-    /// file whole, let another process rewrite it, append — and the appended
-    /// result would inherit visibility from a record describing bytes that are
-    /// gone, so the next read answers "unchanged" and withholds the
-    /// substitution. `expected_sha256` opens the same path through `edit_file`,
-    /// since it satisfies the trust gate for content the session never read.
-    Carried { pre_image: &'a str },
-}
-
-/// Paths already read whole in this session, keyed by canonical path.
+/// Paths with a recorded revision, keyed by canonical path.
 ///
 /// Shared rather than owned because tool calls run concurrently and each gets
 /// only `&ExecutionContext`; the ledger is the one piece of context that has to
@@ -271,51 +220,42 @@ type ReadLedger = Arc<Mutex<HashMap<PathBuf, ReadRecord>>>;
 pub struct ReadLedgerHandle(ReadLedger);
 
 impl ReadLedgerHandle {
-    fn ledger(&self) -> MutexGuard<'_, HashMap<PathBuf, ReadRecord>> {
-        self.0.lock().unwrap_or_else(|poisoned| {
-            tracing::warn!("read ledger lock was poisoned; continuing with its contents");
-            poisoned.into_inner()
-        })
-    }
-
     pub fn previous_read(&self, path: &Path) -> Option<ReadRecord> {
-        self.ledger().get(path).cloned()
+        previous_read(&self.0, path)
     }
 
-    pub fn note_read(&self, path: &Path, digest: String, lines: usize, evidence: ReadEvidence<'_>) {
-        let mut ledger = self.ledger();
-        let visible = resolve_visibility(ledger.get(path), &digest, evidence);
-        ledger.insert(
-            path.to_path_buf(),
-            ReadRecord {
-                digest,
-                lines,
-                visible,
-            },
-        );
+    pub fn record_known_bytes(&self, path: &Path, digest: String) {
+        record_known_bytes(&self.0, path, digest);
+    }
+
+    pub fn carry_forward_if_current(&self, path: &Path, pre_image: &str, post_image: String) {
+        carry_forward_if_current(&self.0, path, pre_image, post_image);
     }
 }
 
-/// Whether the record a call is about to write claims whole-file visibility.
-///
-/// Free function rather than a method on either ledger type because both the
-/// handle and the context write records and neither owns the rule.
-///
-/// `digest` is the revision being recorded, which `RevisionOnly` needs: without
-/// it, a ranged `include_metadata` read of a file the session had just written
-/// whole would erase its own visibility.
-fn resolve_visibility(previous: Option<&ReadRecord>, digest: &str, evidence: ReadEvidence) -> bool {
-    // Both non-`Whole` arms ask the same question — "is the content that was
-    // visible the content this call is speaking about?" — and differ only in
-    // which digest answers it: the one being recorded for a read that changed
-    // nothing, the pre-image for a mutation that did.
-    let carries_from = match evidence {
-        ReadEvidence::Whole => return true,
-        ReadEvidence::RevisionOnly => digest,
-        ReadEvidence::Carried { pre_image } => pre_image,
-    };
-    previous
-        .is_some_and(|record| record.visible && record.digest.eq_ignore_ascii_case(carries_from))
+fn read_ledger_lock(ledger: &ReadLedger) -> MutexGuard<'_, HashMap<PathBuf, ReadRecord>> {
+    ledger.lock().unwrap_or_else(|poisoned| {
+        tracing::warn!("read ledger lock was poisoned; continuing with its contents");
+        poisoned.into_inner()
+    })
+}
+
+fn previous_read(ledger: &ReadLedger, path: &Path) -> Option<ReadRecord> {
+    read_ledger_lock(ledger).get(path).cloned()
+}
+
+fn record_known_bytes(ledger: &ReadLedger, path: &Path, digest: String) {
+    read_ledger_lock(ledger).insert(path.to_path_buf(), ReadRecord { digest });
+}
+
+fn carry_forward_if_current(ledger: &ReadLedger, path: &Path, pre_image: &str, post_image: String) {
+    let mut ledger = read_ledger_lock(ledger);
+    if ledger
+        .get(path)
+        .is_some_and(|record| record.digest.eq_ignore_ascii_case(pre_image))
+    {
+        ledger.insert(path.to_path_buf(), ReadRecord { digest: post_image });
+    }
 }
 
 /// Tool-call ids whose result carries a re-fetchable artifact, keyed by the
@@ -326,11 +266,7 @@ fn resolve_visibility(previous: Option<&ReadRecord>, digest: &str, evidence: Rea
 /// result: the trim only ever learns *which call* it removed, never what the
 /// call was for, so this is what lets `forget_call` turn a bare id into a
 /// ledger entry to drop.
-/// Every path one call's result vouches for.
-///
-/// A `Vec`, not a single path: `edit_file` refreshes the read ledger for every
-/// file in a multi-file batch, so a ledger that could hold only one of them
-/// left the rest authorized after a trim elided the result that showed them.
+/// Every path associated with one result, including every file in a batch.
 type ArtifactLedger = Arc<Mutex<HashMap<String, Vec<String>>>>;
 
 /// The user's home directory and the credential stores in it.
@@ -843,7 +779,7 @@ impl ExecutionContext {
     /// Build an isolated child context for one subagent.
     ///
     /// A child shares the workspace policy, the session's external read scopes,
-    /// and its change ledger, while read visibility, artifacts, plan state, and
+    /// and its change ledger, while read records, artifacts, plan state, and
     /// mutation admission remain local to its execution.
     pub fn child(&self, id: SubagentId) -> Self {
         Self {
@@ -999,36 +935,27 @@ impl ExecutionContext {
         &self.policy
     }
 
-    /// What a previous whole-file read of `path` returned, if there was one.
+    /// The revision this session last recorded for `path`, if there was one.
     pub fn previous_read(&self, path: &Path) -> Option<ReadRecord> {
-        self.ledger().get(path).cloned()
+        previous_read(&self.read_ledger, path)
     }
 
-    /// Record what a read of `path` established. See [`ReadEvidence`] for why
-    /// the kind of evidence is a parameter rather than implied by the caller.
-    pub fn note_read(&self, path: &Path, digest: String, lines: usize, evidence: ReadEvidence<'_>) {
-        let mut ledger = self.ledger();
-        let visible = resolve_visibility(ledger.get(path), &digest, evidence);
-        ledger.insert(
-            path.to_path_buf(),
-            ReadRecord {
-                digest,
-                lines,
-                visible,
-            },
-        );
+    /// Record a revision this session knows directly.
+    pub fn record_known_bytes(&self, path: &Path, digest: String) {
+        record_known_bytes(&self.read_ledger, path, digest);
     }
 
-    /// Drop what the ledger knows about `raw_path`, so the next read returns
-    /// content rather than a digest.
-    ///
-    /// Called when the earlier read has left the conversation — a trim elided
-    /// it — at which point "unchanged since you read it" is no longer a useful
-    /// answer, because the model can no longer see what it read.
+    /// Carry a known revision forward only when it matches the mutation input.
+    pub fn carry_forward_if_current(&self, path: &Path, pre_image: &str, post_image: String) {
+        carry_forward_if_current(&self.read_ledger, path, pre_image, post_image);
+    }
+
+    /// Drop the recorded revision for `raw_path` when its result leaves history.
+    /// A later overwrite then needs fresh revision evidence.
     pub fn forget_read(&self, raw_path: &str) {
         match self.canonicalize_for_ledger_lookup(raw_path) {
             Some(path) => {
-                self.ledger().remove(&path);
+                read_ledger_lock(&self.read_ledger).remove(&path);
             }
             // A path that no longer resolves cannot be read either, so its
             // ledger entry is unreachable rather than wrong.
@@ -1047,11 +974,9 @@ impl ExecutionContext {
 
     /// A handle to the read ledger that can cross into a blocking worker.
     ///
-    /// `edit_file` both *checks* freshness and *refreshes* it after writing, and
-    /// both have to happen while it holds the path's mutation lock. Reading the
-    /// ledger on the async side instead leaves a window: two concurrent edits to
-    /// one file each capture the pre-edit digest, and whichever serializes
-    /// second is judged stale against a change its own sibling just made.
+    /// File mutations inspect and conditionally carry records while holding the
+    /// path lock. The ledger must be consulted there so concurrent edits cannot
+    /// observe a pre-image from before a sibling mutation.
     pub fn read_ledger_handle(&self) -> ReadLedgerHandle {
         ReadLedgerHandle(Arc::clone(&self.read_ledger))
     }
@@ -1077,26 +1002,8 @@ impl ExecutionContext {
         PlanLedgerHandle::wrap(Arc::clone(&self.plan))
     }
 
-    /// The ledger is a cache, so a panic in another thread must not take reads
-    /// down with it — recover the guard rather than propagating the poison.
-    fn ledger(&self) -> MutexGuard<'_, HashMap<PathBuf, ReadRecord>> {
-        self.read_ledger.lock().unwrap_or_else(|poisoned| {
-            tracing::warn!("read ledger lock was poisoned; continuing with its contents");
-            poisoned.into_inner()
-        })
-    }
-
-    /// Record that `call_id`'s result reflects `artifact_path`, so that if a
-    /// later trim elides that result, [`Self::forget_call`] has something to
-    /// act on.
-    pub fn record_artifact(&self, call_id: &str, artifact_path: &str) {
-        self.record_artifacts(call_id, [artifact_path.to_string()]);
-    }
-
-    /// The same, for a call whose result vouches for several paths at once.
-    ///
-    /// Replaces rather than extends: a call id is recorded once, and a second
-    /// record for the same id is a re-execution rather than an addition.
+    /// Associate a result with the paths whose records a later trim can clear.
+    /// Replaces rather than extends when a call id is recorded again.
     pub fn record_artifacts(&self, call_id: &str, paths: impl IntoIterator<Item = String>) {
         let paths: Vec<String> = paths.into_iter().collect();
         if paths.is_empty() {
@@ -1105,19 +1012,8 @@ impl ExecutionContext {
         self.artifacts().insert(call_id.to_string(), paths);
     }
 
-    /// Forget everything `call_id`'s result established in the read ledger, if
-    /// anything did.
-    ///
-    /// A no-op for a call that never recorded an artifact — which is most
-    /// calls, and every call to a tool that doesn't deal in re-fetchable
-    /// paths at all. This is the other half of the deadlock guard described
-    /// on [`Self::forget_read`]: a trim reports *which calls* it elided by
-    /// id, never what kind of call they were, and this is where that id is
-    /// turned into the path-keyed forget.
-    ///
-    /// Every recorded path, not the first: a multi-file batch refreshed the
-    /// ledger for all of them, and forgetting a subset leaves the remainder
-    /// vouching for bytes the trim just removed from the model's view.
+    /// Remove the path records associated with an elided result.
+    /// No-op when the result has no associated paths.
     pub fn forget_call(&self, call_id: &str) {
         let Some(paths) = self.artifacts().remove(call_id) else {
             return;
@@ -1497,13 +1393,8 @@ mod tests {
         let child_id = SubagentId::try_from("sa_0123456789abcdef0123456789abcdef").unwrap();
         let child = root.child(child_id);
 
-        root.note_read(
-            path.as_path(),
-            "root revision".to_string(),
-            1,
-            ReadEvidence::Whole,
-        );
-        root.record_artifact("root-call", path.as_path().to_string_lossy().as_ref());
+        root.record_known_bytes(path.as_path(), "root revision".to_string());
+        root.record_artifacts("root-call", [path.display().to_string()]);
         root.plan_handle().replace(vec![crate::tools::PlanItem {
             content: "root plan".to_string(),
             status: crate::tools::PlanStatus::InProgress,
@@ -1573,10 +1464,10 @@ mod tests {
         let path = fs::canonicalize(dir.path()).unwrap().join("test.txt");
         File::create(&path).unwrap();
 
-        ctx.note_read(&path, "digest".to_string(), 3, ReadEvidence::Whole);
+        ctx.record_known_bytes(&path, "digest".to_string());
         assert!(ctx.previous_read(&path).is_some());
 
-        ctx.record_artifact("call-1", path.to_str().unwrap());
+        ctx.record_artifacts("call-1", [path.display().to_string()]);
         ctx.forget_call("call-1");
 
         assert!(
@@ -1593,7 +1484,7 @@ mod tests {
         let (dir, ctx) = setup_sandbox();
         let path = fs::canonicalize(dir.path()).unwrap().join("test.txt");
         File::create(&path).unwrap();
-        ctx.note_read(&path, "digest".to_string(), 3, ReadEvidence::Whole);
+        ctx.record_known_bytes(&path, "digest".to_string());
 
         ctx.forget_call("call-with-no-artifact");
 

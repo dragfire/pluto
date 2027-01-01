@@ -335,6 +335,7 @@ async fn a_folder_attaches_once_and_a_sibling_attaches_its_own() {
     let first = harness.call(vec![ws.read("a/one.txt")]).await;
     let second = harness.call(vec![ws.read("a/two.txt")]).await;
     let sibling = harness.call(vec![ws.read("b/one.txt")]).await;
+    let repeated = harness.call(vec![ws.read("a/one.txt")]).await;
 
     let header = format!(
         "<repo_instructions path=\"{}\" scope=\"nested\">\nA_RULES\n</repo_instructions>",
@@ -345,6 +346,9 @@ async fn a_folder_attaches_once_and_a_sibling_attaches_its_own() {
     assert_eq!(count(&second, "<repo_instructions"), 0, "{second:?}");
     assert_eq!(count(&sibling, "B_RULES"), 1, "{sibling:?}");
     assert_eq!(count(&sibling, "A_RULES"), 0, "{sibling:?}");
+    assert!(repeated[0].contains("one"), "{repeated:?}");
+    assert!(!repeated[0].contains("unchanged"), "{repeated:?}");
+    assert_eq!(count(&repeated, "A_RULES"), 0, "{repeated:?}");
 
     let requests = harness.requests();
     let system = &requests[0][0];
@@ -366,7 +370,7 @@ async fn a_folder_attaches_once_and_a_sibling_attaches_its_own() {
             _ => None,
         })
         .collect();
-    assert_eq!(shown.len(), 3);
+    assert_eq!(shown.len(), 4);
     assert_eq!(count(&shown, "_RULES"), 0, "{shown:?}");
     assert_eq!(count(&shown, "repo_instructions"), 0, "{shown:?}");
     harness.shutdown().await;
@@ -517,6 +521,9 @@ async fn reading_the_file_itself_whole_counts_as_delivered_and_a_window_does_not
 
     let whole = harness.call(vec![ws.read("a/AGENTS.md")]).await;
     assert_eq!(count(&whole, "<repo_instructions"), 0, "{whole:?}");
+    assert_eq!(whole, ["A_RULES"]);
+    let repeated = harness.call(vec![ws.read("a/AGENTS.md")]).await;
+    assert_eq!(repeated, whole);
     let after = harness.call(vec![ws.read("a/file.txt")]).await;
     assert_eq!(count(&after, "A_RULES"), 0, "{after:?}");
 
@@ -587,6 +594,108 @@ async fn a_trimmed_attachment_is_delivered_again() {
     let again = harness.call(vec![ws.read("a/three.txt")]).await;
 
     assert_eq!(count(&again, "A_RULES"), 1, "{again:?}");
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn trim_drops_read_evidence_but_edit_then_overwrite_is_refused() {
+    let ws = Workspace::new();
+    let subject = format!("alpha\nbeta\n{}", "filler line\n".repeat(200));
+    ws.write("subject.txt", &subject);
+    for i in 0..6 {
+        ws.write(&format!("big{i}.txt"), "filler line\n".repeat(400));
+    }
+    let mut harness = Harness::new(
+        ws.context(),
+        ws.snapshot(&InstructionsConfig::default()),
+        Some(4 * 1024),
+        CompactionMode::Trim,
+    )
+    .await;
+    let path = ws.path("subject.txt");
+
+    let searched = harness
+        .call(vec![(
+            "search_files",
+            json!({ "pattern": "alpha", "path": &path }),
+        )])
+        .await;
+    assert!(
+        searched.iter().any(|result| result.contains("alpha")),
+        "{searched:?}"
+    );
+    let ranged = harness
+        .call(vec![(
+            "read_file",
+            json!({ "absolute_path": &path, "end_line": 202 }),
+        )])
+        .await;
+    assert!(
+        ranged.iter().any(|result| result.contains("alpha\nbeta\n")),
+        "{ranged:?}"
+    );
+    assert!(
+        harness
+            .runner
+            .execution_context()
+            .previous_read(&path)
+            .is_some()
+    );
+    for i in 0..6 {
+        harness.call(vec![ws.read(&format!("big{i}.txt"))]).await;
+        if harness
+            .runner
+            .execution_context()
+            .previous_read(&path)
+            .is_none()
+        {
+            break;
+        }
+    }
+    assert!(
+        harness
+            .runner
+            .execution_context()
+            .previous_read(&path)
+            .is_none()
+    );
+
+    let edited = harness
+        .call(vec![(
+            "edit_file",
+            json!({
+                "absolute_path": &path,
+                "edits": [{ "old_text": "alpha", "new_text": "ALPHA" }],
+            }),
+        )])
+        .await;
+    assert!(
+        edited
+            .iter()
+            .any(|result| result.contains("\"operation\":\"edit\"")),
+        "{edited:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        subject.replacen("alpha", "ALPHA", 1)
+    );
+
+    let overwritten = harness
+        .call(vec![(
+            "write_file",
+            json!({ "absolute_path": &path, "content": "clobbered" }),
+        )])
+        .await;
+    assert!(
+        overwritten
+            .iter()
+            .any(|result| result.contains("no revision evidence")),
+        "{overwritten:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        subject.replacen("alpha", "ALPHA", 1)
+    );
     harness.shutdown().await;
 }
 

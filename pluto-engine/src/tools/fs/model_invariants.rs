@@ -3,27 +3,19 @@
 //!
 //! `edit_invariants` generates one batch against one file, which structurally
 //! cannot reach *interaction across operations*: a write that teaches the
-//! ledger the wrong digest, an edit whose refresh the next edit depends on, a
+//! ledger the wrong digest, an edit carry a later overwrite depends on, a
 //! trim that leaves evidence behind. Those need a sequence.
 //!
-//! Two rules make this a real test rather than a restatement of the code.
+//! The sweep drives the public tool entry points and compares them with an
+//! independent model after every operation.
 //!
 //! Every operation drives the tool's public entry point. Nothing seeds the read
 //! ledger, records an artifact, or writes a digest by hand — a test that
 //! supplies the value whose use is in question proves only that it can supply
 //! it. The ledger is *observed* through `previous_read`, never set.
 //!
-//! The model predicts from first principles, not by mirroring the
-//! implementation: it holds the bytes it believes are on disk and the evidence
-//! it believes the session recorded, and derives accept/reject from those alone.
-//!
-//! That evidence is two facts, not one. *Revision* — the session knows what the
-//! file currently hashes to — is what licenses a mutation. *Visibility* — the
-//! model was actually shown the bytes — is what licenses answering a re-read
-//! with a digest instead of content. A ranged read with `include_metadata`
-//! produces the first without the second, so the sweep generates that case and
-//! asserts the two separately: collapsing them into one bit would agree with
-//! the implementation by construction instead of checking it.
+//! The model keeps the on-disk bytes and the last digest the session recorded.
+//! It derives overwrite permission from whether that digest matches the bytes.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -39,17 +31,11 @@ use crate::tools::{ExecutionContext, ExecutionGrant, Tool, ToolOutput};
 /// fields rather than restating them.
 #[derive(Debug, Clone)]
 enum Evidence {
-    /// The complete current contents were returned to the model.
-    Shown,
-    /// The file was walked to EOF but only part of it was returned.
-    ScannedOnly,
-    /// The tool scanned and hashed the file internally but returned no content.
-    RevisionOnly,
-    /// The caller supplied the change and knows the result — as well as it knew
-    /// what it started from, and no better. `pre_image` is the digest of the
-    /// bytes the mutation actually read, which is not always what the session
-    /// last recorded: another process may have rewritten the file in between.
-    Authored { pre_image: String },
+    Known,
+    /// Carry only when the record matches the mutation pre-image.
+    Carried {
+        pre_image: String,
+    },
 }
 
 /// The tokens edits anchor on. Delimited so none is a substring of another.
@@ -58,16 +44,13 @@ const TOKENS: [&str; 4] = ["<0>", "<1>", "<2>", "<3>"];
 #[derive(Debug, Clone)]
 enum Op {
     ReadWhole,
-    /// A whole-file read that does *not* pass `force`, so the unchanged-file
-    /// shortcut is in play. Whether content or a digest comes back is the
-    /// observable that visibility governs.
+    /// A whole-file read that does not pass the compatibility argument.
     ReadWholeUnforced,
     /// A bare window, no metadata. Establishes nothing *while the file is long
     /// enough that the window stops short of EOF* — which is the interesting
     /// case, but not the only one the generator reaches.
     ReadRange,
-    /// A window that *did* walk to EOF. Establishes the revision — enough to
-    /// mutate — while leaving the unread remainder invisible.
+    /// A window that *did* walk to EOF and records a revision for overwrites.
     ReadRangeWithRevision,
     WriteCreate(usize),
     WriteOverwrite(usize),
@@ -120,11 +103,8 @@ struct Model {
     bytes: Option<String>,
     /// The digest the session has revision evidence for, if any.
     ledger: Option<String>,
-    /// Whether the complete current contents also reached the model. Only
-    /// meaningful while `ledger` is `Some`; a forget clears both.
-    visible: bool,
-    /// Call id -> the path that call's result established evidence for.
-    artifacts: HashMap<String, PathBuf>,
+    /// Call id -> paths whose results can be removed by a history trim.
+    artifacts: HashMap<String, Vec<PathBuf>>,
     /// Call ids whose results are still in the conversation, oldest first.
     live_calls: Vec<String>,
 }
@@ -134,47 +114,28 @@ impl Model {
         crate::tools::fs::sha256_bytes(text.as_bytes())
     }
 
-    /// Whether `edit_file` should accept, from the model's own state.
-    fn edit_is_allowed(&self) -> bool {
+    fn overwrite_is_allowed(&self) -> bool {
         match (&self.bytes, &self.ledger) {
+            (None, _) => true,
             (Some(bytes), Some(recorded)) => *recorded == Self::digest_of(bytes),
-            _ => false,
+            (Some(_), None) => false,
         }
     }
 
-    /// Whether an unforced whole-file read should answer with a digest instead
-    /// of the bytes. Requires visibility, not merely a matching revision.
-    fn read_is_suppressed(&self) -> bool {
-        match (&self.bytes, &self.ledger) {
-            (Some(bytes), Some(recorded)) => self.visible && *recorded == Self::digest_of(bytes),
-            _ => false,
-        }
-    }
-
-    /// Evidence a successful call establishes, derived rather than mirrored:
-    /// a call shows the model the whole file, or it merely scans one, or it
-    /// authors a change to one it may only partly have seen.
     fn record(&mut self, call_id: String, path: &std::path::Path, evidence: &Evidence) {
         let bytes = self.bytes.as_deref().unwrap_or_default();
         let digest = Self::digest_of(bytes);
-        self.visible = match evidence {
-            // The bytes were delivered.
-            Evidence::Shown => true,
-            // Nothing was delivered, so nothing is newly visible — but a scan
-            // cannot un-show what was already shown, unless the bytes moved.
-            Evidence::ScannedOnly | Evidence::RevisionOnly => {
-                self.visible && self.ledger.as_deref() == Some(digest.as_str())
+        match evidence {
+            Evidence::Known => self.ledger = Some(digest),
+            Evidence::Carried { pre_image }
+                if self.ledger.as_deref() == Some(pre_image.as_str()) =>
+            {
+                self.ledger = Some(digest);
             }
-            // The caller wrote the change, so it knows the result exactly as
-            // well as it knew the input — provided the input is what it was
-            // shown. A mutation over content that changed underneath the
-            // session carries nothing.
-            Evidence::Authored { pre_image } => {
-                self.visible && self.ledger.as_deref() == Some(pre_image.as_str())
-            }
-        };
-        self.ledger = Some(digest);
-        self.artifacts.insert(call_id.clone(), path.to_path_buf());
+            Evidence::Carried { .. } => {}
+        }
+        self.artifacts
+            .insert(call_id.clone(), vec![path.to_path_buf()]);
         self.live_calls.push(call_id);
     }
 
@@ -184,19 +145,18 @@ impl Model {
     fn forget_oldest(&mut self, path: &std::path::Path) -> Option<String> {
         let call_id = self.live_calls.first().cloned()?;
         self.live_calls.remove(0);
-        if self.artifacts.get(&call_id).map(PathBuf::as_path) == Some(path) {
+        if self
+            .artifacts
+            .get(&call_id)
+            .is_some_and(|paths| paths.iter().any(|artifact| artifact == path))
+        {
             self.ledger = None;
-            self.visible = false;
         }
         Some(call_id)
     }
 }
 
-/// The part of a tool call the runner needs for history invalidation.
-///
-/// A failed call can still have scanned a path and established revision-only
-/// evidence, so an `Option<ToolOutput>` is not enough: the artifact has to
-/// survive the error boundary even when there is no successful output.
+/// A successful output with its attached paths, or an ordinary rejection.
 #[derive(Debug)]
 struct ToolRun {
     output: Option<ToolOutput>,
@@ -230,11 +190,6 @@ async fn run_tool(
             output: Some(output),
         }),
         Err(error) => {
-            let artifact_paths: Vec<String> = error
-                .artifact_path()
-                .map(str::to_owned)
-                .into_iter()
-                .collect();
             let message = error.to_string();
             if message.contains("worker failed") {
                 return Err(TestCaseError::fail(format!(
@@ -243,19 +198,13 @@ async fn run_tool(
             }
             Ok(ToolRun {
                 output: None,
-                artifact_paths,
+                artifact_paths: Vec::new(),
             })
         }
     }
 }
 
-/// Record what the runner would record, from the artifact the tool actually
-/// emitted — never a path invented here.
-///
-/// Any call that establishes read-ledger evidence must carry that artifact, or
-/// a history trim can never undo it and the freshness gate keeps vouching for
-/// bytes the model can no longer see. Demanding it on every establishing call
-/// is how this sweep enforces that, rather than trusting it.
+/// Record the path associations emitted by a successful tool result.
 fn establish(
     ctx: &ExecutionContext,
     model: &mut Model,
@@ -293,13 +242,12 @@ async fn step(
                 )
                 .await?;
                 if run.output.is_some() {
-                    establish(ctx, model, call_id, path, &run, &Evidence::Shown)?;
+                    establish(ctx, model, call_id, path, &run, &Evidence::Known)?;
                 }
             }
         }
         Op::ReadWholeUnforced => {
             if model.bytes.is_some() {
-                let suppressed = model.read_is_suppressed();
                 let run = run_tool(
                     &ReadFileTool,
                     serde_json::json!({ "absolute_path": path }),
@@ -311,27 +259,12 @@ async fn step(
                     .as_ref()
                     .ok_or_else(|| TestCaseError::fail("a whole-file read must succeed"))?;
                 let body = model.bytes.clone().unwrap_or_default();
-                // The observable, not a flag: either the bytes came back or the
-                // "unchanged since this session last read it" notice did. A
-                // revision recorded without visibility must produce the bytes.
-                prop_assert_eq!(
-                    output
-                        .content
-                        .contains("unchanged since this session last read it"),
-                    suppressed,
-                    "unforced read suppression disagreed with the model \
-                     (visible={}, content={:?})",
-                    model.visible,
+                prop_assert!(
+                    output.content.contains(body.trim_end()),
+                    "a read must return the file's bytes, got {:?}",
                     output.content
                 );
-                if !suppressed {
-                    prop_assert!(
-                        output.content.contains(body.trim_end()),
-                        "an unsuppressed read must return the file's bytes, got {:?}",
-                        output.content
-                    );
-                }
-                establish(ctx, model, call_id, path, &run, &Evidence::Shown)?;
+                establish(ctx, model, call_id, path, &run, &Evidence::Known)?;
             }
         }
         Op::ReadRangeWithRevision => {
@@ -352,9 +285,7 @@ async fn step(
                         "a ranged read with metadata must succeed",
                     ));
                 }
-                // Revision without visibility — and, when the digest is
-                // unchanged, without disturbing visibility either.
-                establish(ctx, model, call_id, path, &run, &Evidence::ScannedOnly)?;
+                establish(ctx, model, call_id, path, &run, &Evidence::Known)?;
             }
         }
         Op::ReadRange => {
@@ -370,18 +301,10 @@ async fn step(
                 if run.output.is_none() {
                     return Err(TestCaseError::fail("a ranged read must succeed"));
                 }
-                // A window normally stops as soon as it is settled and never
-                // learns what the rest of the file holds — no evidence. But a
-                // one-line window over a one-line file runs into EOF anyway,
-                // and a scan that reached EOF does know the revision, however
-                // narrow the request was. Derived from the file's shape rather
-                // than from a flag, because the tool decides this the same way.
-                //
-                // Visibility is still withheld: the request named a region, and
-                // a region that happens to cover the file is not a promise
-                // about files it does not.
+                // A one-line window over a one-line file reaches EOF. Longer
+                // files stop at the requested line and record nothing new.
                 if bytes.lines().count() <= 1 {
-                    establish(ctx, model, call_id, path, &run, &Evidence::ScannedOnly)?;
+                    establish(ctx, model, call_id, path, &run, &Evidence::Known)?;
                 }
             }
         }
@@ -400,18 +323,14 @@ async fn step(
                     return Err(TestCaseError::fail("create on an absent path must succeed"));
                 }
                 model.bytes = Some(content);
-                establish(ctx, model, call_id, path, &run, &Evidence::Shown)?;
+                establish(ctx, model, call_id, path, &run, &Evidence::Known)?;
             } else {
                 prop_assert!(run.output.is_none(), "create must refuse an existing path");
             }
         }
         Op::WriteOverwrite(which) => {
             let content = body(*which);
-            let allowed = match (&model.bytes, &model.ledger) {
-                (None, _) => true,
-                (Some(bytes), Some(recorded)) => *recorded == Model::digest_of(bytes),
-                (Some(_), None) => false,
-            };
+            let allowed = model.overwrite_is_allowed();
             let run = run_tool(
                 &WriteFileTool,
                 serde_json::json!({
@@ -427,7 +346,7 @@ async fn step(
             );
             if allowed {
                 model.bytes = Some(content);
-                establish(ctx, model, call_id, path, &run, &Evidence::Shown)?;
+                establish(ctx, model, call_id, path, &run, &Evidence::Known)?;
             }
         }
         Op::WriteAppend(which) => {
@@ -451,16 +370,15 @@ async fn step(
                     // captured before the model's bytes move forward.
                     let pre_image = Model::digest_of(existing);
                     model.bytes = Some(format!("{existing}{content}"));
-                    // Carried, not asserted: the appended tail is visible but
-                    // the head it landed on may never have been shown, and an
-                    // append must not claim otherwise.
+                    // The old digest carries only if the session already knew
+                    // this exact pre-image.
                     establish(
                         ctx,
                         model,
                         call_id,
                         path,
                         &run,
-                        &Evidence::Authored { pre_image },
+                        &Evidence::Carried { pre_image },
                     )?;
                 }
                 None => prop_assert!(run.output.is_none(), "append must refuse an absent file"),
@@ -482,50 +400,28 @@ async fn step(
                 .bytes
                 .as_deref()
                 .map_or(0, |bytes| bytes.matches(old_text).count());
-            let expected = model.edit_is_allowed() && occurrences == 1 && old_text != new_text;
+            let expected = model.bytes.is_some() && occurrences == 1 && old_text != new_text;
 
             prop_assert_eq!(
                 run.output.is_some(),
                 expected,
-                "edit {} -> {} disagreed with the model (trusted={}, occurrences={})",
+                "edit {} -> {} disagreed with the model (file_exists={}, occurrences={})",
                 old_text,
                 new_text,
-                model.edit_is_allowed(),
+                model.bytes.is_some(),
                 occurrences
             );
-            if run.output.is_none() && model.bytes.is_some() && model.ledger.is_none() {
-                // The rejected edit scanned and hashed the file before it
-                // learned that the session had no evidence. It leaves a
-                // revision-only record so the same call can be retried
-                // without a redundant whole-file scan. The artifact travels
-                // through this same establishment path as successful calls,
-                // so the sweep also exercises the trim contract for failures.
-                prop_assert!(
-                    !run.artifact_paths.is_empty(),
-                    "a rejected edit that scanned bytes must carry its artifact"
-                );
-                establish(
-                    ctx,
-                    model,
-                    call_id.clone(),
-                    path,
-                    &run,
-                    &Evidence::RevisionOnly,
-                )?;
-            }
             if run.output.is_some() {
                 let bytes = model.bytes.take().unwrap_or_default();
                 let pre_image = Model::digest_of(&bytes);
                 model.bytes = Some(bytes.replacen(old_text, new_text, 1));
-                // Also carried: the model authored the hunk, so it knows the
-                // post-image exactly as well as it knew the pre-image.
                 establish(
                     ctx,
                     model,
                     call_id,
                     path,
                     &run,
-                    &Evidence::Authored { pre_image },
+                    &Evidence::Carried { pre_image },
                 )?;
             }
         }
@@ -543,7 +439,7 @@ async fn step(
         }
     }
 
-    // The two assertions the whole sweep exists for.
+    // Both the file state and overwrite evidence must agree after each step.
     let on_disk = std::fs::read_to_string(path).ok();
     prop_assert_eq!(
         on_disk.as_deref(),
@@ -557,15 +453,6 @@ async fn step(
         ledger.as_deref(),
         model.ledger.as_deref(),
         "revision evidence diverged from the model after {:?}",
-        op
-    );
-    // Asserted apart from the digest: the two facts have different sources and
-    // different consequences, and a single combined assertion would let a
-    // wrongly-claimed visibility ride along on a correct digest.
-    prop_assert_eq!(
-        record.is_some_and(|record| record.visible),
-        model.ledger.is_some() && model.visible,
-        "content visibility diverged from the model after {:?}",
         op
     );
     Ok(())

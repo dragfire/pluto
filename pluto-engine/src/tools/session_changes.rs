@@ -114,8 +114,7 @@ impl fmt::Debug for WriterChanges {
 
 /// The change ledger detached from its [`ExecutionContext`], so a blocking
 /// worker can consult and update it inside the per-path mutation lock it
-/// already holds — the same placement that keeps `edit_file`'s freshness gate
-/// correct under concurrency.
+/// already holds, keeping each write's change record in commit order.
 #[derive(Debug, Clone)]
 pub struct ChangeLedgerHandle(ChangeLedger);
 
@@ -456,7 +455,7 @@ mod tests {
         )
         .await
         .unwrap();
-        // The write refressed the read ledger, so the edit needs no read.
+        // The edit uses the current bytes left by the write.
         execute(
             &EditFileTool,
             serde_json::json!({

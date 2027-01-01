@@ -20,21 +20,20 @@ shows the tool's own output only. See
 Reads regular UTF-8 files. For a file outside the workspace, see
 [Files outside the workspace](#files-outside-the-workspace). `absolute_path` is required.
 Optional `start_line` and `end_line` are positive, one-based and inclusive;
-`include_line_numbers`, `include_metadata`, and `force` default to `false`.
+`include_line_numbers` and `include_metadata` default to `false`. `force` is
+accepted for compatibility but omitted from the tool schema.
 
-An untruncated default read preserves the exact file contents. Ranged or
-truncated reads contain complete lines only and end with JSON metadata that
-reports the SHA-256 digest, total and returned line ranges, truncation, and the
-next line. Use `start_line`/`end_line` when a file exceeds the configured output
-budget, or to look at one region of a large file.
+An untruncated default read preserves the exact file contents. Ranged and
+truncated reads contain complete lines only. When requested or required by
+truncation, a JSON footer reports the SHA-256 digest, total and returned line
+ranges, truncation, and the next line. Use `start_line`/`end_line` when a file
+exceeds the configured output budget, or to look at one region of a large file.
 
-A whole-file read is recorded in a per-session ledger keyed by canonical path.
-Reading the same path again while its digest is unchanged returns a short notice
-naming the digest and line count rather than the content, on the grounds that
-the earlier read is still in the conversation; `force: true` returns the content
-anyway. Ranged and truncated reads are outside the ledger entirely — they
-neither answer from it nor record into it, because a window says nothing about
-the rest of the file.
+Every read returns content. Whole-file reads and ranged reads that reach EOF
+record the full-file digest in a per-session ledger keyed by canonical path;
+truncated reads do not. Edits and appends carry a record forward only when it
+matches the bytes they started from. The ledger only gates overwrites by
+`write_file`.
 
 ## `list_directory`
 
@@ -65,6 +64,9 @@ Atomically mutates a regular UTF-8 file.
 `expected_sha256`. `append` requires an existing file. A supplied digest must
 match before mutation. Writes use a synced same-directory temporary file,
 preserve existing permissions, and enforce `[runtime].max_file_bytes`.
+Overwriting an existing file requires a current session revision or a current
+`expected_sha256`. A shell read such as `cat` does not record one; use
+`read_file` or pass the current digest after `cat`.
 
 ## `edit_file`
 
@@ -79,23 +81,17 @@ old/new text, digest conflicts, non-UTF-8 input, special files, and oversized
 results fail without mutation. Per-edit validation failures are reported
 together so every invalid entry can be corrected in one retry.
 
-Anchors are only matched against a file this session can vouch for. A path that
-has not been read whole, or that has changed since it was read, is refused
-before any hunk is resolved — an anchor is a claim about bytes on disk, and
-neither case supports the claim. A `read_file`, a `write_file`, or a preceding
-`edit_file` all satisfy it, as does passing an `expected_sha256` that matches,
-which is the route for a caller working from ranged reads.
+Anchors are matched against the current file bytes. A missing or ambiguous
+anchor is refused; a unique anchor can apply even when the file has not been
+read or its recorded digest is stale. A successful edit reports when the file
+changed since this session last read or wrote it. `expected_sha256`, when
+supplied, must still match the bytes edited. The pre-image check and any ledger
+carry-forward happen under the path's mutation lock, and staging rechecks the
+same digest before commit.
 
-A read that stops before the end of the file establishes nothing, and this is
-the usual reason an edit is refused after the content was plainly on screen.
-Both a ranged read and one cut off by the output budget stop early, so neither
-computes the whole-file digest the gate checks; repeating either does not help.
-Set `include_metadata: true` on a read of a file you intend to edit — it walks
-to the end and records the revision without resending the file — or pass
-`expected_sha256`. Reads that stop early say so in their output. The check and the
-post-write refresh both happen under the path's mutation lock, so concurrent
-edits to one file are judged against each other rather than against a digest a
-sibling has already superseded.
+For a `write_file` overwrite after a ranged read, `include_metadata: true`
+records the full-file digest when the scan reaches EOF. Truncated reads return
+their content but do not record a digest.
 
 Line endings are canonicalized toward the file: on a consistently-CRLF file an
 LF-anchored hunk still matches, and the file stays CRLF. Mixed files are matched
@@ -105,10 +101,11 @@ A hunk that fails to match is classified rather than merely reported missing:
 if `new_text` is already present exactly once the hunk is named as already
 applied, and if `old_text` matches uniquely once whitespace is normalized the
 error gives the line range and echoes what the file actually reads. Only when
-neither holds does it fall back to a plain not-found — which says the anchor is
-simply wrong, without hedging about the file having moved, because the
-freshness gate has already proven it has not. Prefer the smallest unique
-`old_text`; large multi-line anchors are the usual cause of a drift miss.
+neither holds does it fall back to a plain not-found. When a ledger record
+exists, this rejection says whether the file changed since it was recorded.
+Recovery is to read the file again and anchor on its current content. Prefer
+the smallest unique `old_text`; large multi-line anchors are the usual cause
+of a drift miss.
 
 ## Files outside the workspace
 

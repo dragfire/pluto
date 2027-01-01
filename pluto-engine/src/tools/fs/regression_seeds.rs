@@ -10,8 +10,6 @@ use crate::tools::fs::tests::{context, execute};
 use crate::tools::fs::{EditFileTool, ReadFileTool, WriteFileTool};
 use crate::tools::{ExecutionContext, Tool, ToolOutput};
 
-const SUPPRESSED: &str = "unchanged since this session last read it";
-
 async fn seed(ctx: &ExecutionContext, path: &Path, body: &str) {
     execute(
         &WriteFileTool,
@@ -24,15 +22,14 @@ async fn seed(ctx: &ExecutionContext, path: &Path, body: &str) {
     .unwrap();
 }
 
-/// A ranged read with `include_metadata` walks the file to EOF, so the session
-/// knows the revision and `edit_file` has everything it needs.
-///
-/// Without this, the read ledger charges a tax on every first edit: a plan
-/// naming a dozen paths starts with an empty ledger, so each initial edit is
-/// rejected until the agent re-reads the whole file — a resend of the entire
-/// context per path.
+fn recorded_digest(ctx: &ExecutionContext, path: &Path) -> Option<String> {
+    let canonical = ctx.canonicalize_for_ledger_lookup(path.to_str()?)?;
+    ctx.previous_read(&canonical).map(|record| record.digest)
+}
+
+/// A ranged read with metadata walks to EOF and authorizes a later overwrite.
 #[tokio::test]
-async fn a_ranged_read_with_metadata_licenses_an_edit_without_a_whole_file_reread() {
+async fn a_ranged_read_with_metadata_allows_overwrite() {
     let (root, ctx) = context(64 * 1024, 64 * 1024);
     let path = root.path().join("a.txt");
     seed(&ctx, &path, "alpha\nbravo\ncharlie\n").await;
@@ -49,27 +46,24 @@ async fn a_ranged_read_with_metadata_licenses_an_edit_without_a_whole_file_rerea
     )
     .await
     .unwrap();
+    assert_eq!(
+        recorded_digest(&ctx, &path).as_deref(),
+        Some(crate::tools::fs::sha256_bytes(b"alpha\nbravo\ncharlie\n").as_str())
+    );
 
-    let edited = execute(
-        &EditFileTool,
-        serde_json::json!({
-            "absolute_path": &path,
-            "edits": [{ "old_text": "alpha", "new_text": "ALPHA" }]
-        }),
+    execute(
+        &WriteFileTool,
+        serde_json::json!({ "absolute_path": &path, "content": "replacement" }),
         &ctx,
     )
-    .await;
-    assert!(
-        edited.is_ok(),
-        "a scanned-to-EOF ranged read must license an edit, got {edited:?}"
-    );
+    .await
+    .expect("the EOF-reaching read records a revision for overwrite");
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "replacement");
 }
 
-/// `edit_file` has already read and hashed the file when it refuses an edit
-/// whose content was not shown. It must retain that revision evidence for the
-/// next attempt, but must not turn the hidden bytes into a visible read.
+/// An edit applies to an unread file without creating overwrite evidence.
 #[tokio::test]
-async fn a_rejected_edit_keeps_revision_evidence_without_claiming_visibility() {
+async fn an_unread_edit_does_not_create_overwrite_evidence() {
     let (root, ctx) = context(64 * 1024, 64 * 1024);
     let path = root.path().join("a.txt");
     seed(&ctx, &path, "alpha\nbravo\n").await;
@@ -79,67 +73,25 @@ async fn a_rejected_edit_keeps_revision_evidence_without_claiming_visibility() {
         "absolute_path": &path,
         "edits": [{ "old_text": "alpha", "new_text": "ALPHA" }]
     });
-    let error = EditFileTool
-        .execute(
-            &args.to_string(),
-            &ctx,
-            crate::tools::ExecutionGrant::sandboxed(),
-        )
-        .await
-        .expect_err("the first edit still needs to report that content was not shown");
-    assert!(
-        matches!(
-            &error,
-            crate::tools::ToolError::ExecutionWithArtifact { artifact_path, .. }
-                if artifact_path.ends_with("a.txt")
-        ),
-        "the refused edit must carry its artifact through the tool boundary: {error:?}"
-    );
-    let error = error.to_string();
-    assert!(
-        error.contains("has not been read in this session"),
-        "{error}"
-    );
-
-    let target = ctx
-        .resolve_existing(path.to_str().unwrap())
-        .expect("the seeded path resolves");
-    let record = ctx
-        .previous_read(target.as_path())
-        .expect("the edit scan captured revision evidence");
-    assert_eq!(
-        record.digest,
-        crate::tools::fs::sha256_bytes(b"alpha\nbravo\n")
-    );
-    assert!(!record.visible, "a rejected edit did not show content");
-
-    // The retry uses the evidence captured by the refused call. No redundant
-    // whole-file read is supplied here; that is the cost this regression guards.
     execute(&EditFileTool, args, &ctx)
         .await
-        .expect("a retry must pass the freshness gate without re-reading");
-
-    let whole = execute(
-        &ReadFileTool,
-        serde_json::json!({ "absolute_path": &path }),
+        .expect("a unique anchor applies to current bytes");
+    assert!(recorded_digest(&ctx, &path).is_none());
+    let error = execute(
+        &WriteFileTool,
+        serde_json::json!({ "absolute_path": &path, "content": "replacement" }),
         &ctx,
     )
     .await
-    .unwrap();
-    assert!(
-        whole.contains("bravo") && !whole.contains(SUPPRESSED),
-        "revision evidence must not suppress unseen content, got {whole:?}"
-    );
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("no revision evidence"), "{error}");
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "ALPHA\nbravo\n");
 }
 
-/// The same read must *not* license suppressing a later whole-file read.
-///
-/// Revision evidence says what the file hashes to; it says nothing about what
-/// the model was shown. Answering "unchanged since this session last read it"
-/// against a window would withhold content that was never in the conversation
-/// at all — a silent truncation that reads as a successful call.
+/// A later whole read always returns the full file after a ranged read.
 #[tokio::test]
-async fn a_ranged_read_with_metadata_does_not_suppress_the_content_of_a_later_read() {
+async fn a_ranged_read_with_metadata_does_not_suppress_a_later_whole_read() {
     let (root, ctx) = context(64 * 1024, 64 * 1024);
     let path = root.path().join("a.txt");
     seed(&ctx, &path, "alpha\nbravo\ncharlie\n").await;
@@ -148,7 +100,7 @@ async fn a_ranged_read_with_metadata_does_not_suppress_the_content_of_a_later_re
     execute(
         &ReadFileTool,
         serde_json::json!({
-            "absolute_path": &path, "start_line": 1, "end_line": 1, "include_metadata": true
+            "absolute_path": &path, "start_line": 1, "end_line": 1
         }),
         &ctx,
     )
@@ -162,20 +114,12 @@ async fn a_ranged_read_with_metadata_does_not_suppress_the_content_of_a_later_re
     )
     .await
     .unwrap();
-    assert!(
-        whole.contains("charlie"),
-        "the unseen remainder must come back, got {whole:?}"
-    );
-    assert!(!whole.contains(SUPPRESSED), "got {whole:?}");
+    assert!(whole.contains("alpha\nbravo\ncharlie\n"), "{whole:?}");
 }
 
-/// A read may not *destroy* visibility either.
-///
-/// Scanning a file the session has already been shown whole must not reset it
-/// to invisible, or the very next read resends bytes that are already in the
-/// conversation — the re-read loop the feature exists to stop.
+/// An early range leaves an existing matching record unchanged.
 #[tokio::test]
-async fn a_ranged_read_does_not_erase_visibility_it_did_not_grant() {
+async fn an_early_range_leaves_a_matching_record_unchanged() {
     let (root, ctx) = context(64 * 1024, 64 * 1024);
     let path = root.path().join("a.txt");
     seed(&ctx, &path, "alpha\nbravo\ncharlie\n").await;
@@ -183,12 +127,16 @@ async fn a_ranged_read_does_not_erase_visibility_it_did_not_grant() {
     execute(
         &ReadFileTool,
         serde_json::json!({
-            "absolute_path": &path, "start_line": 1, "end_line": 1, "include_metadata": true
+            "absolute_path": &path, "start_line": 1, "end_line": 1
         }),
         &ctx,
     )
     .await
     .unwrap();
+    assert_eq!(
+        recorded_digest(&ctx, &path).as_deref(),
+        Some(crate::tools::fs::sha256_bytes(b"alpha\nbravo\ncharlie\n").as_str())
+    );
 
     let whole = execute(
         &ReadFileTool,
@@ -197,16 +145,12 @@ async fn a_ranged_read_does_not_erase_visibility_it_did_not_grant() {
     )
     .await
     .unwrap();
-    assert!(
-        whole.contains(SUPPRESSED),
-        "the write already showed these bytes, so the read should not resend them, got {whole:?}"
-    );
+    assert!(whole.contains("alpha\nbravo\ncharlie\n"), "{whole:?}");
 }
 
-/// ...but it must lose visibility when the bytes moved underneath it, because
-/// then what was shown is not what is there.
+/// An early range leaves a stale record untouched; a whole read replaces it.
 #[tokio::test]
-async fn a_scan_after_an_external_change_drops_visibility() {
+async fn an_early_range_does_not_refresh_a_stale_record() {
     let (root, ctx) = context(64 * 1024, 64 * 1024);
     let path = root.path().join("a.txt");
     seed(&ctx, &path, "alpha\nbravo\ncharlie\n").await;
@@ -215,12 +159,16 @@ async fn a_scan_after_an_external_change_drops_visibility() {
     execute(
         &ReadFileTool,
         serde_json::json!({
-            "absolute_path": &path, "start_line": 1, "end_line": 1, "include_metadata": true
+            "absolute_path": &path, "start_line": 1, "end_line": 1
         }),
         &ctx,
     )
     .await
     .unwrap();
+    assert_eq!(
+        recorded_digest(&ctx, &path).as_deref(),
+        Some(crate::tools::fs::sha256_bytes(b"alpha\nbravo\ncharlie\n").as_str())
+    );
 
     let whole = execute(
         &ReadFileTool,
@@ -230,12 +178,15 @@ async fn a_scan_after_an_external_change_drops_visibility() {
     .await
     .unwrap();
     assert!(whole.contains("DELTA"), "got {whole:?}");
-    assert!(!whole.contains(SUPPRESSED), "got {whole:?}");
+    assert_eq!(
+        recorded_digest(&ctx, &path).unwrap(),
+        crate::tools::fs::sha256_bytes(b"alpha\nbravo\nDELTA\n")
+    );
 }
 
-/// An append must not claim the bytes it landed on became visible.
+/// An unread append leaves overwrite evidence absent.
 #[tokio::test]
-async fn an_append_does_not_make_unseen_preexisting_content_visible() {
+async fn an_append_to_an_unread_file_does_not_create_overwrite_evidence() {
     let (root, ctx) = context(64 * 1024, 64 * 1024);
     let path = root.path().join("a.txt");
     // Out of band, so nothing has ever shown this content to the model.
@@ -250,6 +201,7 @@ async fn an_append_does_not_make_unseen_preexisting_content_visible() {
     )
     .await
     .unwrap();
+    assert!(recorded_digest(&ctx, &path).is_none());
 
     let whole = execute(
         &ReadFileTool,
@@ -258,14 +210,10 @@ async fn an_append_does_not_make_unseen_preexisting_content_visible() {
     )
     .await
     .unwrap();
-    assert!(
-        whole.contains("alpha") && !whole.contains(SUPPRESSED),
-        "the head was never shown, so it must be returned, got {whole:?}"
-    );
+    assert!(whole.contains("alpha\nbravo\ncharlie\n"), "{whole:?}");
 }
 
-/// A revision-only read has to carry the artifact, or a history trim can never
-/// undo what it established and the freshness gate keeps vouching for a stub.
+/// A ranged read that reaches EOF must carry its artifact for history trims.
 #[tokio::test]
 async fn a_revision_only_read_carries_its_artifact_so_a_trim_can_undo_it() {
     let (root, ctx) = context(64 * 1024, 64 * 1024);
@@ -292,7 +240,7 @@ async fn a_revision_only_read_carries_its_artifact_so_a_trim_can_undo_it() {
     ctx.record_artifacts("call-1", artifacts);
     ctx.forget_call("call-1");
     assert!(
-        ctx.previous_read(&path).is_none(),
+        recorded_digest(&ctx, &path).is_none(),
         "the trim must drop what the ranged read established"
     );
 }
@@ -412,13 +360,9 @@ async fn a_mismatch_without_a_matching_record_still_reports_a_conflict() {
     assert!(!error.contains("mistyped"), "got {error}");
 }
 
-/// Scanning twice must not add up to having been shown the file.
-///
-/// The revision-only rule needs its `visible` conjunct, not only the digest
-/// check. The failure needs *two* scans, because the first has no prior record
-/// to inherit from.
+/// Two early ranges leave the ledger absent, and a whole read returns content.
 #[tokio::test]
-async fn two_ranged_scans_do_not_add_up_to_visibility() {
+async fn two_early_ranges_do_not_create_a_record() {
     let (root, ctx) = context(64 * 1024, 64 * 1024);
     let path = root.path().join("a.txt");
     // Out of band: nothing has ever shown these bytes to the model.
@@ -428,13 +372,14 @@ async fn two_ranged_scans_do_not_add_up_to_visibility() {
         execute(
             &ReadFileTool,
             serde_json::json!({
-                "absolute_path": &path, "start_line": 1, "end_line": 1, "include_metadata": true
+                "absolute_path": &path, "start_line": 1, "end_line": 1
             }),
             &ctx,
         )
         .await
         .unwrap();
     }
+    assert!(recorded_digest(&ctx, &path).is_none());
 
     let whole = execute(
         &ReadFileTool,
@@ -443,28 +388,17 @@ async fn two_ranged_scans_do_not_add_up_to_visibility() {
     )
     .await
     .unwrap();
-    assert!(
-        whole.contains("charlie") && !whole.contains(SUPPRESSED),
-        "no scan showed these bytes, so the read must return them, got {whole:?}"
-    );
+    assert!(whole.contains("alpha\nbravo\ncharlie\n"), "{whole:?}");
 }
 
-/// An append must not vouch for a pre-image the model never saw, even when the
-/// session *had* seen an earlier version of the file.
-///
-/// The dangerous sequence is: read whole (visible), something else changes the
-/// file, then append. Carrying visibility from the stale record marks the
-/// appended result visible, so the next whole-file read answers "unchanged" and
-/// withholds the externally-changed bytes — which are precisely the bytes
-/// nobody has seen. Visibility may only carry across a mutation whose
-/// pre-image is the content that was visible.
+/// An append keeps a stale record stale when an outside write changed the pre-image.
 #[tokio::test]
-async fn an_append_after_an_external_change_does_not_carry_stale_visibility() {
+async fn an_append_after_an_external_change_keeps_the_record_stale() {
     let (root, ctx) = context(64 * 1024, 64 * 1024);
     let path = root.path().join("a.txt");
     seed(&ctx, &path, "alpha\nbravo\n").await;
 
-    // The session has genuinely seen this content.
+    let previous = crate::tools::fs::sha256_bytes(b"alpha\nbravo\n");
     execute(
         &ReadFileTool,
         serde_json::json!({ "absolute_path": &path, "force": true }),
@@ -472,6 +406,10 @@ async fn an_append_after_an_external_change_does_not_carry_stale_visibility() {
     )
     .await
     .unwrap();
+    assert_eq!(
+        recorded_digest(&ctx, &path).as_deref(),
+        Some(previous.as_str())
+    );
 
     // Another process rewrites it. Nothing tells Pluto.
     std::fs::write(&path, "alpha\nSMUGGLED\n").unwrap();
@@ -485,6 +423,10 @@ async fn an_append_after_an_external_change_does_not_carry_stale_visibility() {
     )
     .await
     .unwrap();
+    assert_eq!(
+        recorded_digest(&ctx, &path).as_deref(),
+        Some(previous.as_str())
+    );
 
     let whole = execute(
         &ReadFileTool,
@@ -493,20 +435,16 @@ async fn an_append_after_an_external_change_does_not_carry_stale_visibility() {
     )
     .await
     .unwrap();
-    assert!(
-        whole.contains("SMUGGLED"),
-        "content the model never saw was suppressed: {whole:?}"
-    );
-    assert!(!whole.contains(SUPPRESSED), "got {whole:?}");
+    assert!(whole.contains("alpha\nSMUGGLED\ncharlie\n"), "{whole:?}");
 }
 
-/// The same hole through `edit_file`: `expected_sha256` satisfies the trust
-/// gate for bytes the session never read, so visibility must not ride along.
+/// An edit using a current explicit digest leaves a stale record stale.
 #[tokio::test]
-async fn an_edit_verified_only_by_digest_does_not_carry_stale_visibility() {
+async fn an_edit_does_not_refresh_a_stale_record() {
     let (root, ctx) = context(64 * 1024, 64 * 1024);
     let path = root.path().join("a.txt");
     seed(&ctx, &path, "alpha\nbravo\n").await;
+    let previous = crate::tools::fs::sha256_bytes(b"alpha\nbravo\n");
     execute(
         &ReadFileTool,
         serde_json::json!({ "absolute_path": &path, "force": true }),
@@ -518,9 +456,7 @@ async fn an_edit_verified_only_by_digest_does_not_carry_stale_visibility() {
     let smuggled = "alpha\nSMUGGLED\n";
     std::fs::write(&path, smuggled).unwrap();
 
-    // The caller can state the current digest without ever having been shown
-    // the content, which is exactly what the escape hatch is for.
-    execute(
+    let report = execute(
         &EditFileTool,
         serde_json::json!({
             "absolute_path": &path,
@@ -531,6 +467,14 @@ async fn an_edit_verified_only_by_digest_does_not_carry_stale_visibility() {
     )
     .await
     .unwrap();
+    assert!(
+        report.contains("changed since this session last read or wrote it"),
+        "{report}"
+    );
+    assert_eq!(
+        recorded_digest(&ctx, &path).as_deref(),
+        Some(previous.as_str())
+    );
 
     let whole = execute(
         &ReadFileTool,
@@ -539,8 +483,5 @@ async fn an_edit_verified_only_by_digest_does_not_carry_stale_visibility() {
     )
     .await
     .unwrap();
-    assert!(
-        whole.contains("SMUGGLED") && !whole.contains(SUPPRESSED),
-        "content the model never saw was suppressed: {whole:?}"
-    );
+    assert!(whole.contains("ALPHA\nSMUGGLED\n"), "{whole:?}");
 }

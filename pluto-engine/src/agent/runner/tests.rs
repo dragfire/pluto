@@ -1567,10 +1567,6 @@ fn tool_error_slugs_and_metadata_never_quote_their_text() {
         ToolError::Execution {
             message: ARGUMENT_SENTINEL.to_string(),
         },
-        ToolError::ExecutionWithArtifact {
-            message: ARGUMENT_SENTINEL.to_string(),
-            artifact_path: "/workspace/a.txt".to_string(),
-        },
     ];
     for error in &quoted {
         for logged in [error.kind().to_string(), error.safe_detail()] {

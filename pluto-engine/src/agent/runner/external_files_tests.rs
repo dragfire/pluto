@@ -904,7 +904,7 @@ async fn one_edit_changes_several_external_files_and_shows_them_in_the_diff() {
     assert_eq!(content(files.path("work/in.txt")), "an edited file\n");
     let after_its_own_edit = session.outcome("r4").unwrap();
     assert!(
-        after_its_own_edit.contains("is unchanged since"),
+        after_its_own_edit.contains("changed file") && !after_its_own_edit.contains("unchanged"),
         "{after_its_own_edit}"
     );
 
@@ -1021,10 +1021,7 @@ async fn an_external_read_is_remembered_until_its_result_is_trimmed() {
     allow_all(&mut session, Route::Batch).await;
     assert_eq!(session.outcome("first"), Ok("a\n"));
     let same = session.outcome("same").unwrap();
-    assert!(
-        same.contains(&format!("{path} is unchanged since")),
-        "{same}"
-    );
+    assert_eq!(same, "a\n");
 
     let context = &session.runner.execution_context;
     assert!(context.previous_read(&files.path(FILE)).is_some());

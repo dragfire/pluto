@@ -25,11 +25,9 @@ pub(super) struct EditFileArgs {
     /// Edit several files in one batch: `[{absolute_path, edits}, …]`.
     /// Mutually exclusive with the single-file `absolute_path`/`edits` pair.
     ///
-    /// A cross-file rename is the case this exists for. As N separate calls it
-    /// is N trust gates, N diffs in context, and a half-applied rename the
-    /// model has to detect and finish; here every file is resolved before any
-    /// is written, so a bad anchor in the last file means nothing was written
-    /// anywhere.
+    /// A cross-file rename is the case this exists for. Separate calls cost
+    /// extra turns and can leave a rename half-applied; here every file is
+    /// resolved before any is written, so a bad anchor writes nothing.
     #[serde(default, deserialize_with = "optional_files")]
     pub(super) files: Option<Vec<FileEdits>>,
     /// One or more disjoint replacements. Every `old_text` is matched exactly
@@ -49,8 +47,7 @@ pub(super) struct EditFileArgs {
     pub(super) expected_sha256: Option<String>,
     /// Resolve every hunk and return the diff the edit would produce without
     /// writing anything. Defaults to false. For checking a risky batch before
-    /// committing to it; a preview does not count as having seen the result,
-    /// so the following real edit is unaffected.
+    /// committing to it; a preview leaves the file and read ledger unchanged.
     #[serde(default, deserialize_with = "lenient_bool")]
     pub(super) preview: bool,
 }

@@ -451,11 +451,11 @@ async fn a_request_says_what_the_call_would_do_with_what_is_there() {
     }
 }
 
-/// Why an allowed call can still fail: the tool refuses what is there, or a
-/// change to a file that this session has not read.
+/// Why an allowed call can still fail: a target may not be a regular file, an
+/// edit anchor may be missing or ambiguous, or an overwrite may find a conflict.
 const TOOL_REFUSALS: [&str; 5] = [
     "supports regular files only",
-    "has not been read in this session",
+    "old_text not found",
     "no revision evidence",
     "appears twice in files",
     "the root directory is not a regular file",

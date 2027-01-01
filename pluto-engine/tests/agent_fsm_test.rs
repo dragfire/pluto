@@ -5204,17 +5204,17 @@ tools = "maybe"
             handle.await.unwrap().unwrap();
         }
     }
-    /// A real history trim must revoke the evidence a mutation established.
+    /// A real history trim removes the write revision, so an edit cannot grant overwrite rights.
     ///
     /// Driven through the runner's own trim handling, not a hand-placed
     /// `forget_call`: calling it from the test would prove that the runner
     /// *records* artifacts but never that anything invalidates them.
     ///
     /// Here the write result is large, the history budget is small, and the
-    /// second request's assembly elides that result. The runner turns the
-    /// elided call ids into `forget_call`, and the next edit must be refused.
+    /// second request's assembly elides that result. A matching edit can still
+    /// apply, but it cannot create a revision for the following overwrite.
     #[tokio::test]
-    async fn a_real_history_trim_revokes_the_evidence_a_write_established() {
+    async fn a_real_history_trim_keeps_an_edit_from_authorizing_an_overwrite() {
         let workspace = tempfile::tempdir().unwrap();
         let context = ExecutionContext::with_test_policy(workspace.path().to_path_buf());
         let target = context.workspace_root().join("subject.txt");
@@ -5306,7 +5306,7 @@ tools = "maybe"
             "a trim that elided the write result must have revoked its evidence"
         );
 
-        let refused = pluto_engine::tools::fs::EditFileTool
+        let edited = pluto_engine::tools::fs::EditFileTool
             .execute(
                 &serde_json::json!({
                     "absolute_path": target,
@@ -5317,167 +5317,35 @@ tools = "maybe"
                 pluto_engine::tools::ExecutionGrant::sandboxed(),
             )
             .await
-            .expect_err("evidence revoked by a trim must not still authorize an edit");
+            .expect("a unique anchor applies to current file bytes");
         assert!(
-            refused
-                .to_string()
-                .contains("has not been read in this session"),
-            "{refused}"
+            edited.content.contains("\"operation\":\"edit\""),
+            "{edited:?}"
         );
-
-        loop_handle.abort();
-    }
-
-    /// A failed edit can establish revision-only evidence before it returns.
-    /// That evidence is just as dangerous after its error result is elided as
-    /// evidence from a successful read: the model can no longer see the result
-    /// that established it. This crosses the real runner boundary so deleting
-    /// its error-artifact recording makes the assertion fail.
-    #[tokio::test]
-    async fn a_real_history_trim_revokes_evidence_from_a_failed_edit() {
-        let workspace = tempfile::tempdir().unwrap();
-        let context = ExecutionContext::with_test_policy(workspace.path().to_path_buf());
-        let target = context.workspace_root().join("subject.txt");
-        std::fs::write(&target, "anchor\n").unwrap();
-        let ledger = context.read_ledger_handle();
-        let noise = "x".repeat(1_024);
-        let noise_calls = (0..10)
-            .map(|index| ToolCall {
-                id: format!("write-{index}").into(),
-                name: "write_file".to_string(),
-                args: serde_json::json!({
-                    "absolute_path": context.workspace_root().join(format!("noise-{index}.txt")),
-                    "content": noise.clone(),
-                    "mode": "create"
-                })
-                .to_string()
-                .into(),
-            })
-            .collect::<Vec<_>>();
-
-        let provider = MultiTurnProvider::new(
-            "mock",
-            vec![
-                vec![
-                    StreamEvent::ToolCalls(vec![ToolCall {
-                        id: "edit-failed".into(),
-                        name: "edit_file".to_string(),
-                        args: serde_json::json!({
-                            "absolute_path": target,
-                            "edits": [{ "old_text": "anchor", "new_text": "changed" }]
-                        })
-                        .to_string()
-                        .into(),
-                    }]),
-                    StreamEvent::Done {
-                        stop_reason: pluto_engine::providers::StopReason::ToolCalls,
-                        usage: None,
-                    },
-                ],
-                vec![
-                    StreamEvent::ToolCalls(noise_calls),
-                    StreamEvent::Done {
-                        stop_reason: pluto_engine::providers::StopReason::ToolCalls,
-                        usage: None,
-                    },
-                ],
-                vec![
-                    StreamEvent::TextChunk("done".to_string()),
-                    StreamEvent::Done {
-                        stop_reason: pluto_engine::providers::StopReason::EndTurn,
-                        usage: None,
-                    },
-                ],
-            ],
-        );
-
-        let store = Arc::new(History::in_memory().await.unwrap());
-        let mut providers: LlmProviderRegistry = Registry::new();
-        providers.register("mock", Arc::new(provider));
-        let mut tool_reg: ToolRegistry = Registry::new();
-        tool_reg.add(Arc::new(pluto_engine::tools::fs::EditFileTool));
-        tool_reg.add(Arc::new(pluto_engine::tools::fs::WriteFileTool));
-        let (event_tx, mut event_rx) = mpsc::channel::<AgentEvent>(256);
-        let (input_tx, input_rx) = mpsc::channel::<AgentInput>(256);
-        let spec: Arc<dyn Agent> = Arc::new(AgentSpec {
-            name: "test".to_string(),
-            provider: "mock".to_string(),
-            system_prompt: "You are a test agent.".to_string(),
-            tools: ToolFilter::All,
-            budget: PromptTurnBudget::default(),
-            max_history_bytes: Some(4096),
-        });
-        let runner = Arc::new(AgentRunner::new(
-            store,
-            providers,
-            tool_reg,
-            context,
-            event_tx,
-            input_tx.clone(),
-            spec,
-        ));
-        let loop_runner = Arc::clone(&runner);
-        let loop_handle =
-            tokio::spawn(async move { loop_runner.run_loop("trim-failed", input_rx).await });
-
-        input_tx
-            .send(AgentInput::Prompt("make the edit".to_string()))
-            .await
-            .unwrap();
-
-        let (saw_failure, saw_trim) = tokio::time::timeout(Duration::from_secs(5), async {
-            let mut saw_failure = false;
-            let mut saw_trim = false;
-            loop {
-                match event_rx.recv().await.unwrap() {
-                    AgentEvent::ToolResult { id, status, .. } if id == "edit-failed" => {
-                        assert_eq!(status, pluto_engine::agent::ToolStatus::Err);
-                        saw_failure = true;
-                    }
-                    AgentEvent::Progress(message) if message.contains("elided") => {
-                        saw_trim = true;
-                    }
-                    AgentEvent::Notice(message) => {
-                        panic!("a trim must not end the turn: {message}")
-                    }
-                    AgentEvent::PromptTurnComplete { .. } => break (saw_failure, saw_trim),
-                    AgentEvent::Error(message) => panic!("unexpected runner error: {message}"),
-                    _ => {}
-                }
-            }
-        })
-        .await
-        .expect("the failed-edit turn never completed");
-
-        assert!(saw_failure, "the first edit must be the refused call");
-        assert!(
-            saw_trim,
-            "the failed edit result must be elided by history trim"
-        );
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), "anchor\n");
         assert!(
             ledger.previous_read(&target).is_none(),
-            "trimming a failed edit result must revoke its revision evidence"
+            "editing an unread revision must leave the record absent"
         );
 
-        let refused = pluto_engine::tools::fs::EditFileTool
+        let after_edit = std::fs::read(&target).unwrap();
+        let refused = pluto_engine::tools::fs::WriteFileTool
             .execute(
                 &serde_json::json!({
                     "absolute_path": target,
-                    "edits": [{ "old_text": "anchor", "new_text": "changed" }]
+                    "content": "overwrite must not land",
+                    "mode": "overwrite"
                 })
                 .to_string(),
                 runner.execution_context(),
                 pluto_engine::tools::ExecutionGrant::sandboxed(),
             )
             .await
-            .expect_err("the trimmed failed edit must not continue authorizing anchors");
+            .expect_err("the edit must not authorize a whole-file overwrite");
         assert!(
-            refused
-                .to_string()
-                .contains("has not been read in this session"),
+            refused.to_string().contains("no revision evidence"),
             "{refused}"
         );
+        assert_eq!(std::fs::read(&target).unwrap(), after_edit);
 
         loop_handle.abort();
     }

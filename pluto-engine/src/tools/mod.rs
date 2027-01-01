@@ -380,13 +380,6 @@ pub enum ToolError {
     InvalidArguments(String),
     #[error("tool execution failed: {message}")]
     Execution { message: String },
-    /// A failed tool call still established a path-keyed ledger fact that the
-    /// runner must be able to revoke if this error result is trimmed.
-    #[error("tool execution failed: {message}")]
-    ExecutionWithArtifact {
-        message: String,
-        artifact_path: String,
-    },
     #[error("host execution was not approved")]
     HostApprovalRequired,
     #[error("the user denied this call, so it was not run")]
@@ -411,7 +404,6 @@ impl ToolError {
             Self::UnknownTool(_) => "unknown_tool",
             Self::InvalidArguments(_) => "invalid_arguments",
             Self::Execution { .. } => "execution",
-            Self::ExecutionWithArtifact { .. } => "execution_with_artifact",
             Self::HostApprovalRequired => "host_approval_required",
             Self::HostApprovalDenied => "host_approval_denied",
             Self::ApprovalAnswerRejected => "approval_answer_rejected",
@@ -424,7 +416,7 @@ impl ToolError {
     ///
     /// `InvalidArguments` is serde's text, which quotes the rejected value
     /// (`unknown variant "…"`), and the model chose that value, so it is
-    /// measured rather than quoted. `Execution*` wrap whatever a tool wrote
+    /// measured rather than quoted. `Execution` wraps whatever a tool wrote
     /// about its failure, which can include file content or command output.
     /// `UnknownTool` carries its name: a tool name is the same class of
     /// lifecycle metadata as the provider and model this log line already
@@ -435,9 +427,7 @@ impl ToolError {
     pub fn safe_detail(&self) -> String {
         match self {
             Self::UnknownTool(name) => format!("name={name}"),
-            Self::InvalidArguments(message)
-            | Self::Execution { message }
-            | Self::ExecutionWithArtifact { message, .. } => {
+            Self::InvalidArguments(message) | Self::Execution { message } => {
                 format!("message_bytes={}", message.len())
             }
             Self::HostApprovalRequired
@@ -449,56 +439,10 @@ impl ToolError {
     }
 }
 
-#[derive(Debug)]
-pub(crate) struct ToolFailureArtifact {
-    pub(crate) message: String,
-    pub(crate) artifact_path: String,
-}
-
-impl fmt::Display for ToolFailureArtifact {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for ToolFailureArtifact {}
-
-pub(crate) fn tool_error_with_artifact(
-    message: impl Into<String>,
-    artifact_path: impl Into<String>,
-) -> anyhow::Error {
-    anyhow::Error::new(ToolFailureArtifact {
-        message: message.into(),
-        artifact_path: artifact_path.into(),
-    })
-}
-
 impl From<anyhow::Error> for ToolError {
     fn from(error: anyhow::Error) -> Self {
-        if let Some(artifact) = error.downcast_ref::<ToolFailureArtifact>() {
-            return Self::ExecutionWithArtifact {
-                message: artifact.message.clone(),
-                artifact_path: artifact.artifact_path.clone(),
-            };
-        }
         Self::Execution {
             message: error.to_string(),
-        }
-    }
-}
-
-impl ToolError {
-    pub(crate) fn artifact_path(&self) -> Option<&str> {
-        match self {
-            Self::ExecutionWithArtifact { artifact_path, .. } => Some(artifact_path),
-            Self::UnknownTool(_)
-            | Self::InvalidArguments(_)
-            | Self::Execution { .. }
-            | Self::HostApprovalRequired
-            | Self::HostApprovalDenied
-            | Self::ApprovalAnswerRejected
-            | Self::ExternalApprovalRequired(_)
-            | Self::ApprovalMismatch => None,
         }
     }
 }
@@ -511,24 +455,7 @@ impl From<serde_json::Error> for ToolError {
 
 pub type Result<T> = std::result::Result<T, ToolError>;
 
-/// A re-fetchable artifact a tool's result reflects.
-///
-/// Populated by every tool that establishes read-ledger evidence for a path:
-/// `read_file` for a whole-file read, and `write_file` and `edit_file` for the
-/// post-image each leaves behind. A failed `edit_file` can establish
-/// revision-only evidence before it returns its refusal, so that path travels
-/// on [`ToolError::ExecutionWithArtifact`] instead of a successful output.
-/// It exists so a later trim of the conversation can tell the session read
-/// ledger to forget the path *without re-parsing the call's JSON arguments* —
-/// the agent runtime has no business knowing what shape any tool's arguments
-/// take.
-///
-/// The two are a pair: a tool that touches the ledger without attaching this
-/// leaves evidence a trim can never revoke, so the freshness gate keeps
-/// vouching for bytes the model can no longer see.
-/// Several paths, not one: `edit_file`'s multi-file batch refreshes the read
-/// ledger for every file it wrote, so a result that could name only one of them
-/// would leave the rest authorized after a trim.
+/// Paths whose read-ledger records may be cleared when a successful result is trimmed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolResultMetadata {
     pub artifact_paths: Vec<String>,
@@ -543,7 +470,7 @@ impl ToolResultMetadata {
         }
     }
 
-    /// Every path a batched result vouches for.
+    /// Every path associated with a batched result.
     pub fn many(paths: impl IntoIterator<Item = String>) -> Self {
         Self {
             artifact_paths: paths.into_iter().collect(),
@@ -551,8 +478,8 @@ impl ToolResultMetadata {
     }
 }
 
-/// A tool's result: the text a provider sees, plus whatever re-fetchable
-/// identity the tool that produced it chose to attach.
+/// A tool's result: the text a provider sees, plus any path records to clear
+/// if the result leaves history.
 ///
 /// Most tools never set `metadata` — `bash`, `search_files`, and
 /// `list_directory` return output nothing else can re-derive by path, so
@@ -948,20 +875,6 @@ mod tests {
                 "{name} advertises an empty property set"
             );
         }
-    }
-
-    #[test]
-    fn a_failed_tool_call_can_carry_an_artifact_for_history_trim() {
-        let error = ToolError::from(tool_error_with_artifact(
-            "the edit needs a read",
-            "/workspace/file.txt",
-        ));
-
-        assert_eq!(
-            error.to_string(),
-            "tool execution failed: the edit needs a read"
-        );
-        assert_eq!(error.artifact_path(), Some("/workspace/file.txt"));
     }
 
     #[test]

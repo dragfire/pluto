@@ -8,7 +8,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::registry::Named;
-use crate::tools::context::{ReadEvidence, TargetBoundary, TargetPath};
+use crate::tools::context::{TargetBoundary, TargetPath};
 use crate::tools::external::{PathAccess, PathArgument, external_requirement};
 use crate::tools::fs::{
     MutationEnv, atomic_persist, check_expected_digest_preflight, check_overwrite_revision,
@@ -51,16 +51,16 @@ struct WriteFileArgs {
     #[serde(alias = "absolutePath")]
     absolute_path: String,
     content: String,
-    /// Existing files require revision evidence from a prior read or the
-    /// `expected_sha256` field. An overwrite of a missing path creates it.
+    /// Existing files require current session revision evidence or
+    /// `expected_sha256`. An overwrite of a missing path creates it.
     #[serde(default)]
     mode: WriteMode,
     #[serde(default = "default_true")]
     #[serde(alias = "createParentDirs")]
     create_parent_dirs: bool,
     #[serde(alias = "expectedSha256")]
-    /// The current SHA-256 digest. This authorizes overwriting an existing file
-    /// the session has not read and is rechecked immediately before commit.
+    /// Current SHA-256 digest. It authorizes an overwrite without a matching
+    /// session revision and is rechecked immediately before commit.
     expected_sha256: Option<String>,
 }
 
@@ -95,10 +95,10 @@ impl Tool for WriteFileTool {
     }
 
     fn description(&self) -> &'static str {
-        "Atomically creates, overwrites, or appends to a regular UTF-8 file. \
-         Overwriting an existing file requires that this session has read its current revision \
-         or that you pass its current expected_sha256; a new file can be created without either. \
-         Returns a unified diff of the change."
+        "Atomically creates, overwrites, or appends to a regular UTF-8 file. Overwriting \
+         an existing file requires that this session has read its current revision with read_file, \
+         or that you pass its current expected_sha256; reading it through bash does not count. \
+         A new file needs neither. Returns a unified diff of the change."
     }
 
     fn schema(&self) -> serde_json::Value {
@@ -147,9 +147,8 @@ impl Tool for WriteFileTool {
             .map_err(|error| anyhow::anyhow!("write_file mutation could not be admitted: {error}"))?
             .await
             .context("write_file worker failed")??;
-        // Carries the artifact for the same reason `read_file` does: this call
-        // touched the read ledger, so a trim that elides it must be able to
-        // forget the entry.
+        // Attach the path because this call may record or carry a revision that
+        // a history trim must be able to clear.
         Ok(ToolOutput {
             content: report,
             metadata: Some(ToolResultMetadata::single(
@@ -292,32 +291,21 @@ fn write_file(
         &updated,
         serde_json::json!({ "affected_bytes": args.content.len() }),
     );
-    // Refreshed before the guard is dropped. Doing it after the worker returns
-    // leaves a window where the file holds the new bytes but the ledger still
-    // holds the old digest, and a concurrent `edit_file` reading in that gap is
-    // rejected as stale against a change this very call made.
+    // Recorded before the guard is dropped so another tracked mutation cannot
+    // observe the new file bytes with the old ledger record.
     //
     // Hashed from `updated`, never `args.content`, which is only the tail of an
     // append.
-    //
-    // An overwrite or create delivers the whole file — the caller authored
-    // every byte. An append does not: the bytes it prepended were already there
-    // and may never have been shown, so visibility carries forward rather than
-    // being claimed. Claiming it would let the next whole-file read be answered
-    // with "unchanged since you read it" for content nothing ever read.
     let previous_digest = sha256_bytes(previous.as_bytes());
-    let evidence = match args.mode {
-        WriteMode::Overwrite | WriteMode::Create => ReadEvidence::Whole,
-        WriteMode::Append => ReadEvidence::Carried {
-            pre_image: &previous_digest,
-        },
-    };
-    ledger.note_read(
-        &target,
-        sha256_bytes(updated.as_bytes()),
-        updated.lines().count(),
-        evidence,
-    );
+    let updated_digest = sha256_bytes(updated.as_bytes());
+    match args.mode {
+        WriteMode::Overwrite | WriteMode::Create => {
+            ledger.record_known_bytes(&target, updated_digest);
+        }
+        WriteMode::Append => {
+            ledger.carry_forward_if_current(&target, &previous_digest, updated_digest);
+        }
+    }
     Ok(report)
 }
 
@@ -508,6 +496,8 @@ mod tests {
         .to_string();
 
         assert!(error.contains("no revision evidence"), "{error}");
+        assert!(error.contains("read_file"), "{error}");
+        assert!(error.contains("expected_sha256"), "{error}");
         assert_eq!(fs::read_to_string(&path).unwrap(), "original");
         assert!(
             ctx.previous_read(&path).is_none(),
@@ -716,6 +706,19 @@ mod tests {
         )
         .await
         .unwrap();
+        assert_eq!(fs::read_to_string(&appended).unwrap(), "preimage-tail");
+        assert!(ctx.previous_read(&appended).is_none());
+        let error = execute(
+            &WriteFileTool,
+            serde_json::json!({
+                "absolute_path": appended, "content": "replacement", "mode": "overwrite"
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("no revision evidence"), "{error}");
         assert_eq!(fs::read_to_string(appended).unwrap(), "preimage-tail");
     }
 
@@ -766,10 +769,7 @@ mod tests {
             .is_err()
         );
     }
-    /// A write establishes the freshness `edit_file` requires — including an
-    /// append, whose post-image is the whole file and not the appended tail.
-    /// Recording `args.content`'s digest instead leaves the ledger describing
-    /// bytes that are only the end of the file, and the next edit is refused.
+    /// An append carries the digest for the full post-image, not its tail.
     #[tokio::test]
     async fn an_appended_file_can_be_edited_without_rereading() {
         let (root, ctx) = context(4096, 4096);
@@ -805,5 +805,130 @@ mod tests {
         .unwrap_or_else(|error| panic!("edit after append was refused: {error}"));
 
         assert_eq!(fs::read_to_string(&path).unwrap(), "alpha\nBETA\n");
+    }
+
+    #[tokio::test]
+    async fn a_read_and_edit_keep_the_overwrite_record_current() {
+        let (root, ctx) = context(4096, 4096);
+        let path = root.path().join("f.txt");
+        fs::write(&path, "alpha\nbeta\n").unwrap();
+        crate::tools::fs::tests::read_whole(&ctx, &path).await;
+        execute(
+            &crate::tools::fs::EditFileTool,
+            serde_json::json!({
+                "absolute_path": path,
+                "edits": [{ "old_text": "alpha", "new_text": "ALPHA" }]
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+        execute(
+            &WriteFileTool,
+            serde_json::json!({ "absolute_path": path, "content": "replacement" }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), "replacement");
+    }
+
+    #[tokio::test]
+    async fn trimming_an_older_result_revokes_a_newer_result_for_the_same_path() {
+        let (root, ctx) = context(4096, 8192);
+        let path = root.path().join("f");
+        fs::write(&path, "alpha\nbeta\n").unwrap();
+
+        let read = crate::tools::fs::ReadFileTool
+            .execute(
+                &serde_json::json!({ "absolute_path": path, "force": true }).to_string(),
+                &ctx,
+                crate::tools::ExecutionGrant::sandboxed(),
+            )
+            .await
+            .unwrap();
+        ctx.record_artifacts("older-read", read.metadata.unwrap().artifact_paths);
+        let overwrite = WriteFileTool
+            .execute(
+                &serde_json::json!({ "absolute_path": path, "content": "newer" }).to_string(),
+                &ctx,
+                crate::tools::ExecutionGrant::sandboxed(),
+            )
+            .await
+            .unwrap();
+        ctx.record_artifacts(
+            "newer-overwrite",
+            overwrite.metadata.unwrap().artifact_paths,
+        );
+
+        ctx.forget_call("older-read");
+        let error = execute(
+            &WriteFileTool,
+            serde_json::json!({ "absolute_path": path, "content": "latest" }),
+            &ctx,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("no revision evidence"), "{error}");
+        assert_eq!(fs::read_to_string(path).unwrap(), "newer");
+    }
+
+    #[tokio::test]
+    async fn trimming_a_multi_file_batch_revokes_every_file_it_authorized() {
+        let (root, ctx) = context(8192, 8192);
+        let first = root.path().join("first");
+        let second = root.path().join("second");
+        let third = root.path().join("third");
+        for (index, path) in [&first, &second, &third].into_iter().enumerate() {
+            fs::write(path, "alpha\nbeta\n").unwrap();
+            let read = crate::tools::fs::ReadFileTool
+                .execute(
+                    &serde_json::json!({ "absolute_path": path, "force": true }).to_string(),
+                    &ctx,
+                    crate::tools::ExecutionGrant::sandboxed(),
+                )
+                .await
+                .unwrap();
+            ctx.record_artifacts(
+                &format!("read-{index}"),
+                read.metadata.unwrap().artifact_paths,
+            );
+        }
+
+        let batch = crate::tools::fs::EditFileTool
+            .execute(
+                &serde_json::json!({
+                    "files": [
+                        { "absolute_path": first,
+                          "edits": [{ "old_text": "alpha", "new_text": "ALPHA" }] },
+                        { "absolute_path": second,
+                          "edits": [{ "old_text": "alpha", "new_text": "ALPHA" }] },
+                        { "absolute_path": third,
+                          "edits": [{ "old_text": "alpha", "new_text": "ALPHA" }] }
+                    ]
+                })
+                .to_string(),
+                &ctx,
+                crate::tools::ExecutionGrant::sandboxed(),
+            )
+            .await
+            .unwrap();
+        ctx.record_artifacts("the-batch", batch.metadata.unwrap().artifact_paths);
+        ctx.forget_call("the-batch");
+
+        for path in [&first, &second, &third] {
+            let error = execute(
+                &WriteFileTool,
+                serde_json::json!({ "absolute_path": path, "content": "clobbered" }),
+                &ctx,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("no revision evidence"), "{error}");
+            assert_eq!(fs::read_to_string(path).unwrap(), "ALPHA\nbeta\n");
+        }
     }
 }

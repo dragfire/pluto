@@ -26,7 +26,6 @@ mod confusable;
 mod rejection;
 mod report;
 mod text;
-mod trust;
 
 use anchor::{OCCURRENCE_ECHO_LIMIT, ResolvedSpan, explain_missing_anchor};
 use args::{EditFileArgs, EditRequest, TextEdit};
@@ -34,7 +33,7 @@ use report::{batch_report, extra_report_fields, preview_report};
 use text::{canonicalize_line_endings, dominant_line_ending, line_of};
 
 use crate::registry::Named;
-use crate::tools::context::{ReadEvidence, ReadLedgerHandle, TargetBoundary, TargetPath};
+use crate::tools::context::{ReadLedgerHandle, TargetBoundary, TargetPath};
 use crate::tools::external::{PathAccess, external_requirement};
 use crate::tools::fs::{
     MutationEnv, check_expected_digest_preflight, commit_all, mutation_lock, mutation_report,
@@ -45,7 +44,6 @@ use crate::tools::{
     ExecutionContext, ExecutionRequirement, Tool, ToolOutput, ToolResultMetadata, schema_json,
 };
 use rejection::Rejection;
-use trust::{Trust, Verdict};
 
 #[derive(Debug)]
 pub struct EditFileTool;
@@ -129,16 +127,8 @@ impl Tool for EditFileTool {
         }
         let workspace = ctx.workspace_root().to_path_buf();
         let env = MutationEnv::from_context(ctx);
-        // Every file this call will refresh the ledger for, not just the first.
-        // No one path can stand for a batch, and recording only one left the
-        // rest of the batch authorized after a trim removed the result that
-        // showed their contents.
-        //
-        // Empty for a preview, which deliberately refreshes nothing. An
-        // artifact is a claim that *this result* established the evidence, so
-        // carrying one for a preview makes a trim revoke the caller's earlier
-        // `read_file` — the opposite of the documented promise that a preview
-        // leaves the following real edit unaffected.
+        // A trim clears records for every affected path; a preview changes no
+        // files and therefore carries no paths.
         let files = requests
             .iter()
             .filter_map(|request| request.boundary.touched(&request.target))
@@ -165,12 +155,8 @@ impl Tool for EditFileTool {
             .map_err(|error| anyhow::anyhow!("edit_file mutation could not be admitted: {error}"))?
             .await
             .context("edit_file worker failed")??;
-        // A call that refreshed the read ledger must carry its artifacts the way
-        // a whole-file read does: if a history trim elides this result,
-        // `forget_call` needs them to drop the ledger entries. Without them the
-        // gate keeps vouching for bytes the model can no longer see. A preview
-        // refreshed nothing, so it carries none and a trim leaves the caller's
-        // own read evidence alone.
+        // Successful edits list every affected path so a trim can clear any
+        // associated record. Previews carry no paths because they write nothing.
         Ok(ToolOutput {
             content: report,
             metadata: (!artifact_paths.is_empty())
@@ -198,6 +184,7 @@ struct FilePlan {
     /// pre-image the change ledger records against.
     previous: String,
     found: String,
+    changed_since_known: bool,
     output: String,
     replacement_count: usize,
 }
@@ -272,7 +259,7 @@ fn edit_batch(
     }
 
     if preview {
-        return Ok(batch_report(&plans, |plan| {
+        let report = batch_report(&plans, |plan| {
             preview_report(
                 &plan.target,
                 &workspace,
@@ -280,7 +267,12 @@ fn edit_batch(
                 &plan.output,
                 plan.replacement_count,
             )
-        }));
+        });
+        return Ok(report::append_changed_since_note(
+            report,
+            changed_paths(&plans),
+            !single_file,
+        ));
     }
 
     // Stage every file before renaming any. Everything that can fail — writing
@@ -321,31 +313,17 @@ fn edit_batch(
             ChangeKind::Modified,
             &plan.output,
         );
-        // Refreshed before the locks are released, for the same reason the
-        // checks above happen under them: the model held the pre-image and
-        // authored the diff, so it knows the post-image as well as a read would
-        // have told it, and a chain of edits needs exactly one read at the
-        // front.
-        //
-        // `Carried`, not `Whole`: the model knows the post-image exactly as
-        // well as it knew the pre-image, and no better. An edit anchored inside
-        // a window from a ranged read leaves the rest of the file as unseen as
-        // it was.
-        ledger.note_read(
+        // Carry only when this exact pre-image was already recorded. Otherwise
+        // the existing record remains absent or stale.
+        ledger.carry_forward_if_current(
             &plan.target,
+            &plan.found,
             sha256_bytes(plan.output.as_bytes()),
-            plan.output.lines().count(),
-            // `found` is the digest of the bytes this edit actually read, which
-            // is not necessarily what the ledger holds: `expected_sha256` can
-            // satisfy the trust gate for content the session never saw.
-            ReadEvidence::Carried {
-                pre_image: &plan.found,
-            },
         );
     }
     drop(guards);
 
-    Ok(batch_report(&plans, |plan| {
+    let report = batch_report(&plans, |plan| {
         mutation_report(
             "edit",
             &plan.target,
@@ -354,7 +332,20 @@ fn edit_batch(
             &plan.output,
             extra_report_fields(plan.replacement_count),
         )
-    }))
+    });
+    Ok(report::append_changed_since_note(
+        report,
+        changed_paths(&plans),
+        !single_file,
+    ))
+}
+
+fn changed_paths(plans: &[FilePlan]) -> Vec<String> {
+    plans
+        .iter()
+        .filter(|plan| plan.changed_since_known)
+        .map(|plan| plan.target.as_path().display().to_string())
+        .collect()
 }
 
 fn plan_file(
@@ -372,52 +363,26 @@ fn plan_file(
     revalidate_target(&boundary, &target)?;
     let (file, metadata) =
         open_existing(&boundary, &target)?.context("edit_file supports regular files only")?;
-    // Consulted here, inside the mutation lock, so a sibling edit that already
-    // committed is visible rather than judged as an external change. Read
-    // before the digest check because that check needs it to tell a mistyped
-    // digest from a real conflict.
+    // Read inside the mutation lock so the report describes the revision this
+    // edit actually matched, not a sibling's pre-lock observation.
     let previous = ledger.previous_read(&target);
     let recorded = previous.as_ref().map(|record| record.digest.clone());
-    // `visible` is the ledger's own record of whether the bytes were ever shown
-    // to the model. Discarding it lets a ranged read authorize an edit as though
-    // the whole file had been seen; the trust table still allows that case, but
-    // as a named state rather than by omission.
-    let visible = previous.as_ref().is_some_and(|record| record.visible);
     check_expected_digest_preflight(&boundary, &target, expected_sha256, recorded.as_deref())?;
     let bytes = read_within_limit(file, limit)?;
     let text = std::str::from_utf8(&bytes).context("edit_file supports UTF-8 text files only")?;
     let found = sha256_bytes(&bytes);
-    let known = Trust::from_ledger(recorded, visible);
-    let window_only = known.window_only();
-    match trust::verdict(&known, &found, expected_sha256.is_some()) {
-        Verdict::Trusted => {}
-        Verdict::NeverRead => {
-            // `edit_file` has already scanned the same bytes that a whole-file
-            // read would scan before it reaches this refusal. Keep the useful
-            // part of that work — revision evidence — without claiming the
-            // model saw content that was never returned. A retry can therefore
-            // perform the normal freshness check without paying for a second
-            // whole-file read; content inspection still goes through
-            // `read_file`.
-            ledger.note_read(
-                &target,
-                found,
-                text.lines().count(),
-                ReadEvidence::RevisionOnly,
-            );
-            return Err(crate::tools::tool_error_with_artifact(
-                Rejection::NeverRead.render(&target, window_only),
-                target.as_path().display().to_string(),
-            ));
-        }
-        Verdict::Stale { read } => anyhow::bail!(
-            Rejection::Stale {
-                read,
-                found: found.clone(),
-            }
-            .render(&target, window_only)
-        ),
+    if let Some(expected) = expected_sha256 {
+        ensure!(
+            found.eq_ignore_ascii_case(expected),
+            "SHA-256 conflict on {}: expected {expected}, found {found}. The file changed \
+             between this operation reading it and writing it back, so nothing was written and \
+             the other change is intact. Re-read the file and redo this edit against it.",
+            target.as_path().display()
+        );
     }
+    let changed_since_known = previous
+        .as_ref()
+        .is_some_and(|record| !record.digest.eq_ignore_ascii_case(&found));
     let ending = dominant_line_ending(text);
     let mut diagnostics = Vec::new();
     let mut resolved = Vec::with_capacity(edits.len());
@@ -543,7 +508,18 @@ fn plan_file(
         }
         let mut message = diagnostics
             .iter()
-            .map(|rejection| rejection.render(&target, window_only))
+            .map(|rejection| {
+                rejection.render(
+                    &target,
+                    if matches!(rejection, Rejection::Absent { .. }) {
+                        previous
+                            .as_ref()
+                            .map(|record| record.digest.eq_ignore_ascii_case(&found))
+                    } else {
+                        None
+                    },
+                )
+            })
             .collect::<Vec<_>>()
             .join("\n");
         // Which hunks *did* resolve is already known here. Throwing it away
@@ -627,6 +603,7 @@ fn plan_file(
         permissions: metadata.permissions(),
         previous: text.to_string(),
         found,
+        changed_since_known,
         output,
         replacement_count,
     })
@@ -638,6 +615,12 @@ mod tests {
     use super::*;
     use crate::tools::fs::sha256_file;
     use crate::tools::fs::tests::{context, execute, read_whole};
+    use std::path::Path;
+
+    fn ledger_digest(ctx: &ExecutionContext, path: &Path) -> Option<String> {
+        let canonical = ctx.canonicalize_for_ledger_lookup(path.to_str()?)?;
+        ctx.previous_read(&canonical).map(|record| record.digest)
+    }
 
     #[tokio::test]
     async fn edit_requires_one_distinct_match_and_is_guarded() {
@@ -808,16 +791,14 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), before);
     }
 
-    /// The hole the freshness gate closes: an anchor is a claim about bytes on
-    /// disk, and an unread file makes that claim pure invention. Without the
-    /// gate this succeeds, silently editing a file nothing has ever looked at.
+    /// A unique anchor can edit an unread file because it matches the current bytes.
     #[tokio::test]
-    async fn editing_a_file_never_read_is_refused() {
+    async fn editing_a_file_never_read_uses_its_unique_anchor() {
         let (root, ctx) = context(1024, 1024);
         let path = root.path().join("file");
         fs::write(&path, "alpha").unwrap();
 
-        let error = execute(
+        let report = execute(
             &EditFileTool,
             serde_json::json!({
                 "absolute_path": path,
@@ -826,26 +807,14 @@ mod tests {
             &ctx,
         )
         .await
-        .unwrap_err()
-        .to_string();
-
-        assert!(
-            error.contains("has not been read in this session"),
-            "{error}"
-        );
-        assert!(error.contains("Call read_file"), "{error}");
-        assert_eq!(fs::read_to_string(&path).unwrap(), "alpha");
+        .unwrap();
+        assert!(!report.contains("changed since this session"), "{report}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "beta");
     }
 
-    /// A 3,000-line file is read twelve times in ranges, every read succeeds and
-    /// shows content, and the edit is still refused as never read. Ranged reads
-    /// stop at `end_line` and so never compute a digest — deliberate — but a
-    /// refusal that says the content "has not been shown" and prescribes another
-    /// `read_file` sends this caller back to the same ranged read and the same
-    /// refusal. The message has to name the real cause and a route out that
-    /// actually works.
+    /// Search and ranged reads may precede an edit without establishing a record.
     #[tokio::test]
-    async fn ranged_reads_do_not_authorize_an_edit_and_the_refusal_says_why() {
+    async fn ranged_reads_do_not_block_an_edit() {
         let (root, ctx) = context(65536, 1 << 20);
         let path = root.path().join("screen.rs");
         let body: String = (0..3000).map(|index| format!("line {index}\n")).collect();
@@ -854,6 +823,15 @@ mod tests {
             "absolute_path": path,
             "edits": [{ "old_text": "line 0\n", "new_text": "LINE 0\n" }]
         });
+
+        let searched = execute(
+            &crate::tools::search::SearchFilesTool,
+            serde_json::json!({ "pattern": "line 0", "path": path }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(searched.contains("line 0"), "{searched}");
 
         for (start, end) in [(1usize, 120usize), (953, 1010), (2143, 2240)] {
             let rendered = execute(
@@ -866,84 +844,122 @@ mod tests {
             .await
             .unwrap();
             assert!(
-                rendered.contains("include_metadata: true"),
-                "a ranged read gave no hint that it authorizes nothing: {rendered}"
+                rendered.contains(&format!("line {}", start - 1)),
+                "{rendered}"
             );
         }
 
-        let error = execute(&EditFileTool, edit.clone(), &ctx)
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("stopped before the end of the file"),
-            "the refusal does not name the cause: {error}"
-        );
-        assert!(
-            error.contains("include_metadata: true"),
-            "the refusal does not name the remedy: {error}"
-        );
-        assert!(
-            !error.contains("content has not been shown"),
-            "the refusal still claims content was withheld: {error}"
-        );
-        assert_eq!(fs::read_to_string(&path).unwrap(), body);
+        let report = execute(&EditFileTool, edit.clone(), &ctx).await.unwrap();
+        assert!(report.contains("\"operation\":\"edit\""), "{report}");
+        assert!(fs::read_to_string(&path).unwrap().starts_with("LINE 0\n"));
+        assert!(!report.contains("changed since this session"), "{report}");
+        assert!(ledger_digest(&ctx, &path).is_none());
+    }
 
-        // The remedy, from a clean ledger: the RevisionOnly entry the refusal
-        // above seeds would let any retry through, proving nothing about the
-        // instruction the message actually gives.
-        let (root, ctx) = context(65536, 1 << 20);
-        let path = root.path().join("screen.rs");
-        fs::write(&path, &body).unwrap();
-        let mut edit = edit;
-        edit["absolute_path"] = serde_json::json!(path);
+    #[tokio::test]
+    async fn replace_all_batches_and_previews_do_not_require_ledger_records() {
+        let (root, ctx) = context(4096, 4096);
+        let replace = root.path().join("replace");
+        let first = root.path().join("first");
+        let second = root.path().join("second");
+        let preview = root.path().join("preview");
+        fs::write(&replace, "ha ha\n").unwrap();
+        fs::write(&first, "alpha\n").unwrap();
+        fs::write(&second, "beta\n").unwrap();
+        fs::write(&preview, "gamma\n").unwrap();
+
         execute(
-            &crate::tools::fs::ReadFileTool,
+            &EditFileTool,
             serde_json::json!({
-                "absolute_path": path, "start_line": 1, "end_line": 20, "include_metadata": true
+                "absolute_path": replace,
+                "edits": [{ "old_text": "ha", "new_text": "ho", "replace_all": true }]
             }),
             &ctx,
         )
         .await
         .unwrap();
-
-        // Assert *why* it is about to be allowed, not merely that it is. This
-        // is a deliberate decision (item 6 of the friction plan): a
-        // revision-only record authorizes the edit because anchors are
-        // content-addressed and the digest still catches a concurrent change.
-        // A future change that flips it to a refusal must fail here rather than
-        // silently costing every windowed reader a whole-file re-read.
-        // Keyed by the resolved path, which on a temporary directory is not the
-        // path the test handed in.
-        let resolved = ctx.resolve_existing(path.to_str().unwrap()).unwrap();
-        let record = ctx
-            .previous_read(resolved.as_path())
-            .expect("revision recorded");
+        let batch = execute(
+            &EditFileTool,
+            serde_json::json!({
+                "files": [
+                    { "absolute_path": first, "edits": [
+                        { "old_text": "alpha", "new_text": "ALPHA" }
+                    ]},
+                    { "absolute_path": second, "edits": [
+                        { "old_text": "beta", "new_text": "BETA" }
+                    ]}
+                ]
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(batch.contains("ALPHA") && batch.contains("BETA"), "{batch}");
+        let preview_report = execute(
+            &EditFileTool,
+            serde_json::json!({
+                "absolute_path": preview,
+                "edits": [{ "old_text": "gamma", "new_text": "GAMMA" }],
+                "preview": true
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
         assert!(
-            !record.visible,
-            "this read must record a revision without showing content"
+            preview_report.contains("\"operation\":\"preview\""),
+            "{preview_report}"
         );
-        assert_eq!(
-            Trust::from_ledger(Some(record.digest), record.visible),
-            Trust::Revision {
-                digest: sha256_file(&path).unwrap()
-            }
+        assert!(
+            !preview_report.contains("changed since this session"),
+            "{preview_report}"
         );
-
-        execute(&EditFileTool, edit, &ctx).await.unwrap();
-        assert!(fs::read_to_string(&path).unwrap().starts_with("LINE 0\n"));
+        for path in [&replace, &first, &second, &preview] {
+            assert!(ctx.previous_read(path).is_none(), "{}", path.display());
+        }
+        assert_eq!(fs::read_to_string(preview).unwrap(), "gamma\n");
     }
 
-    /// The other half: read, then the file moves underneath — another process,
-    /// a formatter, a rebase. The anchors describe bytes that are gone, so the
-    /// edit is refused rather than applied to whatever now sits there.
+    /// A stale record does not block a unique anchor against current bytes.
     #[tokio::test]
-    async fn editing_a_file_changed_since_the_read_is_refused() {
+    async fn editing_a_file_changed_since_the_read_uses_current_anchor_with_note() {
         let (root, ctx) = context(1024, 1024);
         let path = root.path().join("file");
         fs::write(&path, "alpha\nbeta\n").unwrap();
         read_whole(&ctx, &path).await;
         fs::write(&path, "alpha\nGAMMA\n").unwrap();
+
+        let report: serde_json::Value = serde_json::from_str(
+            &execute(
+                &EditFileTool,
+                serde_json::json!({
+                    "absolute_path": path,
+                    "edits": [{ "old_text": "alpha", "new_text": "ALPHA" }]
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+
+        assert!(
+            report["note"]
+                .as_str()
+                .unwrap()
+                .contains("changed since this session last read or wrote it"),
+            "{report}"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "ALPHA\nGAMMA\n");
+    }
+
+    #[tokio::test]
+    async fn a_missing_anchor_reports_that_the_recorded_file_changed() {
+        let (root, ctx) = context(1024, 1024);
+        let path = root.path().join("file");
+        fs::write(&path, "alpha beta\n").unwrap();
+        read_whole(&ctx, &path).await;
+        fs::write(&path, "omega beta\n").unwrap();
 
         let error = execute(
             &EditFileTool,
@@ -958,22 +974,127 @@ mod tests {
         .to_string();
 
         assert!(
-            error.contains("changed since this session read it"),
+            error.contains("changed since this session last read or wrote it"),
             "{error}"
         );
-        assert!(
-            error.contains("anchors describe bytes that are gone"),
-            "{error}"
-        );
-        assert_eq!(fs::read_to_string(&path).unwrap(), "alpha\nGAMMA\n");
+        assert!(error.contains("Read the file again"), "{error}");
+        assert!(!error.contains("force"), "{error}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "omega beta\n");
     }
 
-    /// The gate must not strand the caller after its own successful write: an
-    /// edit refreshes the ledger, so a chain of edits needs exactly one read at
-    /// the front. Without the refresh every second edit would be refused as
-    /// stale against the model's own change.
     #[tokio::test]
-    async fn a_successful_edit_refreshes_the_ledger_for_the_next_one() {
+    async fn a_batch_note_names_each_file_with_a_stale_record() {
+        let (root, ctx) = context(4096, 4096);
+        let first = root.path().join("first");
+        let second = root.path().join("second");
+        fs::write(&first, "alpha one\n").unwrap();
+        fs::write(&second, "beta two\n").unwrap();
+        read_whole(&ctx, &first).await;
+        read_whole(&ctx, &second).await;
+        fs::write(&first, "alpha one changed\n").unwrap();
+        fs::write(&second, "beta two changed\n").unwrap();
+
+        let report: serde_json::Value = serde_json::from_str(
+            &execute(
+                &EditFileTool,
+                serde_json::json!({
+                    "files": [
+                        { "absolute_path": first, "edits": [
+                            { "old_text": "alpha one", "new_text": "ALPHA one" }
+                        ]},
+                        { "absolute_path": second, "edits": [
+                            { "old_text": "beta two", "new_text": "BETA two" }
+                        ]}
+                    ]
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let note = report["note"].as_str().unwrap();
+        assert!(
+            note.contains("changed since this session last read or wrote them"),
+            "{report}"
+        );
+        assert!(note.contains(first.to_str().unwrap()), "{report}");
+        assert!(note.contains(second.to_str().unwrap()), "{report}");
+        assert_eq!(fs::read_to_string(&first).unwrap(), "ALPHA one changed\n");
+        assert_eq!(fs::read_to_string(&second).unwrap(), "BETA two changed\n");
+    }
+
+    #[tokio::test]
+    async fn a_batch_note_names_its_only_stale_file() {
+        let (root, ctx) = context(4096, 4096);
+        let first = root.path().join("first");
+        let second = root.path().join("second");
+        fs::write(&first, "alpha one\n").unwrap();
+        fs::write(&second, "beta two\n").unwrap();
+        read_whole(&ctx, &first).await;
+        read_whole(&ctx, &second).await;
+        fs::write(&first, "alpha one changed\n").unwrap();
+
+        let report: serde_json::Value = serde_json::from_str(
+            &execute(
+                &EditFileTool,
+                serde_json::json!({
+                    "files": [
+                        { "absolute_path": first, "edits": [
+                            { "old_text": "alpha one", "new_text": "ALPHA one" }
+                        ]},
+                        { "absolute_path": second, "edits": [
+                            { "old_text": "beta two", "new_text": "BETA two" }
+                        ]}
+                    ]
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let note = report["note"].as_str().unwrap();
+        assert!(note.contains("These files changed"), "{report}");
+        assert!(note.contains(first.to_str().unwrap()), "{report}");
+        assert!(!note.contains(second.to_str().unwrap()), "{report}");
+    }
+
+    #[tokio::test]
+    async fn a_preview_reports_stale_record_without_mutating_the_file() {
+        let (root, ctx) = context(4096, 4096);
+        let path = root.path().join("preview");
+        fs::write(&path, "alpha\nbeta\n").unwrap();
+        read_whole(&ctx, &path).await;
+        fs::write(&path, "alpha\nexternal\n").unwrap();
+
+        let report: serde_json::Value = serde_json::from_str(
+            &execute(
+                &EditFileTool,
+                serde_json::json!({
+                    "absolute_path": path,
+                    "edits": [{ "old_text": "alpha", "new_text": "ALPHA" }],
+                    "preview": true
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            report["note"]
+                .as_str()
+                .unwrap()
+                .contains("changed since this session last read or wrote it"),
+            "{report}"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "alpha\nexternal\n");
+    }
+
+    /// Matching records advance through each successful edit in the chain.
+    #[tokio::test]
+    async fn edits_carry_a_matching_record_forward() {
         let (root, ctx) = context(1024, 4096);
         let path = root.path().join("file");
         fs::write(&path, "one\ntwo\nthree\n").unwrap();
@@ -990,6 +1111,12 @@ mod tests {
             )
             .await
             .unwrap_or_else(|error| panic!("edit {old}->{new} was refused: {error}"));
+            let bytes = fs::read(&path).unwrap();
+            let recorded = ctx
+                .canonicalize_for_ledger_lookup(path.to_str().unwrap())
+                .and_then(|canonical| ctx.previous_read(&canonical))
+                .unwrap();
+            assert_eq!(recorded.digest, sha256_bytes(&bytes));
         }
 
         assert_eq!(fs::read_to_string(&path).unwrap(), "1\n2\n3\n");
@@ -1084,8 +1211,7 @@ impl Runner {
             "a refused batch must not reach disk"
         );
 
-        // Step 3: follow the instruction — drop that hunk, keep the rest. No
-        // re-read: the ledger was refreshed by step 1's own edit.
+        // Step 3: follow the instruction — drop that hunk, keep the rest.
         execute(
             &EditFileTool,
             serde_json::json!({
@@ -1315,8 +1441,32 @@ impl Runner {
         .await
         .unwrap_err()
         .to_string();
-
+        assert!(error.contains("old_text not found"), "{error}");
         assert!(!error.contains("ignoring whitespace"), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn an_external_change_with_an_ambiguous_anchor_is_refused() {
+        let (root, ctx) = context(1024, 1024);
+        let path = root.path().join("file");
+        fs::write(&path, "alpha\n").unwrap();
+        read_whole(&ctx, &path).await;
+        fs::write(&path, "alpha alpha\n").unwrap();
+        let before = fs::read(&path).unwrap();
+
+        let error = execute(
+            &EditFileTool,
+            serde_json::json!({
+                "absolute_path": path,
+                "edits": [{ "old_text": "alpha", "new_text": "ALPHA" }]
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("old_text occurs 2 times"), "{error}");
         assert_eq!(fs::read(&path).unwrap(), before);
     }
 
@@ -1341,7 +1491,7 @@ impl Runner {
 
         assert!(error.contains("old_text not found"), "{error}");
         assert!(
-            error.contains("unchanged since this session read it"),
+            error.contains("unchanged since this session last read or wrote it"),
             "{error}"
         );
         assert!(!error.contains("already applied"), "{error}");
@@ -1694,7 +1844,7 @@ impl Runner {
             "{error}"
         );
         assert!(
-            error.contains("unchanged since this session read it"),
+            error.contains("unchanged since this session last read or wrote it"),
             "{error}"
         );
     }
@@ -2370,9 +2520,7 @@ impl Runner {
         assert!(error.contains("Nothing was written anywhere"), "{error}");
     }
 
-    /// A preview resolves everything and writes nothing — and, critically, does
-    /// not credit the session with having seen the post-image, or the next real
-    /// edit would trust an anchor against bytes nobody was shown.
+    /// A preview resolves everything without changing bytes or the ledger.
     #[tokio::test]
     async fn a_preview_returns_the_diff_without_touching_the_file() {
         let (root, ctx) = context(1024, 1024);
@@ -2408,8 +2556,7 @@ impl Runner {
         assert!(report["sha256"].is_null(), "{report}");
         assert_eq!(fs::read(&path).unwrap(), before);
 
-        // The ledger must still describe the *pre*-image, so the real edit that
-        // follows resolves normally rather than against a phantom revision.
+        // A preview leaves the ledger on the file's unchanged pre-image.
         let resolved = ctx.resolve_existing(path.to_str().unwrap()).unwrap();
         assert_eq!(
             ctx.previous_read(resolved.as_path()).unwrap().digest,
@@ -2553,12 +2700,9 @@ impl Runner {
         assert!(error.contains("the file has U+00A0"), "{error}");
     }
 
-    /// `Absent` fires precisely when the file has *not* changed, which is when
-    /// `read_file` suppresses its content and asks for `force: true`. Telling
-    /// the model to "call read_file" there sends it into a loop against our own
-    /// deduplication.
+    /// An absent anchor names a fresh read as its recovery.
     #[tokio::test]
-    async fn an_absent_anchor_asks_for_a_forced_read_not_a_plain_one() {
+    async fn an_absent_anchor_asks_for_a_fresh_read() {
         let (root, ctx) = context(1024, 1024);
         let path = root.path().join("file");
         fs::write(&path, "alpha\n").unwrap();
@@ -2576,11 +2720,8 @@ impl Runner {
         .unwrap_err()
         .to_string();
 
-        assert!(error.contains("force: true"), "{error}");
-        assert!(
-            !error.contains("Call read_file on it before editing."),
-            "the plain instruction is the one read_file will refuse: {error}"
-        );
+        assert!(error.contains("Read the file again"), "{error}");
+        assert!(!error.contains("force"), "{error}");
     }
 
     /// `files` is the field a model reaches for on precisely the multi-file
@@ -2665,10 +2806,7 @@ impl Runner {
         );
     }
 
-    /// The advice a `Confusable` gives has to be advice `read_file` will
-    /// honour. It fires only on an unchanged file, which is exactly when a plain
-    /// read returns no content — so advising one tells the model the file is
-    /// unchanged and pushes it off `edit_file` onto `write_file`.
+    /// The recovery reads current content so the model can copy the actual codepoint.
     #[tokio::test]
     async fn a_confusable_recovery_asks_for_the_read_that_returns_content() {
         let (root, ctx) = context(1024, 1024);
@@ -2691,12 +2829,11 @@ impl Runner {
         .unwrap_err()
         .to_string();
 
-        assert!(error.contains("force: true"), "{error}");
+        assert!(error.contains("Read the file again"), "{error}");
+        assert!(!error.contains("force"), "{error}");
     }
 
-    /// Widening an anchor means seeing the lines around it, and this rejection
-    /// hands over the line numbers — but a plain read of an unchanged file
-    /// returns nothing, so the ranged form is the one that works.
+    /// Widening an anchor means seeing the lines around the reported matches.
     #[tokio::test]
     async fn an_ambiguous_recovery_points_at_the_ranged_read() {
         let (root, ctx) = context(4096, 4096);
@@ -3277,11 +3414,9 @@ impl Runner {
         assert_eq!(fs::read_to_string(&path).unwrap(), "a\r\nB\nC\r\n");
     }
 
-    /// A read truncated by the output budget must not establish trust: it looks
-    /// like a whole-file read to a careless caller but omits content, so its
-    /// anchors describe only the part that fit.
+    /// A truncated read leaves the ledger absent, but a unique anchor can edit.
     #[tokio::test]
-    async fn a_truncated_read_does_not_authorize_an_edit() {
+    async fn a_truncated_read_does_not_block_an_edit() {
         // The smallest permitted output budget, far below the file, so the
         // read truncates rather than returning the whole thing.
         let (root, ctx) = context(256, 1 << 16);
@@ -3299,7 +3434,7 @@ impl Runner {
         .await
         .unwrap();
 
-        let error = execute(
+        let report = execute(
             &EditFileTool,
             serde_json::json!({
                 "absolute_path": path,
@@ -3308,157 +3443,12 @@ impl Runner {
             &ctx,
         )
         .await
-        .unwrap_err()
-        .to_string();
-
-        assert!(
-            error.contains("has not been read in this session"),
-            "{error}"
-        );
-        assert_eq!(fs::read_to_string(&path).unwrap(), body);
+        .unwrap();
+        assert!(!report.contains("changed since this session"), "{report}");
+        assert!(ledger_digest(&ctx, &path).is_none());
+        assert!(fs::read_to_string(&path).unwrap().starts_with("LINE 0\n"));
     }
-    /// Trimming an *older* result for a path revokes evidence a newer result
-    /// still visible in the conversation also established.
-    ///
-    /// The ledger is keyed by path and `forget_call` forgets unconditionally,
-    /// so the newer evidence does not survive. That is deliberate: making it
-    /// precise would mean recording which call established the current entry,
-    /// and a tool has no access to its own call id — the runner never passes
-    /// one. The cost of the coarse rule is one redundant `read_file`; the cost
-    /// of getting it wrong in the other direction is editing a file the model
-    /// can no longer see. This test pins the behaviour so a future change to it
-    /// is a decision rather than a surprise.
-    #[tokio::test]
-    async fn trimming_an_older_result_revokes_a_newer_result_for_the_same_path() {
-        let (root, ctx) = context(4096, 8192);
-        let path = root.path().join("f");
-        fs::write(&path, "alpha\nbeta\n").unwrap();
-
-        // Two calls, both establishing evidence for the same path: a read, then
-        // an edit whose result is the one still visible.
-        let read = crate::tools::fs::ReadFileTool
-            .execute(
-                &serde_json::json!({ "absolute_path": path, "force": true }).to_string(),
-                &ctx,
-                crate::tools::ExecutionGrant::sandboxed(),
-            )
-            .await
-            .unwrap();
-        ctx.record_artifacts("older-read", read.metadata.unwrap().artifact_paths);
-
-        let edit = EditFileTool
-            .execute(
-                &serde_json::json!({
-                    "absolute_path": path,
-                    "edits": [{ "old_text": "alpha", "new_text": "ALPHA" }]
-                })
-                .to_string(),
-                &ctx,
-                crate::tools::ExecutionGrant::sandboxed(),
-            )
-            .await
-            .unwrap();
-        ctx.record_artifacts("newer-edit", edit.metadata.unwrap().artifact_paths);
-
-        // A trim elides only the older result.
-        ctx.forget_call("older-read");
-
-        let error = execute(
-            &EditFileTool,
-            serde_json::json!({
-                "absolute_path": path,
-                "edits": [{ "old_text": "beta", "new_text": "BETA" }]
-            }),
-            &ctx,
-        )
-        .await
-        .unwrap_err()
-        .to_string();
-
-        assert!(
-            error.contains("has not been read in this session"),
-            "{error}"
-        );
-        assert_eq!(fs::read_to_string(&path).unwrap(), "ALPHA\nbeta\n");
-    }
-
-    /// Trimming a multi-file batch must revoke *every* file it authorized.
-    ///
-    /// The batch refreshes the read ledger once per file, so a result carrying
-    /// only some paths leaves the others vouched for after the trim removes the
-    /// output that showed their new contents.
-    ///
-    /// Driven through the real tool and the real `forget_call`: asserting on
-    /// the metadata would just restate whatever set the tool reports. What
-    /// matters is that the *next* edit is refused.
-    #[tokio::test]
-    async fn trimming_a_multi_file_batch_revokes_every_file_it_authorized() {
-        let (root, ctx) = context(8192, 8192);
-        let first = root.path().join("first");
-        let second = root.path().join("second");
-        let third = root.path().join("third");
-        for path in [&first, &second, &third] {
-            fs::write(path, "alpha\nbeta\n").unwrap();
-            read_whole(&ctx, path).await;
-        }
-
-        let batch = EditFileTool
-            .execute(
-                &serde_json::json!({
-                    "files": [
-                        { "absolute_path": first,
-                          "edits": [{ "old_text": "alpha", "new_text": "ALPHA" }] },
-                        { "absolute_path": second,
-                          "edits": [{ "old_text": "alpha", "new_text": "ALPHA" }] },
-                        { "absolute_path": third,
-                          "edits": [{ "old_text": "alpha", "new_text": "ALPHA" }] },
-                    ]
-                })
-                .to_string(),
-                &ctx,
-                crate::tools::ExecutionGrant::sandboxed(),
-            )
-            .await
-            .unwrap();
-        ctx.record_artifacts("the-batch", batch.metadata.unwrap().artifact_paths);
-
-        // The trim elides the batch's result, so nothing in the conversation
-        // shows any of the three files' post-images any more.
-        ctx.forget_call("the-batch");
-
-        // Every file is checked so the assertion does not depend on which path
-        // a regression happens to retain.
-        for path in [&first, &second, &third] {
-            let error = execute(
-                &EditFileTool,
-                serde_json::json!({
-                    "absolute_path": path,
-                    "edits": [{ "old_text": "beta", "new_text": "BETA" }]
-                }),
-                &ctx,
-            )
-            .await
-            .unwrap_err()
-            .to_string();
-
-            assert!(
-                error.contains("has not been read in this session"),
-                "{} was still authorized after the batch was trimmed: {error}",
-                path.display()
-            );
-            assert_eq!(fs::read_to_string(path).unwrap(), "ALPHA\nbeta\n");
-        }
-    }
-
-    /// Trimming a *preview* must not revoke the caller's own read evidence.
-    ///
-    /// A preview refreshes nothing, so it must carry no artifact. One that does
-    /// makes a trim call `forget_read` on a path whose evidence came from the
-    /// caller's earlier `read_file`, so the preview silently revokes the
-    /// authorization for the real edit that follows it.
-    ///
-    /// Asserted through the gate rather than on the metadata: what matters is
-    /// that the edit after the trim still works.
+    /// A preview result must not associate its unchanged path with a trim.
     #[tokio::test]
     async fn trimming_a_preview_leaves_the_callers_read_evidence_intact() {
         let (root, ctx) = context(4096, 8192);
@@ -3488,8 +3478,7 @@ impl Runner {
         }
         ctx.forget_call("the-preview");
 
-        // The read that authorized this file was never elided, so the edit
-        // still goes through.
+        // The read result remains present, so its record stays available.
         let report = execute(
             &EditFileTool,
             serde_json::json!({
@@ -3499,7 +3488,7 @@ impl Runner {
             &ctx,
         )
         .await
-        .expect("the preview must not have revoked the caller's read evidence");
+        .expect("the preview trim must not clear the earlier record");
         assert!(report.contains("\"operation\":\"edit\""), "{report}");
         assert_eq!(fs::read_to_string(&path).unwrap(), "ALPHA\nbeta\n");
         assert!(

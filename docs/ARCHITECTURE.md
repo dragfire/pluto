@@ -794,22 +794,19 @@ for the strength of its own isolation and cleanup of descendants inside its
 boundary. Background jobs remain attached to a live session runtime and are
 terminated at session/runtime shutdown, not resumed after process restart.
 
-Existing-file writes have an additional revision gate: `write_file` requires
-matching `read_file` revision evidence from the current root or child session,
-or an explicit matching `expected_sha256`. A child's read ledger is fresh, so
-the parent's read does not authorize its overwrite. `write_file` and
-`edit_file` serialize with cooperating filesystem-tool writers through the
-process-wide path lock. `bash`, editors, and other processes are outside that
-lock and are not attributed; an external revision still visible at a digest
-check is rejected when it differs from the caller's read or expected revision.
-Changes racing after the final stage check and before rename are not guaranteed
-to be detected. Existing-file replacements therefore require either a prior
-read or a current explicit digest. The rule also covers root writes, because an
-ungated parent could erase a child's completed change. Unless the agent already
-has that digest, this adds a read request and context for workflows that
-previously overwrote without reading. See [the
-`edit_file` small-model friction notes](plans/done/EDIT_TOOL_SMALL_MODEL_FRICTION.md)
-for related refusal and recovery tradeoffs.
+Existing-file overwrites by `write_file` require matching `read_file` revision
+evidence from the current root or child session, or an explicit matching
+`expected_sha256`. A child's read ledger is fresh, so the parent's read does
+not authorize its overwrite. `write_file` and `edit_file` serialize with
+cooperating filesystem-tool writers through the process-wide path lock. An
+edit applies when each anchor matches the current bytes exactly once, or at least
+once with `replace_all`. A stale record adds a note and refuses nothing.
+Mutating calls stage against a pre-image digest and recheck it before commit.
+`bash`, editors, and other processes are outside the lock and are not
+attributed. A change that lands after the last check and before the rename is
+not guaranteed to be detected. See [the `edit_file` small-model friction
+notes](plans/done/EDIT_TOOL_SMALL_MODEL_FRICTION.md) for the history of the
+rejection messages.
 
 ## Data flow: interactive turn (pluto-cli TUI)
 
@@ -973,10 +970,10 @@ can remove only eligible uncovered history.
 Trim mode skips the summary request and applies the budget directly. Off
 disables future summary requests, the automatic window-derived budget, and
 fallback trim; an explicit agent history cap still applies. Trimming can
-replace old tool results with a stub or omit old messages. For every elided tool call,
-`ExecutionContext::forget_read` removes the call's evidence so the read ledger
-(`tools/context.rs`, `ReadLedger`) cannot claim "unchanged since you read it"
-for a result the active request no longer contains.
+replace old tool results with a stub or omit old messages. For every elided
+tool call, `ExecutionContext::forget_read` removes the associated path record
+from the read ledger (`tools/context.rs`, `ReadLedger`), so a later overwrite
+cannot rely on a revision whose result left the active request.
 
 ### Prompt-cache prefix
 

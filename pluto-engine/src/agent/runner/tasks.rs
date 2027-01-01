@@ -796,9 +796,6 @@ impl AgentRunner {
                         )
                     }
                     Err(error) => {
-                        if let Some(path) = error.artifact_path() {
-                            this.execution_context.record_artifact(id.as_str(), path);
-                        }
                         let error = error.to_string();
                         (
                             error.clone(),

@@ -3,8 +3,8 @@
 //! One module per tool — [`read`], [`write`], [`edit`], [`list`] — over the common
 //! guarantees that make a mutation safe: a per-path lock, a re-validation of
 //! the target against its [`TargetBoundary`] immediately before the rename, and
-//! the digest check that turns a stale edit into an error instead of a silent
-//! overwrite. Those live here because the invariant is shared, not per-tool.
+//! the digest check that prevents a changed pre-image from being overwritten.
+//! Those live here because the invariant is shared, not per-tool.
 //!
 //! # External files
 //!
@@ -527,7 +527,7 @@ fn check_expected_digest(
 /// A caller-supplied digest that disagrees with the file has two causes, and
 /// the bare conflict message names only the rarer one. When the session's own
 /// ledger holds exactly what the file hashes to right now, the file demonstrably
-/// has *not* changed since Pluto scanned it, so the disagreement is in the
+/// has *not* changed since the session recorded it, so the disagreement is in the
 /// caller's copy of the digest — a transposed pair of characters is enough.
 /// Reporting that as a concurrent edit sends the agent looking for a writer that
 /// does not exist.
@@ -551,7 +551,7 @@ fn check_expected_digest_preflight(
     if unchanged {
         anyhow::bail!(
             "expected_sha256 does not match {}: you passed {expected}, the file is {actual}. \
-             The file has not changed since this session read it, so this is a mistyped digest, \
+             The file has not changed since this session last read or wrote it, so this is a mistyped digest, \
              not a concurrent edit — do not go looking for one. Omit expected_sha256 entirely; \
              this session already holds the file's revision and will check it for you.",
             path.display()
@@ -584,12 +584,12 @@ fn check_overwrite_revision(
         Some(known) if known.eq_ignore_ascii_case(actual) => Ok(()),
         Some(known) => anyhow::bail!(
             "SHA-256 conflict on {}: this session recorded {known}, but the file is now {actual}. \
-             Re-read the file before overwriting it.",
+             Use read_file to record the current revision or pass its current expected_sha256 before overwriting it.",
             path.display()
         ),
         None => anyhow::bail!(
             "write_file overwrite refused for existing file {}: this session has no revision \
-             evidence. Read the file or pass expected_sha256 before overwriting it.",
+             evidence. Use read_file or pass the current expected_sha256 before overwriting it.",
             path.display()
         ),
     }
@@ -1214,8 +1214,7 @@ pub(crate) mod tests {
         std::fs::write(&written, "original").unwrap();
         let edited = root.path().join("edit.txt");
         std::fs::write(&edited, "alpha beta").unwrap();
-        // Read first, so the edit's freshness gate is satisfied and the only
-        // thing left to stop it is the cancellation.
+        // Read first so this case isolates the pre-commit cancellation check.
         execute(
             &crate::tools::fs::ReadFileTool,
             serde_json::json!({"absolute_path": edited}),
@@ -1267,11 +1266,8 @@ pub(crate) mod tests {
             .map(|output| output.content)?)
     }
 
-    /// Seed the read ledger the way a caller must before editing: `edit_file`
-    /// refuses a path this session has not read whole, so a test that sets up
-    /// content with `fs::write` has to hand the tool the same evidence a model
-    /// would have. Call it again after any out-of-band `fs::write`, which moves
-    /// the digest and makes the ledger entry stale on purpose.
+    /// Record a whole-file revision through the public read tool.
+    /// Call it again after an external write when a test needs current evidence.
     pub(crate) async fn read_whole(ctx: &ExecutionContext, path: &Path) {
         execute(
             &ReadFileTool,
@@ -1996,9 +1992,8 @@ pub(crate) mod tests {
         // that happened to serialize by luck would pass without the lock.
         for attempt in 0..24 {
             std::fs::write(&path, "AAA BBB").unwrap();
-            // `edit_file` refuses a path this session has not read, and the
-            // direct write above moved the digest out from under the previous
-            // attempt's ledger entry.
+            // Refresh the record after the test's direct write so the setup is
+            // independent of whichever edit won the previous interleaving.
             read_whole(&ctx, &path).await;
             let target = path.to_string_lossy().to_string();
 
