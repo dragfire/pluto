@@ -1,9 +1,8 @@
 //! What a host-approval grant is *about*, and the rules that reuse one.
 //!
 //! A grant has to answer "does this new call fall under something the user
-//! already approved?". Answering it from the tool name alone — which is what
-//! the session-grant set did before this module existed — means approving one
-//! `bash` call authorizes every later `bash` call, including ones the user
+//! already approved?". Answering it from the tool name alone means approving
+//! one `bash` call authorizes every later `bash` call, including ones the user
 //! would have refused. Answering it from the raw argument string is worse: it
 //! looks precise and is not, because a shell expands what it is given.
 //!
@@ -131,8 +130,8 @@ pub struct PermissionRule {
 }
 
 impl PermissionRule {
-    /// Build the rule an approval decision founds, or `None` when the call
-    /// cannot be described reusably.
+    /// Build the rule an approval decision founds, or `None` when the reason
+    /// allows no rule or the call cannot be described reusably.
     ///
     /// Returning `Option` rather than a rule with an `Opaque` key keeps a
     /// permanently unmatchable row out of storage: such a rule would be
@@ -143,7 +142,7 @@ impl PermissionRule {
         key: GrantKey,
         scope: GrantScope,
     ) -> Option<Self> {
-        if key == GrantKey::Opaque {
+        if key == GrantKey::Opaque || !reason.may_found_rule() {
             return None;
         }
         Some(Self {
@@ -179,9 +178,29 @@ impl PermissionRule {
         }
     }
 
-    /// Whether this rule authorizes the described call.
+    /// Builds what [`Self::from_call`] refuses, to reach the matcher's own check.
+    #[cfg(test)]
+    pub(crate) fn unchecked(
+        tool: impl Into<String>,
+        reason: ApprovalReason,
+        key: GrantKey,
+        scope: GrantScope,
+    ) -> Self {
+        Self {
+            tool: tool.into(),
+            reason,
+            key,
+            scope,
+        }
+    }
+
+    /// Whether this rule authorizes the described call. A rule for a reason
+    /// that may not found one never does.
     pub fn matches(&self, tool: &str, reason: ApprovalReason, key: &GrantKey) -> bool {
-        self.tool == tool && self.reason == reason && self.key.covers(key)
+        reason.may_found_rule()
+            && self.tool == tool
+            && self.reason == reason
+            && self.key.covers(key)
     }
 }
 
@@ -196,6 +215,26 @@ mod tests {
 
     fn session_rule(tool: &str, reason: ApprovalReason, key: GrantKey) -> PermissionRule {
         PermissionRule::from_call(tool, reason, key, GrantScope::Session).expect("non-opaque key")
+    }
+
+    #[test]
+    fn a_rule_is_founded_and_matched_only_for_a_reason_that_allows_it() {
+        for reason in crate::tools::ALL_APPROVAL_REASONS.iter().copied() {
+            let allowed = match reason {
+                ApprovalReason::ExplicitHostRequest
+                | ApprovalReason::SandboxUnavailable
+                | ApprovalReason::ExternalNetworkRequest => true,
+                ApprovalReason::McpToolCall
+                | ApprovalReason::ExternalFileRead
+                | ApprovalReason::ExternalFileWrite => false,
+            };
+            let key = argv(&["cargo", "test"]);
+            let founded =
+                PermissionRule::from_call("bash", reason, key.clone(), GrantScope::Session);
+            assert_eq!(founded.is_some(), allowed, "{reason:?}");
+            let rule = PermissionRule::unchecked("bash", reason, key.clone(), GrantScope::Session);
+            assert_eq!(rule.matches("bash", reason, &key), allowed, "{reason:?}");
+        }
     }
 
     #[test]

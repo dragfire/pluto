@@ -1,0 +1,16 @@
+---
+source: pluto-cli/src/ui/components/external_approval/tests.rs
+expression: "golden(&screen, 80, 12)"
+---
+▸ Approve external file read?
+list_directory: Reads a folder outside the workspace.
+  /data/reports
+Not shown for lack of room: 2 lines of details, 4 lines of the arguments.
+▸ 1. Approve once
+     This call only.
+  2. Approve for this session
+     Every read of /data/reports and everything inside it, except credential
+     files and Pluto's own data. Includes child agents. Lasts until the session
+     closes.
+  3. Reject
+  4. Reject with feedback

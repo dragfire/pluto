@@ -56,6 +56,9 @@ labeled explicitly as such — nothing here is aspirational unless marked.
 │    fs/         — ReadFile, WriteFile, EditFile, ListDirectory          │
 │    search.rs   — SearchFilesTool                                      │
 │    diff.rs     — diff rendering helper for edit_file output            │
+│    mcp.rs      — the tools of MCP servers                              │
+│                                                                         │
+│  mcp/            — starts or reaches MCP servers, and ends them        │
 │                                                                         │
 │  runtime.rs      — builds providers, tools, policy, and runner wiring  │
 │  history.rs      — public session/history operations                  │
@@ -79,8 +82,8 @@ child context built by `ExecutionContext::child` clones that manager handle
 while replacing `writer_id` with `WriterId::Subagent`, so background jobs are
 shared across one runtime rather than scoped to one prompt turn or child.
 `build_registry` registers `BashOutputTool` and `BashKillTool` by default next
-to `BashTool`; `ToolFilter::is_allowed` implicitly allows both companions in
-any `ToolFilter::Subset` containing `"bash"`, and also permits naming either
+to `BashTool`; `ToolFilter` implicitly allows both companions in any
+`ToolFilter::Subset` containing `"bash"`, and also permits naming either
 companion alone.
 
 `pluto-cli` additionally depends on `pluto-tui`, which sits beside the flow
@@ -135,9 +138,10 @@ Verified against: `pluto-cli/src/runtime/bootstrap.rs`, `runtime/acp.rs`,
 ## Agent definition and the catalog (verified: `pluto-engine/src/agent/catalog.rs`)
 
 `pluto-engine/src/agent/` separates what an agent *is* from how one *runs*.
-`spec.rs` (`Agent`, `AgentSpec`, `ToolFilter`), `catalog.rs`, `markdown.rs`, and
-`resolve.rs` are the definition half and are frontend-neutral; `runner/`,
-`fsm.rs`, and `protocol.rs` are the runtime half and own channels and tasks.
+`spec.rs` (`Agent`, `AgentSpec`, `ToolFilter`), `tool_pattern.rs`, `catalog.rs`,
+`markdown.rs`, and `resolve.rs` are the definition half and are
+frontend-neutral; `runner/`, `fsm.rs`, and `protocol.rs` are the runtime half
+and own channels and tasks.
 
 `AgentCatalog` is built at bootstrap from four sources, in precedence and cycle
 order: built-ins (`build`, `plan`), `[[agents]]` in `config.toml`,
@@ -213,11 +217,11 @@ the durable history is provider-valid and no cancelled work remains alive.
 
 - `Idle` — no turn in progress.
 - `AwaitingLlm { phase }` — an LLM stream is in flight (`spawn_llm_task`); `phase` is a data field (`Connecting` / `Streaming` / `Reasoning`), not a separate state (all phases share the same protocol transitions).
-- `AwaitingApproval { request_id, calls, approval_reasons }` — the exact tool-call batch is persisted while a frontend asks whether its host-bound calls may run. A stale response with another request id is ignored. The TUI resolves the batch together; ACP resolves each retained call independently, so sibling calls can be allowed, denied, or remembered for the session without changing one another.
+- `AwaitingApproval { request_id, calls, approval_reasons }` — the exact tool-call batch is persisted while a frontend asks whether its host-bound calls may run. An answer that names another request, or a request that has closed, is ignored. The TUI resolves the batch together; ACP resolves each retained call independently, so sibling calls can be allowed, denied, or remembered without changing one another. See "Approval: one offer, one check" below.
 - `ExecutingTools { pending }` — one or more tool calls running concurrently; `pending` is the set of call IDs not yet reported back.
 - `Faulted(String)` — recoverable failure (network error, unknown provider, a tool call outside the agent's `ToolFilter`). A `Prompt` while `Faulted` starts a fresh turn. Budget exhaustion is deliberately *not* here: an operation that used its allowance did not fail, so it persists its partial work and returns to `Idle` with an `AgentEvent::BudgetExhausted` instead (see `agent::budget`).
 
-There is no generic confirmation state for every tool and no separate `Thinking`/`Finished` state. Approval is deliberately narrower: only a tool declaring `ExecutionRequirement::HostApproval` enters `AwaitingApproval`.
+There is no generic confirmation state for every tool and no separate `Thinking`/`Finished` state. Approval is deliberately narrower: only a call whose `ExecutionRequirement` is `HostApproval` or `ExternalFilesystem` enters `AwaitingApproval`.
 
 Pure transition logic lives in `transition(state, input) -> state` (`agent/fsm.rs`) and performs no I/O. `AgentRunner::run_loop` receives inputs and delegates control handling, transition planning, budget checks, and task dispatch. `TurnState` owns the live `AgentPhase<ToolTasks>`; only its `ExecutingTools` variant carries the task map. The persisted `AgentState` is an `AgentPhase<HashSet<ToolCallId>>`, projected from the live handles for the transition table and history boundary. Pending IDs are not retained as a second live collection. State variant changes are persisted before their effects; LLM phase changes remain transient.
 
@@ -236,6 +240,253 @@ background shell job spawned by one of those calls is owned by the session's
 
 
 Each `spawn_tool_task` emits `ToolStarted`, calls `ToolRegistry::execute_call` with an unforgeable-in-downstream-crates `ExecutionGrant`, persists the result as a `Role::Tool` message, emits `ToolResult`, and reports `ToolCompleted`/`ToolFailed` back on the input channel. Persistence precedes the result event so cancellation cannot misclassify a completed call. `run_loop` first applies the static `ToolFilter`, then asks each tool for its execution requirement. A batch containing host-bound calls is retained in `AwaitingApproval`; the TUI can resolve it with `ApprovalResolved`, while ACP uses `ApprovalCallResolved` so each exact retained call gets its own grant.
+
+### Approval: one offer, one check
+
+```text
+ApprovalReason ──> ApprovalOffer ──> ApprovalCall ──> TUI / ACP menu
+ (policy)           (choices)         (the event)          │ answer
+                                                           ▼
+ExecutionGrant <── execution_grant_for_call <── CheckedAnswers <── PendingApproval
+      │                                              │
+      ▼                                              └──> PermissionRule (reuse)
+ToolRegistry (works out what the call needs again; the grant must be for exactly that)
+```
+
+`ApprovalReason` holds the policy, in two exhaustive methods:
+
+| Reason | Needs the user's own answer | May found a rule | Choices offered |
+|---|---|---|---|
+| `ExplicitHostRequest`, `SandboxUnavailable`, `ExternalNetworkRequest` | no | yes | once, session, workspace, deny |
+| `McpToolCall` | no | no | once, deny |
+| `ExternalFileRead`, `ExternalFileWrite` | yes | no | once, deny |
+
+Every tool of an MCP server returns `McpToolCall`; see "MCP servers and their
+tools" below. The external file reasons are described in "External file requests".
+
+- `ApprovalOffer` (`agent/approval.rs`) is built from what the call needs and
+  travels on each `ApprovalCall`. The reason alone gives the choices above. An
+  external read adds "session" if its request carries a scope and the frontend
+  declared `ReadScopeDisplay::Shown`, as the TUI and ACP do. Frontends MUST
+  build their menus from the offer. One answer for
+  several calls may be only a choice that all of them offer
+  (`ApprovalOffer::common`). If one of the calls is an `McpToolCall`, that is
+  only "deny": such a call is allowed by an answer of its own.
+- `PendingApproval` (`agent/runner/approval.rs`) is the open request. Batch,
+  per-call, and child answers, and a child withdrawal, all go through it before
+  the state machine sees them.
+- `CheckedAnswers` is its only output. Dispatch and rule founding accept nothing
+  else, and no other module can build one.
+
+| Answer | Result |
+|---|---|
+| A choice the call was not offered | that call is refused with a tool error; the turn continues |
+| Child answers that do not name each waiting call exactly once | every call of that request is refused; the child continues |
+| Another request, an unknown call, a second answer, no open request | ignored with a warning; an open prompt keeps waiting |
+
+A request is identified by its `issuing_message_id` and `request_id`, because
+providers may reuse a call id in a later response. The first answer for a call
+is final.
+
+`--yolo` and `approval = "auto_approve"` never answer for a reason that needs
+the user's own answer. Headless mode denies every request.
+
+A session paused at an approval stores the reason. A Pluto that does not know a
+stored reason refuses to load that session and changes nothing in it.
+
+A host grant carries the reason the user saw. If the call needs approval for
+another reason when it runs, or no longer needs any, the registry refuses it.
+
+### External file requests
+
+This path runs only in `ExternalAccessMode::ScopedApprovalInteractive`. In
+`RejectOutsideConfiguredRoots` a tool asks for nothing and refuses the path
+itself. `ExternalAccessInputs::select` (`access.rs`) is the only place that
+chooses, once per runtime:
+
+| Runtime | `ApprovalPrompts` | Mode |
+|---|---|---|
+| TUI, also after `/resume` and a plan handoff | `Interactive`, scope shown | scoped, if `access.enabled_external_approvals` |
+| ACP session, new or loaded | `Interactive`, scope shown | scoped, if `access.enabled_external_approvals` |
+| Either one with no provider client (`--mock`) | any | rejecting |
+| `pluto run` (`build_headless`) | cannot be declared | rejecting |
+| A builder that declares nothing | `Unavailable`, the default | rejecting |
+
+`--yolo` and `approval = "auto_approve"` are not inputs. The mode lives in the
+`ExecutionContext`: children inherit it, a model or agent switch keeps it, and
+the model's instructions are written from it.
+
+```text
+read_file, list_directory, search_files, edit_file, write_file
+      │ execution_requirement ──> external_requirement (tools/external.rs)
+      ▼
+ExternalFilesystemRequest { operation, targets, scope }
+      │ moved into                         │ covered by a session read scope:
+      ▼                                    │ nobody is asked
+PendingApproval ── copy for display ──> ApprovalCall::external_files
+      │ moved out by a checked allow answer
+      ▼
+ExecutionGrant ──> ToolRegistry builds the request again; the two must be equal
+      │ into_file_authority
+      ▼
+FileAuthority (tools/reach.rs) ──> ReadTarget, or TargetPath + TargetBoundary
+      │ the only types the file workers accept
+      ▼
+the same workers as for workspace files
+```
+
+- A request is data, not authority. It is not `Clone`, has no serialization,
+  and holds plain paths, which the file workers do not accept.
+- It lists every external path of the call in argument order, repeats included,
+  each with its argument, the text the model wrote, and the canonical path. A
+  file that does not exist yet has its canonical parent and its name. Paths
+  that need no approval are not listed; the argument tells which ones are.
+- Each target also holds the identity of what was found there: device, inode,
+  and creation time, or those of the nearest existing directory for a new file.
+  Another file at the same path is therefore another request.
+- Reads are external outside the read roots. Writes are external outside the
+  workspace, so a write to an extra read root is external too.
+- Bad arguments, `..`, a path that cannot be resolved, and a protected path are
+  errors for the model and never a prompt. A protected directory is also
+  recognized under another name for the same directory.
+- The request lives in `turn.approval`. Leaving the approval phase drops it, and
+  dispatch drops what no allow answer took. The stored `AwaitingApproval` state
+  has the call and its reason only, so a resumed session cannot approve it.
+
+| Grant | Call needs nothing | Call needs host approval | Call needs external files |
+|---|---|---|---|
+| sandboxed | runs | refused | runs if session read scopes cover every target now |
+| host, for a reason | refused | runs if the reason is the same | refused |
+| external files | refused | refused | runs if the requests are equal |
+| denied, or answer rejected | refused | refused | refused |
+
+Building a request opens no file and creates nothing, but it looks up metadata,
+which never returns on a dead mount. In this mode every requirement is looked up
+on a thread of its own (`tools/lookup.rs`): by the model task before it reports
+the calls, and by the tool task before a call runs. The actor only reads the
+answer (`PlannedRequirements`), and a cancel abandons the lookup at once. A
+session and its children share 8 such threads. If all of them are stuck, a call
+waits 5 seconds and then fails.
+
+**Reaching the file.** An external path is walked from `/` through open
+directories without following a link (`pinned.rs`), and what was opened is
+compared with the identity in the grant. A swapped link, file, or folder is
+refused, and a FIFO or device is never waited for. Files outside the workspace
+cannot be reached this way on platforms other than Unix.
+
+**Writes.** `TargetBoundary::ExternalFile` names the one approved file. The
+temporary file is created, checked, and renamed inside the open directory. The
+identity and the expected content are checked again right before the rename. A
+file approved as new is never replaced, also if it appears at the last moment.
+Missing parents are created one name at a time, only those the path names. All
+files of an `edit_file` call are planned and staged before the first rename. If
+a later rename is refused, the earlier ones stay and the error names them. One
+gap remains: a file that another process puts at an existing target between the
+last check and the rename is replaced.
+
+**Folders.** Approval of a folder read covers everything below it for that call.
+The walk (`tools/walk.rs`) follows no link. It leaves out protected roots and the
+credential paths that the `bash` sandbox hides, also under another name, and the
+result says that something may be missing. Approval of a credential path
+by its own name covers it. Without a known home directory these paths are
+unknown, so no external folder can be read. Ignore files above the approved
+folder are not read.
+
+**Session read scopes.** `ExternalReadGrant` is one file or one folder with
+everything below it. The scope is the one in the approved request, which the
+user saw. It lives in the `ExecutionContext`, is shared with child agents, and
+is never stored or shown to the model. It never covers a write, a protected
+path, or a credential path. None is offered for a credential path, `/`, the home
+directory, or a folder above it.
+
+| Call | Scope it can offer |
+|---|---|
+| `read_file` | that file |
+| `list_directory`, `search_files` on a folder | that folder and everything below it |
+| `search_files` on a file | that file |
+| `edit_file`, `write_file` | none |
+
+**What the user sees.** `ExternalFilesView` is a copy of the request for
+display: the action, each target, and the session scope. The engine writes the
+sentences about them (`agent/approval_text.rs`), so the TUI and ACP say the
+same. `visible.rs` makes text from the model safe to show: control characters,
+bidirectional overrides, invisible characters, and right-to-left letters are
+escaped, and a path with a space or a quote is quoted. A note under the path
+names its other non-ASCII characters.
+
+- TUI (`ui/components/external_approval.rs`): used if any call of the request is
+  for external files or an MCP tool. The layout gives it a row budget. It fits
+  itself to that budget by leaving out arguments first and paths last, it always
+  keeps the choices, and it says what is missing.
+- ACP (`pluto-acp/src/external_files.rs`): the protocol defines the title and
+  the option names as text for the user, so the action, the paths, and the
+  coverage of each option are in those. The content and the locations repeat
+  them.
+
+A frontend MUST NOT declare `ReadScopeDisplay::Shown` unless the user sees the
+scope next to the session choice.
+
+**Ledgers.** Read evidence, `/diff`, and trimming use the canonical path, and
+results show it in full. A result for an external file attaches no nested
+`AGENTS.md`.
+
+### MCP servers and their tools
+
+```text
+config.toml [mcp] ─────┐
+                       ├─> McpRuntimeInput ─> McpRuntime::start ─> McpRuntime
+.mcp.json + approval ──┤    (host, admission)     (runtime.rs)       │
+ACP client servers ────┘                                              │
+                                                                       ▼
+ToolRegistry <── tools::mcp::register <── name_tools (fixed order, no name twice)
+```
+
+- `mcp/` holds the configuration, the processes, and the client. Only
+  `mcp/rmcp_client.rs` may name the `rmcp` crate, and `cargo xtask` checks that.
+  The rest of Pluto sees `McpConnection`.
+- There are two transports: a child process over pipes (`mcp/process.rs`), and
+  Streamable HTTP (`mcp/http.rs`: header values, known secrets, the HTTP client
+  and its redirects). Both use the same start, status, limits, and shutdown.
+- Over HTTP, `mcp/rmcp_client.rs` puts its own `HttpClient` around the one of the
+  library. It drops response bodies from errors, notes whether a request could
+  connect and whether the server has forgotten the session, and refuses the
+  stream on which a server sends by itself. Only the forgotten session closes the
+  connection. The library MUST NOT set up a new session after a 404: it would
+  send the failed message again.
+- Configuration readers make `ValueSource` references. What an ACP client sends
+  comes in as `McpLiteralServer` and MUST stay literal. It belongs to one session
+  and MUST NOT be stored on the shared `AcpServeOptions`.
+- `tools/mcp.rs` makes a `Tool` of each listed tool. Its origin is the namespace
+  of the server, so `ToolFilter` and `child_tools` need no rule for MCP.
+- The host reads the workspace-root `.mcp.json` once per session. The engine
+  admits an entry only when its name and versioned fingerprint match an
+  approval. The fingerprint covers the configured command, arguments, values,
+  URL, enabled tools, and timeouts. It does not cover the contents of a file
+  that the command runs.
+- Project variable names enter the environment filter only after approval.
+  Unapproved entries appear in capability reports and `/mcp`, and cannot start
+  or connect. The host builds `McpRuntimeInput`, and `runtime.rs` starts its
+  servers before it builds the runner. The set of tools does not change until
+  the next build.
+- The host owns `RuntimeParts::mcp` and shuts it down with the session. A child
+  shares the tools and never starts or ends a server.
+- `AgentRunner::room_for_more_tools` limits the definitions, so a server cannot
+  make a model window too small for the session.
+- Failures travel in `CapabilityReport::mcp`, beside those of skills and
+  instructions. `McpRuntime::status` is what `/mcp` shows.
+
+What a server sends is not trusted. Its hints about a tool are not read. Its text
+reaches the model only inside `<untrusted_external_content>`, and the user only in
+visible characters. `is_library_log` marks the log events of `rmcp`, which can
+quote a server; every host that writes a log MUST drop them.
+
+A call is approved alone:
+
+| Frontend | A request with several calls |
+|---|---|
+| TUI | the calls that one answer may cover come first, then each MCP call as a step of its own (`ui/modal/approval.rs`) |
+| ACP | one permission request for each call, as for every tool |
+| `pluto run` | every call is denied, unless approval is automatic |
 
 ### Background shell jobs: session-runtime ownership
 
@@ -453,9 +704,11 @@ The TUI keeps each child's text, reasoning, tool rows, plan, usage, approval,
 status, and restored transcript in a separate bounded view. `Alt+a` opens a
 list of child conversations and targets the selected conversation's latest
 run for live messaging or cancellation. `Alt+j`/`Alt+k`
-select root or child work; `Esc` cancels the selected live child only when its
-row is visible, while `Esc` with no child selected keeps its normal root-turn
-meaning. `Ctrl+o` inspects the selected child transcript. A child approval is
+select root or child work. `Esc` cancels the selected live child when its row
+is visible. If a live child is selected but its row is not visible, `Esc` does
+nothing. If no child is selected or the selected child has finished, `Esc`
+cancels the busy root turn. `Ctrl+o` inspects the selected child transcript. A
+child approval is
 queued by child id and request id, with root approval taking priority; the
 decision is routed to that exact child request. Child output does not replace
 the root response or root context occupancy.
@@ -477,7 +730,7 @@ The root prompt is unchanged. The supervisor extracts the sections the child
 provided and keeps its bounded fallback for partial or unstructured output; it
 does not invent verification results.
 
-Headless emits events v5. Child records share the root recorder's monotonic
+Headless emits events v6. Child records share the root recorder's monotonic
 sequence, use the child's session/model in the common envelope, and pair
 `subagent_id` with `parent_session_id`. `subagent_spawned` carries the exact
 issuing message/call occurrence; `subagent_terminal` carries status, bounded
@@ -496,8 +749,15 @@ operation-owned delegation and host approvals.
 
 There is no broad `SecurityManager`, permission-profile hierarchy, or workspace-trust mode. The actual gates are:
 
-1. **`ToolFilter`** (`agent/spec.rs`, `pub enum ToolFilter { All, Subset(Vec<String>), None }`) — a static, per-`AgentSpec` allowlist checked once, when the model's tool calls arrive. It answers "may this agent type call this tool at all," not "should this specific invocation be allowed to touch this path/run this command." Calls outside the filter fault the whole turn (`run_loop`'s `LlmCompleted` handling, which turns a disallowed call into `LlmFailed`).
-2. **`ExecutionContext` path confinement** (`tools/context.rs`) — real and enforced for every filesystem tool. `resolve_existing` and `resolve_write_target` both canonicalize the target (`std::fs::canonicalize`), reject paths containing `..` components before that, and then require the canonical result to `starts_with(&self.workspace_root)` (`ensure_in_workspace`). All four fs tools route through this: `read.rs:87`, `edit.rs:54`, `list.rs:74` call `resolve_existing`; `write.rs:69` calls `resolve_write_target`. This is genuine sandboxing for filesystem access — it is the one place the old document's confidence was earned.
+1. **`ToolFilter`** (`agent/spec.rs`, `pub enum ToolFilter { All, Subset(Vec<ToolPattern>), None }`) — a static, per-`AgentSpec` allowlist checked once, when the model's tool calls arrive. A `ToolPattern` is an exact exposed name, or `mcp__<namespace>__*`, which matches tools whose `Tool::origin` is that namespace and never looks at the name. `ToolFilter::admits` is the one predicate; `FilteredToolView`, dispatch validation, and `child_tools` all use it. The namespace of an MCP tool is its server. It answers "may this agent type call this tool at all," not "should this specific invocation be allowed to touch this path/run this command." Calls outside the filter fault the whole turn (`run_loop`'s `LlmCompleted` handling, which turns a disallowed call into `LlmFailed`).
+2. **Path confinement** (`tools/context.rs`, `tools/reach.rs`) — enforced for
+   every filesystem tool. A tool gets the files it acts on from the
+   `FileAuthority` of its grant, never from its arguments alone. Without an
+   external grant, which only the user's own answer gives, a path with `..` is
+   refused, the rest is canonicalized, and the result must lie in the workspace
+   or, for a read, in a configured read root or an approved session read scope. A
+   protected root is refused under every name for it, such as a macOS firmlink or
+   a bind mount.
 3. **Shell sandbox selection** (`tools/bash.rs`, `tools/sandbox.rs`,
    `tools/context.rs`) — `bash` defaults to `execution = "sandboxed"`. A
    configured `[tools.sandbox_runner]` external runner wins and receives a
@@ -509,8 +769,9 @@ There is no broad `SecurityManager`, permission-profile hierarchy, or workspace-
    grant key.
 4. **Host approval and non-approving companions** — `execution = "host"` (and
    unavailable-sandbox calls) enters `AwaitingApproval`. The TUI shows the
-   exact arguments and accepts allow-once or deny; ACP presents one exact-call
-   permission request and also supports an explicitly session-scoped grant.
+   exact arguments of the batch and takes one answer for it, except that each
+   call of an MCP tool gets its own; ACP presents one
+   permission request per exact call. Both show the choices the engine offers.
    Denial becomes a tool error so the model can recover, and sibling calls
    continue. Headless mode has no trusted human channel and always denies
    host-bound calls. Host execution still strips provider credentials and,
@@ -519,7 +780,12 @@ There is no broad `SecurityManager`, permission-profile hierarchy, or workspace-
    declare `ExecutionRequirement::Sandboxed`, never spawn processes, and
    never request host approval.
 
-Net posture: filesystem tools are confined to the workspace; shell calls use
+An MCP server is a program with the user's own rights, or a service at a URL.
+None of these gates confines it. Approval covers the calls of its tools and
+nothing else it does.
+
+Net posture: filesystem tools are confined to the workspace, the read roots, and
+the external files that the user approves in the TUI or ACP; shell calls use
 a configured external runner or a probed platform sandbox when one is
 available; unapproved unconfined execution never runs silently; host shell
 authority requires an approval grant (interactive approval in the TUI/ACP,
@@ -591,7 +857,77 @@ Verified against `pluto-cli/src/runtime/event_loop.rs`, `pluto-cli/src/runtime/e
 
 ## Data flow: headless (`pluto run`)
 
-`pluto-cli/src/runtime/headless.rs` obtains the engine runtime through `runtime::build_headless`, uses a JSONL event sink, and reads the prompt from a file. Provider, tool, execution-policy, and runner construction remain inside `pluto-engine`. Because headless mode has no authenticated human interaction channel, it records and denies root and child `ApprovalRequested` events. Event records use `pluto.events/v5`, whose child events retain the shared root sequence while carrying their own session/model and parent scope.
+`pluto-cli/src/runtime/headless.rs` obtains the engine runtime through `runtime::build_headless`, uses a JSONL event sink, and reads the prompt from a file. Provider, tool, execution-policy, and runner construction remain inside `pluto-engine`. Because headless mode has no authenticated human interaction channel, it records and denies root and child `ApprovalRequested` events. Event records use `pluto.events/v6`, whose child events retain the shared root sequence while carrying their own session/model and parent scope.
+
+## Context assembly and repository instructions
+
+A request is one system message, the history, and then the active plan as an
+optional trailing system message. `build_system_message` (`context.rs`) joins
+three layers into the system message:
+
+```text
+┌ 1 runtime rules ──── concurrency, untrusted content, instruction
+│                      precedence, path and external-access rules
+├ 2 agent ──────────── prompt, agent name, tool names
+└ 3 workspace ──────── workspace root, read roots, repository instructions,
+                       skill list
+```
+
+Layer 3's instructions come from `instructions/`, which reads `AGENTS.md`
+files and never looks for `CLAUDE.md`. `build` (on a blocking thread) and
+`build_headless` load them once per runtime generation into a
+`SessionPromptSnapshot`; the root and every child runner share that `Arc`, so
+the bytes do not change until the runtime is rebuilt. The loader reads ancestor
+files itself and adds nothing to the tools' read roots. What it cut or skipped
+is reported in `CapabilityReport::instructions`. Sources, limits, and failure
+behavior are in [CONFIGURATION.md](CONFIGURATION.md#instructions).
+
+Nested files are attached at one boundary, the runner's tool task, and the tools
+know nothing of them:
+
+```text
+tool ── ToolOutput.files ──► runner ──► NestedInstructions::attach
+                                │              │ claims in Deliveries
+                                ▼              ▼
+               history: tool result row + `attachment` row (one transaction)
+                                │
+              ┌─────────────────┴──────────────────┐
+   flattened into one tool message        skipped by TUI and ACP replay
+        for the provider
+```
+
+`NestedInstructions` is the startup search's result and travels in the shared
+snapshot. `Deliveries` belongs to one runner. A claim is kept only once the rows
+are saved, and is released when trimming or compaction removes the call's
+result. An attachment row stays adjacent to its result, so a checkpoint boundary
+never falls between them.
+
+## Skill discovery
+
+`skills/` turns the skill directories into an immutable `SkillCatalog` and a
+list of failures. It takes canonical roots and host-supplied home paths, reads
+no environment, and depends on no tool, policy, or prompt code. `build` (on a
+blocking thread) and `build_headless` load it once per runtime generation. The
+catalog travels in `SessionPromptSnapshot`, so children share it, and is exposed
+as `AgentRunner::skills`. Failures go to `CapabilityReport::skills`.
+`bounded_file.rs` is the shared way files found on disk are opened. Rules and
+limits are in [CONFIGURATION.md](CONFIGURATION.md#skills).
+
+```text
+                 SkillCatalog (immutable, one per runtime)
+        ┌──────────────────┴───────────────────┐
+skills::catalog_block                 tools/skills.rs
+  request_frame adds it when          load_skill       from memory
+  the view has load_skill             read_skill_file  from disk, via
+                                                       SkillEntry::open_file
+```
+
+The two tools are ordinary registry entries, added only when the catalog is not
+empty, so a session without skills sends what it would without the feature.
+`ToolInvocation::offered` carries the caller's exposed names, so a result names no
+tool that agent lacks. `open_file` repeats containment at read time and walks
+the path with `O_NOFOLLOW`, because the directory can change after discovery.
+Neither tool adds a read root or touches the read ledger.
 
 ## Request sizing, summarization, and trimming
 
@@ -600,7 +936,13 @@ policy before each provider request. Automatic sizing reserves bounded output
 and safety headroom, accounts for the system prompt, enabled tool schemas, and
 plan text, then converts the remaining input allowance with the fixed
 three-bytes-per-token estimator. Explicit `max_history_bytes` remains an
-independent history cap. The engine emits `ContextSnapshot` from the exact
+independent history cap, but a request whose cap exceeds the estimated room
+beside that overhead fails with `AgentError::Configuration` before any provider
+call, as does an automatic budget leaving under 4 KiB of history
+(`agent/runner/frame.rs`; the same check guards selection switches and runtime
+construction). `build_headless` fails on it. `build`, which serves interactive
+hosts, succeeds and records it in `CapabilityReport::request_budget`; the check
+before each request remains the guard. The engine emits `ContextSnapshot` from the exact
 assembled request view before fallback trimming; it includes the active
 request demand and byte cap, total original durable-history bytes (including
 the active tail), budget source,
@@ -636,6 +978,47 @@ replace old tool results with a stub or omit old messages. For every elided tool
 (`tools/context.rs`, `ReadLedger`) cannot claim "unchanged since you read it"
 for a result the active request no longer contains.
 
+### Prompt-cache prefix
+
+A provider cache reuses a request only up to the first byte that differs. With
+no trim or compaction, each request repeats the previous one's messages, apart
+from the plan tail, and sends the same `tools` bytes. The system message comes
+from the startup snapshot, tool schemas are sorted by name and key, and history
+is read back from rows that are only appended to.
+
+Expected to change the prefix:
+
+| Cause | First difference |
+| --- | --- |
+| Agent switch, new runtime generation | system message or `tools` |
+| Compaction | the checkpoint or its pins |
+| First new prompt in the tail, same checkpoint | the dropped second pin |
+| First message with reasoning in the window | earlier bare assistant messages gain empty reasoning keys, once |
+| Last reasoning message leaves the window | those keys disappear |
+| Trim | see below |
+
+A trim is recomputed from the history on each request, with nothing stored. It
+folds over the call groups in order (`Cut` in `context.rs`), so a longer history
+only continues the decision for a shorter one:
+
+- The decision changes when the history crosses another step of `budget / 2`
+  bytes past the budget. Each change reclaims that many bytes, so every request
+  until the next step extends the previous one.
+- A change only elides or drops more. Nothing comes back.
+- When the protected prefix, the pinned prompts and the newest group exceed about
+  half the budget, a step cannot reclaim its whole target. The request is then
+  rewritten as soon as it stops fitting, which can be before the next step.
+
+Those promises hold for appended history under one budget. A different budget
+(model, agent, or overhead change) or a different active view (checkpoint, or
+the dropped second pin above) decides afresh.
+
+An automatic budget reserves plan text in whole steps of up to 4 KiB, at most a
+sixteenth of the history room, so an ordinary plan edit leaves the trim budget
+alone. `/context` reports the room beside the actual plan; trimming can start up
+to one step below it. A window too small to spare a step uses the exact room,
+and a plan edit there can rewrite the history.
+
 ## Persistence
 
 `pluto-engine/src/history.rs` is the public session boundary. The CLI chooses the history path and owns its lifetime, but it cannot name the backend, inspect raw agent state, or perform interruption finalization. `History::resume` resolves the requested session, reconciles stale active work, and returns its typed transcript as one operation. The private `store/` module contains the `sqlx`-backed SQLite implementation. Schema v4 stores `HistoryEntry::Message`, `ToolCancelled`, and `TurnInterrupted` with a typed `InterruptionCause`; context checkpoints are additional summary rows with their covered-through message id, never destructive rewrites. Schema v6 binds each session to the `WorkspaceKey` — a canonicalized directory path — it was born in, first write wins. The store is global to the machine, so `SessionSelector::LatestIn` takes that key and scopes "latest" to one workspace; two checkouts of one project, including a git worktree and the clone it came from, are two workspaces on path alone, and nothing here consults git. Sessions recorded before v6 have no workspace and remain eligible only when the current workspace has none of its own. Resuming a session by id across workspaces stays allowed and is reported through `ResumedSession::workspace`: the process working directory remains authoritative for tools and the system prompt, and the frontend warns rather than relocating the agent. Cancellation finalization is one transaction: it inserts results only for unresolved calls, appends one interruption, and writes `Idle`. ACP uses the same operation for `session/load`: transcript updates are replayed, but no provider or tool work is restarted implicitly.
@@ -655,20 +1038,22 @@ batches and results become `tool_call`/`tool_call_update`; usage becomes
 `usage_update`; notices and budget warnings become visible Pluto message chunks;
 budget exhaustion becomes a bounded ACP stop reason; engine failures become
 JSON-RPC errors. Tool approval requests carry the exact retained call arguments
-and offer allow-once, allow-for-session, and deny. A malformed or unknown
-permission choice fails closed.
+and the options in the call's `ApprovalOffer`. An unknown option denies the
+call, and an option the call was not offered refuses it.
 
-The implementation advertises durable `session/load`, text prompt blocks, and
-file resource links, with no MCP or additional-directory support. Images,
-audio, embedded resources, MCP servers, and additional roots are rejected with
-`InvalidParams` rather than silently ignored. A file resource link is resolved
+The implementation advertises durable `session/load`, HTTP MCP, and additional
+directories. See [ACP session inputs](CONFIGURATION.md#acp-session-inputs) for
+the supported request values and their behavior.
+
+A file resource link is resolved
 against the canonical session `cwd`; when the client advertises
 `fs.readTextFile`, Pluto requests the content from the client first so unsaved
-editor buffers are visible, then falls back to the workspace file if that
-request fails. Other resource URI schemes are rejected. Pluto's built-in tools
-still operate directly within the canonical session `cwd`. ACP transcript
-resume is supported across processes; in-flight provider/tool work is
-reconciled as interrupted and never resumed implicitly.
+editor buffers are visible, then falls back to a local file within the
+workspace or an additional read root if that request fails. Other resource URI
+schemes are rejected. Pluto's built-in tools use the session path policy, with
+additional roots available to read, list, and search. ACP transcript resume is
+supported across processes; in-flight provider/tool work is reconciled as
+interrupted and never resumed implicitly.
 
 On boot, persisted `AwaitingLlm`, `AwaitingApproval`, or `ExecutingTools` state is stale because no task survives the old process. Startup reconciles it idempotently with `ProcessEnded` before transcript restoration, restores partial reasoning/content and cancelled tools, and starts the actor in editable `Idle`. It never implicitly restarts provider or tool work. Graceful shutdown uses the same reconciliation path.
 
@@ -680,11 +1065,13 @@ A provider instance is bound to one model and carries that model's capabilities 
 
 ## UI layer
 
+The UI maps turn outcomes and modal state to OSC 7501 reports; `pluto-tui` validates and encodes them through the frame backend between transactions, with cleanup on exit and unwind. Only fixed messages are sent; user and model text is never sent.
+
 `pluto-cli/src/ui/` is a reducer-style TUI built on the `pluto-tui` framework, which is itself built directly on `crossterm` (terminal control, key events) — **not** `rustyline`. `UiState::reduce(UiEvent) -> UiEffect` is the single dispatcher; `Screen` composes private owners for the transcript, composer/palette, selection, modals, turn clocks, token and context accounting, statusline, and refresh provenance. The engine's provider-neutral `ContextSnapshot` is the sole source for `/context` sizing details and supplies the full context window used by the status meter; that meter reports latest main-request input tokens against the window, while `/context` alone shows byte demand and the reservation-adjusted budget. Auxiliary summarization usage updates cumulative spend without overwriting main-request occupancy. The live “Summarizing context…” indicator is transient, while success and fallback outcomes are cemented transcript records, including generic markers restored for persisted checkpoints. Component behaviors (`InputBehavior`, `PaletteBehavior` in `components/`) mutate those owners through local APIs or named cross-owner transitions and return `UiEffect`s that `runtime/effects.rs` executes against the runner, database, theme, or process. Rendering is a `Frame` of region-tagged `RenderLine`s (`Cement` / `Live` / `Palette` / `InputChrome` / `InputContent` / `Status`), composed in `pluto-cli/src/ui/view/layout.rs` and turned into terminal bytes by `pluto-tui`'s `render.rs`/`frame.rs`/`backend.rs`. Assistant markdown is rendered by `pluto-tui/src/markdown.rs` (behind the crate's default-off `markdown` feature, which pluto-cli enables), which walks a `pulldown-cmark` pull parser into rows of `Span`s carrying a semantic `Style` that the encoder turns into SGR bytes. `termimad` is **not** used and is not a dependency of any crate in the workspace. `Span::RawAnsi` survives for pre-styled fragments but is no longer how markdown arrives; `pluto-tui/src/markdown.rs` records why that changed. See `pluto-cli/src/ui/ARCHITECTURE.md` for the full rendering pipeline; this document does not restate it.
 
 ## Configuration
 
-`pluto-engine/src/config.rs`'s `EngineConfig` (loaded from `~/.pluto/config.toml`) holds: `providers` (per-endpoint base URL/credential config), `models` (a catalog of selectable model entries, each naming a provider and a wire model id), `default_model`, `tools` (`ToolsConfig` — timeouts, output/file size limits), `agents` (user-defined `AgentSpec`s beyond the built-in `build`/`plan`; see also `~/.pluto/agents/*.md`, documented in `docs/AGENTS_AUTHORING.md`), and `log_level`. There is no `profiles`/`overrides` section in this struct — the old document's claim of "profiles, overrides" tools sections does not match the current shape of `EngineConfig`.
+`pluto-engine/src/config.rs`'s `EngineConfig` (loaded from `~/.pluto/config.toml`) holds: `providers` (per-endpoint base URL/credential config), `models` (a catalog of selectable model entries, each naming a provider and a wire model id), `default_model`, `tools` (`ToolsConfig` — timeouts, output/file size limits), `mcp` (`McpConfig` — MCP servers; one bad entry never fails the load), `agents` (user-defined `AgentSpec`s beyond the built-in `build`/`plan`; see also `~/.pluto/agents/*.md`, documented in `docs/AGENTS_AUTHORING.md`), and `log_level`. There is no `profiles`/`overrides` section in this struct — the old document's claim of "profiles, overrides" tools sections does not match the current shape of `EngineConfig`.
 
 Three files live in `~/.pluto`, and only the first is hand-authored:
 
@@ -725,9 +1112,10 @@ onboarding. Closing the picker leaves refresh running; quitting aborts its tasks
 ## What this document does not claim
 
 Anything not stated above as verified should not be assumed. In particular:
-there are no remembered approvals, argument-pattern policies, workspace trust
-levels, bundled container backend, or cross-process resume of an in-flight
-operation or background shell job. TUI host approval is allow-once for an
-exact retained batch (ACP also offers per-call and session-scoped choices),
-and isolation is only as strong as the sandbox backend that actually runs
-the command.
+there are no pre-declared argument-pattern policies, workspace trust levels,
+bundled container backend, sandbox for MCP servers, or
+cross-process resume of an in-flight operation or background shell job. A TUI
+answer covers the exact retained batch, or one call of an MCP tool, while an ACP
+answer covers one call.
+Isolation is only as strong as the sandbox backend that actually runs the
+command.

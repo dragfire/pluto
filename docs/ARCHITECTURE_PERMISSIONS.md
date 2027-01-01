@@ -28,6 +28,17 @@ Approving a call for longer than one call records a `PermissionRule`
   which matches nothing, so a tool that gains host approval and forgets to opt
   in degrades to per-call approval.
 
+Only `ExplicitHostRequest`, `SandboxUnavailable`, and `ExternalNetworkRequest`
+may found a rule (`ApprovalReason::may_found_rule`). A rule with any other
+reason is never created and never matches. A stored row with one is skipped with
+a warning, is not listed by `/permissions`, and stays until it expires.
+
+Files outside the workspace are approved apart from these rules. Automatic
+approval never answers for them, and no rule covers them. A session answer for
+an external read is an `ExternalReadGrant` of one file or one folder. It lives in
+the session's `ExecutionContext`, is never stored, and never covers a write. See
+"External file requests" in [ARCHITECTURE.md](ARCHITECTURE.md#external-file-requests).
+
 Two durable scopes exist, and they are separate decisions in the approval
 prompt rather than one "remember this" flag:
 

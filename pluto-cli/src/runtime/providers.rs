@@ -575,8 +575,8 @@ mod tests {
     /// Adding a second provider must cross the same durable boundary as the
     /// first: a success result is only useful if config, credentials and the
     /// provider's model catalog all survive a reload. This drives `add_at`
-    /// rather than calling the individual writers, so it would fail against
-    /// the old `opencode.syncable = false` defect.
+    /// rather than calling the individual writers, so a provider wrongly marked
+    /// not syncable fails it.
     #[tokio::test]
     async fn adding_opencode_persists_config_credentials_and_models() {
         let home = tempfile::tempdir().expect("tempdir");

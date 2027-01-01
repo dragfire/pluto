@@ -206,9 +206,9 @@ def write_lock(
         "scenario_sha256": scenario_hash(),
     }
     # `scenario_sha256` covers the scenario, not the container's privileges.
-    # `TASK.rglob` does digest `Dockerfile.sandbox`, so adding that file moved
-    # the hash once — but it is the same hash whether or not a run selects it,
-    # because which Dockerfile is built, the overlay and the profile are all
+    # `TASK.rglob` does digest `Dockerfile.sandbox`, but the hash is the same
+    # whether or not a run selects it, because which Dockerfile is built, the
+    # overlay and the profile are all
     # outside the digest. Two runs with different container permissions are
     # therefore indistinguishable without the block below. Absent means the
     # default, which is what every lock written before the opt-in also means.
@@ -339,8 +339,7 @@ def validate_output(output: Path, also_scan: Sequence[Path] = ()) -> None:
         raise RuntimeError("tool-start set does not match the scenario")
     if {item.get("name") for item in tool_results} != expected_tools:
         raise RuntimeError("tool-result set does not match the scenario")
-    # The name sets above are satisfied by a tool that ran and *failed*, which
-    # is how a stale `line_count` argument reached a reward-1.0 run unnoticed.
+    # The name sets above are also satisfied by a tool that ran and *failed*.
     failed = [
         f"{item.get('id')}({item.get('name')}): {str(item.get('output'))[:120]}"
         for item in tool_results
@@ -465,8 +464,8 @@ def main() -> None:
         environment[task_sandbox.PROFILE_ENVIRONMENT_VARIABLE] = str(sandbox_profile)
     # A jobs directory accumulates one directory per run, so the run this
     # invocation produced is the one that was not there before it. Validating
-    # the whole jobs directory made the gate pass only on a directory that had
-    # never been used, and fail with "found 2" on the second run ever.
+    # the whole jobs directory would pass only on a directory that had never
+    # been used.
     before = run_directories(output)
     run(
         harbor_command(selection, output, args.keep_containers, sandbox_overlay),

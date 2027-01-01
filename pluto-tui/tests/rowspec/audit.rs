@@ -28,9 +28,8 @@ fn verdict(m: &Reference, o: &Observation, t: &Transition) -> Result<(), String>
 ///
 /// The matrices build a valid observation and then corrupt it, so the valid one is
 /// the previous state — and passing an empty history instead left the append-only
-/// rule with nothing to compare against. A row deleted from scrollback then looked
-/// like a shorter history that the band's room could explain, which the matrix
-/// itself reported once its fixtures stopped supplying their own allowance.
+/// rule with nothing to compare against. A row deleted from scrollback then looks
+/// like a shorter history that the band's room can explain.
 fn verdict_against(
     m: &Reference,
     o: &Observation,
@@ -204,9 +203,9 @@ fn covered_fixture(m: &Reference, shell_banked: usize, banked: usize, shown: usi
 ///
 /// The transition states exactly what it covered, which is the most permissive
 /// honest framing: even granting that this frame covered every row now missing,
-/// losing one more must fail. Two gaps lived in this region because nothing
-/// bounded it — an unchanged repaint erased its whole visible band, and a pane
-/// growing under an unchanged overlay deleted a visible row.
+/// losing one more must fail. Without that bound an unchanged repaint could erase
+/// its whole visible band, and a pane growing under an unchanged overlay could
+/// delete a visible row.
 ///
 /// Every row is unique here, and that is a limit rather than a convenience: while
 /// coverage is hiding rows, deleting a visible row from a transcript that also
@@ -292,10 +291,8 @@ fn audit_covered_state_corruption_matrix() {
 /// blank-row ambiguity does not swallow: history is an exact sequence either way,
 /// and a duplicated or reordered row is observable however many blanks there are.
 ///
-/// Repeated tokens included. They were excluded while the allowance was a band
-/// delta, because a duplicated row whose token another retained row carries read as
-/// both copies being shown with a third row covered. Occupancy closes that: a band
-/// with room for one row cannot be showing two, whatever they say.
+/// Repeated tokens included: the occupancy bound means a band with room for one
+/// row cannot be showing two, whatever they say.
 #[test]
 fn audit_covered_state_history_matrix() {
     let mut valid = 0;
@@ -395,10 +392,9 @@ fn audit_an_uncovered_frame_that_narrows_its_band_covers_nothing() {
 /// not a defect the oracle could fix — it is what comparing rendered text can
 /// establish.
 ///
-/// The repeated-token half of this was a limit too, and is not one any more: the
-/// occupancy bound closed it, because a band with room for one row cannot be showing
-/// two whatever they say. So the history matrix runs repeats again. This probe is
-/// what would say the same about blanks — it fails if the deletion becomes
+/// Repeated tokens are not such a limit: the occupancy bound means a band with room
+/// for one row cannot be showing two, so the history matrix runs repeats. This probe
+/// is what would say the same about blanks — it fails if the deletion becomes
 /// observable, which is the signal to widen that matrix too.
 #[test]
 fn audit_a_blank_retained_row_hides_a_deletion_under_coverage() {
@@ -444,8 +440,8 @@ fn audit_a_blank_retained_row_hides_a_deletion_under_coverage() {
 /// The same matrix for a preview: the band may float above the block, and nothing
 /// else is forgiven.
 ///
-/// Rows already absent are carried in rather than re-covered, which is the state
-/// the double-spend gap lived in: a preview that covers nothing may lose nothing.
+/// Rows already absent are carried in rather than re-covered, so coverage cannot
+/// be spent twice: a preview that covers nothing may lose nothing.
 #[test]
 fn audit_preview_state_corruption_matrix() {
     let mut valid = 0;
@@ -653,8 +649,8 @@ fn audit_notification_rejects_io_even_if_final_rows_match() {
     );
 }
 
-/// A bounded replay leaves no canonical offset, which used to license history
-/// skipping a covered row. It licenses nothing now: the driver refuses the frame
+/// A bounded replay leaves no canonical offset, which does not license history
+/// skipping a covered row: the driver refuses the frame
 /// and the coordinator replaces history, so the exact sequence is the only
 /// accepted one here too.
 #[test]
@@ -927,9 +923,9 @@ fn audit_a_repair_leaves_nothing_covered() {
     }
 }
 
-/// The whole visible band erased by a frame that changed nothing. An overlay was
-/// already covering two rows, so neither "nothing is covered" nor "everything
-/// fits" applied — and between them nothing bounded how much more could vanish.
+/// A frame that changes nothing may not erase the visible band, even with rows
+/// already covered, where neither "nothing is covered" nor "everything fits"
+/// applies.
 #[test]
 fn audit_an_unchanged_overlay_cannot_erase_its_whole_visible_band() {
     let mut s = Scenario::new(6, 0);
@@ -958,10 +954,9 @@ fn audit_an_unchanged_overlay_cannot_erase_its_whole_visible_band() {
     );
 }
 
-/// Coverage spent twice. Two rows were already covered, and the capacity deficit
-/// that explains them was then granted again as an allowance for a *new*
-/// disappearance — even though a pane growing under an unchanged overlay covers
-/// nothing further.
+/// Coverage may not be spent twice. The capacity deficit that explains rows
+/// already covered must not excuse a *new* disappearance: a pane growing under
+/// an unchanged overlay covers nothing further.
 #[test]
 fn audit_a_growing_pane_cannot_spend_existing_coverage_twice() {
     let mut s = Scenario::new(6, 0);
@@ -996,8 +991,8 @@ fn audit_a_growing_pane_cannot_spend_existing_coverage_twice() {
 /// corrupted and judged against its own transition.
 ///
 /// Every probe below is built this way, because a hand-supplied transition tests
-/// the predicate and not the value the producer computes — which is how an
-/// allowance that counted spare capacity as coverage went unseen.
+/// the predicate and not the value the producer computes, and would miss an
+/// allowance that counted spare capacity as coverage.
 fn drive_then_corrupt(
     s: &mut Scenario,
     action: Action,
@@ -1039,7 +1034,7 @@ fn erase_first_band_row(_m: &Reference, o: &mut Observation) {
 
 /// An append into a pane with room for every row covers nothing, so it may not
 /// excuse deleting an older row. Counting the appended row as newly covered
-/// reopened the hole that "everything fits" used to close.
+/// would open a hole that "everything fits" does not close.
 #[test]
 fn audit_an_append_with_spare_room_cannot_erase_an_old_row() {
     let mut s = Scenario::new(8, 0);

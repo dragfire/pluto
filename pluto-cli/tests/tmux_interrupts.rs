@@ -478,9 +478,9 @@ fn checkpoint_coverages(
 /// An unusable startup theme must not cost the user their session.
 ///
 /// Asserted through the terminal because the contract spans three boundaries a
-/// unit test sits inside: the process must reach a terminal at all (the
-/// `--theme-file` failure used to abort before one existed, so the remedy could
-/// not be reached from the failure that required it), the notice must reach the
+/// unit test sits inside: the process must reach a terminal at all (a
+/// `--theme-file` failure that aborted first would put the remedy out of
+/// reach), the notice must reach the
 /// transcript rather than only the log file, and the composer must still accept
 /// input afterwards. `resolve_initial_theme` returning a value proves none of
 /// those three.
@@ -508,8 +508,7 @@ async fn an_unusable_startup_theme_warns_and_leaves_the_session_usable() {
         ),
         // A path that does not exist fails in resolution rather than in the
         // parser, so it carries `ThemeError::Io` where the case above carries
-        // `Parse`. Both must reach the same visible substitution; master's
-        // `ac588232f` covered only this one and this branch only the other.
+        // `Parse`. Both must reach the same visible substitution.
         (
             "missing --theme-file",
             "",
@@ -670,6 +669,7 @@ fn restored_transcript_block_count(entries: &[pluto_engine::history::HistoryEntr
             | pluto_engine::history::HistoryEntry::TurnInterrupted { .. }
             | pluto_engine::history::HistoryEntry::AgentTransition { .. }
             | pluto_engine::history::HistoryEntry::Summary { .. } => 1,
+            pluto_engine::history::HistoryEntry::Attachment { .. } => 0,
         })
         .sum()
 }
@@ -752,10 +752,9 @@ fn context_report_projection(pane: &str) -> String {
 
 /// The first run of a fresh install.
 ///
-/// The default config used to name `openrouter` with no section behind it, so
-/// every clean install opened with `invalid agent configuration: unknown
-/// provider: openrouter` — an error about a provider the user never chose,
-/// and no mention of the flow that fixes it. Asserted through the terminal
+/// A default config naming a provider with no section behind it would open
+/// every clean install on an error about a provider the user never chose, with
+/// no mention of the flow that fixes it. Asserted through the terminal
 /// because the contract spans the config writer, the provider registry, the
 /// reducer's refusal and the overlay: each half passes its own unit tests
 /// while the session as a whole opens on an error.
@@ -831,12 +830,10 @@ async fn a_first_run_offers_provider_setup_instead_of_an_unknown_provider_error(
 
 /// A configuration that is wrong, rather than absent.
 ///
-/// This used to be the worst of the failures: `runtime::build` returned the
-/// provider error out of `bootstrap::run`, so the process printed one line and
-/// exited before the terminal was ever set up — the `/provider` form that
-/// fixes the problem could not be reached from the failure that required it.
-/// The session must start, name the section and what it is missing, and offer
-/// the form.
+/// Returning the provider error out of `bootstrap::run` would exit before the
+/// terminal is set up, putting the `/provider` form that fixes the problem out
+/// of reach. The session must start, name the section and what it is missing,
+/// and offer the form.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unusable_provider_starts_the_session_and_names_the_reason() {
     if !require_tmux("tmux unusable-provider startup regression") {
@@ -889,9 +886,8 @@ async fn an_unusable_provider_starts_the_session_and_names_the_reason() {
 
 /// One bad section must not take the working ones with it.
 ///
-/// `build_registry` used to return on the first failure, so a
-/// `[providers.broken]` discarded a perfectly good endpoint beside it and
-/// aborted the process. The session must run on what works, and still say
+/// A `[providers.broken]` must not discard a good endpoint beside it or abort
+/// the process. The session must run on what works, and still say
 /// which provider it left out — asserted by completing a real turn against
 /// the working endpoint while the warning is on screen.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -949,12 +945,10 @@ async fn a_broken_section_warns_without_costing_the_working_provider() {
 
 /// Everything the UI calls persistent, checked as one class.
 ///
-/// Written against the *class* rather than the case, because the case was
-/// caught by a person: a first model choice reported `(this session only)`,
-/// wrote no `default_model`, and reopened the picker on every launch forever
-/// — and the session it happened in looked perfectly correct. Any setting
-/// that claims to persist can fail the same way, so each is applied in one
-/// process and asserted in the next.
+/// An unwritten setting leaves the session that chose it looking perfectly
+/// correct: an unsaved first model choice reopens the picker on every launch.
+/// So each setting that claims to persist is applied in one process and
+/// asserted in the next.
 ///
 /// Both halves matter. The file proves the write happened; the second launch
 /// proves the write is the one the next session reads. A test that checked
@@ -989,8 +983,7 @@ async fn every_persisted_setting_survives_a_restart() {
     // Asserted here, before any other setting is touched. Every preference
     // write persists `default_model` from the live screen, so a later
     // `/layout` would save the model as a side effect and this test would pass
-    // against a first choice that was never saved on its own — which is the
-    // defect it exists to catch.
+    // against a first choice that was never saved on its own.
     let after_model = std::fs::read_to_string(first.home().join(".pluto/config.toml"))
         .expect("read the isolated config");
     assert!(
@@ -1058,7 +1051,7 @@ async fn every_persisted_setting_survives_a_restart() {
 /// that choice is not persisted, nothing is written and the picker opens
 /// again on the next launch, and the one after that — the install is
 /// configured and never done. Asserted across two processes against the same
-/// home because the defect is invisible inside one: the first session looks
+/// home because the failure is invisible inside one: the first session looks
 /// perfectly correct.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn choosing_the_first_model_is_saved_and_the_next_launch_skips_the_picker() {
@@ -1468,6 +1461,132 @@ async fn resume_command_reinitializes_on_the_chosen_past_session() {
     exit_cleanly(&session);
 }
 
+/// The child and summary requests report large cache misses, so counting
+/// either one would move the rate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn context_reports_cache_use_of_root_requests_until_the_session_changes() {
+    if !require_tmux("tmux prompt-cache report") {
+        return;
+    }
+
+    let report = "## Summary\nDone.\n\n## Verification\n- none\n\n## Unresolved\nNone";
+    let mut turns = vec![
+        Turn::summary(compaction_briefing("CACHE-CHECKPOINT")).with_cached_usage(70_000, 0),
+        Turn::text("Delegating.")
+            .calling(
+                "delegate",
+                "delegate-call",
+                serde_json::json!({
+                    "agent": "build",
+                    "prompt": "CHILD-TASK",
+                    "title": "Child"
+                }),
+            )
+            .with_cached_usage(1_000, 800),
+        Turn::text(report)
+            .when_user_contains_once("CHILD-TASK")
+            .with_cached_usage(50_000, 0),
+        Turn::text("Collecting.")
+            .calling(
+                "subagent_result",
+                "result-call",
+                serde_json::json!({"mode": "all", "timeout_secs": 30}),
+            )
+            .with_cached_usage(1_000, 900),
+        Turn::text("ANSWER-1").without_usage(),
+    ];
+    // Compaction keeps the last 12 entries, so it needs many short turns.
+    turns.extend((2..=12).map(|n| {
+        Turn::text(format!("{} ANSWER-{n}", "word ".repeat(1_200)))
+            .text_chunk_chars(8_192)
+            .with_cached_usage(2_000, 1_000)
+    }));
+    let mock = MockLlm::serving_in_order(&turns);
+    let home = IsolatedHome::with_config(&format!(
+        r#"default_model = "mock/mock"
+
+[model_catalog]
+auto_refresh = false
+metadata_enrichment = false
+
+[agent]
+active_provider = "mock"
+
+[models."mock/mock"]
+max_context_size = 50000
+supports_tools = true
+model = "mock/replay"
+provider = "mock"
+
+[providers.mock]
+api_key_env = "PLUTO_TEST_API_KEY"
+base_url = "{}"
+model = "mock/replay"
+type = "openai"
+
+[context]
+compaction = "summarize"
+"#,
+        mock.api_base_url()
+    ));
+    let directory = tempfile::tempdir().expect("workspace");
+    let session = launch_openai(home, directory.path(), Vec::new());
+    wait_for_initial_composer(&session);
+
+    for n in 1..=12 {
+        session.send_text(&format!("prompt number {n}")).unwrap();
+        session.send_enter().unwrap();
+        let answer = format!("ANSWER-{n}");
+        let settled = session.capture_until(COMPACTION_TIMEOUT, turn_idle_with(&answer));
+        assert!(
+            turn_idle_with(&answer)(&settled),
+            "turn {n} did not settle:\n{settled}\n{}",
+            mock_fixture_diagnostics(&mock)
+        );
+    }
+    assert!(
+        !mock.summary_requests().is_empty(),
+        "the fixture must compact:\n{}",
+        mock_fixture_diagnostics(&mock)
+    );
+
+    session.send_text("/context").unwrap();
+    session.send_enter().unwrap();
+    let shown = session.capture_until(TIMEOUT, |pane| pane.contains("Prompt cache scope:"));
+    for line in [
+        "Prompt cache: 52% of 24,000 input tokens (12,700 cached)",
+        "Prompt cache coverage: reported by 13 of 14 requests",
+        "Prompt cache, last request: 50%",
+    ] {
+        assert!(
+            shown.contains(line),
+            "missing {line:?}:\n{shown}\n{}",
+            mock_fixture_diagnostics(&mock)
+        );
+    }
+
+    session.send_text("/resume").unwrap();
+    session.send_enter().unwrap();
+    let picker = session.capture_until(TIMEOUT, |pane| pane.contains("Resume a past session"));
+    assert!(picker.contains("prompt number 1"), "{picker}");
+    let requests_before_resume = mock.requests().len();
+    session.send_enter().unwrap();
+    let restored = session.capture_until(TIMEOUT, |pane| {
+        turn_idle_with("ANSWER-12")(pane)
+            && !pane.contains("Resume a past session")
+            && !pane.contains("Prompt cache")
+    });
+    assert!(!restored.contains("Prompt cache"), "{restored}");
+
+    session.send_text("/context").unwrap();
+    session.send_enter().unwrap();
+    let after = session.capture_until(TIMEOUT, |pane| pane.contains("Prompt cache"));
+    assert!(after.contains("Prompt cache: no requests yet"), "{after}");
+    assert_eq!(mock.requests().len(), requests_before_resume);
+
+    exit_cleanly(&session);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn escape_during_real_bash_kills_the_process_tree_and_restores_idle() {
     if !require_tmux("tmux Bash cancellation regression") {
@@ -1489,7 +1608,7 @@ async fn escape_during_real_bash_kills_the_process_tree_and_restores_idle() {
         approval.contains("Run this command?"),
         "approval did not appear:\n{approval}"
     );
-    session.send_text("1").unwrap();
+    session.answer_approval("1").unwrap();
     let pid = wait_for_pid(&pid_path, &session).await;
 
     session.send_escape().unwrap();
@@ -1539,7 +1658,7 @@ async fn cancelled_bash_turn_resumes_idle_without_restarting_the_command() {
         approval.contains("Run this command?"),
         "approval did not appear:\n{approval}"
     );
-    first.send_text("1").unwrap();
+    first.answer_approval("1").unwrap();
     let pid = wait_for_pid(&pid_path, &first).await;
     first.send_escape().unwrap();
     let cancelled = first.capture_until(TIMEOUT, |pane| {
@@ -1753,6 +1872,7 @@ async fn escape_at_approval_rejects_the_call_and_allows_the_turn_to_finish() {
         !covered_baseline_markers.is_empty(),
         "approval did not cover any baseline marker that was visible before the request; baseline={baseline:?}; open={approval:?}"
     );
+    session.wait_until_approval_takes_keys();
     session.send_down().unwrap();
     let moved_down = session
         .capture_state_when_stable(TIMEOUT, |state| {
@@ -1824,7 +1944,7 @@ async fn escape_at_approval_rejects_the_call_and_allows_the_turn_to_finish() {
     let followup: serde_json::Value = serde_json::from_slice(&requests[3].body).unwrap();
     let followup = followup.to_string();
     assert!(
-        followup.contains("user denied host execution"),
+        followup.contains("the user denied this call"),
         "the follow-up request omitted the rejected tool result: {followup}"
     );
     let mut followup_markers = vec!["seed approval history".to_string()];
@@ -1837,7 +1957,7 @@ async fn escape_at_approval_rejects_the_call_and_allows_the_turn_to_finish() {
     followup_markers.extend([
         "request a command that I will reject".to_string(),
         command.clone(),
-        "user denied host execution".to_string(),
+        "the user denied this call".to_string(),
     ]);
     assert_ordered_text_markers(&followup, &followup_markers, "provider follow-up");
     let settled = session
@@ -1863,8 +1983,8 @@ async fn escape_at_approval_rejects_the_call_and_allows_the_turn_to_finish() {
     settled_markers.extend(followup_baseline_markers);
     settled_markers.extend([
         "request a command that I will reject".to_string(),
-        "Rejected: Running: printf executed >".to_string(),
-        "user denied host execution".to_string(),
+        "Rejected: printf executed >".to_string(),
+        "the user denied this call".to_string(),
         "rejection acknowledged".to_string(),
     ]);
     assert_ordered_markers(&settled, &settled_markers, "settled rejection");
@@ -2707,7 +2827,7 @@ async fn root_approval_preempts_two_child_approvals_and_finished_children_resume
         root_modal.contains("ROOT_APPROVAL_PIN") && !root_modal.contains("CHILD_ONE_APPROVAL_PIN"),
         "root approval did not preempt the visible child approval:\n{root_modal}"
     );
-    first.send_text("1").unwrap();
+    first.answer_approval("1").unwrap();
     let first_child_restored = first.capture_until(TIMEOUT, |pane| {
         pane.contains("Run this command?")
             && pane.contains("CHILD_ONE_APPROVAL_PIN")
@@ -4015,7 +4135,7 @@ async fn child_approval_can_complete_while_root_waits_for_spawned_child() {
         pluto_engine::agent::AgentState::AwaitingChildren,
         "the child's approval changed the root's wait state"
     );
-    session.send_text("1").unwrap();
+    session.answer_approval("1").unwrap();
     wait_for_mock_server_log_count(&mock, "file_gate_started", 2, &session).await;
     let approved_wait = session.capture_until(TIMEOUT, |pane| {
         pane.contains("Waiting for subagents")
@@ -4786,10 +4906,9 @@ fn assert_approval_cursor(state: &TmuxAppState, context: &str) {
     );
 }
 
-/// R20. Directory discovery propagated the first per-file error into startup,
-/// so an agent file the user never asked for could stop the session opening at
-/// all. Asserted at the terminal because that is where "the session did not
-/// start" is visible; the catalog's own tests cover which files were skipped.
+/// An agent file the user never asked for must not stop the session opening.
+/// Asserted at the terminal because that is where "the session did not start"
+/// is visible; the catalog's own tests cover which files are skipped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_corrupt_agent_file_does_not_stop_the_session_starting() {
     if !require_tmux("tmux corrupt agent file regression") {

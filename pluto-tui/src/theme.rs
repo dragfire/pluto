@@ -47,13 +47,13 @@ pub struct Theme {
     /// and tabs, the command an approval is asking about, a masked credential.
     /// Paired with [`Theme::muted`], which carries the secondary text beside it.
     ///
-    /// Named for what it inks, not for who caused it. It was `user` while it
-    /// also carried the person's prompt; the prompt has [`Theme::prompt`] now,
-    /// and what is left is a list of options someone is choosing *from*.
+    /// Named for what it inks, not for who caused it: the person's prompt is
+    /// [`Theme::prompt`], and this is a list of options someone is choosing
+    /// *from*.
     pub foreground: Color,
     /// The person's prompt, in the composer and once cemented.
     ///
-    /// Separate from [`Theme::user`] because that role also inks lists of
+    /// Separate from [`Theme::foreground`] because that role also inks lists of
     /// options the person is only *choosing* from, and from
     /// [`Theme::assistant`] because a wrapped prompt sits directly above the
     /// reply with nothing else to separate them.
@@ -96,13 +96,13 @@ struct ThemeFile {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ThemeFileColors {
-    /// `user` is the name this role shipped under, kept as an alias so a
-    /// palette written against it still loads.
+    /// `user` is an alias for this role, so a palette written against that
+    /// spelling still loads.
     #[serde(alias = "user")]
     foreground: String,
     /// Optional: a palette written before this role existed still loads, and
-    /// falls back to `user`, which is the ink the prompt had then. A documented
-    /// default, not error handling — an unparsable value is still rejected.
+    /// falls back to `foreground`. A documented default, not error handling — an
+    /// unparsable value is still rejected.
     #[serde(default)]
     prompt: Option<String>,
     assistant: String,
@@ -390,8 +390,8 @@ mod tests {
         ))
     }
 
-    /// The role shipped as `user`, so a palette written against that spelling
-    /// still loads. Renaming a role in the type must not invalidate files
+    /// Palettes on disk may spell the role `user`, so that spelling must keep
+    /// loading. Renaming a role in the type must not invalidate files
     /// people already have on disk.
     #[test]
     fn a_palette_using_the_old_user_key_still_loads() {
@@ -617,8 +617,8 @@ mod tests {
 
     /// Both studios list the role names in JS, separately from the palettes
     /// they colour. A role can therefore ship with values but no control to
-    /// edit it, which is what happened to `prompt`: the palettes matched on
-    /// every role the doc already knew, so the colour comparison passed.
+    /// edit it while the colour comparison still passes, because the palettes
+    /// match on every role the doc already knows.
     ///
     /// Compare the *names* against a shipped asset, so the lists cannot drift
     /// from the roles that actually exist without failing here too.

@@ -1,14 +1,9 @@
 //! What this run has to talk to, and what the transcript says about it.
 //!
-//! A fresh install has a config file and no account behind it. That state used
-//! to reach the agent runner as a provider lookup and open the session with
-//! `invalid agent configuration: unknown provider: openrouter` — an error
-//! about a name the user never typed. A config whose provider could not be
-//! built was worse: it aborted before the terminal was set up, so the form
-//! that fixes the problem could not be reached from the failure that required
-//! it.
-//!
-//! Neither is a reason to refuse to start. This module classifies the state
+//! A fresh install has a config file and no account behind it, and a
+//! configured provider may be impossible to build. Neither is a reason to
+//! refuse to start: the UI holds the form that fixes either, and an abort
+//! before the terminal is set up puts it out of reach. This module classifies the state
 //! once, so bootstrap (which must not start an agent loop it knows will fail)
 //! and the UI (which must not accept a prompt it cannot answer) agree.
 

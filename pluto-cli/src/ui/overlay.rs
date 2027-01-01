@@ -151,15 +151,11 @@ filtered_lists!(AgentPickerState, SessionPickerState, PermissionsPickerState);
 
 /// Generate the per-variant downcast accessors.
 ///
-/// These were written out by hand, and because a `_` arm is banned each one
-/// enumerated all five sibling variants in a negative arm returning `None`.
-/// That cost nine boilerplate edits per new overlay and grew with the square of
-/// the variant count, while catching nothing: for a downcast, a new variant
-/// returning `None` is unconditionally correct, so the exhaustive arm can never
-/// surface a decision the author needed to make.
-///
-/// The `_` arm below is therefore confined to exactly the place it is safe —
-/// generated downcasts. The matches that *do* encode decisions,
+/// The `_` arm below is confined to exactly the place it is safe: for a
+/// downcast, a new variant returning `None` is unconditionally correct, so an
+/// exhaustive arm could never surface a decision the author needed to make, at
+/// a cost that grows with the square of the variant count. The matches that
+/// *do* encode decisions,
 /// `OverlayState::handle_key` and the render dispatch in `view::layout`, stay
 /// hand-written and exhaustive, so adding a variant still fails to compile
 /// until its keys and its view are chosen.

@@ -160,10 +160,9 @@ pub enum FixtureAction {
     StreamUsage {
         input_tokens: u64,
         output_tokens: u64,
-        /// Defaulted so existing fixtures stay valid: a fixture that predates
-        /// cache accounting means "no cache activity", which is exactly zero.
+        /// Omitted means not reported; an explicit 0 is a reported miss.
         #[serde(default)]
-        cached_input_tokens: u64,
+        cached_input_tokens: Option<u64>,
         #[serde(default)]
         cache_write_tokens: u64,
     },
@@ -243,9 +242,6 @@ pub(crate) const FIXTURES_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/fixt
 pub const ALL_FIXTURES: &[&str] = &[
     "complex.jsonl",
     "batch-reads.jsonl",
-    // `debug-and-fix` carries the long tool-driven session and `review-session`
-    // carries cancellation mid-dump; a third multi-turn research fixture and a
-    // standalone cancel fixture only replayed what these two already cover.
     "debug-and-fix.jsonl",
     "review-session.jsonl",
     "markdown-rendering.jsonl",
@@ -616,7 +612,7 @@ fn events_for(script: MockScript) -> Vec<AgentEvent> {
             AgentEvent::StreamUsage {
                 input_tokens: 12,
                 output_tokens: 18,
-                cached_input_tokens: 0,
+                cached_input_tokens: Some(0),
                 cache_write_tokens: 0,
             },
             AgentEvent::PromptTurnComplete {
@@ -632,7 +628,7 @@ fn events_for(script: MockScript) -> Vec<AgentEvent> {
             AgentEvent::StreamUsage {
                 input_tokens: 20,
                 output_tokens: 14,
-                cached_input_tokens: 0,
+                cached_input_tokens: Some(0),
                 cache_write_tokens: 0,
             },
             AgentEvent::PromptTurnComplete {
@@ -656,7 +652,7 @@ fn events_for(script: MockScript) -> Vec<AgentEvent> {
             AgentEvent::StreamUsage {
                 input_tokens: 16,
                 output_tokens: 12,
-                cached_input_tokens: 0,
+                cached_input_tokens: Some(0),
                 cache_write_tokens: 0,
             },
             AgentEvent::PromptTurnComplete {
@@ -679,7 +675,7 @@ fn events_for(script: MockScript) -> Vec<AgentEvent> {
             AgentEvent::StreamUsage {
                 input_tokens: 22,
                 output_tokens: 9,
-                cached_input_tokens: 0,
+                cached_input_tokens: Some(0),
                 cache_write_tokens: 0,
             },
             AgentEvent::Notice("the model request ended without a reply".to_string()),
@@ -884,16 +880,12 @@ mod tests {
     ) {
         let store = Arc::new(History::in_memory().await.unwrap());
         let catalog = Arc::new(AgentCatalog::builder().with_builtins().build());
+        // Outside this repository, whose own AGENTS.md would enter the prompt.
+        let workspace = tempfile::tempdir().unwrap();
         let parts = runtime::build(
             &EngineConfig::default(),
-            RuntimeOptions::new(
-                store,
-                std::env::current_dir().unwrap(),
-                catalog,
-                "build",
-                "unused",
-            )
-            .without_providers(),
+            RuntimeOptions::new(store, workspace.path(), catalog, "build", "unused")
+                .without_providers(),
         )
         .await
         .unwrap();
@@ -1179,9 +1171,9 @@ mod tests {
     }
 
     /// Nothing globs the fixtures directory, so a file added there is dead
-    /// weight until someone appends it to `ALL_FIXTURES` — and `resize-reflow`
-    /// showed the other half of that: an unregistered fixture was never even
-    /// parse-checked. Every file must be in one list or the other.
+    /// weight until someone appends it to `ALL_FIXTURES`, and an unregistered
+    /// one is never even parse-checked. Every file must be in one list or the
+    /// other.
     #[test]
     fn every_fixture_file_is_accounted_for() {
         for entry in std::fs::read_dir(FIXTURES_DIR).unwrap() {

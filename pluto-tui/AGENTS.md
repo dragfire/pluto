@@ -20,8 +20,7 @@ crates are gated together.
   that can compile and pass rendering tests unnoticed.
 - Run the workspace build too: `-p pluto-tui` and `--workspace` compile
   `serde_json` differently. See "Feature unification" in ../AGENTS.md — the
-  workspace build is what ships. (`theme::tests::studio_role_lists_cover_every_shipped_role`
-  used to fail under `--workspace` and now sorts explicitly; it passes under both.)
+  workspace build is what ships.
 
 ## Single-emulator limit
 
@@ -49,7 +48,7 @@ recorded below; it does not make the model universal terminal policy.
   history/screen split, and split-pane CLI adjustments support A → B → A
   resize. `get_lines_as_text` trims positional blanks and is not a fidelity
   capture. This binary's CLI JSON also reports cursor coordinates and
-  visibility; the earlier claim that it did not was incorrect. The adapter
+  visibility. The adapter
   remains experimental and its parser covers ASCII plus the finite UI glyphs
   verified by direct native cursor probes. Native
   history differs from tmux for nonzero-top bottom-ending scrolls and the

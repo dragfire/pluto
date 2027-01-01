@@ -157,11 +157,6 @@ fn seed_subagent_renderer_workload(screen: &mut Screen) {
     }
 }
 
-/// Build the process snapshot used by standalone benchmark binaries.
-///
-/// Benchmarks may be launched from any working directory, so their fixture
-/// registry must resolve the repository's `pluto-tui/themes` fixtures relative
-/// to the package rather than the caller's current directory.
 /// Representative agents for the fixture registry.
 ///
 /// Not empty: `/agent` carries an enum schema sized by the catalog, and a
@@ -176,6 +171,11 @@ pub fn bench_agents() -> Vec<crate::ui::agent_picker::AgentChoice> {
     ]
 }
 
+/// Build the process snapshot used by standalone benchmark binaries.
+///
+/// Benchmarks may be launched from any working directory, so their fixture
+/// registry must resolve the repository's `pluto-tui/themes` fixtures relative
+/// to the package rather than the caller's current directory.
 pub fn benchmark_registry() -> Arc<CommandRegistry> {
     let package_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     Arc::new(
@@ -317,6 +317,9 @@ pub enum Workload {
     /// and Escape routing back to the editable composer.
     PlanHandoff,
     Approval,
+    /// The prompt for external files, which fits itself to the pane on every
+    /// frame, with more arguments than there is room for.
+    ExternalApproval,
     /// A `list_directory` result: the summary-carrying path, where every frame
     /// scans the output for the `--- summary ---` separator to find where the
     /// body ends (`toolview::summary_body`, called per cemented item by the
@@ -1010,13 +1013,19 @@ impl RenderCase {
                 screen.on_event(AgentEvent::ApprovalRequested {
                     issuing_message_id: pluto_engine::history::MessageId::from(1),
                     request_id: "benchmark-approval".into(),
-                    calls: vec![ApprovalCall {
-                        id: "benchmark-approval-call".into(),
-                        name: "bash".into(),
-                        args: r#"{"command":"cargo test -p pluto-cli","cwd":"/workspace/pluto"}"#
-                            .into(),
-                        reason: ApprovalReason::ExplicitHostRequest,
-                    }],
+                    calls: vec![ApprovalCall::new(
+                        "benchmark-approval-call",
+                        "bash",
+                        r#"{"command":"cargo test -p pluto-cli","cwd":"/workspace/pluto"}"#,
+                        ApprovalReason::ExplicitHostRequest,
+                    )],
+                });
+            }
+            Workload::ExternalApproval => {
+                screen.on_event(AgentEvent::ApprovalRequested {
+                    issuing_message_id: pluto_engine::history::MessageId::from(1),
+                    request_id: "benchmark-external-approval".into(),
+                    calls: crate::ui::profile::external_approval_calls(),
                 });
             }
             Workload::AutoApproveStatus => {
@@ -1339,7 +1348,10 @@ pub fn new_end_to_end(mut case: RenderCase) -> usize {
             previous_overlay = next;
         }
     }
-    if case.workload == Workload::Approval {
+    if matches!(
+        case.workload,
+        Workload::Approval | Workload::ExternalApproval
+    ) {
         let mut previous_approval = frame.clone();
         for key in [
             crate::ui::contract::Key::Down,
@@ -2253,15 +2265,17 @@ mod tests {
     }
 
     #[test]
-    fn approval_workload_exercises_focused_palette_redraws() {
+    fn approval_workloads_exercise_focused_palette_redraws() {
         let registry = benchmark_registry();
-        let rows = new_end_to_end(RenderCase::new(
-            Workload::Approval,
-            UiLayout::Transcript,
-            Size::new(120, 40),
-            Arc::clone(&registry),
-        ));
-        assert!(rows > 0);
+        for workload in [Workload::Approval, Workload::ExternalApproval] {
+            let rows = new_end_to_end(RenderCase::new(
+                workload,
+                UiLayout::Transcript,
+                Size::new(120, 40),
+                Arc::clone(&registry),
+            ));
+            assert!(rows > 0);
+        }
     }
 
     #[test]

@@ -102,6 +102,7 @@ fn default_text_chunk_chars() -> usize {
 struct ScriptedUsage {
     prompt_tokens: u64,
     completion_tokens: u64,
+    cached_tokens: u64,
 }
 
 /// A provider failure to inject, so a test can tell a retry from a duplicate.
@@ -253,10 +254,8 @@ const TAMED_DIRECTORY: &str = ".mock-replay";
 
 /// Neuter a recorded call's side effects unless `--untamed`.
 ///
-/// A transcript is full of commands and edits aimed at the tree as it was weeks
-/// ago. Replaying them verbatim would rewrite present-day files against
-/// long-stale expectations — 56 `edit_file` calls in one recorded session is not
-/// a hypothetical.
+/// A transcript is full of commands and edits aimed at an old tree. Replaying
+/// them verbatim would rewrite present-day files against stale expectations.
 ///
 /// The call's *shape* is preserved rather than dropped: the tool still runs, the
 /// approval prompt still appears, the sandbox still confines it, and a result
@@ -558,8 +557,8 @@ fn serve(
     let retry_key = (summary_request, request["messages"].to_string());
     // A real endpoint validates the replayed history before it generates
     // anything. Without the same refusal here, a request carrying a truncated
-    // argument string would be served happily and the defect that poisoned a
-    // live session could not fail a test.
+    // argument string would be served happily and replaying one could not fail
+    // a test.
     if let Some(violation) = replayed_arguments_violation(&request) {
         let body = serde_json::json!({ "error": { "message": violation, "code": 400 } });
         return respond(
@@ -1244,7 +1243,7 @@ fn usage_chunk(scripted: Option<&ScriptedUsage>) -> StreamChunk {
         .map(|usage| (usage.prompt_tokens, usage.completion_tokens))
         .unwrap_or((1_000, 250));
     let (cached_tokens, cache_write_tokens) = if scripted.is_some() {
-        (0, 0)
+        (scripted.map_or(0, |usage| usage.cached_tokens), 0)
     } else {
         (800, 200)
     };
@@ -1260,7 +1259,7 @@ fn usage_chunk(scripted: Option<&ScriptedUsage>) -> StreamChunk {
         // nesting is proven through real SSE framing and real parsing — a
         // hand-built `ChunkUsage` would prove only that the struct round-trips.
         prompt_tokens_details: Some(pluto_engine::providers::openai_types::PromptTokensDetails {
-            cached_tokens,
+            cached_tokens: Some(cached_tokens),
             cache_write_tokens,
         }),
     });

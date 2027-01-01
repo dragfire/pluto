@@ -1,4 +1,5 @@
 use pluto_tui::input::translate_key;
+use std::io::{IsTerminal, Write};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,6 +16,7 @@ use pluto_engine::tools::subagent::{ChildCleanupOutcome, CleanupIncompleteReason
 use tokio::sync::{mpsc, watch};
 
 use super::effects::{EffectDeps, EffectParts, ExecutionOutcome, HostState};
+use super::end_signals::EndSignals;
 use super::renderer::{ActiveRenderer, FrameRequest};
 use super::session::RuntimeSession;
 use crate::config::CliConfig;
@@ -36,7 +38,11 @@ use pluto_tui::theme::{Theme, ThemeCatalog};
 
 /// Dependencies for the interactive UI loop.
 pub(super) struct RunAppArgs<'a> {
-    pub(super) runtime_session: RuntimeSession,
+    /// Shut down once the event loop has ended. The caller has to do it if
+    /// [`run_app`] returns an error.
+    pub(super) runtime_session: &'a mut RuntimeSession,
+    /// One of these quits like the user does.
+    pub(super) end_signals: &'a EndSignals,
     pub(super) session_id: &'a str,
     pub(super) db: &'a Arc<History>,
     pub(super) cli_config: &'a CliConfig,
@@ -73,6 +79,7 @@ pub(super) struct RunAppArgs<'a> {
     /// What this run has to talk to. Anything but `Ready` starts onboarding
     /// instead of an agent loop whose first act is to fail validation.
     pub(super) provider_state: super::onboarding::ProviderState,
+    pub(super) capability_report: pluto_engine::access::CapabilityReport,
     /// Rebuilds the provider registry when `/provider add` configures one
     /// mid-session, so the session becomes usable without a restart.
     pub(super) reloader: super::reload::ProviderReloader,
@@ -112,6 +119,8 @@ pub(crate) enum UiMessage {
 const RESIZE_PREVIEW_INTERVAL: Duration = Duration::from_millis(16);
 const RESIZE_FOLLOWUP_DELAY: Duration = Duration::from_millis(75);
 
+const OVERSIZED_SELECTION_HINT: &str = "Run /model to choose a model with a larger context window, or /agent to choose a smaller agent.";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LoopTimer {
     None,
@@ -122,7 +131,8 @@ enum LoopTimer {
 
 pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch>> {
     let RunAppArgs {
-        mut runtime_session,
+        runtime_session,
+        end_signals,
         session_id,
         db,
         cli_config,
@@ -142,6 +152,7 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
         agents,
         providers,
         provider_state,
+        capability_report,
         reloader,
         cli_state,
         workspace,
@@ -209,6 +220,12 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
     for notice in provider_state.notices(&layout.config()) {
         state.note_session(&notice);
     }
+    for line in capability_report.warning_lines() {
+        state.note_session(&line);
+    }
+    if capability_report.request_budget.is_some() {
+        state.note_session(OVERSIZED_SELECTION_HINT);
+    }
     if let Some(notice) = sandbox_notice(
         auto_approve,
         runner.execution_context().policy().sandbox().is_available(),
@@ -269,6 +286,10 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
         initial_selection,
         cli_state,
     );
+    let report_status = std::io::stdout().is_terminal();
+    if report_status {
+        host.renderer.report_status(&state);
+    }
     if let Err(error) = host
         .renderer
         .render(&mut state, width, height, FrameRequest::Update)
@@ -291,6 +312,7 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
     let deps = EffectDeps::new(EffectParts {
         runner: Arc::clone(&runner),
         subagents: subagent_runtime.clone(),
+        mcp: Arc::clone(runtime_session.mcp()),
         session_id: session_id.to_string(),
         catalog,
         workspace,
@@ -323,7 +345,7 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
     ensure_agent_loop(AgentLoopStart {
         state: &state,
         runner: &runner,
-        session: &mut runtime_session,
+        session: runtime_session,
         deferred_input_rx: &mut deferred_input_rx,
         control: &control_tx,
         session_id,
@@ -366,6 +388,10 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
         let mut pending_model_refresh: Option<pluto_engine::models::RefreshReport> = None;
 
         loop {
+            // This boundary also runs after branches that defer or omit a frame.
+            if report_status {
+                host.renderer.report_status(&state);
+            }
             let resize_deadline = host
                 .renderer
                 .resize_deadline()
@@ -426,7 +452,7 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
                         ensure_agent_loop(AgentLoopStart {
                             state: &state,
                             runner: &runner,
-                            session: &mut runtime_session,
+                            session: runtime_session,
                             deferred_input_rx: &mut deferred_input_rx,
                             control: &control_tx,
                             session_id,
@@ -450,7 +476,7 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
                             state: &mut state,
                             theme_catalog: deps.theme_catalog(),
                             agents: &agent_choices,
-                            session: &mut runtime_session,
+                            session: runtime_session,
                             deferred_input_rx: &mut deferred_input_rx,
                             control: &control_tx,
                             session_id,
@@ -479,6 +505,9 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
                     }
                 } => {
                     (false, ExecutionOutcome::Continue, LoopTimer::FollowupRecheck)
+                }
+                _ = end_signals.received() => {
+                    (false, ExecutionOutcome::Quit, LoopTimer::None)
                 }
                 else => break,
             };
@@ -584,18 +613,23 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
                             std::time::Instant::now(),
                         );
                     }
+                    continue;
                 }
                 LoopTimer::None if needs_draw && !host.renderer.resize_pending() => {
                     let (width, height) = state.size();
                     host.renderer
                         .render(&mut state, width, height, FrameRequest::Update)?;
                 }
-                LoopTimer::None | LoopTimer::Preview | LoopTimer::Reflow => {}
+                LoopTimer::None | LoopTimer::Preview | LoopTimer::Reflow => continue,
             }
+            host.approval_keys
+                .drawn(state.screen().modals(), std::time::Instant::now());
         }
         Ok::<(), anyhow::Error>(())
     }
     .await;
+
+    host.renderer.finish_status();
 
     // Runs whether the loop above returned via `Quit` or an error: either way
     // the actor/bridge/tick tasks this function spawned need a defined end
@@ -690,11 +724,12 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
         mocked,
     );
     // Always printed, hint or none — see `exit_epilogue`. Ends in a newline, so
-    // the line-buffered stdout flushes it without an explicit flush.
-    print!(
-        "{}",
-        exit_epilogue(host.renderer.rows_below_cursor(), hint.as_deref())
-    );
+    // the line-buffered stdout flushes it without an explicit flush. `print!`
+    // would panic if the terminal is gone.
+    let epilogue = exit_epilogue(host.renderer.rows_below_cursor(), hint.as_deref());
+    if let Err(error) = std::io::stdout().write_all(epilogue.as_bytes()) {
+        tracing::warn!(%error, "could not write below the last frame");
+    }
     result?;
     bracketed_paste_result?;
     raw_mode_result?;
@@ -988,11 +1023,8 @@ struct AgentLoopStart<'a> {
 /// switch — because starting early is unrecoverable: `run_loop` validates the
 /// active provider before receiving anything, fails when nothing is selected,
 /// and consumes the input receiver on its way out, so no later attempt can
-/// replace it. That is precisely the bug this function exists to make
-/// unrepresentable: the reload path started a loop against a registry that had
-/// just been built and a model that had not yet been chosen, which reproduced
-/// `invalid agent configuration: unknown provider:` and left the session with
-/// no loop at all.
+/// replace it. A reload, in particular, has a freshly built registry before any
+/// model is chosen.
 ///
 /// `Screen::prompt_block` is the predicate because it is already the one that
 /// decides whether a prompt may be *submitted*. "May submit" and "may run"
@@ -1108,6 +1140,13 @@ async fn handle_terminal_event(
 ) -> Result<(bool, ExecutionOutcome)> {
     match translate_terminal_event(event) {
         Some(TerminalEvent::Input(input)) => {
+            let modals = state.screen().modals();
+            if host
+                .approval_keys
+                .holds_back(&input, modals, std::time::Instant::now())
+            {
+                return Ok((false, ExecutionOutcome::Continue));
+            }
             let effects = state.reduce(*input);
             execute_effects(effects, PromptDispatch::SubmitToRunner, state, deps, host)
                 .await
@@ -1251,7 +1290,7 @@ fn refresh_subagent_occupancy(
 /// are empty and `let _ =` would look harmless. It is not: on the day one of
 /// them emits an effect, that effect disappears here with no diagnostic at all.
 /// The assertion states the expectation to the debug build; a release build
-/// discards exactly what the old code discarded.
+/// discards the effects.
 fn reduce_without_effects(state: &mut UiState, event: UiEvent) {
     let effects = state.reduce(event);
     debug_assert!(
@@ -1299,6 +1338,7 @@ pub(crate) fn reduce_ui_message(
                 | UiCommand::DiffScanned(_)
                 | UiCommand::SubagentTranscriptLoaded { .. }
                 | UiCommand::SubagentActionFinished { .. }
+                | UiCommand::McpServers(_)
                 | UiCommand::ModelCatalogRefreshed(_) => PromptDispatch::SubmitToRunner,
             };
             (
@@ -1358,6 +1398,9 @@ fn sandbox_notice(auto_approve: bool, has_runner: bool) -> Option<&'static str> 
 }
 
 #[cfg(test)]
+mod external_approval_tests;
+
+#[cfg(test)]
 mod tests {
     use super::{
         RESIZE_FOLLOWUP_DELAY, RESIZE_PREVIEW_INTERVAL, TerminalEvent, exit_epilogue, resume_hint,
@@ -1414,6 +1457,7 @@ mod tests {
         let deps = EffectDeps::new(EffectParts {
             runner,
             subagents: None,
+            mcp: Default::default(),
             session_id: "stream-cancel-regression".to_string(),
             catalog: ThemeCatalog::load(workspace.path()),
             workspace: workspace.path().to_path_buf(),
@@ -1564,6 +1608,7 @@ mod tests {
         let deps = EffectDeps::new(EffectParts {
             runner,
             subagents: None,
+            mcp: Default::default(),
             session_id: "idle-occupancy-refresh".to_string(),
             catalog: ThemeCatalog::load(workspace.path()),
             workspace: workspace.path().to_path_buf(),

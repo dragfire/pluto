@@ -1,10 +1,9 @@
 //! Capturing what actually reaches the log, for tests that assert on it.
 //!
 //! One *global* subscriber, installed once, with a sink swapped in under a
-//! lock. A per-call `with_default` is thread-local while tracing's callsite
-//! interest cache is global, so under a parallel run a callsite could be
-//! cached as uninteresting and the capture came back empty about one run in
-//! three.
+//! lock. Do not use a per-call `with_default`: it is thread-local while
+//! tracing's callsite interest cache is global, so under a parallel run a
+//! callsite can be cached as uninteresting and the capture comes back empty.
 //!
 //! Every capture proves its own plumbing before a caller asserts anything on
 //! it: it logs one sentinel through the same subscriber and the same sink the

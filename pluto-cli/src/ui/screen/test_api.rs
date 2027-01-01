@@ -145,7 +145,7 @@ impl ScreenTestExt for Screen {
     fn select_approval(&mut self, index: usize) -> bool {
         self.modals_mut()
             .approval_mut()
-            .is_some_and(|approval| approval.select(index))
+            .is_some_and(|approval| approval.select_row(index))
     }
 
     fn statusline_toggle(&mut self) {

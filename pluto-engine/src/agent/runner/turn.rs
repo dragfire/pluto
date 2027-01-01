@@ -9,6 +9,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
 use super::actor::OperationBudgetUsage;
+use super::approval::{AnswerError, PendingApproval, PlannedRequirements};
 use super::subagent::CompletionNoticeSweep;
 use super::subagent::OperationRecordFailureKey;
 use super::subagent::PendingFinalAnswer;
@@ -16,8 +17,8 @@ use crate::agent::budget::PromptTurnBudgetTracker;
 use crate::agent::budget::SharedTokenCeiling;
 use crate::agent::child::OperationActivityHandle;
 use crate::agent::protocol::{
-    AgentInput, AgentPhase, AgentState, ApprovalDecision, MAX_PENDING_STEER_BYTES,
-    MAX_PENDING_STEERS, SteerId, SteerRejection, SteerRequest,
+    AgentInput, AgentPhase, AgentState, MAX_PENDING_STEER_BYTES, MAX_PENDING_STEERS, SteerId,
+    SteerRejection, SteerRequest,
 };
 use crate::agent::{AgentError, Result};
 use crate::history::MessageId;
@@ -27,6 +28,7 @@ use crate::identity::OperationId;
 use crate::identity::RuntimeKey;
 use crate::identity::SubagentId;
 use crate::providers::{TokenUsage, ToolCallId};
+use crate::tools::{ExecutionRequirement, ToolError};
 use std::sync::Mutex;
 use tokio::sync::watch;
 type ToolTasks = HashMap<ToolCallId, AbortOnDropHandle<Result<()>>>;
@@ -39,6 +41,8 @@ pub(super) struct LlmTask {
     /// `AgentInput::LlmFailed` so the protocol, and the persisted fault text,
     /// stay as they were.
     attempts: Arc<AtomicU32>,
+    /// Written before the task reports the calls, and read when they arrive.
+    requirements: PlannedRequirements,
 }
 
 impl LlmTask {
@@ -46,11 +50,13 @@ impl LlmTask {
         cancel: CancellationToken,
         handle: AbortOnDropHandle<Result<()>>,
         attempts: Arc<AtomicU32>,
+        requirements: PlannedRequirements,
     ) -> Self {
         Self {
             cancel,
             handle,
             attempts,
+            requirements,
         }
     }
 }
@@ -115,7 +121,8 @@ pub(super) struct TurnState {
     pub(super) operation_id: Option<OperationId>,
     pub(super) issuing_message_id: Option<MessageId>,
     pub(super) tracker: Option<PromptTurnBudgetTracker>,
-    pub(super) approval_decisions: HashMap<ToolCallId, ApprovalDecision>,
+    /// Open from the `AwaitingApproval` transition until its batch dispatches.
+    pub(super) approval: Option<PendingApproval>,
     pub(super) llm_task: Option<LlmTask>,
     pub(super) pending_agent: Option<String>,
     pub(super) steers: SteerQueue,
@@ -161,7 +168,7 @@ impl TurnState {
             operation_id: None,
             issuing_message_id: None,
             tracker: None,
-            approval_decisions: HashMap::new(),
+            approval: None,
             llm_task: None,
             pending_agent: None,
             steers: SteerQueue::default(),
@@ -258,6 +265,13 @@ impl TurnState {
             self.operation_id = None;
             self.issuing_message_id = None;
         }
+        // `ExecutingTools` keeps it: dispatch takes the answers after this.
+        if !matches!(
+            state,
+            AgentPhase::AwaitingApproval { .. } | AgentPhase::ExecutingTools { .. }
+        ) {
+            self.approval = None;
+        }
         self.phase = match state {
             AgentPhase::Idle => AgentPhase::Idle,
             AgentPhase::Faulted(error) => AgentPhase::Faulted(error),
@@ -334,7 +348,7 @@ impl TurnState {
     /// Clear the turn's budget and approval state at a terminal boundary.
     pub(super) fn finish_prompt_turn(&mut self) {
         self.tracker = None;
-        self.approval_decisions.clear();
+        self.approval = None;
     }
 
     pub(super) fn record_tool_outcome(&mut self, id: &ToolCallId, succeeded: bool) {
@@ -361,6 +375,18 @@ impl TurnState {
             .map_or(0, |task| task.attempts.load(Ordering::Relaxed))
     }
 
+    /// What the model task found that the call `id` needs. An error if it
+    /// found nothing.
+    pub(super) fn take_requirement(
+        &self,
+        id: &ToolCallId,
+    ) -> std::result::Result<ExecutionRequirement, ToolError> {
+        match &self.llm_task {
+            Some(task) => task.requirements.take(id),
+            None => PlannedRequirements::default().take(id),
+        }
+    }
+
     pub(super) fn set_llm_task(&mut self, task: LlmTask) {
         self.llm_task = Some(task);
     }
@@ -377,16 +403,10 @@ impl TurnState {
         self.pending_agent.take()
     }
 
-    pub(super) fn clear_approval_decisions(&mut self) {
-        self.approval_decisions.clear();
-    }
-
-    pub(super) fn set_approval_decision(&mut self, id: ToolCallId, decision: ApprovalDecision) {
-        self.approval_decisions.insert(id, decision);
-    }
-
-    pub(super) fn has_approval_decision(&self, id: &ToolCallId) -> bool {
-        self.approval_decisions.contains_key(id)
+    pub(super) fn open_approval(
+        &mut self,
+    ) -> std::result::Result<&mut PendingApproval, AnswerError> {
+        self.approval.as_mut().ok_or(AnswerError::NoOpenRequest)
     }
 
     pub(super) fn steer_rejection(
@@ -799,7 +819,7 @@ pub(super) fn record_source_response(
         .saturating_add(reported.output_tokens);
     usage.cached_input_tokens = usage
         .cached_input_tokens
-        .saturating_add(reported.cached_input_tokens);
+        .saturating_add(reported.cached_input_tokens.unwrap_or(0));
     usage.cache_write_tokens = usage
         .cache_write_tokens
         .saturating_add(reported.cache_write_tokens);

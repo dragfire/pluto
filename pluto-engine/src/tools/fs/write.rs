@@ -1,6 +1,5 @@
 //! `write_file`: atomic create, overwrite, and append.
 
-use std::fs;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
@@ -9,14 +8,17 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::registry::Named;
-use crate::tools::context::{ReadEvidence, WorkspacePath};
+use crate::tools::context::{ReadEvidence, TargetBoundary, TargetPath};
+use crate::tools::external::{PathAccess, PathArgument, external_requirement};
 use crate::tools::fs::{
     MutationEnv, atomic_persist, check_expected_digest_preflight, check_overwrite_revision,
-    mutation_lock, mutation_report, read_within_limit, revalidate_target, sha256_bytes,
-    validate_digest,
+    create_parent_dirs, is_occupied, mutation_lock, mutation_report, open_existing,
+    read_within_limit, revalidate_target, sha256_bytes, validate_digest,
 };
 use crate::tools::session_changes::{ChangeKind, record_change};
-use crate::tools::{ExecutionContext, Tool, ToolOutput, ToolResultMetadata, schema_json};
+use crate::tools::{
+    ExecutionContext, ExecutionRequirement, Tool, ToolOutput, ToolResultMetadata, schema_json,
+};
 
 #[derive(Clone, Copy, Default, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -25,6 +27,16 @@ enum WriteMode {
     Overwrite,
     Create,
     Append,
+}
+
+impl From<WriteMode> for PathAccess {
+    fn from(mode: WriteMode) -> Self {
+        match mode {
+            WriteMode::Overwrite => Self::Overwrite,
+            WriteMode::Create => Self::Create,
+            WriteMode::Append => Self::Append,
+        }
+    }
 }
 
 /// Advertised in snake_case only; see [`super::read::ReadFileArgs`] for why the
@@ -56,6 +68,17 @@ fn default_true() -> bool {
     true
 }
 
+impl WriteFileArgs {
+    fn parse(raw_args: &str) -> crate::tools::Result<Self> {
+        let args: Self = serde_json::from_str(raw_args)?;
+        if matches!(args.mode, WriteMode::Create) && args.expected_sha256.is_some() {
+            return Err(anyhow::anyhow!("expected_sha256 is invalid with create mode").into());
+        }
+        validate_digest(args.expected_sha256.as_deref())?;
+        Ok(args)
+    }
+}
+
 #[derive(Debug)]
 pub struct WriteFileTool;
 
@@ -82,25 +105,44 @@ impl Tool for WriteFileTool {
         schema_json::<WriteFileArgs>()
     }
 
+    fn execution_requirement(
+        &self,
+        raw_args: &str,
+        ctx: &ExecutionContext,
+    ) -> crate::tools::Result<ExecutionRequirement> {
+        external_requirement(ctx, || {
+            let args = WriteFileArgs::parse(raw_args)?;
+            let path = (PathArgument::Named("absolute_path"), args.absolute_path);
+            Ok((args.mode.into(), vec![path]))
+        })
+    }
+
     async fn execute(
         &self,
         raw_args: &str,
         ctx: &ExecutionContext,
-        _grant: crate::tools::ExecutionGrant,
+        grant: crate::tools::ExecutionGrant,
     ) -> crate::tools::Result<ToolOutput> {
-        let args: WriteFileArgs = serde_json::from_str(raw_args)?;
-        if matches!(args.mode, WriteMode::Create) && args.expected_sha256.is_some() {
-            return Err(anyhow::anyhow!("expected_sha256 is invalid with create mode").into());
-        }
-        validate_digest(args.expected_sha256.as_deref())?;
-        let target = ctx.resolve_write_target(&args.absolute_path)?;
+        let args = WriteFileArgs::parse(raw_args)?;
+        let (target, boundary) = grant.into_file_authority().write_target(
+            ctx,
+            PathArgument::Named("absolute_path"),
+            &args.absolute_path,
+        )?;
         let workspace = ctx.workspace_root().to_path_buf();
+        let files = boundary.touched(&target).into_iter().collect();
         let artifact_path = target.clone();
         let env = MutationEnv::from_context(ctx);
         let report = ctx
             .mutations()
             .spawn_with_token(move |cancel| {
-                write_file(target, workspace, args, env.with_cancel_token(cancel))
+                write_file(
+                    target,
+                    workspace,
+                    boundary,
+                    args,
+                    env.with_cancel_token(cancel),
+                )
             })
             .map_err(|error| anyhow::anyhow!("write_file mutation could not be admitted: {error}"))?
             .await
@@ -113,13 +155,15 @@ impl Tool for WriteFileTool {
             metadata: Some(ToolResultMetadata::single(
                 artifact_path.as_path().display().to_string(),
             )),
+            files,
         })
     }
 }
 
 fn write_file(
-    target: WorkspacePath,
+    target: TargetPath,
     workspace: PathBuf,
+    boundary: TargetBoundary,
     args: WriteFileArgs,
     env: MutationEnv,
 ) -> Result<String> {
@@ -140,15 +184,13 @@ fn write_file(
         lock_timeout,
         &cancel,
         progress.as_ref(),
-        &target.display_relative(),
+        &target.display_label(&workspace),
     )?;
-    if args.create_parent_dirs
-        && let Some(parent) = target.parent()
-    {
-        fs::create_dir_all(parent)?;
+    if args.create_parent_dirs {
+        create_parent_dirs(&boundary, &target)?;
     }
-    revalidate_target(&workspace, &target)?;
-    let existing = target.exists();
+    revalidate_target(&boundary, &target)?;
+    let existing = is_occupied(&boundary, &target);
     match args.mode {
         WriteMode::Create => ensure!(!existing, "create mode requires a path that does not exist"),
         WriteMode::Append => ensure!(existing, "append mode requires an existing file"),
@@ -161,13 +203,10 @@ fn write_file(
     // and overwrite of an absent path have no pre-image to protect.
     let mut commit_pre_image: Option<String> = None;
     let permissions = if existing {
-        let metadata = fs::metadata(&target)?;
-        ensure!(
-            metadata.file_type().is_file(),
-            "write_file supports regular files only"
-        );
+        let (file, metadata) =
+            open_existing(&boundary, &target)?.context("write_file supports regular files only")?;
         // Bounded: a small replacement must not allocate a huge pre-image.
-        let existing_bytes = read_within_limit(&target, limit)?;
+        let existing_bytes = read_within_limit(file, limit)?;
         let pre_image = sha256_bytes(&existing_bytes);
         if matches!(args.mode, WriteMode::Append) {
             commit_pre_image = Some(pre_image.clone());
@@ -178,6 +217,7 @@ fn write_file(
         match args.mode {
             WriteMode::Overwrite => {
                 check_overwrite_revision(
+                    &boundary,
                     &target,
                     args.expected_sha256.as_deref(),
                     known.as_deref(),
@@ -186,6 +226,7 @@ fn write_file(
                 commit_pre_image = Some(pre_image);
             }
             WriteMode::Append => check_expected_digest_preflight(
+                &boundary,
                 &target,
                 args.expected_sha256.as_deref(),
                 known.as_deref(),
@@ -221,7 +262,7 @@ fn write_file(
         updated.as_bytes(),
         permissions,
         matches!(args.mode, WriteMode::Create) || !existing,
-        &workspace,
+        &boundary,
         commit_pre_image
             .as_deref()
             .or(args.expected_sha256.as_deref()),
@@ -235,7 +276,9 @@ fn write_file(
     } else {
         ChangeKind::Created
     };
-    record_change(changes, &writer, &target, &previous, kind, &updated);
+    record_change(
+        changes, &writer, &target, &workspace, &previous, kind, &updated,
+    );
     let operation = match args.mode {
         WriteMode::Overwrite => "overwrite",
         WriteMode::Create => "create",
@@ -282,6 +325,48 @@ fn write_file(
 mod tests {
     use super::*;
     use crate::tools::fs::tests::{context, execute};
+    use std::fs;
+
+    #[tokio::test]
+    async fn write_and_edit_refuse_a_protected_target_inside_the_workspace() {
+        let (root, ctx) = context(4096, 4096);
+        let secret = root.path().join("secret");
+        fs::create_dir(&secret).unwrap();
+        let file = secret.join("token");
+        fs::write(&file, "before").unwrap();
+        let ctx = ctx.with_protected_roots(vec![secret.clone()]);
+        let mut targets = vec![file.clone(), secret.join("new")];
+        #[cfg(unix)]
+        {
+            let alias = root.path().join("alias");
+            std::os::unix::fs::symlink(&file, &alias).unwrap();
+            targets.push(alias);
+        }
+        // A matching digest authorizes the unread overwrite, leaving protection
+        // as the only refusal.
+        let digest = crate::tools::fs::sha256_bytes(b"before");
+
+        for target in targets {
+            let mut write = serde_json::json!({ "absolute_path": target, "content": "after" });
+            if target.exists() {
+                write["expected_sha256"] = digest.clone().into();
+            }
+            let edit = serde_json::json!({
+                "absolute_path": target,
+                "edits": [{ "old_text": "before", "new_text": "after" }],
+                "expected_sha256": digest,
+            });
+            for (tool, args) in [
+                (&WriteFileTool as &dyn crate::tools::Tool, write),
+                (&crate::tools::fs::EditFileTool, edit),
+            ] {
+                let error = execute(tool, args, &ctx).await.unwrap_err().to_string();
+                assert!(error.contains("protected path"), "{error}");
+            }
+        }
+        assert_eq!(fs::read_to_string(&file).unwrap(), "before");
+        assert!(!secret.join("new").exists());
+    }
 
     #[tokio::test]
     async fn write_modes_preserve_permissions_and_enforce_digest() {
@@ -337,6 +422,74 @@ mod tests {
         .to_string();
         assert!(typo.contains("mistyped digest"), "{typo}");
         assert_eq!(fs::read(&path).unwrap(), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_parent_swapped_after_resolution_gets_no_new_directories() {
+        let base = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(base.path()).unwrap();
+        let workspace = base.join("workspace");
+        let secret = workspace.join("secret");
+        let outside = base.join("outside");
+        let other = workspace.join("other");
+        for directory in [&secret, &outside, &other] {
+            fs::create_dir_all(directory).unwrap();
+        }
+        // Protecting `other/new/deeper` leaves `other/new` itself creatable, so
+        // only a check of the whole destination keeps it from appearing.
+        let ctx = ExecutionContext::with_test_policy(workspace.clone())
+            .with_protected_roots(vec![secret.clone(), other.join("new/deeper")]);
+
+        for (index, (destination, refusal)) in [
+            (&secret, "protected path"),
+            (&outside, "outside workspace"),
+            (&other, "protected path"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let parent = workspace.join(format!("dir-{index}"));
+            fs::create_dir(&parent).unwrap();
+            let raw = parent.join("new/deeper/file");
+            let (target, boundary) = ctx
+                .resolve_authorized_write_target(raw.to_str().unwrap())
+                .unwrap();
+            fs::remove_dir(&parent).unwrap();
+            std::os::unix::fs::symlink(destination, &parent).unwrap();
+
+            let args =
+                serde_json::from_value(serde_json::json!({"absolute_path": raw, "content": "x"}))
+                    .unwrap();
+            let error = write_file(
+                target,
+                workspace.clone(),
+                boundary,
+                args,
+                MutationEnv::from_context(&ctx),
+            )
+            .unwrap_err()
+            .to_string();
+
+            assert!(error.contains(refusal), "{error}");
+            assert_eq!(fs::read_dir(destination).unwrap().count(), 0, "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn write_creates_missing_parents_one_below_another() {
+        let (root, ctx) = context(4096, 4096);
+        let path = root.path().join("a/b/c/file");
+
+        execute(
+            &WriteFileTool,
+            serde_json::json!({"absolute_path": path, "content": "nested"}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), "nested");
     }
 
     #[tokio::test]
@@ -426,7 +579,12 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), "first writer");
         assert_eq!(
             second
-                .previous_read(second.resolve_lookup("shared.txt").unwrap().as_path())
+                .previous_read(
+                    second
+                        .canonicalize_for_ledger_lookup("shared.txt")
+                        .unwrap()
+                        .as_path()
+                )
                 .unwrap()
                 .digest,
             crate::tools::fs::sha256_bytes(b"original"),
@@ -453,9 +611,13 @@ mod tests {
 
         assert_eq!(fs::read_to_string(&path).unwrap(), "replacement");
         assert_eq!(
-            ctx.previous_read(ctx.resolve_lookup("digest.txt").unwrap().as_path())
-                .unwrap()
-                .digest,
+            ctx.previous_read(
+                ctx.canonicalize_for_ledger_lookup("digest.txt")
+                    .unwrap()
+                    .as_path()
+            )
+            .unwrap()
+            .digest,
             sha256_bytes(b"replacement")
         );
     }
@@ -496,7 +658,7 @@ mod tests {
             call_context
                 .previous_read(
                     call_context
-                        .resolve_lookup("external-change.txt")
+                        .canonicalize_for_ledger_lookup("external-change.txt")
                         .unwrap()
                         .as_path(),
                 )
@@ -525,7 +687,7 @@ mod tests {
             crate::tools::session_changes::render_change(
                 ctx.change_handle(),
                 "overwrite-new.txt",
-                ctx.resolve_lookup("overwrite-new.txt"),
+                ctx.canonicalize_for_ledger_lookup("overwrite-new.txt"),
             )
         else {
             panic!("a default overwrite of a missing path must be tracked as a create");

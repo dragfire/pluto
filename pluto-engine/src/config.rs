@@ -2,8 +2,9 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-use crate::agent::{AgentSpec, PromptTurnBudget};
+use crate::agent::{AgentSpec, AuthoredToolFilter, PromptTurnBudget, ToolFilter, ToolFilterError};
 use crate::credentials::SecretString;
+use crate::mcp::{McpConfig, McpSettingsError};
 use crate::toml_diagnostic::RedactedTomlError;
 use crate::tools::ApprovalPolicy;
 use std::collections::BTreeMap;
@@ -14,9 +15,9 @@ use std::time::Duration;
 #[derive(Debug, Error)]
 pub enum ConfigError {
     // The messages name the path but not the source: `#[source]` already puts
-    // the underlying error in the chain, and interpolating it here as well made
-    // every caller that walks the chain (the CLI's `{error:#}`) print the whole
-    // TOML parse diagnostic twice.
+    // the underlying error in the chain, and interpolating it here as well would
+    // make every caller that walks the chain (the CLI's `{error:#}`) print the
+    // whole TOML parse diagnostic twice.
     #[error("unable to read configuration {path}")]
     Read {
         path: PathBuf,
@@ -54,9 +55,29 @@ pub enum ConfigError {
         path: PathBuf,
         reason: RetryConfigError,
     },
+    #[error("{path}: [instructions] is invalid: {reason}")]
+    InvalidInstructions {
+        path: PathBuf,
+        reason: InstructionsConfigError,
+    },
+    #[error("{path}: [mcp] is invalid: {reason}")]
+    InvalidMcp {
+        path: PathBuf,
+        reason: McpSettingsError,
+    },
 }
 
 pub type Result<T> = std::result::Result<T, ConfigError>;
+
+/// An `[[agents]]` entry left out because of its `tools` patterns. The rest of
+/// the configuration stays usable, as it does beside a bad agent file.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("{path}: `{label}.tools` is invalid: {reason}")]
+pub struct RejectedAgent {
+    pub path: PathBuf,
+    pub label: String,
+    pub reason: ToolFilterError,
+}
 
 #[derive(Debug, Deserialize, Default)]
 pub struct EngineConfig {
@@ -87,6 +108,9 @@ pub struct EngineConfig {
     pub tools: ToolsConfig,
     #[serde(default)]
     pub agents: Vec<AgentSpec>,
+    /// The `[[agents]]` entries missing from `agents`, for the host to report.
+    #[serde(skip)]
+    pub rejected_agents: Vec<RejectedAgent>,
     pub log_level: Option<String>,
     #[serde(default)]
     pub runtime: Option<OpenAiRuntimeConfig>,
@@ -97,6 +121,57 @@ pub struct EngineConfig {
     /// for existing installations.
     #[serde(default)]
     pub model_catalog: ModelCatalogConfig,
+    #[serde(default)]
+    pub access: AccessConfig,
+    #[serde(default)]
+    pub instructions: InstructionsConfig,
+    #[serde(default)]
+    pub mcp: McpConfig,
+}
+
+/// Size limits for the `AGENTS.md` files put into the system message.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct InstructionsConfig {
+    pub max_file_bytes: usize,
+    pub max_total_bytes: usize,
+    pub max_nested_files: usize,
+    pub max_manifest_bytes: usize,
+    pub max_walk_entries: usize,
+}
+
+impl Default for InstructionsConfig {
+    fn default() -> Self {
+        Self {
+            max_file_bytes: 64 * 1024,
+            max_total_bytes: 128 * 1024,
+            max_nested_files: 500,
+            max_manifest_bytes: 64 * 1024,
+            max_walk_entries: 20_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum InstructionsConfigError {
+    #[error("{0} must be at least 1")]
+    ZeroCap(&'static str),
+}
+
+impl InstructionsConfig {
+    fn validate(&self) -> std::result::Result<(), InstructionsConfigError> {
+        let caps = [
+            ("max_file_bytes", self.max_file_bytes),
+            ("max_total_bytes", self.max_total_bytes),
+            ("max_nested_files", self.max_nested_files),
+            ("max_manifest_bytes", self.max_manifest_bytes),
+            ("max_walk_entries", self.max_walk_entries),
+        ];
+        match caps.into_iter().find(|(_, value)| *value == 0) {
+            Some((key, _)) => Err(InstructionsConfigError::ZeroCap(key)),
+            None => Ok(()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -116,15 +191,32 @@ impl Default for ModelCatalogConfig {
     }
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccessConfig {
+    #[serde(default)]
+    pub extra_read_roots: Vec<PathBuf>,
+    #[serde(default)]
+    pub dependency_caches: Vec<String>,
+    #[serde(default = "default_true")]
+    pub enabled_external_approvals: bool,
+}
+
+impl Default for AccessConfig {
+    fn default() -> Self {
+        Self {
+            extra_read_roots: Vec::new(),
+            dependency_caches: Vec::new(),
+            enabled_external_approvals: true,
+        }
+    }
+}
+
 fn default_true() -> bool {
     true
 }
 
 /// How a session keeps its request inside the model's context window.
-///
-/// Three behaviors that were previously two: `Auto` named "apply the
-/// window-derived byte budget", which is trimming, and nothing summarized
-/// anything. `Summarize` is the behavior the name `Auto` implied.
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, Default, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum CompactionMode {
@@ -760,9 +852,8 @@ pub struct AgentConfig {
     pub active_provider: String,
 }
 
-/// Hand-written so the derive could not drift from the serde field defaults:
-/// `derive(Default)` sets `active` to `""`, while an `[agent]` table that
-/// omits `active` deserializes to `"build"` — one missing key, two outcomes.
+/// Hand-written to match the serde field defaults: `derive(Default)` would set
+/// `active` to `""`, while an `[agent]` table that omits it gets `"build"`.
 impl Default for AgentConfig {
     fn default() -> Self {
         Self {
@@ -778,14 +869,12 @@ fn default_active_agent() -> String {
 
 /// The `[providers.*]` table: every declared endpoint, keyed by section name.
 ///
-/// One map, not a field per built-in provider. The typed fields were a second
-/// list of provider names living beside the closed [`ProviderKind`] that
-/// actually owns them, and the two could not be kept in agreement by the
-/// compiler: adding a provider meant editing the struct, `has_endpoint`,
-/// `selectable_bare_models` and `endpoint_config`, and forgetting one of them
-/// compiled. Section *names* now come from the config, which is the only thing
-/// that knows them; per-provider *defaults* (base URL, credential variable,
-/// anonymous fallback) come from `ProviderKind`, which is the only thing that
+/// One map, not a field per built-in provider. Typed fields would be a second
+/// list of provider names beside the closed [`ProviderKind`] that owns them,
+/// which the compiler cannot keep in agreement. Section *names* come from the
+/// config, which is the only thing that knows them; per-provider *defaults*
+/// (base URL, credential variable, anonymous fallback) come from
+/// `ProviderKind`, which is the only thing that
 /// can know those. Each fact is stated once.
 ///
 /// A section naming a provider that is not implemented — `google` — parses
@@ -799,15 +888,6 @@ pub struct ProvidersConfig(BTreeMap<String, EndpointConfig>);
 
 /// One `[providers.<name>]` section: where to reach an OpenAI-compatible
 /// endpoint, and the model to ask for when no catalog entry names one.
-///
-/// Named for what it is, not for the first vendor that used it. As
-/// `OpenRouterConfig` it was already the type behind *every* provider —
-/// opencode, lmstudio and every custom endpoint deserialized into it — so the
-/// name claimed a vendor relationship the type does not have, and reading
-/// `providers.lmstudio: OpenRouterConfig` invited the conclusion that lmstudio
-/// went through OpenRouter. The genuinely OpenRouter-specific code is the
-/// catalog sync in `runtime::models` and the `providers::openrouter` adapter,
-/// which keep the name because they earn it.
 #[derive(Debug, Deserialize)]
 pub struct EndpointConfig {
     #[serde(default)]
@@ -1054,7 +1134,7 @@ impl EngineConfig {
     ///
     /// The single merge point. Nothing else may re-derive descriptors — two
     /// places deciding what a model supports is how the picker and the request
-    /// builder end up disagreeing, which is the shape of the original bug.
+    /// builder end up disagreeing.
     ///
     /// Precedence is config-over-cache, per field: a synced entry supplies
     /// what the API knows, and any value the user wrote by hand wins over it.
@@ -1118,17 +1198,31 @@ impl EngineConfig {
         // Two steps, and the two failures are different categories: the
         // document is not TOML, or it is TOML that does not fit. Neither
         // error is rendered — see `toml_diagnostic`.
-        let document: toml::Table =
+        let mut document: toml::Table =
             toml::from_str(&content).map_err(|source| ConfigError::Parse {
                 path: path.clone(),
                 source: RedactedTomlError::syntax(&content, &source),
             })?;
         reject_removed_keys(&path, &document)?;
         reject_invalid_retry(&path, &document)?;
-        let config: EngineConfig = document.try_into().map_err(|source| ConfigError::Parse {
-            path,
-            source: RedactedTomlError::shape(&content, &source),
-        })?;
+        let rejected_agents = take_rejected_agents(&path, &mut document);
+        let mut config: EngineConfig =
+            document.try_into().map_err(|source| ConfigError::Parse {
+                path: path.clone(),
+                source: RedactedTomlError::shape(&content, &source),
+            })?;
+        config.rejected_agents = rejected_agents;
+        config
+            .instructions
+            .validate()
+            .map_err(|reason| ConfigError::InvalidInstructions {
+                path: path.clone(),
+                reason,
+            })?;
+        config
+            .mcp
+            .validate()
+            .map_err(|reason| ConfigError::InvalidMcp { path, reason })?;
         Ok(config)
     }
 }
@@ -1154,6 +1248,45 @@ fn reject_invalid_retry(path: &Path, document: &toml::Table) -> Result<()> {
         })
 }
 
+/// Remove each `[[agents]]` entry whose `tools` patterns do not parse.
+///
+/// A `tools` value of the wrong shape is left to the generic conversion.
+fn take_rejected_agents(path: &Path, document: &mut toml::Table) -> Vec<RejectedAgent> {
+    let Some(toml::Value::Array(agents)) = document.get_mut("agents") else {
+        return Vec::new();
+    };
+    let mut rejected = Vec::new();
+    let mut index = 0;
+    agents.retain(|agent| {
+        let label = agent_label(index, agent);
+        index += 1;
+        let authored = agent
+            .get("tools")
+            .and_then(|tools| AuthoredToolFilter::deserialize(tools.clone()).ok());
+        match authored.map(ToolFilter::try_from) {
+            Some(Err(reason)) => {
+                rejected.push(RejectedAgent {
+                    path: path.to_path_buf(),
+                    label,
+                    reason,
+                });
+                false
+            }
+            Some(Ok(_)) | None => true,
+        }
+    });
+    rejected
+}
+
+/// Names the agent rather than only the index: a user with eight custom agents
+/// should not have to count `[[agents]]` blocks.
+fn agent_label(index: usize, agent: &toml::Value) -> String {
+    agent.get("name").and_then(toml::Value::as_str).map_or_else(
+        || format!("agents[{index}]"),
+        |name| format!("agents.{name}"),
+    )
+}
+
 /// Reject keys that were removed rather than renamed.
 ///
 /// Scoped to the exact locations where each key was once supported, on purpose.
@@ -1177,16 +1310,8 @@ fn reject_removed_keys(path: &Path, document: &toml::Table) -> Result<()> {
 
     if let Some(agents) = document.get("agents").and_then(toml::Value::as_array) {
         for (index, agent) in agents.iter().enumerate() {
-            let Some(agent) = agent.as_table() else {
-                continue;
-            };
-            if agent.contains_key("max_turns") {
-                // Name the agent rather than only the index: a user with eight
-                // custom agents should not have to count `[[agents]]` blocks.
-                let label = agent.get("name").and_then(toml::Value::as_str).map_or_else(
-                    || format!("agents[{index}]"),
-                    |name| format!("agents.{name}"),
-                );
+            if agent.get("max_turns").is_some() {
+                let label = agent_label(index, agent);
                 return Err(ConfigError::RemovedKey {
                     path: path.to_path_buf(),
                     key: format!("{label}.max_turns"),
@@ -1312,8 +1437,8 @@ mod tests {
         rendered
     }
 
-    /// R01. An inline `api_key` next to a syntax mistake put the key in the
-    /// startup error, which the CLI prints and users paste into issues.
+    /// An inline `api_key` next to a syntax mistake must not reach the startup
+    /// error, which the CLI prints and users paste into issues.
     #[test]
     fn a_malformed_config_keeps_an_inline_key_out_of_the_error() {
         let directory = tempfile::tempdir().expect("temp dir");
@@ -1550,10 +1675,9 @@ mod tests {
         }
     }
 
-    /// `max_turns` was removed, not renamed. The engine tolerates unknown keys
-    /// on purpose (a newer Pluto may write config an older binary reads), so
-    /// without this check a stale `max_turns` would be silently ignored and the
-    /// agent would run under a budget the user never chose.
+    /// The engine tolerates unknown keys (a newer Pluto may write config an
+    /// older binary reads), so `max_turns` needs an explicit rejection or the
+    /// agent silently runs under a budget the user never chose.
     #[test]
     fn the_removed_max_turns_key_is_rejected_with_its_replacement() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1581,6 +1705,61 @@ mod tests {
         assert!(message.contains("agents.reviewer.max_turns"), "{message}");
     }
 
+    #[test]
+    fn a_bad_tool_pattern_rejects_only_its_agent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let agent = |keys: &str| {
+            format!("[[agents]]\nprovider = \"mock\"\nsystem_prompt = \"x\"\n{keys}\n\n")
+        };
+        let path = write_config(
+            dir.path(),
+            &[
+                agent("name = \"first\"\ntools = [\"mcp__github__*\"]"),
+                agent("name = \"globbed\"\ntools = [\"bash\", \"read_*\"]"),
+                agent("tools = [\"mcp____*\"]"),
+                agent("name = \"last\"\ntools = \"none\""),
+            ]
+            .concat(),
+        );
+
+        let config = EngineConfig::load(&path).expect("the rest of the file is usable");
+
+        let kept: Vec<_> = config.agents.iter().map(|spec| &spec.name).collect();
+        assert_eq!(kept, ["first", "last"]);
+        let reports: Vec<_> = config
+            .rejected_agents
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let [globbed, unnamed] = reports.as_slice() else {
+            panic!("two rejections, not {reports:?}");
+        };
+        for report in [globbed, unnamed] {
+            assert!(report.contains(&path.display().to_string()), "{report}");
+        }
+        assert!(globbed.contains("`agents.globbed.tools`"), "{globbed}");
+        assert!(globbed.contains("`read_*`"), "{globbed}");
+        assert!(unnamed.contains("`agents[2].tools`"), "{unnamed}");
+        assert!(unnamed.contains("cannot be empty"), "{unnamed}");
+    }
+
+    #[test]
+    fn a_tools_value_of_the_wrong_shape_still_fails_the_load() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for tools in ["3", "\"some\"", "[3]"] {
+            let path = write_config(
+                dir.path(),
+                &format!(
+                    "[[agents]]\nname = \"a\"\nprovider = \"m\"\nsystem_prompt = \"x\"\ntools = {tools}\n"
+                ),
+            );
+            assert!(
+                matches!(EngineConfig::load(&path), Err(ConfigError::Parse { .. })),
+                "{tools}"
+            );
+        }
+    }
+
     /// The removed-key check must not turn into a blanket unknown-key
     /// rejection: an older binary reading config written by a newer one has to
     /// keep working.
@@ -1604,6 +1783,65 @@ mod tests {
         EngineConfig::load(&path).map(|config| config.runtime.expect("runtime section").retry)
     }
 
+    fn load_instructions(body: &str) -> Result<InstructionsConfig> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write_config(dir.path(), body);
+        EngineConfig::load(&path).map(|config| config.instructions)
+    }
+
+    #[test]
+    fn instruction_caps_default_and_override_one_key_at_a_time() {
+        let defaults = InstructionsConfig {
+            max_file_bytes: 65_536,
+            max_total_bytes: 131_072,
+            max_nested_files: 500,
+            max_manifest_bytes: 65_536,
+            max_walk_entries: 20_000,
+        };
+        assert_eq!(load_instructions("").unwrap(), defaults);
+        assert_eq!(load_instructions("[instructions]\n").unwrap(), defaults);
+        assert_eq!(
+            load_instructions("[instructions]\nmax_total_bytes = 7\n").unwrap(),
+            InstructionsConfig {
+                max_total_bytes: 7,
+                ..defaults
+            }
+        );
+    }
+
+    #[test]
+    fn a_zero_instruction_cap_is_a_typed_error_naming_the_key() {
+        for key in [
+            "max_file_bytes",
+            "max_total_bytes",
+            "max_nested_files",
+            "max_manifest_bytes",
+            "max_walk_entries",
+        ] {
+            let result = load_instructions(&format!("[instructions]\n{key} = 0\n"));
+            assert!(
+                matches!(
+                    result,
+                    Err(ConfigError::InvalidInstructions {
+                        reason: InstructionsConfigError::ZeroCap(named),
+                        ..
+                    }) if named == key
+                ),
+                "{key}: {result:?}"
+            );
+            load_instructions(&format!("[instructions]\n{key} = 1\n")).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_unknown_instruction_key_is_rejected() {
+        let result = load_instructions("[instructions]\nmax_bytes = 1\n");
+        assert!(
+            matches!(result, Err(ConfigError::Parse { .. })),
+            "{result:?}"
+        );
+    }
+
     fn millis(retry: &RetryConfig, number: u32, jitter: f64) -> u128 {
         retry.backoff(number, jitter).as_millis()
     }
@@ -1623,8 +1861,7 @@ mod tests {
         assert_eq!(OpenAiRuntimeConfig::default().retry, defaults);
     }
 
-    /// `model` was required, so a `[runtime]` that existed only to tune retries
-    /// failed the whole config with "missing field `model`".
+    /// A `[runtime]` table that only tunes retries must not require `model`.
     #[test]
     fn a_runtime_section_may_exist_only_to_carry_retry() {
         let retry = load_retry("[runtime.retry]\nmax_attempts = 5\n").unwrap();

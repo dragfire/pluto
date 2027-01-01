@@ -100,9 +100,7 @@ impl ExtraBody {
 pub struct OpenAiCompatibleProvider {
     client: reqwest::Client,
     /// The chat-completions URL, not the API root. Constructors normalize a
-    /// configured base URL into one (`providers::chat_completions_url`); this
-    /// field was called `base_url`, and the openrouter constructor read that
-    /// name literally and posted to the API root.
+    /// configured base URL into one (`providers::chat_completions_url`).
     endpoint: String,
     model: String,
     api_key: SecretString,
@@ -348,8 +346,8 @@ impl SseStreamParser for OpenAiParser {
     ///
     /// Some endpoints legitimately omit `[DONE]`; none omit `finish_reason`
     /// as well. Without either, the stream was interrupted, and reporting it
-    /// as a finished turn made a dropped connection indistinguishable from a
-    /// short answer.
+    /// as a finished turn would make a dropped connection indistinguishable from
+    /// a short answer.
     fn on_eof(&mut self) -> Result<Vec<StreamEvent>> {
         let Some(stop_reason) = self.pending_stop.take() else {
             return Err(ProviderError::TransportMessage {
@@ -412,7 +410,7 @@ impl SseStreamParser for OpenAiParser {
         };
 
         // `error` is a reason the turn did *not* finish, but the reason mapping
-        // in step 5 has a catch-all that turned it into `EndTurn` — which
+        // in step 5 has a catch-all that would turn it into `EndTurn` — which
         // `on_eof` then accepts as proof the model was done. OpenRouter sets it
         // on a committed stream that failed, and not always beside a top-level
         // error envelope for the check above to have caught.
@@ -535,8 +533,8 @@ impl SseStreamParser for OpenAiParser {
 /// Encode history into the `messages` array of a chat-completions request.
 ///
 /// A free function rather than a closure inside `stream` so it can be tested
-/// without a live endpoint. This is the shape a provider rejects the whole
-/// request over, and the reasoning replay it does was learned exactly that way.
+/// without a live endpoint. A provider rejects the whole request over this
+/// shape, including a wrong reasoning replay.
 fn encode_messages(history: &[Message]) -> Vec<serde_json::Value> {
     let thinking_session = history.iter().any(|msg| msg.reasoning.is_some());
     history
@@ -1470,10 +1468,9 @@ mod tests {
         assert!(encoded[0].get("reasoning_content").is_none());
     }
 
-    /// A thinking model does not think on every turn — 9 of 51 assistant rows
-    /// in the session that first hit this were tool-call-only with no reasoning.
-    /// DeepSeek still wants the key on them, and one bare row anywhere in the
-    /// window 400s every later request in the session.
+    /// A thinking model does not think on every turn, yet DeepSeek wants the
+    /// key on every assistant row: one bare row anywhere in the window 400s
+    /// every later request in the session.
     #[test]
     fn an_established_thinking_session_sends_empty_reasoning_on_the_turns_without_any() {
         let encoded = encode_messages(&[
@@ -1503,6 +1500,130 @@ mod tests {
             assert!(msg.get("reasoning").is_none());
             assert!(msg.get("reasoning_content").is_none());
         }
+    }
+
+    fn wire(history: &[Message]) -> Vec<serde_json::Value> {
+        let payload = provider().request_payload(history, &[], LlmRequestOptions::default());
+        payload["messages"].as_array().unwrap().clone()
+    }
+
+    #[track_caller]
+    fn assert_wire_extends(previous: &[serde_json::Value], next: &[serde_json::Value]) {
+        assert!(next.len() >= previous.len());
+        for (index, (before, after)) in previous.iter().zip(next).enumerate() {
+            assert_eq!(
+                serde_json::to_string(before).unwrap(),
+                serde_json::to_string(after).unwrap(),
+                "wire message {index} changed"
+            );
+        }
+    }
+
+    fn tool_round(id: &str, output: &str, reasoning: Option<&str>) -> [Message; 2] {
+        let mut call = message(Role::Assistant, "", reasoning);
+        call.tool_calls = vec![crate::providers::ToolCall {
+            id: id.into(),
+            name: "read_file".to_string(),
+            args: "{}".into(),
+        }];
+        let mut result = message(Role::Tool, output, None);
+        result.tool_call_id = Some(id.to_string());
+        [call, result]
+    }
+
+    #[test]
+    fn without_reasoning_appending_leaves_earlier_wire_messages_alone() {
+        let mut history = vec![
+            message(Role::System, "rules", None),
+            message(Role::User, "task", None),
+            message(Role::Assistant, "bare", None),
+        ];
+        let before = wire(&history);
+
+        history.extend(tool_round("c1", &"large output ".repeat(5_000), None));
+        history.push(message(Role::User, "more", None));
+        let after = wire(&history);
+
+        assert_wire_extends(&before, &after);
+        assert!(after.iter().all(|m| m.get("reasoning").is_none()));
+    }
+
+    #[test]
+    fn with_reasoning_appending_leaves_earlier_wire_messages_alone() {
+        let mut history = vec![
+            message(Role::User, "task", None),
+            message(Role::Assistant, "thought", Some("r1")),
+            message(Role::Assistant, "bare", None),
+        ];
+        let before = wire(&history);
+        assert_eq!(before[2]["reasoning"], "");
+
+        history.extend(tool_round("c1", &"large output ".repeat(5_000), None));
+        history.extend(tool_round("c2", "small", Some("r2")));
+        history.push(message(Role::Assistant, "bare again", None));
+
+        assert_wire_extends(&before, &wire(&history));
+    }
+
+    #[test]
+    fn the_first_reasoning_rewrites_earlier_bare_assistant_messages_once() {
+        let mut history = vec![
+            message(Role::User, "task", None),
+            message(Role::Assistant, "bare", None),
+        ];
+        let before = wire(&history);
+        assert!(before[1].get("reasoning").is_none());
+
+        history.push(message(Role::User, "follow up", None));
+        history.push(message(Role::Assistant, "thought", Some("r")));
+        let transition = wire(&history);
+
+        assert_eq!(transition[0], before[0]);
+        let mut expected = before[1].clone();
+        expected["reasoning"] = "".into();
+        expected["reasoning_content"] = "".into();
+        assert_eq!(transition[1], expected);
+
+        history.extend(tool_round("c1", "output", None));
+        history.push(message(Role::User, "next", None));
+        history.push(message(Role::Assistant, "bare", None));
+        assert_wire_extends(&transition, &wire(&history));
+    }
+
+    /// Existing behavior: the keys follow the window, so a trim or compaction
+    /// that removes every reasoning message also removes the empty ones.
+    #[test]
+    fn a_window_that_loses_all_reasoning_drops_the_empty_reasoning_keys() {
+        let kept = [
+            message(Role::User, "task", None),
+            message(Role::Assistant, "bare", None),
+        ];
+        let mut history = kept.to_vec();
+        history.push(message(Role::Assistant, "thought", Some("r")));
+        let thinking = wire(&history);
+        history.pop();
+        let trimmed = wire(&history);
+
+        assert_eq!(thinking[1]["reasoning"], "");
+        assert!(trimmed[1].get("reasoning").is_none());
+        assert!(trimmed[1].get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn the_tools_field_does_not_depend_on_the_history() {
+        let tools = crate::tools::build_registry().schemas();
+        let tools_bytes = |history: &[Message]| {
+            let payload = provider().request_payload(history, &tools, LlmRequestOptions::default());
+            assert!(payload["tools"].is_array());
+            serde_json::to_vec(&payload["tools"]).unwrap()
+        };
+        let mut history = vec![message(Role::User, "task", None)];
+        let short = tools_bytes(&history);
+
+        history.extend(tool_round("c1", "output", Some("r")));
+
+        assert_eq!(tools_bytes(&history), short);
+        assert_eq!(short, serde_json::to_vec(&tools).unwrap());
     }
 
     /// Providers are configured by their completions endpoint; the catalog is
@@ -1662,8 +1783,38 @@ mod tests {
         assert_eq!(usage.output_tokens, 56);
         // Absent details read as zero, not as an error: a provider that does
         // not report caching is not a protocol violation.
-        assert_eq!(usage.cached_input_tokens, 0);
+        assert_eq!(usage.cached_input_tokens, None);
         assert_eq!(usage.cache_write_tokens, 0);
+    }
+
+    #[test]
+    fn a_missing_cached_count_is_distinct_from_an_explicit_zero() {
+        for (details, expected) in [
+            ("", None),
+            (r#","prompt_tokens_details":null"#, None),
+            (r#","prompt_tokens_details":{}"#, None),
+            (r#","prompt_tokens_details":{"cache_write_tokens":4}"#, None),
+            (r#","prompt_tokens_details":{"cached_tokens":null}"#, None),
+            (r#","prompt_tokens_details":{"cached_tokens":0}"#, Some(0)),
+            (r#","prompt_tokens_details":{"cached_tokens":7}"#, Some(7)),
+        ] {
+            let mut parser = OpenAiParser::new();
+            let chunk = format!(
+                r#"{{"choices":[],"usage":{{"prompt_tokens":10,"completion_tokens":1{details}}}}}"#
+            );
+            let mut events = parser.parse_event(event(&chunk)).unwrap();
+            events.extend(parser.parse_event(event("[DONE]")).unwrap());
+            let usage = events
+                .iter()
+                .find_map(|e| match e {
+                    StreamEvent::Done { usage, .. } => usage.clone(),
+                    _ => None,
+                })
+                .expect("Done must carry usage");
+
+            assert_eq!(usage.cached_input_tokens, expected, "details {details:?}");
+            assert_eq!(usage.input_tokens, 10, "details {details:?}");
+        }
     }
 
     /// The nesting is the whole point, and it is easy to get wrong from a
@@ -1689,13 +1840,13 @@ mod tests {
             })
             .expect("stream must finish with Done")
             .expect("Done must carry usage");
-        assert_eq!(usage.cached_input_tokens, 128);
+        assert_eq!(usage.cached_input_tokens, Some(128));
         assert_eq!(usage.cache_write_tokens, 64);
         // Cached tokens are a *share of* the prompt tokens, not additional to
         // them. Asserting this pins the interpretation: a reader who assumed
         // otherwise would double-count every cached request.
         assert_eq!(usage.input_tokens, 194);
-        assert!(usage.cached_input_tokens <= usage.input_tokens);
+        assert!(usage.cached_input_tokens <= Some(usage.input_tokens));
     }
 
     /// `audio_tokens` is real and unread. A details object carrying only fields
@@ -1719,7 +1870,7 @@ mod tests {
             .expect("stream must finish with Done")
             .expect("an unfamiliar details field must not discard the usage");
         assert_eq!(usage.input_tokens, 10);
-        assert_eq!(usage.cached_input_tokens, 0);
+        assert_eq!(usage.cached_input_tokens, None);
     }
 
     #[test]
@@ -1801,9 +1952,9 @@ mod tests {
         payload
     }
 
-    /// The full matrix, because every cell of it shipped as a 400 at some
-    /// point: the wire spelling is the model's, and the absence of a choice is
-    /// an absent key rather than a level called "none".
+    /// The full matrix, because a wrong cell is a 400: the wire spelling is the
+    /// model's, and the absence of a choice is an absent key rather than a level
+    /// called "none".
     #[test]
     fn the_reasoning_parameter_matches_the_models_spelling() {
         assert_eq!(
@@ -1816,9 +1967,8 @@ mod tests {
         );
     }
 
-    /// This is the regression. `"none"` is not a reasoning level; endpoints
-    /// that accept only `low|medium|high` answered 400 to it, and Pluto sent
-    /// it on every request where the user had expressed no preference.
+    /// `"none"` is not a reasoning level: endpoints that accept only
+    /// `low|medium|high` answer 400 to it, so no preference must send no key.
     #[test]
     fn no_selected_effort_omits_the_key_rather_than_sending_none() {
         for style in [ReasoningStyle::Nested, ReasoningStyle::Flat] {

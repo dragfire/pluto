@@ -274,7 +274,7 @@ impl TranscriptPlacement {
     /// [`Self::hidden`] answers for the coverage that already exists, which is one
     /// frame too late for a preflight: a frame that grows an overlay over band
     /// rows *and* appends cement in the same render creates the coverage and the
-    /// eviction together, and a check that asked the old count saw none. This is
+    /// eviction together, and a check that asks the old count sees none. This is
     /// [`Self::covered_above`]'s arithmetic without its mutation, so the two
     /// cannot disagree about which rows a block hides.
     fn hidden_after(&self, top: u16, previous_top: u16) -> usize {
@@ -301,8 +301,8 @@ impl TranscriptPlacement {
 /// live block down over rows the shell still occupies. A count of four says
 /// nothing on its own about whether those four rows are still there — the append
 /// band may have banked them long ago, leaving blanks a filtered overlay left
-/// behind. Banking those, or reserving a row for one, is the padding defect this
-/// all started from.
+/// behind. Banking those, or reserving a row for one, puts padding into native
+/// history.
 ///
 /// It only ever falls, by three rules. Every scroll of the band takes rows off
 /// its top, and the shell's are the topmost. A purge erases the display, so all
@@ -392,9 +392,9 @@ impl<B: Backend> FrameDriver<B> {
     /// Callers must not pass `RenderIntent::ResizeReflow` here. A reconstruction
     /// replaces native history, so the caller that owns the replay policy issues
     /// it through `render_reflow_with_emission`; a debug assertion checks this
-    /// requirement. This method used to promote an ordinary update into a
-    /// reconstruction after a resize, making the driver a second reconstruction
-    /// owner with a row cap of its own.
+    /// requirement. The driver must not promote an ordinary update into a
+    /// reconstruction after a resize: that would make it a second
+    /// reconstruction owner with a row cap of its own.
     pub fn render_with_intent(
         &mut self,
         frame: &RenderFrame,
@@ -761,7 +761,7 @@ impl<B: Backend> FrameDriver<B> {
         // native scrollback already holds.
         //
         // The driver counts that rather than inferring it. `Coverage` and
-        // `old_area.y` were both proxies and both wrong once cement is banked
+        // `old_area.y` are both proxies, and both wrong once cement is banked
         // through the band above an overlay, which puts a row in history while
         // the canonical frame still carries it — redrawing it then shows it
         // twice. `None` means scrollback holds a sequence these rows cannot
@@ -1184,7 +1184,7 @@ impl<B: Backend> FrameDriver<B> {
                 // `shell_rows` is the bound that decides this: "above the
                 // run" is not the same as "the shell's", because filtering an
                 // overlay leaves blank rows above the run too, and banking
-                // those is the padding defect this plan started from.
+                // those would put padding into native history.
                 //
                 // `run_start` is kept as a second bound rather than trusted as
                 // the first. The shell's rows always sit above the transcript's,
@@ -1370,8 +1370,8 @@ impl<B: Backend> FrameDriver<B> {
             self.backend.write(line)?;
         }
 
-        // 3. A taller predecessor leaves rows below the new body that the
-        //    display-wide erase used to take. Walk down over exactly those rows
+        // 3. A taller predecessor leaves rows below the new body that nothing
+        //    above has erased. Walk down over exactly those rows
         //    and erase each, then step back so the caret park below is measured
         //    from the last body row. The walk cannot scroll: every row it steps
         //    onto is one the previous block already occupied on screen.
@@ -1692,9 +1692,8 @@ mod tests {
 
     // One frame that both grows the overlay over band rows and appends cement.
     // The coverage and the eviction are created together, so a preflight that
-    // asked what was *already* hidden saw nothing and drew it: `c10` left the
-    // display without reaching scrollback while `c11` was banked behind `c09`,
-    // putting native history out of canonical order permanently.
+    // asks what is *already* hidden would see nothing and draw it, putting
+    // native history out of canonical order permanently.
     #[test]
     fn a_frame_that_covers_and_appends_at_once_is_refused_before_any_output() {
         let size = Size::new(40, 6);
@@ -2125,8 +2124,8 @@ mod tests {
 
     // Filtering an overlay leaves blank rows above the run, and a repaint that
     // treated everything above it as the shell's would scroll those into
-    // scrollback — one blank per cycle, which is the padding defect this all
-    // started from. Only `[0, shell_floor)` was ever the shell's.
+    // scrollback, one blank per cycle. Only `[0, shell_floor)` was ever the
+    // shell's.
     #[test]
     fn a_repaint_after_filtering_banks_no_blank_padding() {
         let size = Size::new(40, 8);
@@ -2305,12 +2304,9 @@ mod tests {
     }
 
     // The startup floor records where startup happened and never moves, so it
-    // goes on naming four rows long after the append band has banked all four.
-    // Filtering an overlay then leaves the band full of blanks, and a lift
-    // measured against the floor scrolls those into scrollback behind the real
-    // shell output — four blank rows for one appended cement row.
-    //
-    // What the lift needs is what remains, which is what `ShellRows` tracks.
+    // goes on naming rows the append band has already banked. A lift measured
+    // against it would scroll the blanks a filtered overlay leaves there into
+    // scrollback. The lift needs what remains, which `ShellRows` tracks.
     #[test]
     fn a_repaint_banks_no_padding_once_the_shell_rows_are_already_gone() {
         let size = Size::new(40, 8);
@@ -3247,7 +3243,7 @@ mod tests {
         assert!(driver.placement.canonical_offset().is_some());
     }
 
-    // The accounting spec, contributed in review. Each of these reproduces a
+    // The accounting spec. Each of these reproduces a
     // way the eviction count diverges from what native scrollback holds; the
     // count is what the restore indexes the transcript by, so a divergence is
     // a lost or duplicated row.
@@ -3916,13 +3912,12 @@ mod tests {
     // The placement, checked against the terminal and the canonical frame —
     // never against the sites that maintain it. Anything that scrolls the main
     // buffer moves rows between the three states, so agreeing with the sites
-    // that bank deliberately makes it a proxy again, which is how `Coverage`
-    // and `old_area.y` were both wrong.
+    // that bank deliberately would only make this a proxy.
     //
     // Both counts name *rows*, not lengths. A count that is right about how
     // many and wrong about which passes a length comparison and then loses the
-    // transcript at the next restore, which is exactly how the geometry-derived
-    // candidate failed; comparing the rows themselves is what rules that out.
+    // transcript at the next restore; comparing the rows themselves is what
+    // rules that out.
     // Blank cement rows are kept on both sides, so they cannot be mistaken for
     // shell rows or for pane padding.
     fn assert_placement_matches_terminal(
@@ -4268,9 +4263,9 @@ mod tests {
         );
     }
 
-    // A palette shorter than the pane still grows the live block, and the
-    // transcript above it was scrolled into native history to make room — for
-    // a surface that is about to close and give the room back.
+    // A palette shorter than the pane still grows the live block, but the
+    // transcript above it must not be scrolled into native history to make
+    // room for a surface that is about to close and give the room back.
     #[test]
     fn an_overlay_shorter_than_the_pane_does_not_scroll_the_transcript_away() {
         fn cement(index: u64) -> RenderLine {
@@ -4347,8 +4342,7 @@ mod tests {
     // found it on, and lose or duplicate nothing.
     //
     // This does not show the saved anchor is what achieves that. Replacing it
-    // with `None` passes here and everywhere else; see the Phase 4 finding in
-    // `docs/plans/done/RENDER_COORDINATION_STATE_MACHINE.md`.
+    // with `None` passes here and everywhere else.
     #[test]
     fn a_shorter_overlay_returns_the_live_block_to_the_row_it_covered() {
         fn cement(index: u64) -> RenderLine {

@@ -9,7 +9,12 @@ use crate::config::RetryConfig;
 use crate::config::{CompactionMode, ReasoningEffort};
 use crate::providers::{LlmProvider, LlmProviderRegistry, LlmRequestOptions};
 use crate::tools::ApprovalPolicy;
-use crate::tools::ToolRegistry;
+use crate::tools::{FilteredToolView, ToolRegistry};
+
+pub(super) fn snapshot_of(agent: &str, view: &FilteredToolView<'_>) -> AgentCapabilitySnapshot {
+    AgentCapabilitySnapshot::new(agent, view.exposed_names().map(str::to_string).collect())
+}
+
 /// The live behavior identity: which agent definition, running on which model.
 ///
 /// One type rather than two fields so the pair cannot drift. Resolving an agent
@@ -129,7 +134,8 @@ impl AgentRunner {
             .clone()
     }
 
-    /// Resolve a selection without applying it.
+    /// Resolve a selection without applying it, rejecting one whose requests
+    /// could not fit its model window unless the active one is oversized too.
     ///
     /// Separate from [`apply`] so a caller can reject a bad target at the moment
     /// the user asks, rather than at some later boundary where the error has no
@@ -140,7 +146,9 @@ impl AgentRunner {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        self.resolve_with_snapshot(selection, &snapshot)
+        let active = self.resolve_with_snapshot(selection, &snapshot)?;
+        self.check_switch(active.spec.as_ref())?;
+        Ok(active)
     }
 
     /// Hot-swap the live selection, taking effect on the next LLM call.
@@ -163,10 +171,9 @@ impl AgentRunner {
     }
 
     pub(super) fn capability_snapshot(&self, spec: &dyn Agent) -> AgentCapabilitySnapshot {
-        AgentCapabilitySnapshot::new(
+        snapshot_of(
             spec.name(),
-            self.tools
-                .exposed_tool_names(|name| spec.allowed_tools().is_allowed(name)),
+            &FilteredToolView::new(&self.tools, &spec.allowed_tools()),
         )
     }
 
@@ -284,7 +291,7 @@ impl AgentRunner {
             Ok(()) => AgentEvent::ModelSwitchAccepted {
                 id: id.to_string(),
                 reasoning_effort,
-                context_tokens: self.spec().context_window_tokens().unwrap_or(0),
+                context_tokens: self.spec().automatic_budget_inputs().0,
             },
             Err(error) => AgentEvent::ModelSwitchRejected {
                 id: id.to_string(),

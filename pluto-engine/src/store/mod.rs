@@ -123,10 +123,40 @@ impl From<sqlx::migrate::MigrateError> for HistoryError {
 
 pub type Result<T> = std::result::Result<T, HistoryError>;
 
-/// Both encodings are renamed together on purpose. `sqlx` was lowercasing while
-/// serde defaulted to the variant names, so rows written through one path could
-/// not be read through the other: a store that predates this holds `"User"` and
-/// fails to decode with `invalid value "\"User\"" for enum Role`.
+/// The serialized form of a message run, for byte comparisons.
+#[cfg(test)]
+pub(crate) fn msg_bytes(messages: &[Message]) -> Vec<u8> {
+    serde_json::to_vec(messages).expect("messages serialize")
+}
+
+/// The index of the first message of `previous` that `next` does not repeat
+/// byte for byte, or `None` when `next` starts with all of `previous`.
+#[cfg(test)]
+pub(crate) fn first_divergence(previous: &[Message], next: &[Message]) -> Option<usize> {
+    previous.iter().enumerate().find_map(|(index, message)| {
+        let same = next.get(index).is_some_and(|other| {
+            msg_bytes(std::slice::from_ref(message)) == msg_bytes(std::slice::from_ref(other))
+        });
+        (!same).then_some(index)
+    })
+}
+
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn assert_extends(previous: &[Message], next: &[Message], context: &str) {
+    if let Some(index) = first_divergence(previous, next) {
+        panic!(
+            "{context}: message {index} of {} is not repeated\n  sent before: {:?}\n  sent now:    {:?}",
+            previous.len(),
+            previous[index],
+            next.get(index),
+        );
+    }
+}
+
+/// Serde and `sqlx` carry separate encodings and MUST be renamed together, or
+/// rows written through one path cannot be read through the other. A row stored
+/// as `"User"` fails to decode.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
 #[serde(rename_all = "lowercase")]
 #[sqlx(type_name = "TEXT", rename_all = "lowercase")]
@@ -360,6 +390,46 @@ pub enum HistoryEntry {
         covers_through_id: MessageId,
         content: String,
     },
+    /// Text for the model that belongs to the tool result just before it, kept
+    /// apart so replaying a transcript never renders it.
+    Attachment {
+        tool_call_id: ToolCallId,
+        content: String,
+    },
+}
+
+/// Between a tool result and its attachment in the flattened message.
+pub(crate) const ATTACHMENT_SEPARATOR: &str = "\n\n";
+
+/// Entries as provider messages, each attachment folded into its result.
+pub(crate) fn flatten(entries: impl IntoIterator<Item = HistoryEntry>) -> Vec<Message> {
+    let mut messages: Vec<Message> = Vec::new();
+    for entry in entries {
+        match entry {
+            HistoryEntry::Attachment {
+                tool_call_id,
+                content,
+            } => match messages
+                .last_mut()
+                .filter(|message| message.tool_call_id.as_deref() == Some(tool_call_id.as_str()))
+            {
+                Some(result) => {
+                    result.content.push_str(ATTACHMENT_SEPARATOR);
+                    result.content.push_str(&content);
+                }
+                None => tracing::warn!(
+                    tool_call_id = %tool_call_id.as_str(),
+                    "dropping an attachment whose tool result is missing"
+                ),
+            },
+            entry @ (HistoryEntry::Message(_)
+            | HistoryEntry::ToolCancelled { .. }
+            | HistoryEntry::TurnInterrupted { .. }
+            | HistoryEntry::AgentTransition { .. }
+            | HistoryEntry::Summary { .. }) => messages.push(entry.into_message()),
+        }
+    }
+    messages
 }
 
 impl HistoryEntry {
@@ -399,6 +469,18 @@ impl HistoryEntry {
                 role: Role::System,
                 content,
                 tool_call_id: None,
+                tool_calls: Vec::new(),
+                reasoning: None,
+                tool_status: None,
+            },
+            // Only reached alone; `flatten` folds it into its result.
+            Self::Attachment {
+                tool_call_id,
+                content,
+            } => Message {
+                role: Role::Tool,
+                content,
+                tool_call_id: Some(tool_call_id.as_str().to_string()),
                 tool_calls: Vec::new(),
                 reasoning: None,
                 tool_status: None,
@@ -468,7 +550,7 @@ impl CompactedHistory {
                 .into_message(),
             );
         }
-        messages.extend(self.tail.into_iter().map(HistoryEntry::into_message));
+        messages.extend(flatten(self.tail));
         messages
     }
 }
@@ -994,14 +1076,21 @@ pub(crate) trait HistoryStore: Send + Sync {
     /// states everything twice. Callers that want the compacted shape ask for
     /// it by name through [`Self::load_compacted`].
     async fn load_history(&self, session_id: &str) -> Result<Vec<Message>> {
-        Ok(self
-            .load_entries(session_id)
-            .await?
-            .into_iter()
-            .filter(|entry| !entry.is_summary())
-            .map(HistoryEntry::into_message)
-            .collect())
+        let entries = self.load_entries(session_id).await?;
+        Ok(flatten(
+            entries.into_iter().filter(|entry| !entry.is_summary()),
+        ))
     }
+
+    /// Saves a tool result together with the attachment the model reads after
+    /// it, both or neither.
+    async fn save_attached_result(
+        &self,
+        session_id: &str,
+        result: Message,
+        tool_call_id: &ToolCallId,
+        attachment: &str,
+    ) -> Result<()>;
 
     /// The active checkpoint, the prompts pinned out of the span it covers, and
     /// the entries it does not cover.

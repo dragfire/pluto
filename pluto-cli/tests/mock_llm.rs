@@ -324,8 +324,7 @@ fn a_request_past_the_end_of_the_recording_still_terminates() {
 }
 
 /// Every mutating tool is neutered by default, so replaying an old session
-/// cannot rewrite the current working tree. One recorded session carries 56
-/// `edit_file` calls aimed at files as they were weeks ago.
+/// cannot rewrite the current working tree.
 #[test]
 fn recorded_bash_commands_are_tamed_by_default() {
     let directory = tempfile::tempdir().unwrap();

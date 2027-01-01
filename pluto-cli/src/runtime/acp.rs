@@ -8,8 +8,9 @@ use pluto_engine::config::EngineConfig;
 use pluto_engine::history::History;
 
 use super::bootstrap;
+use super::end_signals::EndSignals;
 use crate::config::{agent_arg, agent_file_arg, model_arg};
-use crate::paths::StateLayout;
+use crate::paths::{HostPaths, StateLayout};
 use crate::state::CliState;
 
 #[derive(Debug, Default)]
@@ -19,15 +20,17 @@ struct AcpArgs {
     model: Option<String>,
     context_limit: Option<u32>,
     yolo: bool,
+    trust_project_mcp: bool,
     verbose: bool,
     help: bool,
 }
 
-pub async fn run(args: &[String]) -> Result<()> {
+/// Returns the exit status.
+pub async fn run(args: &[String]) -> Result<i32> {
     let parsed = parse_args(args)?;
     if parsed.help {
         print_help();
-        return Ok(());
+        return Ok(0);
     }
 
     dotenv().ok();
@@ -80,8 +83,10 @@ pub async fn run(args: &[String]) -> Result<()> {
         .unwrap_or_else(|| config.active_model().to_string());
     let context_limit = parsed.context_limit.or(cli_config.ui.context_limit);
     let history = Arc::new(History::connect(layout.db()).await?);
+    let host_paths = HostPaths::from_home()?;
 
-    pluto_acp::serve(pluto_acp::AcpServeOptions {
+    let end_signals = EndSignals::listen(true);
+    let options = pluto_acp::AcpServeOptions {
         config,
         catalog,
         history,
@@ -89,10 +94,24 @@ pub async fn run(args: &[String]) -> Result<()> {
         active_model,
         context_limit,
         auto_approve: parsed.yolo,
+        trust_project_mcp: parsed.trust_project_mcp,
         models: model_descriptors,
         credentials,
-    })
-    .await
+        protected_roots: host_paths.protected_roots,
+        prompt_sources: host_paths.prompt_sources,
+    };
+    let stop = async {
+        end_signals.received().await;
+    };
+    let outcome = pluto_acp::serve(options, stop).await;
+    if let Some(signal) = end_signals.arrived() {
+        // A client that sends one may have closed its pipes already.
+        if let Err(error) = outcome {
+            tracing::warn!(%error, ?signal, "the connection failed before a signal");
+        }
+        return Ok(signal.exit_code());
+    }
+    outcome.map(|()| 0)
 }
 
 fn parse_args(args: &[String]) -> Result<AcpArgs> {
@@ -103,6 +122,7 @@ fn parse_args(args: &[String]) -> Result<AcpArgs> {
         match flag.as_str() {
             "--help" | "-h" => parsed.help = true,
             "--yolo" => parsed.yolo = true,
+            "--trust-project-mcp" => parsed.trust_project_mcp = true,
             "--verbose" => parsed.verbose = true,
             "--agent" | "--agent-file" | "--model" | "--context-limit" => {
                 let value = args
@@ -157,13 +177,14 @@ fn parse_context_limit(value: &str) -> Result<u32> {
 
 fn print_help() {
     println!(
-        "Usage: pluto acp [--agent NAME] [--agent-file PATH] [--model ID] [--context-limit TOKENS] [--yolo] [--verbose]"
+        "Usage: pluto acp [--agent NAME] [--agent-file PATH] [--model ID] [--context-limit TOKENS] [--yolo] [--trust-project-mcp] [--verbose]"
     );
     println!();
     println!("Runs the Agent Client Protocol server over stdin/stdout.");
-    println!(
-        "Prompt input accepts text and file resource links; MCP servers and additional directories are unsupported."
-    );
+    println!("Session requests can include stdio or HTTP MCP servers and additional directories.");
+    println!("References such as ${{env:NAME}} in what the client sends are not expanded.");
+    println!("Other MCP servers come from ~/.pluto/config.toml and each session's cwd/.mcp.json.");
+    println!("Those of .mcp.json need --trust-project-mcp, which is independent of --yolo.");
 }
 
 #[cfg(test)]
@@ -191,5 +212,18 @@ mod tests {
                 .context_limit,
             Some(32_000)
         );
+    }
+
+    #[test]
+    fn trust_project_mcp_is_valueless_and_independent_of_yolo() {
+        let parsed = parse_args(&args(&["--trust-project-mcp", "--agent", "build"]))
+            .expect("valid trust flag");
+        assert!(parsed.trust_project_mcp);
+        assert!(!parsed.yolo);
+        assert_eq!(parsed.agent.as_deref(), Some("build"));
+
+        let parsed = parse_args(&args(&["--yolo"])).expect("valid yolo flag");
+        assert!(parsed.yolo);
+        assert!(!parsed.trust_project_mcp);
     }
 }

@@ -10,6 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use pluto_engine::history::WorkspaceKey;
@@ -32,6 +33,16 @@ pub struct CliState {
     /// the file has a stable key order and a diff of it means something.
     #[serde(default)]
     pub last_agent_by_workspace: BTreeMap<String, String>,
+    /// Project MCP approvals, scoped to the canonical workspace and server.
+    #[serde(default, deserialize_with = "deserialize_project_trust")]
+    pub mcp_project_trust: BTreeMap<String, BTreeMap<String, ProjectTrustEntry>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProjectTrustEntry {
+    pub fingerprint: String,
+    pub approved_at_unix: u64,
 }
 
 impl CliState {
@@ -85,6 +96,41 @@ impl CliState {
             .map(String::as_str)
     }
 
+    /// The stored approval only counts while it is a valid fingerprint.
+    pub fn mcp_project_fingerprint(&self, workspace: &Path, name: &str) -> Option<&str> {
+        self.mcp_project_trust
+            .get(&workspace_key(workspace))?
+            .get(name)
+            .filter(|entry| valid_fingerprint(&entry.fingerprint))
+            .map(|entry| entry.fingerprint.as_str())
+    }
+
+    pub(crate) fn record_mcp_project_trust(
+        path: &Path,
+        workspace: &str,
+        updates: &[(String, String)],
+    ) -> Result<()> {
+        let approved_at_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .context("system clock is before the Unix epoch")?
+            .as_secs();
+        persist_operation(path, |state| {
+            let servers = state
+                .mcp_project_trust
+                .entry(workspace.to_string())
+                .or_default();
+            for (name, fingerprint) in updates {
+                servers.insert(
+                    name.clone(),
+                    ProjectTrustEntry {
+                        fingerprint: fingerprint.clone(),
+                        approved_at_unix,
+                    },
+                );
+            }
+        })
+    }
+
     /// In-memory only. Persisting is [`Self::record_model`]; this exists for
     /// the session's own view and for building a state value in a test.
     pub fn touch_model(&mut self, id: &str) {
@@ -128,8 +174,61 @@ fn persist_operation(path: &Path, apply: impl FnOnce(&mut CliState)) -> Result<(
 /// Delegates to the engine's [`WorkspaceKey`] so this file and the session store
 /// cannot drift into two different answers for "is this the same workspace?" —
 /// they keyed the same directory two ways before the type existed.
-fn workspace_key(workspace: &Path) -> String {
+pub(crate) fn workspace_key(workspace: &Path) -> String {
     WorkspaceKey::new(workspace).to_string()
+}
+
+fn valid_fingerprint(fingerprint: &str) -> bool {
+    fingerprint.len() == 64
+        && fingerprint
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn deserialize_project_trust<'de, D>(
+    deserializer: D,
+) -> std::result::Result<BTreeMap<String, BTreeMap<String, ProjectTrustEntry>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = toml::Value::deserialize(deserializer)?;
+    let Some(workspaces) = raw.as_table() else {
+        return Ok(BTreeMap::new());
+    };
+    let mut parsed = BTreeMap::new();
+    for (workspace, raw_servers) in workspaces {
+        let Some(raw_servers) = raw_servers.as_table() else {
+            continue;
+        };
+        let mut servers = BTreeMap::new();
+        for (name, raw_entry) in raw_servers {
+            let Some(entry) = raw_entry.as_table() else {
+                continue;
+            };
+            let Some(fingerprint) = entry.get("fingerprint").and_then(toml::Value::as_str) else {
+                continue;
+            };
+            let approved_at_unix = match entry.get("approved_at_unix") {
+                None => 0,
+                Some(toml::Value::Integer(value)) => match u64::try_from(*value) {
+                    Ok(value) => value,
+                    Err(_) => continue,
+                },
+                _ => continue,
+            };
+            servers.insert(
+                name.clone(),
+                ProjectTrustEntry {
+                    fingerprint: fingerprint.to_string(),
+                    approved_at_unix,
+                },
+            );
+        }
+        if !servers.is_empty() {
+            parsed.insert(workspace.clone(), servers);
+        }
+    }
+    Ok(parsed)
 }
 
 fn touch(list: &mut Vec<String>, value: &str) {
@@ -192,14 +291,14 @@ mod tests {
         assert_eq!(loaded.last_agent(dir.path()), Some("reviewer"));
     }
 
-    /// F06/R13. Two sessions load the file, then each records a selection for
-    /// its own project. Writing the session's whole snapshot meant the second
-    /// write carried the first session's *stale* `last_agent_by_workspace` and
-    /// erased the other project's mapping — changing what its next launch
-    /// opened on. Atomic rename cannot merge two snapshots, and neither can a
-    /// lock around writing one.
+    /// Two sessions load the file, then each records a selection for its own
+    /// project. Writing the session's whole snapshot would carry the first
+    /// session's *stale* `last_agent_by_workspace` in the second write and
+    /// erase the other project's mapping — changing what its next launch opens
+    /// on. Atomic rename cannot merge two snapshots, and neither can a lock
+    /// around writing one.
     ///
-    /// Two `CliState` values rather than two processes on purpose: the defect
+    /// Two `CliState` values rather than two processes on purpose: the hazard
     /// is the staleness of the snapshot, not a race for the file, and the
     /// cross-process locking `persist::update` provides has its own test in
     /// the engine. The writes here need not even overlap to lose the mapping.
@@ -294,5 +393,132 @@ mod tests {
     fn a_missing_state_file_loads_as_empty() {
         let loaded = CliState::load(Path::new("/nonexistent/pluto/state.toml"));
         assert!(loaded.recent_models.is_empty());
+    }
+
+    #[test]
+    fn project_trust_updates_from_two_writers_keep_each_others_servers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state.toml");
+        let first_workspace = tempfile::tempdir().expect("first workspace");
+        let second_workspace = tempfile::tempdir().expect("second workspace");
+        let first_key = workspace_key(first_workspace.path());
+        let second_key = workspace_key(second_workspace.path());
+
+        CliState::record_mcp_project_trust(&path, &first_key, &[("docs".into(), "a".repeat(64))])
+            .expect("first approval");
+        CliState::record_mcp_project_trust(
+            &path,
+            &first_key,
+            &[
+                ("search".into(), "b".repeat(64)),
+                ("docs".into(), "c".repeat(64)),
+            ],
+        )
+        .expect("second writer approval");
+        CliState::record_mcp_project_trust(
+            &path,
+            &second_key,
+            &[("search".into(), "d".repeat(64))],
+        )
+        .expect("other workspace approval");
+
+        let loaded = CliState::load(&path);
+        let first_fingerprint = "c".repeat(64);
+        let search_fingerprint = "b".repeat(64);
+        let second_fingerprint = "d".repeat(64);
+        assert_eq!(
+            loaded.mcp_project_fingerprint(first_workspace.path(), "docs"),
+            Some(first_fingerprint.as_str())
+        );
+        assert_eq!(
+            loaded.mcp_project_fingerprint(first_workspace.path(), "search"),
+            Some(search_fingerprint.as_str())
+        );
+        assert_eq!(
+            loaded.mcp_project_fingerprint(second_workspace.path(), "search"),
+            Some(second_fingerprint.as_str())
+        );
+    }
+
+    #[test]
+    fn concurrent_project_trust_writers_keep_each_others_servers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state.toml");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let workspace_key = workspace_key(workspace.path());
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+        let writers =
+            [("docs", "a".repeat(64)), ("search", "b".repeat(64))].map(|(name, fingerprint)| {
+                let path = path.clone();
+                let workspace_key = workspace_key.clone();
+                let barrier = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    CliState::record_mcp_project_trust(
+                        &path,
+                        &workspace_key,
+                        &[(name.to_string(), fingerprint)],
+                    )
+                    .expect("record approval");
+                })
+            });
+        barrier.wait();
+        for writer in writers {
+            writer.join().expect("writer");
+        }
+
+        let loaded = CliState::load(&path);
+        let docs_fingerprint = "a".repeat(64);
+        let search_fingerprint = "b".repeat(64);
+        assert_eq!(
+            loaded.mcp_project_fingerprint(workspace.path(), "docs"),
+            Some(docs_fingerprint.as_str())
+        );
+        assert_eq!(
+            loaded.mcp_project_fingerprint(workspace.path(), "search"),
+            Some(search_fingerprint.as_str())
+        );
+    }
+
+    #[test]
+    fn invalid_and_malformed_project_trust_entries_do_not_corrupt_other_state() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state.toml");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let workspace_key = workspace_key(workspace.path());
+        let valid = "a".repeat(64);
+        std::fs::write(
+            &path,
+            format!(
+                "recent_models = [\"saved\"]\n\n[mcp_project_trust.\"{workspace_key}\"]\ngood = {{ fingerprint = \"{valid}\", approved_at_unix = 7 }}\ninvalid_fingerprint = {{ fingerprint = \"{}\", approved_at_unix = 8 }}\nwrong_shape = 9\nwrong_time = {{ fingerprint = \"{}\", approved_at_unix = \"later\" }}\n",
+                "A".repeat(64),
+                "b".repeat(64),
+            ),
+        )
+        .expect("write state");
+
+        let loaded = CliState::load(&path);
+        assert_eq!(loaded.recent_models, ["saved"]);
+        let servers = &loaded.mcp_project_trust[&workspace_key];
+        assert!(servers.contains_key("good"));
+        assert!(!servers.contains_key("wrong_shape"));
+        assert!(!servers.contains_key("wrong_time"));
+        assert_eq!(
+            loaded.mcp_project_fingerprint(workspace.path(), "good"),
+            Some(valid.as_str())
+        );
+        assert_eq!(
+            loaded.mcp_project_fingerprint(workspace.path(), "invalid_fingerprint"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_corrupt_state_file_approves_no_project_server() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state.toml");
+        std::fs::write(&path, "[mcp_project_trust\n").expect("write corrupt state");
+        let loaded = CliState::load(&path);
+        assert!(loaded.mcp_project_trust.is_empty());
     }
 }

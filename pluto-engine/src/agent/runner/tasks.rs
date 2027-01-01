@@ -6,11 +6,15 @@ use std::time::Duration;
 use futures::StreamExt;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use super::AgentRunner;
+use super::approval::PlannedRequirements;
 use super::compaction::CompactionAttempt;
+use super::frame::{HistoryBound, RequestFrame};
 use super::turn::record_source_model_request;
 use super::turn::record_source_response;
+use crate::access::ExternalAccessMode;
 use crate::agent::budget::BudgetKind;
 use crate::agent::budget::SharedTokenCeiling;
 use crate::agent::child::ChildTerminalCause;
@@ -21,15 +25,16 @@ use crate::agent::protocol::{
 use crate::agent::{AgentError, Result};
 use crate::config::CompactionMode;
 use crate::context::{
-    BYTES_PER_TOKEN, ContextAssembler, ResolvedHistoryBudget, explicit_context_limit_tokens,
-    message_bytes, plain_message_bytes, system_message,
+    BYTES_PER_TOKEN, ContextAssembler, explicit_context_limit_tokens, message_bytes,
 };
 use crate::history::MessageId;
 use crate::history::ToolCallOccurrence;
 use crate::history::{History, Message, Role};
 use crate::identity::OperationId;
-use crate::providers::{ProviderError, ProviderTimeoutPhase, StreamEvent, ToolCall};
+use crate::instructions::Attachment;
+use crate::providers::{ProviderError, ProviderTimeoutPhase, StreamEvent, ToolCall, ToolCallId};
 use crate::store::HistoryStore as _;
+use crate::tools::{FilteredToolView, TouchedFile};
 use std::sync::Mutex;
 /// File-producing tool calls can stream thousands of argument fragments. A
 /// heartbeat keeps the frontend's volatile preparation state fresh without
@@ -58,6 +63,7 @@ impl AgentRunner {
         let LlmTaskControls {
             model_silence_timeout,
             attempts,
+            requirements,
             token_ceiling,
             source_usage,
         } = controls;
@@ -74,67 +80,37 @@ impl AgentRunner {
                         ))
                     })?;
                 let spec = this.spec();
-                let allowed_tools = spec.allowed_tools();
-                let schemas = this
-                    .tools
-                    .schemas_matching(|name| allowed_tools.is_allowed(name));
-                let capabilities = this.capability_snapshot(spec.as_ref());
                 let plan = this.execution_context.plan_handle().for_prompt();
-                let system_bytes = plain_message_bytes(&system_message(
-                    spec.system_prompt(),
-                    this.execution_context.workspace_root(),
-                    &capabilities,
-                ));
-                let schema_bytes = serde_json::to_vec(&schemas)
-                    .map_err(|error| {
-                        AgentError::Configuration(format!(
-                            "unable to size tool schemas: {error}"
-                        ))
-                    })?
-                    .len();
-                let plan_bytes = plan
-                    .as_ref()
-                    .map_or(0, |plan| plain_message_bytes(plan));
-                let overhead_bytes = system_bytes
-                    .saturating_add(schema_bytes)
-                    .saturating_add(plan_bytes);
                 let mode = this.compaction_mode();
-                let resolved = spec.resolved_history_budget();
+                let RequestFrame {
+                    schemas,
+                    system_message,
+                    system_bytes,
+                    schema_bytes,
+                    plan_bytes,
+                    overhead_bytes,
+                    bound,
+                } = this.request_frame(spec.as_ref(), plan.as_deref(), mode)?;
+                let (context_tokens, max_output_tokens) = spec.automatic_budget_inputs();
+                let context_window_tokens = Some(context_tokens);
                 let mut automatic_sizing = None;
-                let mut context_window_tokens = spec.context_window_tokens();
                 let mut advertised_output_tokens = None;
                 let budget_source;
-                let budget = match resolved {
-                    ResolvedHistoryBudget::Explicit(bytes) => {
+                let budget = match bound {
+                    HistoryBound::Explicit(bytes) => {
                         budget_source = ContextBudgetSource::Explicit;
                         Some(bytes)
                     }
-                    ResolvedHistoryBudget::Automatic {
-                        context_tokens,
-                        max_output_tokens,
-                    } => {
-                        context_window_tokens = Some(context_tokens);
+                    HistoryBound::Automatic(sizing) => {
                         advertised_output_tokens = max_output_tokens;
-                        if mode.bounds_history() {
-                            let sizing = ResolvedHistoryBudget::automatic_sizing(
-                                context_tokens,
-                                max_output_tokens,
-                                system_bytes,
-                                schema_bytes,
-                                plan_bytes,
-                            )
-                            .ok_or_else(|| {
-                                AgentError::Configuration(format!(
-                                    "model context window ({context_tokens} tokens) is too small after output and request overhead"
-                                ))
-                            })?;
-                            automatic_sizing = Some(sizing);
-                            budget_source = ContextBudgetSource::Automatic;
-                            Some(sizing.history_budget_bytes)
-                        } else {
-                            budget_source = ContextBudgetSource::Unbounded;
-                            None
-                        }
+                        automatic_sizing = Some(sizing);
+                        budget_source = ContextBudgetSource::Automatic;
+                        Some(sizing.history_budget_bytes)
+                    }
+                    HistoryBound::Unbounded => {
+                        advertised_output_tokens = max_output_tokens;
+                        budget_source = ContextBudgetSource::Unbounded;
+                        None
                     }
                 };
 
@@ -236,10 +212,13 @@ impl AgentRunner {
                 }))
                 .await?;
 
+                // Summarization keeps the exact budget; only the trim holds
+                // back the plan's reserved step.
+                let budget = automatic_sizing
+                    .map(|sizing| sizing.trim_budget_bytes)
+                    .or(budget);
                 let assembler = ContextAssembler {
-                    system_prompt: spec.system_prompt(),
-                    workspace_root: this.execution_context.workspace_root(),
-                    capabilities: &capabilities,
+                    system_message: &system_message,
                     budget,
                     plan,
                 };
@@ -264,7 +243,7 @@ impl AgentRunner {
                 // that matters for is a tools-layer question; the runner only
                 // ever hands over an id.
                 for call_id in &prepared.invalidated_calls {
-                    this.execution_context.forget_call(call_id);
+                    this.forget_call(call_id);
                 }
                 // A failed summarization and the trimming that replaced it are
                 // one event for the user: "compaction failed" without "and
@@ -287,10 +266,8 @@ impl AgentRunner {
                     && prepared.touched()
                         > this.trim_reported.swap(prepared.touched(), Ordering::Relaxed)
                 {
-                    // Silent trimming is what made a runaway session look like a
-                    // model problem: the agent kept re-reading files it had
-                    // already read, because the evidence had been dropped out
-                    // from under it and nothing said so.
+                    // Announce trimming: a silent trim looks like the model
+                    // re-reading files for no reason.
                     this.event_tx
                         .send(AgentEvent::Progress(prepared.notice(budget)))
                         .await?;
@@ -449,6 +426,18 @@ impl AgentRunner {
                                             .await?;
                                             return Err(error);
                                         }
+                                        if !this.plan_requirements(&calls, &requirements, &cancel_token).await {
+                                            save_assistant_turn(
+                                                this.history_store.as_ref(),
+                                                &session_id,
+                                                assistant_text,
+                                                reasoning_text,
+                                                Vec::new(),
+                                            )
+                                            .await?;
+                                            output.input(AgentInput::LlmCancelled).await?;
+                                            return Ok(());
+                                        }
                                         let produced_text = !assistant_text.is_empty();
                                         let response = assistant_text.clone();
                                         let issuing_message_id = save_assistant_turn(
@@ -458,6 +447,11 @@ impl AgentRunner {
                                             reasoning_text,
                                             calls.clone(),
                                         ).await?;
+                                        tokio::select! {
+                                            biased;
+                                            _ = cancel_token.cancelled() => {}
+                                            result = this.emit(AgentEvent::RequestUsageUnreported) => result?,
+                                        }
                                         output.input(AgentInput::LlmCompleted {
                                             calls,
                                             issuing_message_id,
@@ -530,29 +524,30 @@ impl AgentRunner {
                                                 output_tokens = usage.as_ref().map(|usage| usage.output_tokens),
                                                 "context request usage observation"
                                             );
-                                            if let Some(usage) = &usage {
-                                                let usage_event = this.emit(AgentEvent::StreamUsage {
+                                            let usage_event = this.emit(match &usage {
+                                                Some(usage) => AgentEvent::StreamUsage {
                                                     input_tokens: usage.input_tokens,
                                                     output_tokens: usage.output_tokens,
                                                     cached_input_tokens: usage.cached_input_tokens,
                                                     cache_write_tokens: usage.cache_write_tokens,
-                                                });
-                                                tokio::select! {
-                                                    biased;
-                                                    _ = cancel_token.cancelled() => {
-                                                        save_assistant_turn(
-                                                            this.history_store.as_ref(),
-                                                            &session_id,
-                                                            assistant_text.clone(),
-                                                            reasoning_text.clone(),
-                                                            calls.clone(),
-                                                        )
-                                                        .await?;
-                                                        input_tx.send(AgentInput::LlmCancelled).await?;
-                                                        return Ok::<(), AgentError>(());
-                                                    }
-                                                    result = usage_event => result?,
+                                                },
+                                                None => AgentEvent::RequestUsageUnreported,
+                                            });
+                                            tokio::select! {
+                                                biased;
+                                                _ = cancel_token.cancelled() => {
+                                                    save_assistant_turn(
+                                                        this.history_store.as_ref(),
+                                                        &session_id,
+                                                        assistant_text.clone(),
+                                                        reasoning_text.clone(),
+                                                        calls.clone(),
+                                                    )
+                                                    .await?;
+                                                    input_tx.send(AgentInput::LlmCancelled).await?;
+                                                    return Ok::<(), AgentError>(());
                                                 }
+                                                result = usage_event => result?,
                                             }
                                             if let Err(error) = this.validate_model_tool_calls(&calls) {
                                                 save_assistant_turn(
@@ -564,6 +559,18 @@ impl AgentRunner {
                                                 )
                                                 .await?;
                                                 return Err(error);
+                                            }
+                                            if !this.plan_requirements(&calls, &requirements, &cancel_token).await {
+                                                save_assistant_turn(
+                                                    this.history_store.as_ref(),
+                                                    &session_id,
+                                                    assistant_text,
+                                                    reasoning_text,
+                                                    Vec::new(),
+                                                )
+                                                .await?;
+                                                output.input(AgentInput::LlmCancelled).await?;
+                                                return Ok(());
                                             }
                                             let produced_text = !assistant_text.is_empty();
                                             let response = assistant_text.clone();
@@ -672,6 +679,35 @@ impl AgentRunner {
         })
     }
 
+    /// Looks up what each of `calls` needs, for the actor to decide on. Returns
+    /// `false` as soon as the turn is cancelled, without waiting for a file
+    /// system.
+    ///
+    /// Only where a tool looks up paths for this. Elsewhere the actor asks the
+    /// tools itself, which takes no input or output.
+    async fn plan_requirements(
+        &self,
+        calls: &[ToolCall],
+        requirements: &PlannedRequirements,
+        cancel: &CancellationToken,
+    ) -> bool {
+        match self.execution_context.external_access() {
+            ExternalAccessMode::RejectOutsideConfiguredRoots => return true,
+            ExternalAccessMode::ScopedApprovalInteractive => {}
+        }
+        for call in calls {
+            let requirement = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return false,
+                requirement = self.tools.look_up_requirement(call, &self.execution_context) => {
+                    requirement
+                }
+            };
+            requirements.record(call.id.clone(), requirement);
+        }
+        true
+    }
+
     fn provider_error(&self, error: ProviderError) -> AgentError {
         if self.compaction_mode() == CompactionMode::Off
             && !matches!(&error, ProviderError::TimedOut { .. })
@@ -686,8 +722,8 @@ impl AgentRunner {
     /// the outcome back on the input channel.
     ///
     /// `run_loop` guarantees that only allowed tool calls reach this method
-    /// (filtered via `self.spec().allowed_tools().is_allowed(name)` before
-    /// spawning). No permission check is performed here.
+    /// (filtered via `may_call` before spawning). No permission check is
+    /// performed here.
     ///
     /// A failed call is not a failed turn: the error is saved as the tool
     /// message the model will read, so it can correct itself on the next turn
@@ -719,18 +755,27 @@ impl AgentRunner {
                 })
                 .await?;
 
+                let offered = FilteredToolView::new(&this.tools, &this.spec().allowed_tools())
+                    .exposed_names()
+                    .map(str::to_string)
+                    .collect();
                 let result = this
                     .tools
-                    .execute_call_at(
+                    .execute_invocation(
                         &call,
-                        occurrence,
-                        Some(operation_id),
                         &this.execution_context,
                         grant,
+                        crate::tools::ToolInvocation {
+                            occurrence: Some(occurrence),
+                            operation_id: Some(operation_id),
+                            offered: Some(offered),
+                        },
                     )
                     .await;
+                let mut attachment = None;
                 let (output, status, input) = match result {
                     Ok(output) => {
+                        attachment = this.attachment_for(&id, output.files).await;
                         // Recorded before the content is unpacked below: the
                         // artifact ledger is keyed by call id, not by anything
                         // the runner derives from `call` itself, so a tool that
@@ -765,25 +810,32 @@ impl AgentRunner {
                         )
                     }
                 };
-                this.history_store
-                    .save_message(
-                        &session_id,
-                        Message {
-                            role: Role::Tool,
-                            content: output.clone(),
-                            tool_call_id: Some(id.as_str().to_string()),
-                            tool_calls: Vec::new(),
-                            reasoning: None,
-                            tool_status: Some(status.into()),
-                        },
-                    )
-                    .await
-                    .map_err(|error| {
-                        AgentError::Failure(format!(
-                            "tool result for {} could not be persisted: {error}",
-                            id.as_str()
-                        ))
-                    })?;
+                let message = Message {
+                    role: Role::Tool,
+                    content: output.clone(),
+                    tool_call_id: Some(id.as_str().to_string()),
+                    tool_calls: Vec::new(),
+                    reasoning: None,
+                    tool_status: Some(status.into()),
+                };
+                let text = attachment.as_ref().and_then(|a| a.text.as_deref());
+                match text {
+                    Some(text) => {
+                        this.history_store
+                            .save_attached_result(&session_id, message, &id, text)
+                            .await
+                    }
+                    None => this.history_store.save_message(&session_id, message).await,
+                }
+                .map_err(|error| {
+                    AgentError::Failure(format!(
+                        "tool result for {} could not be persisted: {error}",
+                        id.as_str()
+                    ))
+                })?;
+                if let Some(attachment) = attachment {
+                    attachment.claim.commit();
+                }
                 this.emit(AgentEvent::ToolResult {
                     id: id.as_str().to_string(),
                     name,
@@ -807,6 +859,27 @@ impl AgentRunner {
                     .await?;
             }
             Ok::<(), AgentError>(())
+        })
+    }
+
+    /// Nested instructions for the files a successful call touched. A failure
+    /// here costs the attachment, never the call.
+    async fn attachment_for(&self, id: &ToolCallId, files: Vec<TouchedFile>) -> Option<Attachment> {
+        if files.is_empty() || self.prompt_snapshot.nested_instructions.is_empty() {
+            return None;
+        }
+        let snapshot = Arc::clone(&self.prompt_snapshot);
+        let deliveries = self.instruction_deliveries.clone();
+        let call_id = id.as_str().to_string();
+        tokio::task::spawn_blocking(move || {
+            snapshot
+                .nested_instructions
+                .attach(&files, &call_id, &deliveries)
+        })
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, tool_call_id = %id.as_str(), "could not attach nested instructions");
+            None
         })
     }
 }
@@ -895,6 +968,7 @@ async fn save_assistant_turn(
 pub(super) struct LlmTaskControls {
     pub(super) model_silence_timeout: Duration,
     pub(super) attempts: Arc<AtomicU32>,
+    pub(super) requirements: PlannedRequirements,
     pub(super) token_ceiling: Option<SharedTokenCeiling>,
     pub(super) source_usage: Arc<Mutex<crate::agent::BudgetUsage>>,
 }

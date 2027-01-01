@@ -75,9 +75,7 @@ impl Recovery {
             // nothing. Copying the file's bytes is the reliable move either way
             // — but saying so without saying *how* is a dead end, because this
             // rejection only fires on an unchanged file and a plain read of one
-            // returns no content. A live session read the advice, called
-            // read_file, was told the file was unchanged, and abandoned
-            // edit_file for write_file.
+            // returns no content.
             Recovery::RetypeAnchor => {
                 "Call read_file with force: true and copy old_text verbatim from the bytes it \
                  returns rather than retyping it — an ordinary read reports this file unchanged \

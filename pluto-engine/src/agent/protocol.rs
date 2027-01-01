@@ -4,13 +4,14 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use super::AgentError;
+use super::approval::ApprovalCall;
 use super::budget::{BudgetKind, BudgetUsage, BudgetWarning};
 use crate::config::{CompactionMode, ReasoningEffort};
 use crate::history::MessageId;
 use crate::identity::{OperationId, SubagentId};
 use crate::providers::{StopReason, TokenUsage, ToolCall, ToolCallId};
+use crate::tools::GrantResolution;
 use crate::tools::subagent::{ApprovalRouteOutcome, SubagentEvent};
-use crate::tools::{ApprovalReason, GrantResolution};
 
 pub const MAX_PENDING_STEERS: usize = 8;
 pub const MAX_PENDING_STEER_BYTES: usize = 32 * 1024;
@@ -250,7 +251,12 @@ pub enum AgentInput {
     /// terminates the actor after its in-flight work has been cancelled and
     /// joined, so a frontend can supervise the actor to a defined end.
     ShutdownRequested,
+    /// One answer for every call of a pending approval batch.
+    ///
+    /// Both ids come from [`AgentEvent::ApprovalRequested`]. Providers reuse
+    /// call ids, so only the pair names one request.
     ApprovalResolved {
+        issuing_message_id: MessageId,
         request_id: ToolCallId,
         decision: ApprovalDecision,
     },
@@ -262,6 +268,7 @@ pub enum AgentInput {
     /// then dispatches each call with the grant the user chose for that exact
     /// call and arguments.
     ApprovalCallResolved {
+        issuing_message_id: MessageId,
         request_id: ToolCallId,
         call_id: ToolCallId,
         decision: ApprovalDecision,
@@ -287,7 +294,7 @@ pub enum AgentInput {
     },
     /// Atomically resolve every outstanding permission in one exact child
     /// approval request. The acknowledgement is sent before the FSM consumes
-    /// this input, after exact request and call-id validation.
+    /// this input, after the answers were checked.
     SubagentApprovalResolved {
         operation: OperationId,
         request_id: ToolCallId,
@@ -455,14 +462,6 @@ pub enum ApprovalDecision {
     Deny,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ApprovalCall {
-    pub id: String,
-    pub name: String,
-    pub args: String,
-    pub reason: ApprovalReason,
-}
-
 /// One call of a dispatched batch, as announced by [`AgentEvent::ToolBatch`].
 /// Name and id only: the arguments arrive with the call's own `ToolStarted`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -566,8 +565,9 @@ pub enum AgentEvent {
         /// The share of `input_tokens` the provider served from cache. Carried
         /// so a frontend can distinguish a turn that resent a large context
         /// cheaply from one that paid full price for it — the two are the same
-        /// number in `input_tokens` and very different in what they cost.
-        cached_input_tokens: u64,
+        /// number in `input_tokens` and very different in what they cost. `None`
+        /// when the provider reported no count.
+        cached_input_tokens: Option<u64>,
         /// Input tokens written to cache on this request. Carried alongside the
         /// read count rather than folded into it: a run that writes the cache
         /// on every request and reads it on none is paying a premium for
@@ -576,6 +576,9 @@ pub enum AgentEvent {
         /// exhaustion, which is exactly the run that never gets diagnosed.
         cache_write_tokens: u64,
     },
+    /// A main-agent model request finished without any usage. Sent in place of
+    /// `StreamUsage`, so each finished request yields exactly one of the two.
+    RequestUsageUnreported,
     /// Usage from an engine-owned request. Adds to spend totals without
     /// changing the latest user-request context occupancy.
     AuxiliaryUsage {

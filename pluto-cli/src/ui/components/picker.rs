@@ -1,15 +1,12 @@
 //! The chrome every list picker draws around its rows.
 //!
-//! `/agent`, `/resume` and `/permissions` each rendered their own rule line,
-//! title, search hint, key hint, empty state, row styling and "N more" footer.
-//! Those were the same ~55 lines three times over, and the overlays are meant
-//! to read as one interaction family — a divergence between them was a bug that
-//! only a human comparing two screenshots would notice.
+//! `/agent`, `/resume` and `/permissions` share the rule line, title, search
+//! hint, key hint, empty state, row styling and "N more" footer: the overlays
+//! are meant to read as one interaction family, and only a human comparing two
+//! screenshots would notice a divergence.
 //!
 //! What is left in each view is the part that genuinely differs: its labels and
-//! how one row is worded. The legacy renderer remains below because
-//! `unified-pickers` is a runtime experiment: its wide-path layout remains
-//! independent while both paths share the width bound required by repaint.
+//! how one row is worded.
 
 use crate::ui::command::{AvailabilityReason, CommandAvailability};
 use crate::ui::components::ViewContext;
@@ -22,7 +19,7 @@ use unicode_width::UnicodeWidthStr;
 /// stage, and one glyph must not carry both meanings on the same line.
 pub const SELECTED_MARKER: &str = "›";
 
-/// The common keyboard language for an experimental picker.
+/// The common keyboard language for a picker.
 ///
 /// The Enter action and any extra axis remain local to a surface. Navigation,
 /// separators, and dismissal are intentionally not configurable: those are
@@ -72,8 +69,7 @@ pub fn unified_legend(legend: PickerLegend<'_>) -> String {
 }
 
 /// Render a picker title and its search state without allowing either to write
-/// past the picker column. Both render paths use this: a legacy picker is still
-/// a live, variable-height region and must satisfy the repaint invariant.
+/// past the picker column.
 pub fn render_picker_title(ctx: &mut ViewContext, title: &str, search: &str) {
     let width = ctx.width as usize;
     let search_text = if search.is_empty() {

@@ -134,7 +134,7 @@ fn explore_from(
 ///
 /// The first two apply one change per frame. That is the common production shape
 /// — one event, one draw — but it is not the only one, and a frame carrying
-/// several changes bypassed a preflight that asked what was already covered. The
+/// several changes can bypass a preflight that asks what is already covered. The
 /// third layer exists for that: `Action::Change` mutates without drawing, so
 /// `Draw` renders everything since the last frame at once.
 ///
@@ -199,8 +199,8 @@ fn bounded_exhaustive_exploration_of_coverage_and_reconstruction() {
 ///
 /// The layer the other two cannot reach. They apply one change per frame, so a
 /// frame that grows an overlay over band rows *and* appends cement never gets
-/// built — and that frame creates the coverage and the eviction together, which
-/// is how it bypassed a preflight that asked what was already hidden.
+/// built — and that frame creates the coverage and the eviction together, so it
+/// can bypass a preflight that asks what is already hidden.
 ///
 /// The prefix is where the interesting domain begins rather than something the
 /// depth budget has to reach: four rows appended and drawn, then a bounded replay,
@@ -240,11 +240,11 @@ fn bounded_exhaustive_exploration_of_compound_frames() {
     );
 }
 
-/// The minimized sequences this harness found, one per divergence, each driven
-/// through the same production entry points as the sweeps above.
+/// Minimized failing sequences, one per divergence, each driven through the same
+/// production entry points as the sweeps above.
 ///
-/// The sweeps record *how* each was found; these record *what* is guarded, so a
-/// later change to the exploration domain cannot quietly stop covering one.
+/// These record *what* is guarded, so a later change to the exploration domain
+/// cannot quietly stop covering one.
 mod regressions {
     use super::{Action, Cement, Change, Mutation, Scenario};
     use pluto_tui::render::ReplayScope;
@@ -282,10 +282,10 @@ mod regressions {
         );
     }
 
-    /// The placement floor named where startup happened rather than the rows the
-    /// shell still holds, so it kept the live block one row down after the band
-    /// had banked them — and the next append scrolled that row, a blank nothing
-    /// owned, into history.
+    /// The placement floor must follow the rows the shell still holds, not where
+    /// startup happened. Otherwise the live block stays one row down after the
+    /// band has banked them, and the next append scrolls that row, a blank
+    /// nothing owns, into history.
     #[test]
     fn a_spent_shell_row_reserves_no_band_row_for_the_next_append_to_bank() {
         run(
@@ -324,8 +324,8 @@ mod regressions {
     /// cannot excuse. Where the rows ended up is not asked: the write that would
     /// have placed them is the one that failed.
     ///
-    /// Injecting into an unchanged frame, which is what this did first, never
-    /// reached the code that moves rows at all.
+    /// The failure is injected into an appending frame: an unchanged frame never
+    /// reaches the code that moves rows.
     #[test]
     fn a_frame_failing_while_it_appends_corrupts_no_history() {
         run(
@@ -340,7 +340,7 @@ mod regressions {
     }
 
     /// A scroll region whose bottom reaches past the pane's last row is refused
-    /// outright, so the `NewLine`s scrolled the whole screen instead of the band.
+    /// outright, so the `NewLine`s would scroll the whole screen instead of the band.
     /// After a shrink the old live top is exactly such a bottom.
     #[test]
     fn a_shrink_bounds_the_band_scroll_by_the_pane_rather_than_the_old_live_top() {
@@ -348,9 +348,7 @@ mod regressions {
         // one, because the event loop suppresses updates while the reconstruction
         // the preview belongs to is pending. The shrink has to be to one row, and
         // a transcript row has to be displayed, or the band the region covers is
-        // empty and the bound never binds — which is why the first reordering of
-        // this sequence passed with `old_band = old_area.y` restored, and this one
-        // reports `a scroll region 0..2 does not fit a 1-row pane`.
+        // empty and the bound never binds.
         run(
             3,
             1,
@@ -365,9 +363,9 @@ mod regressions {
 
     /// A shrink destroys the rows past the new last one. Counting them as still
     /// displayed puts `run_start` above where the shell's rows end, which
-    /// inverts the band's one ordering: the eviction bounded by it stopped
-    /// short, the block painted over a shell row the count still claimed, and
-    /// the close then banked the overlay's own row as if it were that shell row.
+    /// inverts the band's one ordering: the eviction bounded by it stops
+    /// short, the block paints over a shell row the count still claims, and
+    /// the close then banks the overlay's own row as if it were that shell row.
     #[test]
     fn a_shrink_stops_counting_the_rows_it_destroyed_as_displayed() {
         run(
@@ -386,11 +384,9 @@ mod regressions {
     ///
     /// The watermark advances for it — `plan_scrollback` knows nothing about bands
     /// — so no later ordinary frame carries it as an append, and only a
-    /// reconstruction or the overlay close puts it on screen. Before the
-    /// coordination change the driver's own promotion masked this: the frame after
-    /// a resize notification reconstructed, which placed the row. It does not now,
-    /// so the row's only routes back are the two the close and the replay provide,
-    /// and this drives both.
+    /// reconstruction or the overlay close puts it on screen. The driver never
+    /// reconstructs on its own, so those are the row's only routes back, and this
+    /// drives both.
     #[test]
     fn a_row_appended_with_no_band_survives_the_close_and_the_replay() {
         // Closed, so the checkpoint the assertion lands on is unobscured and the
@@ -420,11 +416,10 @@ mod regressions {
     /// A close still owes every covered row back when the frame performing it is
     /// one that failed part-way.
     ///
-    /// The close rule lived in the ordinary update path only, so a failing frame's
-    /// close answered for rows it had just restored: the carried absences came in and
-    /// the identity rule then read the restored row as one that returned without
-    /// authorization. Found by the generated sweep at 60,000 cases, and only there —
-    /// the default count does not reach it.
+    /// A failing frame's close restores rows too. A close rule applied only on the
+    /// ordinary update path would let the identity rule read a restored row as
+    /// one that returned without authorization. The generated sweep's default
+    /// case count does not reach this.
     #[test]
     fn a_close_on_a_failing_frame_owes_its_covered_rows_back() {
         run(
@@ -443,15 +438,12 @@ mod regressions {
     /// One frame that covers a band row and appends cement at once.
     ///
     /// The coverage and the eviction are created together, so a preflight asking
-    /// what was *already* hidden saw nothing and drew it: `t1002` and `t1003` left
-    /// the display without reaching scrollback while `t1004` was banked behind
-    /// `t1000`, putting native history out of canonical order for good.
+    /// what is *already* hidden would see nothing and draw it: rows leave the
+    /// display without reaching scrollback while a later one is banked, putting
+    /// native history out of canonical order for good.
     ///
-    /// Only reachable once changes are separated from draws. Every other layer
-    /// renders one change per frame, so this frame does not exist in them —
-    /// which is why the defect survived 21,646 and 133,931 sequences. With the
-    /// preflight reading `hidden()` again this reports `native scrollback row 1 is
-    /// "t1004==", not the "t1002"`.
+    /// Only reachable when changes are separated from draws. Every other layer
+    /// renders one change per frame, so this frame does not exist in them.
     #[test]
     fn a_frame_that_covers_and_appends_at_once_is_reconstructed() {
         let scenario = run(
@@ -476,7 +468,7 @@ mod regressions {
         );
     }
 
-    /// The coordination conflict, now resolved, held still as a regression.
+    /// The coordination conflict, held still as a regression.
     ///
     /// After a bounded replay no offset describes what native scrollback holds,
     /// so the overlay repaint — the thing that keeps appends from evicting past a
@@ -486,12 +478,8 @@ mod regressions {
     /// replaces history, which is the third of the three options and the only one
     /// that loses nothing.
     ///
-    /// The sequence is the one the sweep minimized, not a hand-written guess: two
-    /// guesses at the shape of this conflict both passed with the interim
-    /// allowance disabled, because they reached the state and not the symptom.
-    /// This one reported `native scrollback row 2 is "t1004==", not the
-    /// "t1003="` — a row banked past a covered one — and now passes against the
-    /// strict predicate with no allowance in it.
+    /// Keep this sweep-minimized sequence: simpler ones reach the state without
+    /// the symptom, a row banked past a covered one.
     #[test]
     fn an_append_with_no_offset_is_reconstructed_rather_than_banked_out_of_order() {
         let scenario = run(

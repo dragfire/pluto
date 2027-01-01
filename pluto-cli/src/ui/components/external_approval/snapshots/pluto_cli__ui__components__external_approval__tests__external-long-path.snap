@@ -1,0 +1,32 @@
+---
+source: pluto-cli/src/ui/components/external_approval/tests.rs
+expression: "golden(&screen, 80, 40)"
+---
+────────────────────────────────────────────────────────────────────────────────
+
+▸ Approve external file read?
+
+read_file: Reads 1 file outside the workspace.
+  "/data/shared/a-folder-with-a-rather-long-name/and another one with spaces i
+    n it/customer-reports-2026-final-version-3/quarter-4/december/totals.csv"
+
+Arguments:
+  │ {
+  │   "absolute_path": "/data/shared/a-folder-with-a-rather-long-name/and anothe
+  │ r one with spaces in it/customer-reports-2026-final-version-3/quarter-4/dece
+  │ mber/totals.csv",
+  │   "start_line": 1
+  │ }
+
+▸ 1. Approve once
+     This call only.
+  2. Approve for this session
+     Every read of
+     "/data/shared/a-folder-with-a-rather-long-name/and another one with space
+     s in it/customer-reports-2026-final-version-3/quarter-4/december/totals.csv
+     ". Includes child agents. Lasts until the session closes.
+  3. Reject
+  4. Reject with feedback
+
+↑/↓ select · 1/2/3/4 choose · ↵ confirm
+────────────────────────────────────────────────────────────────────────────────

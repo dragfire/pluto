@@ -57,9 +57,7 @@ pub struct ChunkUsage {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub total_tokens: u64,
-    /// Absent on providers that do not report caching, and on requests that hit
-    /// no cache. `#[serde(default)]` on the struct makes both read as zeroes,
-    /// which is the honest answer: no cache activity was reported.
+    /// Absent or null on providers that do not report caching.
     pub prompt_tokens_details: Option<PromptTokensDetails>,
 }
 
@@ -74,8 +72,8 @@ pub struct ChunkUsage {
 #[serde(default)]
 pub struct PromptTokensDetails {
     /// Input tokens served from cache. Part of `prompt_tokens`, not additional
-    /// to it.
-    pub cached_tokens: u64,
+    /// to it. `None` for an absent or null key, which is not the same as 0.
+    pub cached_tokens: Option<u64>,
     /// Input tokens written to cache on this request.
     pub cache_write_tokens: u64,
 }

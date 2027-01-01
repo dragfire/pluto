@@ -2,9 +2,8 @@
 //!
 //! A pull parser (`pulldown-cmark`) is walked into `Vec<Span>` rows whose
 //! styling is *semantic*: every run carries a `Style` the encoder turns into
-//! SGR bytes. That is the whole point of this module. The previous renderer
-//! handed back an opaque pre-styled ANSI blob that had to travel as
-//! `Span::RawAnsi` — untestable without an ANSI stripper, unable to honor the
+//! SGR bytes. That is the whole point of this module. An opaque pre-styled ANSI
+//! blob would be untestable without an ANSI stripper, unable to honor the
 //! theme, and impossible to re-wrap. Here, width and style are decided in the
 //! same pass that produces the rows, so geometry is computed from visible text
 //! and can never be corrupted by escape bytes.

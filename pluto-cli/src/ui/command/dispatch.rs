@@ -5,10 +5,10 @@ use std::fmt;
 use super::{
     ACTIVITY_COMMAND, AGENT_SELECT_COMMAND, BACKGROUND_JOBS_COMMAND, CLEAR_COMMAND,
     COMPACT_COMMAND, CONTEXT_COMMAND, CommandId, CommandInvocation, CommandOrigin, CommandRegistry,
-    CompletionItem, DIFF_COMMAND, EXPAND_COMMAND, LAYOUT_COMMAND, MODEL_REFRESH_COMMAND,
-    MODEL_SAVE_COMMAND, MODEL_SELECT_COMMAND, PERMISSIONS_COMMAND, PROVIDER_ADD_COMMAND,
-    ParsedArgument, QUIT_COMMAND, RESUME_COMMAND, SUBAGENTS_COMMAND, THEME_SELECT_COMMAND,
-    YOLO_COMMAND,
+    CompletionItem, DIFF_COMMAND, EXPAND_COMMAND, LAYOUT_COMMAND, MCP_COMMAND,
+    MODEL_REFRESH_COMMAND, MODEL_SAVE_COMMAND, MODEL_SELECT_COMMAND, PERMISSIONS_COMMAND,
+    PROVIDER_ADD_COMMAND, ParsedArgument, QUIT_COMMAND, RESUME_COMMAND, SUBAGENTS_COMMAND,
+    THEME_SELECT_COMMAND, YOLO_COMMAND,
 };
 use crate::ui::command::availability::AvailabilityFacts;
 use crate::ui::contract::UiEffect;
@@ -86,7 +86,7 @@ pub(crate) fn submit(screen: &mut Screen, registry: &CommandRegistry) -> Vec<UiE
         }
     }
 
-    // Under the experiment, a slash that has no candidate is explicitly plain
+    // A slash that has no candidate is explicitly plain
     // prompt text. The palette says this is what Enter will do; keeping the
     // transition here, at the real reducer entry point, makes that promise
     // true instead of leaving the user with a command-parse error.
@@ -153,6 +153,7 @@ enum DispatchPlan {
     Yolo,
     Activity(ActivityDetail),
     Context,
+    Mcp,
     Compact(CompactionMode),
 }
 
@@ -341,6 +342,10 @@ pub(crate) fn dispatch(
             no_arguments(&invocation, "context accepts no arguments")?;
             DispatchPlan::Context
         }
+        MCP_COMMAND => {
+            no_arguments(&invocation, "mcp accepts no arguments")?;
+            DispatchPlan::Mcp
+        }
         COMPACT_COMMAND => {
             let value = one_value(&invocation, "compact requires summarize, trim, or off")?;
             let Some(mode) = CompactionMode::parse(value) else {
@@ -487,6 +492,10 @@ pub(crate) fn dispatch(
             let report = screen.context_report();
             screen.on_progress(report);
             Vec::new()
+        }
+        DispatchPlan::Mcp => {
+            screen.composer_mut().clear_input_and_dismiss();
+            vec![UiEffect::ShowMcpServers]
         }
         DispatchPlan::Compact(mode) => {
             screen.composer_mut().clear_input_and_dismiss();

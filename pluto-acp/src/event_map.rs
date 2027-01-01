@@ -13,7 +13,7 @@ use agent_client_protocol::Error as AcpError;
 use agent_client_protocol::schema::v1::{
     ContentBlock, ContentChunk, MessageId, Meta, SessionId, SessionNotification, SessionUpdate,
     TextContent, ToolCall as AcpToolCall, ToolCallContent, ToolCallId as AcpToolCallId,
-    ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, UsageUpdate,
+    ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind, UsageUpdate,
 };
 use pluto_engine::agent::{AgentEvent, ApprovalCall, BudgetKind, BudgetUsage, ToolStatus};
 use pluto_engine::history::{
@@ -22,11 +22,13 @@ use pluto_engine::history::{
 };
 use pluto_engine::identity::SubagentId;
 use pluto_engine::providers::ToolCall;
+use pluto_engine::skills::SKILL_TOOL_NAMES;
 use pluto_engine::tools::subagent::{
     DelegateMode, SubagentEvent, SubagentOutcome, SubagentSnapshot, SubagentStatus,
 };
 use tokio::sync::mpsc;
 
+use crate::call_fields::CallFields;
 use crate::session::{SessionRuntime, TurnEnd};
 use crate::state::SubagentReplayEntry;
 
@@ -159,7 +161,7 @@ impl EventForwarder {
                             .await?;
                     }
                     self.session
-                        .spawn_permission(request_id.clone(), call, identity)
+                        .spawn_permission(issuing_message_id, request_id.clone(), call, identity)
                         .await?;
                 }
                 Ok(())
@@ -175,10 +177,9 @@ impl EventForwarder {
                     };
                     self.root_calls.insert(call.id.clone(), identity.clone());
                     if self.announced_tools.insert(identity.id.clone()) {
-                        let tool_call =
-                            AcpToolCall::new(AcpToolCallId::new(identity.id.clone()), call.name)
-                                .status(ToolCallStatus::Pending)
-                                .meta(Some(identity.meta));
+                        let tool_call = named_tool_call(identity.id.clone(), call.name)
+                            .status(ToolCallStatus::Pending)
+                            .meta(Some(identity.meta));
                         self.send_update(SessionUpdate::ToolCall(tool_call)).await?;
                     } else {
                         let update = ToolCallUpdate::new(
@@ -272,12 +273,14 @@ impl EventForwarder {
                      ({} cached input, {} cache writes)",
                     usage.input_tokens,
                     usage.output_tokens,
-                    usage.cached_input_tokens,
+                    usage.cached_input_tokens.unwrap_or(0),
                     usage.cache_write_tokens,
                 ))
                 .await
             }
-            AgentEvent::AuxiliaryUsage { usage: None } | AgentEvent::ContextSnapshot(_) => Ok(()),
+            AgentEvent::AuxiliaryUsage { usage: None }
+            | AgentEvent::RequestUsageUnreported
+            | AgentEvent::ContextSnapshot(_) => Ok(()),
             AgentEvent::BudgetWarning(warning) => {
                 self.send_notice(format!("Budget warning: {warning:?}"))
                     .await
@@ -561,7 +564,9 @@ impl EventForwarder {
             AgentEvent::ReasoningChunk(text) => {
                 self.send_child_chunk(&child_id, text, true).await
             }
-            AgentEvent::ToolCallPreparing { .. } | AgentEvent::ContextSnapshot(_) => Ok(()),
+            AgentEvent::ToolCallPreparing { .. }
+            | AgentEvent::RequestUsageUnreported
+            | AgentEvent::ContextSnapshot(_) => Ok(()),
             AgentEvent::ApprovalRequested {
                 request_id,
                 issuing_message_id,
@@ -609,12 +614,9 @@ impl EventForwarder {
                     };
                     self.child_calls.insert(key, identity.clone());
                     if self.announced_tools.insert(identity.id.clone()) {
-                        let tool_call = AcpToolCall::new(
-                            AcpToolCallId::new(identity.id.clone()),
-                            call.name,
-                        )
-                        .status(ToolCallStatus::Pending)
-                        .meta(Some(identity.meta));
+                        let tool_call = named_tool_call(identity.id.clone(), call.name)
+                            .status(ToolCallStatus::Pending)
+                            .meta(Some(identity.meta));
                         self.send_update(SessionUpdate::ToolCall(tool_call)).await?;
                     } else {
                         let update = ToolCallUpdate::new(
@@ -671,6 +673,7 @@ impl EventForwarder {
                 cached_input_tokens,
                 cache_write_tokens,
             } => {
+                let cached_input_tokens = cached_input_tokens.unwrap_or(0);
                 if let Some(attachment) = self.children.get_mut(&child_id) {
                     attachment.usage.model_requests =
                         attachment.usage.model_requests.saturating_add(1);
@@ -942,7 +945,10 @@ impl EventForwarder {
 
     /// Background job completion can arrive between turns or mid-stream; give
     /// it its own ACP message so clients never merge it with model output.
-    async fn send_fresh_progress_notice(&self, progress: String) -> Result<(), AcpError> {
+    pub(crate) async fn send_fresh_progress_notice(
+        &self,
+        progress: String,
+    ) -> Result<(), AcpError> {
         self.send_update(SessionUpdate::AgentMessageChunk(
             self.chunk(format!("[pluto] {progress}"), fresh_message_id()),
         ))
@@ -955,10 +961,14 @@ impl EventForwarder {
         identity: &AcpCallIdentity,
         status: ToolCallStatus,
     ) -> Result<(), AcpError> {
-        let tool_call = AcpToolCall::new(
-            AcpToolCallId::new(identity.id.clone()),
-            format!("{} ({})", call.name, call.reason),
-        )
+        let id = AcpToolCallId::new(identity.id.clone());
+        let tool_call = match CallFields::of(call) {
+            Some(shown) => AcpToolCall::new(id, shown.title)
+                .kind(shown.kind)
+                .content(shown.content)
+                .locations(shown.locations),
+            None => AcpToolCall::new(id, format!("{} ({})", call.name, call.reason)),
+        }
         .status(status)
         .raw_input(parse_tool_args(&call.args))
         .meta(Some(identity.meta.clone()));
@@ -1302,6 +1312,8 @@ pub(crate) fn history_entry_updates(entry: HistoryEntry) -> Vec<SessionUpdate> {
         HistoryEntry::Summary { .. } => {
             vec![history_text_chunk("[pluto] Context summarized".to_string())]
         }
+        // For the model only.
+        HistoryEntry::Attachment { .. } => Vec::new(),
     }
 }
 
@@ -1356,6 +1368,7 @@ pub(crate) fn identified_history_updates(
                     content,
                 }));
             }
+            HistoryEntry::Attachment { .. } => {}
         }
     }
     updates
@@ -1386,7 +1399,7 @@ fn identified_message_updates(
                 let identity = root_call_identity(issuer, call.id.as_str());
                 issued_calls.insert(call.id.as_str().to_string(), identity.clone());
                 updates.push(SessionUpdate::ToolCall(
-                    AcpToolCall::new(AcpToolCallId::new(identity.id.clone()), call.name)
+                    named_tool_call(identity.id.clone(), call.name)
                         .status(ToolCallStatus::Pending)
                         .raw_input(parse_tool_args(call.args.raw()))
                         .meta(Some(identity.meta)),
@@ -1698,9 +1711,19 @@ fn fresh_message_id() -> MessageId {
     MessageId::new(format!("pluto-{}", uuid::Uuid::new_v4()))
 }
 
+/// A call announced by its tool's name. The skill tools are marked as reads.
+fn named_tool_call(id: impl Into<Arc<str>>, name: String) -> AcpToolCall {
+    let kind = if SKILL_TOOL_NAMES.contains(&name.as_str()) {
+        ToolKind::Read
+    } else {
+        ToolKind::Other
+    };
+    AcpToolCall::new(AcpToolCallId::new(id), name).kind(kind)
+}
+
 fn history_tool_call(call: &ToolCall) -> SessionUpdate {
     SessionUpdate::ToolCall(
-        AcpToolCall::new(AcpToolCallId::new(call.id.as_str()), call.name.clone())
+        named_tool_call(call.id.as_str(), call.name.clone())
             .status(ToolCallStatus::Pending)
             .raw_input(parse_tool_args(call.args.raw())),
     )
@@ -1786,6 +1809,20 @@ mod tests {
         assert!(is_turn_terminal(&AgentEvent::PromptTurnComplete {
             response: String::new(),
         }));
+    }
+
+    #[test]
+    fn replay_never_sends_an_attachment() {
+        let attachment = HistoryEntry::Attachment {
+            tool_call_id: "c".into(),
+            content: "ATTACHED_RULES".to_string(),
+        };
+        assert!(history_entry_updates(attachment.clone()).is_empty());
+        let identified = IdentifiedHistoryEntry {
+            id: EngineMessageId::from(1),
+            entry: attachment,
+        };
+        assert!(identified_history_updates(vec![identified]).is_empty());
     }
 
     #[test]
@@ -2048,8 +2085,11 @@ mod tests {
                 active_model: "lmstudio".to_string(),
                 context_limit: Some(32_000),
                 auto_approve: false,
+                trust_project_mcp: false,
                 models: BTreeMap::new(),
                 credentials: Credentials::default(),
+                protected_roots: Vec::new(),
+                prompt_sources: Default::default(),
             };
             let state = Arc::new(crate::AcpState::new(options));
             let (server_transport, client_transport) = Channel::duplex();

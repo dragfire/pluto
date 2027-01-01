@@ -38,8 +38,7 @@
 //! `Forgotten` is not an input. A history trim does drop ledger entries, but it
 //! does so in `tools::context`, and reaching back into this module would point
 //! the dependency the wrong way. The effect still arrives here, as `Unknown`:
-//! the ledger simply has no entry. The first version of this file carried a
-//! `Forgotten` variant that nothing constructed, and the compiler caught it.
+//! the ledger simply has no entry.
 
 /// What this session knows about one path's contents.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,10 +54,10 @@ pub(super) enum Trust {
 
 /// What the ledger recorded for a path, as a state.
 ///
-/// There is deliberately no `transition` function beside this. With `Forgotten`
-/// gone the only edge is "a record supersedes whatever came before", which is
-/// just construction — a table asserting that would be ceremony, and the
-/// interesting logic is all in [`verdict`].
+/// There is deliberately no `transition` function beside this. The only edge is
+/// "a record supersedes whatever came before", which is just construction — a
+/// table asserting that would be ceremony, and the interesting logic is all in
+/// [`verdict`].
 impl Trust {
     /// `visible` is the ledger's own content-visibility flag; it is meaningless
     /// without a digest, so it is only read when one is present.

@@ -328,11 +328,9 @@ pub struct LaunchSpec<'a> {
 /// reporting a domain failure the session then handles.
 ///
 /// Checked on every capture rather than per assertion. A test only sees what
-/// its author thought to assert, so an error line nobody predicted sat on
-/// screen while every assertion passed: 48 of the 50 capture sites in these
-/// suites checked for nothing of the sort, and the first run shipped opening
-/// on `invalid agent configuration: unknown provider:` for exactly that
-/// reason. This is the mechanical form of a person noticing a red line.
+/// its author thought to assert, so an error line nobody predicted can sit on
+/// screen while every assertion passes. This is the mechanical form of a person
+/// noticing a red line.
 ///
 /// Deliberately narrow. `✗` is not here: it is also how a failed tool call
 /// renders, which several tests legitimately produce. These five have no
@@ -508,9 +506,33 @@ impl TmuxSession {
         spec: LaunchSpec<'_>,
         ui_experiments: &str,
     ) -> Result<Self, String> {
+        Self::start_with_recording(home, spec, ui_experiments, None)
+    }
+
+    /// Attach tmux's raw output pipe before allowing Pluto to start.
+    pub fn start_recording(
+        home: IsolatedHome,
+        spec: LaunchSpec<'_>,
+        output: &Path,
+    ) -> Result<Self, String> {
+        Self::start_with_recording(home, spec, "", Some(output))
+    }
+
+    fn start_with_recording(
+        home: IsolatedHome,
+        spec: LaunchSpec<'_>,
+        ui_experiments: &str,
+        output: Option<&Path>,
+    ) -> Result<Self, String> {
         let launch_id = NEXT_SOCKET.fetch_add(1, Ordering::Relaxed);
         let status_path = home.path().join(format!("pluto-exit-status-{launch_id}"));
         let command = tmux_launch_command(home.path(), &spec, ui_experiments, &status_path);
+        let gate = format!("pluto-output-ready-{launch_id}");
+        let command = if output.is_some() {
+            format!("tmux wait-for {}; {command}", shell_quote(&gate))
+        } else {
+            command
+        };
         let socket = format!("pluto-test-{}-{}", std::process::id(), launch_id);
         let mut session = Self {
             permitted_failures: std::sync::Mutex::new(Vec::new()),
@@ -551,6 +573,16 @@ impl TmuxSession {
             .ok_or_else(|| format!("tmux reported no window/pane id: {ids:?}"))?;
         session.window = window.to_string();
         session.pane = pane.to_string();
+        if let Some(output) = output {
+            session.run_checked(&[
+                "pipe-pane",
+                "-O",
+                "-t",
+                &session.pane,
+                &format!("cat > {}", shell_quote_path(output)),
+            ])?;
+            session.run_checked(&["wait-for", "-S", &gate])?;
+        }
         Ok(session)
     }
 
@@ -859,6 +891,18 @@ impl TmuxSession {
             }
             std::thread::sleep(POLL_INTERVAL);
         }
+    }
+
+    /// Answers the approval prompt that a capture has just shown. A prompt drops
+    /// keys for its first half second, and nothing on the screen tells when
+    /// that is over.
+    pub fn answer_approval(&self, text: &str) -> Result<(), String> {
+        self.wait_until_approval_takes_keys();
+        self.send_text(text)
+    }
+
+    pub fn wait_until_approval_takes_keys(&self) {
+        std::thread::sleep(Duration::from_millis(550));
     }
 
     pub fn send_text(&self, text: &str) -> Result<(), String> {

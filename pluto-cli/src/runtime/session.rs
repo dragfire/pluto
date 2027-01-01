@@ -4,9 +4,10 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use pluto_engine::agent::{AgentEvent, AgentInput, AgentRunner, SubagentRuntimeHandle};
 use pluto_engine::agent::{SUBAGENT_DRAIN_TIMEOUT, SUBAGENT_JOIN_TIMEOUT, SupervisorDrainReport};
+use pluto_engine::mcp::McpRuntime;
 use pluto_engine::runtime::RuntimeParts;
 use pluto_engine::tools::subagent::{ChildCleanupOutcome, CleanupReport};
-use pluto_engine::tools::{BackgroundDrain, MutationDrain};
+use pluto_engine::tools::{BackgroundDrain, MutationDrain, NamespaceId};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
@@ -71,6 +72,8 @@ pub struct ShutdownReport {
     pub mutations: MutationDrain,
     /// Whether all session background commands finished after shutdown closed admission.
     pub background: BackgroundDrain,
+    /// The MCP servers that did not stop in time.
+    pub running_mcp_servers: Vec<NamespaceId>,
 }
 
 impl Default for ShutdownReport {
@@ -81,6 +84,7 @@ impl Default for ShutdownReport {
             retained_children: None,
             mutations: MutationDrain::Settled,
             background: BackgroundDrain::Settled,
+            running_mcp_servers: Vec::new(),
         }
     }
 }
@@ -92,6 +96,7 @@ impl ShutdownReport {
     /// observed — the interesting case worth logging or asserting on.
     pub fn all_clean(&self) -> bool {
         self.background == BackgroundDrain::Settled
+            && self.running_mcp_servers.is_empty()
             && self.mutations == MutationDrain::Settled
             && self.child_cleanup.as_ref().is_none_or(|report| {
                 report
@@ -122,15 +127,14 @@ impl ShutdownReport {
 /// event/control bridge, the tick source — plus the signal used to unwind
 /// them.
 ///
-/// Before this type, those tasks were spawned and their `JoinHandle`s
-/// discarded (`event_loop::run_app` bound the actor handle to `_loop_task`
-/// and never awaited it); shutdown was whatever happened when the process
-/// exited and dropped everything at once. `own_task` makes that ownership
+/// Discarding a `JoinHandle` would leave shutdown to whatever happens when the
+/// process exits and drops everything at once. `own_task` makes that ownership
 /// explicit, and `shutdown` gives it a defined, observable end.
 #[derive(Debug)]
 pub struct RuntimeSession {
     runner: Arc<AgentRunner>,
     subagents: Option<SubagentRuntimeHandle>,
+    mcp: Arc<McpRuntime>,
     event_rx: Option<mpsc::Receiver<AgentEvent>>,
     input_rx: Option<mpsc::Receiver<AgentInput>>,
     cancel_tx: watch::Sender<bool>,
@@ -173,6 +177,7 @@ impl RuntimeSession {
         Self {
             runner: parts.runner,
             subagents: parts.subagents,
+            mcp: Arc::new(parts.mcp),
             event_rx: Some(parts.event_rx),
             input_rx: Some(parts.input_rx),
             cancel_tx: watch::Sender::new(false),
@@ -195,6 +200,10 @@ impl RuntimeSession {
 
     pub fn subagents(&self) -> Option<&SubagentRuntimeHandle> {
         self.subagents.as_ref()
+    }
+
+    pub fn mcp(&self) -> &Arc<McpRuntime> {
+        &self.mcp
     }
 
     /// Takes the event channel's receiving half. `None` on a second call —
@@ -309,7 +318,15 @@ impl RuntimeSession {
         if report.background != BackgroundDrain::Settled {
             tracing::warn!("background commands did not drain before shutdown returned");
         }
+        report.running_mcp_servers = self.shutdown_mcp().await;
         report
+    }
+
+    /// Ends the MCP servers and returns those that did not stop, which are also
+    /// logged. Call it on its own only where something else than
+    /// [`Self::shutdown`] has stopped the actor, which uses their tools.
+    pub async fn shutdown_mcp(&self) -> Vec<NamespaceId> {
+        self.mcp.manager.shutdown().await
     }
 }
 
@@ -431,6 +448,8 @@ mod tests {
             delegation_capability: pluto_engine::tools::subagent::DelegationCapability {
                 approvals: pluto_engine::tools::subagent::DelegationSupport::Unavailable,
             },
+            capability_report: Default::default(),
+            mcp: Default::default(),
         })
     }
 
@@ -450,7 +469,7 @@ mod tests {
             .expect("mutation admission is open")
     }
 
-    /// F01/R08. The actor settles the supervisor when it handles
+    /// The actor settles the supervisor when it handles
     /// `ShutdownRequested`, but that await lives inside the actor's own
     /// future: the escalation to `abort()` at the join bound drops the waiter
     /// while the blocking commit runs on. Shutdown must not report back until
@@ -558,7 +577,7 @@ mod tests {
     /// A commit that outlasts even the drain bound is reported as still
     /// running rather than counted as a clean shutdown. There is no way to
     /// stop a blocking worker, so the honest options are to wait or to say so;
-    /// silently returning `Settled` is what F01 was.
+    /// it must not silently return `Settled`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_commit_outlasting_the_drain_bound_is_reported_not_hidden() {
         let workspace = TempDir::new().expect("workspace");

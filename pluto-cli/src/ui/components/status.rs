@@ -138,12 +138,10 @@ fn fit_model_segment(
 /// Drop leading `/`-separated components while the id overruns `budget`,
 /// keeping at least the final one.
 ///
-/// The final component is a floor, never truncated. Two things argued for
-/// cutting into it and both were wrong: a budget can collapse to zero on a
-/// narrow terminal, which erased the model and left a separator pointing at
-/// nothing; and `ling-3.0-fl…:free` does not identify a model any better than
-/// wrapping does. The status line has always wrapped when it must, and
-/// wrapping costs a row while losing nothing.
+/// The final component is a floor, never truncated: a budget can collapse to
+/// zero on a narrow terminal, which would erase the model and leave a separator
+/// pointing at nothing, and `ling-3.0-fl…:free` does not identify a model. The
+/// status line wraps instead, which costs a row and loses nothing.
 fn elide_model(model: &str, budget: usize) -> &str {
     let mut remainder = model;
     while UnicodeWidthStr::width(remainder) > budget {
@@ -226,8 +224,8 @@ impl StatusLine {
                 }
                 spans
             }
-            // ↑/↓ carry the direction word labels used to: `in`/`out` spent
-            // three columns each on text the arrow says in one.
+            // ↑/↓ carry the direction: `in`/`out` labels would spend three
+            // columns each on text the arrow says in one.
             Self::Input => vec![
                 styled(&format!("{GAP}\u{2191}"), theme.muted),
                 styled(&compact(screen.tokens().input_tokens()), theme.foreground),

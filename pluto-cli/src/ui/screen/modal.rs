@@ -465,9 +465,6 @@ impl Screen {
         self.cement_session_update(format!("Agent switch to {name} rejected: {reason}"));
     }
 
-    /// The modal that is on screen. The renderer and the key router must both
-    /// ask this — never `overlay()`/`approval()`, which report presence rather
-    /// than frontness and disagreed with each other when both were `Some`.
     /// Route input to the active overlay before any other UI behavior.
     pub(crate) fn handle_overlay_key(&mut self, key: Key) -> Vec<UiEffect> {
         let Some(overlay) = self.modals.overlay_mut() else {
@@ -667,7 +664,7 @@ impl Screen {
     }
 }
 
-use crate::ui::modal::approval::ApprovalResolution;
+use crate::ui::modal::approval::{ApprovalProgress, ApprovalResolution, ApprovalSource};
 
 impl Screen {
     pub fn clear_pending_approval(&mut self) {
@@ -681,16 +678,23 @@ impl Screen {
         self.promote_child_approval();
     }
 
+    /// `None` also if the same request goes on with its next step.
     pub(crate) fn confirm_approval(&mut self) -> Option<ApprovalResolution> {
         let approval = self.modals.take_approval()?;
-        let (resolution, feedback) = approval.resolve();
-        if let Some(id) = &resolution.subagent_id {
-            self.subagents
-                .remove_approval_key(id, &resolution.request_id);
-        }
-        if resolution.subagent_id.is_none() {
-            self.transcript
-                .replace_live(feedback.unwrap_or(LiveContent::Empty));
+        let (resolution, feedback) = match approval.resolve() {
+            ApprovalProgress::NextStep(approval) => {
+                self.modals.set_approval(approval);
+                return None;
+            }
+            ApprovalProgress::Resolved(resolution, feedback) => (resolution, feedback),
+        };
+        match &resolution.source {
+            ApprovalSource::Subagent(id) => self
+                .subagents
+                .remove_approval_key(id, &resolution.request_id),
+            ApprovalSource::Root { .. } => self
+                .transcript
+                .replace_live(feedback.unwrap_or(LiveContent::Empty)),
         }
         self.promote_child_approval();
         Some(resolution)

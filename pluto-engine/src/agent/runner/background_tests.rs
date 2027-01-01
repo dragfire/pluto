@@ -204,11 +204,16 @@ impl Harness {
         let approval_runner = Arc::clone(&runner);
         tokio::spawn(async move {
             while let Some(event) = raw_events.recv().await {
-                if let AgentEvent::ApprovalRequested { request_id, .. } = &event
+                if let AgentEvent::ApprovalRequested {
+                    issuing_message_id,
+                    request_id,
+                    ..
+                } = &event
                     && auto_approve
                 {
                     let _ = approval_runner
                         .resolve_approval(
+                            *issuing_message_id,
                             ToolCallId::from(request_id.as_str()),
                             ApprovalDecision::AllowOnce,
                         )
@@ -287,26 +292,26 @@ fn single_bg_job(
 
 #[test]
 fn tool_filter_companion_rules() {
-    let filter = ToolFilter::Subset(vec!["bash".to_string()]);
-    assert!(filter.is_allowed("bash"));
-    assert!(filter.is_allowed("bash_output"));
-    assert!(filter.is_allowed("bash_kill"));
-
-    let only_output = ToolFilter::Subset(vec!["bash_output".to_string()]);
-    assert!(only_output.is_allowed("bash_output"));
-    assert!(!only_output.is_allowed("bash"));
-    assert!(!only_output.is_allowed("bash_kill"));
-
-    let only_kill = ToolFilter::Subset(vec!["bash_kill".to_string()]);
-    assert!(only_kill.is_allowed("bash_kill"));
-    assert!(!only_kill.is_allowed("bash"));
-    assert!(!only_kill.is_allowed("bash_output"));
-
-    let other = ToolFilter::Subset(vec!["read_file".to_string()]);
-    assert!(!other.is_allowed("bash_output"));
-    assert!(!other.is_allowed("bash_kill"));
-    assert!(ToolFilter::All.is_allowed("bash_output"));
-    assert!(ToolFilter::All.is_allowed("bash_kill"));
+    let shell = ["bash", "bash_output", "bash_kill"];
+    let subset = |names: &[&str]| ToolFilter::subset(names).unwrap();
+    // The rule holds for a call to a tool the registry lacks, too.
+    for registry in [crate::tools::build_registry(), Default::default()] {
+        for (filter, expected) in [
+            (subset(&["bash"]), shell.as_slice()),
+            (subset(&["bash_output"]), &["bash_output"]),
+            (subset(&["bash_kill"]), &["bash_kill"]),
+            (subset(&["read_file"]), &[]),
+            (subset(&["mcp__bash__*"]), &[]),
+            (ToolFilter::All, &shell),
+            (ToolFilter::None, &[]),
+        ] {
+            let admitted: Vec<&str> = shell
+                .into_iter()
+                .filter(|name| filter.admits_call(&registry, name))
+                .collect();
+            assert_eq!(admitted, expected, "{filter:?}");
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -410,19 +415,24 @@ async fn between_tool_batches_notice_is_last_system_after_tool_results() {
     let mut h = Harness::start(
         "bg-batch-session",
         vec![
-            // Background job finishes ~0.05s in, while parallel foreground bash
-            // holds tool batch 1 open for 0.4s. By the next starting_llm the bg
-            // job is terminal and its notice flushes right after tool results.
+            // The foreground call holds the batch open until the test has seen
+            // the background job finish.
             Step::Calls(vec![
                 (
                     "bash",
                     json!({
-                        "command": "sleep 0.05; printf batchdone",
+                        "command": "printf batchdone",
                         "execution": "host",
                         "run_in_background": true,
                     }),
                 ),
-                ("bash", json!({"command": "sleep 0.4", "execution": "host"})),
+                (
+                    "bash",
+                    json!({
+                        "command": "while [ ! -f release-marker ]; do sleep 0.02; done",
+                        "execution": "host",
+                    }),
+                ),
             ]),
             Step::Text("batch complete"),
         ],
@@ -432,11 +442,24 @@ async fn between_tool_batches_notice_is_last_system_after_tool_results() {
     .await;
 
     h.runner.prompt("run tools".to_string()).await.unwrap();
+    let mgr = h.bg_manager();
+    tokio::time::timeout(EVENT_TIMEOUT, async {
+        while !mgr
+            .test_job_ids()
+            .first()
+            .is_some_and(|id| job_status_of(&mgr, id).is_terminal())
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the background job finishes");
+    std::fs::write(h.dir.path().join("release-marker"), b"1").unwrap();
     h.wait_requests(2).await;
     h.next_event(|e| matches!(e, AgentEvent::PromptTurnComplete { .. }))
         .await;
 
-    let job_id = single_bg_job(&h.bg_manager());
+    let job_id = single_bg_job(&mgr);
     {
         let reqs = h.provider.requests.lock().unwrap();
         let second_history = &reqs[1];
@@ -487,7 +510,7 @@ async fn subset_with_bash_runs_bash_output_companion() {
             Step::Calls(vec![("bash_output", json!({}))]),
             Step::Text("filtered end"),
         ],
-        ToolFilter::Subset(vec!["bash".to_string()]),
+        ToolFilter::subset(["bash"]).unwrap(),
         true,
     )
     .await;
@@ -519,7 +542,7 @@ async fn subset_with_only_bash_output_does_not_allow_bash() {
             "bash",
             json!({"command": "echo nope", "execution": "host", "run_in_background": true}),
         )])],
-        ToolFilter::Subset(vec!["bash_output".to_string()]),
+        ToolFilter::subset(["bash_output"]).unwrap(),
         true,
     )
     .await;
@@ -551,14 +574,16 @@ async fn host_background_prompts_once_and_companions_skip_approval() {
     .await;
 
     h.runner.prompt("start".to_string()).await.unwrap();
-    let (request_id, first_args) = tokio::time::timeout(EVENT_TIMEOUT, async {
+    let (issuing_message_id, request_id, first_args) = tokio::time::timeout(EVENT_TIMEOUT, async {
         loop {
             let ev = h.events.recv().await.unwrap();
             if let AgentEvent::ApprovalRequested {
-                request_id, calls, ..
+                issuing_message_id,
+                request_id,
+                calls,
             } = ev
             {
-                break (request_id, calls[0].args.clone());
+                break (issuing_message_id, request_id, calls[0].args.clone());
             }
         }
     })
@@ -568,6 +593,7 @@ async fn host_background_prompts_once_and_companions_skip_approval() {
 
     h.runner
         .resolve_approval(
+            issuing_message_id,
             ToolCallId::from(request_id.as_str()),
             ApprovalDecision::AllowOnce,
         )

@@ -14,9 +14,8 @@ Linux, which is the platform that ships. Three things have to be true together:
    when the container holds it, so without it namespace creation fails first.
 2. **`pivot_root`.** It appears nowhere in the default profile, so it falls to
    `defaultAction: SCMP_ACT_ERRNO` and is denied even with the capability.
-   Relaxing seccomp *without* the capability changes nothing, which is why both
-   halves are needed and why neither was enough alone when they were tested
-   separately (`docs/plans/PLUTO_RENAME_HANDOFF.md`).
+   Relaxing seccomp *without* the capability changes nothing, so both halves
+   are needed: neither is enough alone.
 3. **A `bwrap` binary.** Supplied by `Dockerfile.sandbox`, selected through the
    overlay's `build.dockerfile`, never by the default build.
 

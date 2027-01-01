@@ -7,11 +7,13 @@ use pluto_engine::config::EngineConfig;
 use pluto_engine::credentials;
 use pluto_engine::history::WorkspaceKey;
 use pluto_engine::identity::BackgroundTaskId;
+use pluto_engine::mcp::McpRuntime;
 use pluto_engine::models::{RefreshReason, RefreshScope, RefreshService};
 use pluto_engine::tools::subagent::{ApprovalRouteOutcome, SubagentError};
 use pluto_engine::tools::{ApprovalPolicy, BACKGROUND_DETAIL_OUTPUT_LINES, BackgroundUiSnapshot};
 use tokio::sync::mpsc::error::TrySendError;
 
+use super::approval_keys::ApprovalKeys;
 use super::renderer::ActiveRenderer;
 use super::session::TaskRegistrar;
 use crate::config::{CliConfig, StatusLinePreferences};
@@ -43,6 +45,7 @@ use std::time::SystemTime;
 pub(super) struct EffectDeps {
     runner: Arc<AgentRunner>,
     subagents: Option<SubagentRuntimeHandle>,
+    mcp: Arc<McpRuntime>,
     session_id: String,
     catalog: ThemeCatalog,
     workspace: PathBuf,
@@ -62,6 +65,7 @@ pub(super) struct EffectDeps {
 pub(super) struct EffectParts {
     pub(super) runner: Arc<AgentRunner>,
     pub(super) subagents: Option<SubagentRuntimeHandle>,
+    pub(super) mcp: Arc<McpRuntime>,
     pub(super) session_id: String,
     pub(super) catalog: ThemeCatalog,
     pub(super) workspace: PathBuf,
@@ -106,6 +110,7 @@ impl EffectDeps {
         let EffectParts {
             runner,
             subagents,
+            mcp,
             session_id,
             catalog,
             workspace,
@@ -117,6 +122,7 @@ impl EffectDeps {
         Self {
             runner,
             subagents,
+            mcp,
             session_id,
             catalog,
             workspace,
@@ -160,10 +166,30 @@ impl EffectDeps {
                 ExecutionOutcome::Continue
             }
             UiEffect::ResolveApproval {
+                issuing_message_id,
                 request_id,
                 decision,
             } => {
-                self.runner.resolve_approval(request_id, decision).await?;
+                self.runner
+                    .resolve_approval(issuing_message_id, request_id, decision)
+                    .await?;
+                ExecutionOutcome::Continue
+            }
+            UiEffect::ResolveApprovalCalls {
+                issuing_message_id,
+                request_id,
+                decisions,
+            } => {
+                for (call_id, decision) in decisions {
+                    self.runner
+                        .resolve_approval_call(
+                            issuing_message_id,
+                            request_id.as_str(),
+                            call_id,
+                            decision,
+                        )
+                        .await?;
+                }
                 ExecutionOutcome::Continue
             }
             UiEffect::ResolveSubagentApproval {
@@ -407,6 +433,19 @@ impl EffectDeps {
             }
             UiEffect::OpenPermissionsPicker => {
                 self.spawn_grant_listing();
+                ExecutionOutcome::Continue
+            }
+            UiEffect::ShowMcpServers => {
+                let status = self.mcp.status();
+                let control = self.control.clone();
+                self.spawn("mcp_status", async move {
+                    deliver(
+                        &control,
+                        crate::ui::contract::UiCommand::McpServers(status),
+                        "MCP status",
+                    )
+                    .await;
+                });
                 ExecutionOutcome::Continue
             }
             UiEffect::OpenBackgroundJobs => {
@@ -717,9 +756,9 @@ impl EffectDeps {
     /// Spawn background work and hand the task to the session.
     ///
     /// Registered rather than detached: `/provider add` writes
-    /// `~/.pluto/config.toml`, and a quit during it was once reported as a clean
-    /// shutdown with the write still in flight. Everything spawned here is
-    /// joined or aborted at shutdown.
+    /// `~/.pluto/config.toml`, and a quit during it must not be reported as a
+    /// clean shutdown with the write still in flight. Everything spawned here
+    /// is joined or aborted at shutdown.
     fn spawn(
         &self,
         name: &'static str,
@@ -788,6 +827,7 @@ pub(super) struct HostState {
     /// persists preferences. Not a persistence backend: `ui/` still names no store,
     /// and conversation persistence still goes through the runner alone.
     pub(super) cli_state: CliState,
+    pub(super) approval_keys: ApprovalKeys,
 }
 
 impl HostState {
@@ -800,6 +840,7 @@ impl HostState {
             renderer,
             active_theme,
             cli_state,
+            approval_keys: ApprovalKeys::default(),
         }
     }
 }
@@ -812,8 +853,6 @@ pub(super) enum ExecutionOutcome {
     LaunchSession(SessionLaunch),
 }
 
-/// Write the current screen mode/layout and bundled theme back to the global
-/// config, `~/.pluto/config.toml`.
 /// One line for the transcript: what was added.
 ///
 /// Deliberately mentions no restart. `apply_provider_reload` rebuilds the
@@ -937,6 +976,10 @@ fn grant_choice(stored: &pluto_engine::history::StoredGrant) -> GrantChoice {
         ApprovalReason::ExternalNetworkRequest => {
             Some(ApprovalReason::ExternalNetworkRequest.to_string())
         }
+        // The store lists no grant for these reasons, because they found none.
+        reason @ (ApprovalReason::McpToolCall
+        | ApprovalReason::ExternalFileRead
+        | ApprovalReason::ExternalFileWrite) => Some(reason.to_string()),
     };
     GrantChoice::new(
         stored.id.to_string(),
@@ -1001,12 +1044,8 @@ mod tests {
     ///
     /// The session side of this contract is covered by
     /// `session::tests::a_registered_task_is_collected_before_shutdown_joins`,
-    /// which proves a registered task reaches the join/abort pass. What was
-    /// missing was the other half — that these effects register at all — and
-    /// the gap was real: replacing `EffectDeps::spawn`'s body with a bare
-    /// `tokio::spawn` passed every test in the workspace. Detaching once made a
-    /// quit during `/provider add` report a clean shutdown while the write to
-    /// `~/.pluto/config.toml` was still in flight.
+    /// which proves a registered task reaches the join/abort pass. This covers
+    /// the other half: that these effects register at all.
     ///
     /// All four spawners are driven, not one, so a future spawner that calls
     /// `tokio::spawn` directly instead of going through `spawn` is caught here
@@ -1019,6 +1058,7 @@ mod tests {
         let deps = EffectDeps::new(EffectParts {
             runner: runner().await,
             subagents: None,
+            mcp: Default::default(),
             session_id: "s-1".to_string(),
             catalog: ThemeCatalog::load(workspace.path()),
             workspace: workspace.path().to_path_buf(),
@@ -1060,6 +1100,7 @@ mod tests {
         let deps = EffectDeps::new(EffectParts {
             runner: Arc::clone(&runner),
             subagents: None,
+            mcp: Default::default(),
             session_id: "s-1".to_string(),
             catalog: ThemeCatalog::load(root.path()),
             workspace: root.path().to_path_buf(),

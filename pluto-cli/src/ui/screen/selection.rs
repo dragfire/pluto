@@ -40,9 +40,8 @@ pub(crate) enum ModelSwitchError {
 pub(crate) struct Selection {
     model: String,
     /// The active agent's name, persisted as `[agent] active` on switch.
-    /// Unlike the `Mode` enum it replaced, this is only ever set from an
-    /// engine `AgentSwitchAccepted` — the UI never decides on its own that
-    /// the agent changed.
+    /// Only ever set from an engine `AgentSwitchAccepted` — the UI never
+    /// decides on its own that the agent changed.
     agent: String,
     reasoning_effort: Option<ReasoningEffort>,
     model_choices: Vec<ModelChoice>,

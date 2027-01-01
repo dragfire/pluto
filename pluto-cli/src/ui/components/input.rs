@@ -95,20 +95,6 @@ fn render_pending_steers(ctx: &mut ViewContext) {
     }
 }
 
-/// Lay out the composer: its rows, and the column the caret sits at on the last
-/// of them.
-///
-/// The box is chrome and takes `theme.muted`; only what the user typed carries
-/// `theme.prompt` — the same ink it keeps once cemented, so the text does not
-/// change color at the moment it is submitted. Border and content are separate spans on the same row, which
-/// is what lets the two colors coexist without splitting the row into
-/// separately-positioned pieces.
-///
-/// The caret column is returned from here, and only from here, because the wrap
-/// is what decides it. A composer holding one short line puts the caret at
-/// `border + "❯ " + input`; one holding a wrapped or pasted multi-row prompt
-/// puts it after the *last* row, which has no `❯ ` of its own and bears no
-/// relation to the total width of the input.
 /// One row of prompt text, with the marker carrying the weight.
 ///
 /// Only the first row has a marker; the rest is what was typed. Splitting here
@@ -124,6 +110,20 @@ fn prompt_row(line: &str, first: bool, theme: &Theme) -> Vec<Span> {
     vec![styled(line, theme.prompt)]
 }
 
+/// Lay out the composer: its rows, and the column the caret sits at on the last
+/// of them.
+///
+/// The box is chrome and takes `theme.muted`; only what the user typed carries
+/// `theme.prompt` — the same ink it keeps once cemented, so the text does not
+/// change color at the moment it is submitted. Border and content are separate spans on the same row, which
+/// is what lets the two colors coexist without splitting the row into
+/// separately-positioned pieces.
+///
+/// The caret column is returned from here, and only from here, because the wrap
+/// is what decides it. A composer holding one short line puts the caret at
+/// `border + "❯ " + input`; one holding a wrapped or pasted multi-row prompt
+/// puts it after the *last* row, which has no `❯ ` of its own and bears no
+/// relation to the total width of the input.
 fn render_input_box(
     input: &str,
     width: u16,
@@ -315,11 +315,10 @@ mod tests {
         assert_eq!(state.screen().composer().text(), "wip");
     }
 
-    /// Regression: `InputBehavior` runs before `PaletteBehavior` in
-    /// `reduce_key`, so Up/Down with the palette open must stay palette
-    /// navigation rather than rewriting the composer with recalled history.
-    /// The `palette_visible` guard on the new arms is what keeps the existing
-    /// `palette_selection_wraps_at_both_ends` test passing.
+    /// `InputBehavior` runs before `PaletteBehavior` in `reduce_key`, so
+    /// Up/Down with the palette open must stay palette navigation rather than
+    /// rewriting the composer with recalled history. The `palette_visible`
+    /// guard on the history arms enforces that.
     #[test]
     fn palette_navigation_wins_over_history_recall_while_open() {
         let registry = test_registry();
@@ -417,8 +416,8 @@ mod tests {
     fn command_errors_are_preserved_dismissed_and_cleared_by_editing() {
         let registry = test_registry();
         let mut state = UiState::new(registry);
-        // An unmatched slash query is sent to the model, so it is no longer a
-        // command error. A *matched* command with a bad argument still is.
+        // An unmatched slash query is sent to the model, so it is not a command
+        // error. A *matched* command with a bad argument is one.
         for character in "/theme nosuchtheme".chars() {
             state.reduce(UiEvent::Key(Key::Char(character)));
         }
@@ -464,9 +463,7 @@ mod tests {
             })
             .expect("the palette renders its command error");
         // The palette footer is structurally the final `Region::Palette` row.
-        // Its wording belongs to the picker experiment and must not be the
-        // test's anchor; this still verifies the error stays above the footer
-        // on either rendering branch.
+        // Its wording belongs to the picker and must not be the test's anchor.
         let footer = frame
             .lines
             .iter()

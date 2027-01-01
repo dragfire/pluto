@@ -6,17 +6,12 @@
 //! and a `/resume` listing can arrive from the runtime while an approval is
 //! already pending. Both orders are reachable.
 //!
-//! Held as two independent `Option` fields on `Screen`, precedence gets written
-//! out twice — once where `view/layout.rs` decides what to render, once where
-//! `state.rs` decides what a key reaches. The two can then disagree, and an
-//! approval landing over an open picker renders the approval prompt while
-//! delivering Enter to the invisible picker, resuming a session instead of
-//! answering the prompt. See
-//! `an_approval_over_an_open_picker_renders_and_routes_to_the_same_modal`.
-//!
-//! So precedence is structural rather than compared at each site: it is stated
-//! once, as [`ModalStack::top`], and both the renderer and the key router read
-//! it. A third modal class is a new [`Priority`] row, not two more branches that
+//! Precedence is stated once, as [`ModalStack::top`], and both the renderer and
+//! the key router read it. Two independent `Option` checks, one in
+//! `view/layout.rs` and one in `state.rs`, can disagree: an approval landing
+//! over an open picker then renders the prompt while Enter reaches the
+//! invisible picker. See
+//! `an_approval_over_an_open_picker_renders_and_routes_to_the_same_modal`. A third modal class is a new [`Priority`] row, not two more branches that
 //! can drift apart.
 
 use crate::ui::overlay::OverlayState;
@@ -67,7 +62,9 @@ pub(crate) struct ModalStack {
 
 impl ModalStack {
     /// The modal that is on screen: the one that renders, and the one that
-    /// receives keys. The single definition of precedence.
+    /// receives keys. The single definition of precedence. The renderer and key
+    /// router MUST ask this, not `overlay()`/`approval()`, which report presence
+    /// rather than frontness.
     pub(crate) fn top(&self) -> Option<&Modal> {
         self.entries.last()
     }
@@ -179,11 +176,16 @@ mod tests {
     }
 
     fn approval() -> ApprovalState {
-        ApprovalState::new("req-1".to_string(), Vec::new())
+        ApprovalState::new(
+            approval::ApprovalSource::Root {
+                issuing_message_id: pluto_engine::history::MessageId::from(1),
+            },
+            "req-1".to_string(),
+            Vec::new(),
+        )
     }
 
-    /// The reachable ordering that produced the shipped bug: a picker opened
-    /// first, an approval landing on top of it.
+    /// A picker opened first, an approval landing on top of it.
     #[test]
     fn an_approval_takes_the_front_when_it_arrives_over_an_overlay() {
         let mut stack = ModalStack::default();
@@ -223,7 +225,7 @@ mod tests {
     }
 
     /// `/model` over an open `/resume` replaces the picker rather than stacking
-    /// a second one, which is what the single-overlay field did before.
+    /// a second one.
     #[test]
     fn a_second_overlay_replaces_the_first_rather_than_stacking() {
         let mut stack = ModalStack::default();

@@ -18,7 +18,7 @@ use crate::agent::{AgentError, Result};
 use crate::context::{BYTES_PER_TOKEN, message_bytes};
 use crate::history::{HistoryEntry, IdentifiedHistoryEntry, Message, MessageId, Role};
 use crate::providers::TokenUsage;
-use crate::store::{CompactedHistory, HistoryStore as _};
+use crate::store::{CompactedHistory, HistoryStore as _, flatten};
 use std::sync::Mutex;
 /// What the pre-assembly compaction attempt settled on.
 pub(super) enum CompactionAttempt {
@@ -97,8 +97,35 @@ fn track_compaction_group(entry: &HistoryEntry, pending: &mut HashSet<String>) {
         }
         HistoryEntry::TurnInterrupted { .. }
         | HistoryEntry::AgentTransition { .. }
-        | HistoryEntry::Summary { .. } => {}
+        | HistoryEntry::Summary { .. }
+        | HistoryEntry::Attachment { .. } => {}
     }
+}
+
+/// How many entries of `span` fit under `limit` as whole tool-call groups.
+pub(super) fn summarizable_len(
+    span: &[IdentifiedHistoryEntry],
+    mut used_bytes: usize,
+    limit: usize,
+) -> usize {
+    let mut pending_calls = HashSet::new();
+    let mut safe_len = 0;
+    for (index, identified) in span.iter().enumerate() {
+        let message_size = message_bytes(&identified.entry.clone().into_message());
+        if used_bytes.saturating_add(message_size) > limit {
+            break;
+        }
+        used_bytes = used_bytes.saturating_add(message_size);
+        track_compaction_group(&identified.entry, &mut pending_calls);
+        let attachment_follows = matches!(
+            span.get(index + 1).map(|next| &next.entry),
+            Some(HistoryEntry::Attachment { .. })
+        );
+        if pending_calls.is_empty() && !attachment_follows {
+            safe_len = index + 1;
+        }
+    }
+    safe_len
 }
 
 fn entry_is_user(entry: &HistoryEntry) -> bool {
@@ -237,20 +264,7 @@ impl AgentRunner {
         let summary_input_limit = budget.saturating_sub(system_and_output_bytes);
         let mut used_bytes = compacted.pinned.iter().map(message_bytes).sum::<usize>();
         used_bytes = used_bytes.saturating_add(prior_checkpoint.as_ref().map_or(0, message_bytes));
-        let mut pending_calls = HashSet::new();
-        let mut safe_len = 0;
-        for (index, identified) in span.iter().enumerate() {
-            let message = identified.entry.clone().into_message();
-            let message_size = message_bytes(&message);
-            if used_bytes.saturating_add(message_size) > summary_input_limit {
-                break;
-            }
-            used_bytes = used_bytes.saturating_add(message_size);
-            track_compaction_group(&identified.entry, &mut pending_calls);
-            if pending_calls.is_empty() {
-                safe_len = index + 1;
-            }
-        }
+        let safe_len = summarizable_len(&span, used_bytes, summary_input_limit);
         if safe_len == 0 {
             return Ok(self.compaction_deferred(active, history_snapshot, budget));
         }
@@ -273,11 +287,9 @@ impl AgentRunner {
         if let Some(checkpoint) = prior_checkpoint {
             covered.push(checkpoint);
         }
-        covered.extend(
-            selected
-                .iter()
-                .map(|identified| identified.entry.clone().into_message()),
-        );
+        covered.extend(flatten(
+            selected.iter().map(|identified| identified.entry.clone()),
+        ));
         let summary_request_bytes = message_bytes(&summary_system)
             .saturating_add(covered.iter().map(message_bytes).sum::<usize>());
         let reserved_tokens = u64::try_from(summary_request_bytes.div_ceil(BYTES_PER_TOKEN))
@@ -401,7 +413,7 @@ impl AgentRunner {
             .save_checkpoint(session_id, boundary, &summary)
             .await?;
         for call in invalidated_calls {
-            self.execution_context.forget_call(&call);
+            self.forget_call(&call);
         }
 
         let after = self.history_store.load_compacted(session_id).await?;

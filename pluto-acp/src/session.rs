@@ -11,10 +11,12 @@ use agent_client_protocol::schema::v1::{
 use agent_client_protocol::{ConnectionTo, Error as AcpError, RequestCancellation};
 use futures::future::join_all;
 use pluto_engine::agent::{
-    AgentError, AgentRunner, ApprovalCall, ApprovalDecision, SUBAGENT_DRAIN_TIMEOUT,
-    SUBAGENT_JOIN_TIMEOUT,
+    AgentError, AgentRunner, ApprovalCall, ApprovalDecision, ExternalFilesView,
+    SUBAGENT_DRAIN_TIMEOUT, SUBAGENT_JOIN_TIMEOUT,
 };
+use pluto_engine::history::MessageId;
 use pluto_engine::identity::SubagentId;
+use pluto_engine::mcp::McpManager;
 use pluto_engine::providers::ToolCallId;
 use pluto_engine::runtime::RuntimeParts;
 use pluto_engine::tools::subagent::ApprovalRouteOutcome;
@@ -22,11 +24,17 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use crate::call_fields::CallFields;
 use crate::event_map::EventForwarder;
+use crate::external_files::{ALLOW_ONCE_NAME, ALLOW_SESSION_NAME, once_name, session_name};
 
 /// Matches the TUI/headless graceful-shutdown bound. A forwarder parked on a
 /// client permission response must not hang server exit forever.
 const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// ACP has no in-session model switch, so the remedy is in the configuration.
+const OVERSIZED_SELECTION_HINT: &str =
+    "Set a model with a larger context window in Pluto's configuration and restart the agent.";
 
 /// Why a prompt stopped. The ACP `PromptResponse` carries a stop reason;
 /// engine/provider faults stay text so they can be returned as JSON-RPC errors.
@@ -48,8 +56,10 @@ struct ActiveTurn {
 pub struct SessionRuntime {
     session_id: String,
     workspace: PathBuf,
+    extra_read_roots: Vec<PathBuf>,
     runner: Arc<AgentRunner>,
     subagents: Option<pluto_engine::agent::SubagentRuntimeHandle>,
+    mcp: McpManager,
     connection: ConnectionTo<agent_client_protocol::Client>,
     context_tokens: u32,
     client_can_read_files: bool,
@@ -66,6 +76,7 @@ impl SessionRuntime {
     pub async fn start(
         session_id: String,
         workspace: PathBuf,
+        extra_read_roots: Vec<PathBuf>,
         parts: RuntimeParts,
         connection: ConnectionTo<agent_client_protocol::Client>,
         client_can_read_files: bool,
@@ -73,8 +84,10 @@ impl SessionRuntime {
         let session = Arc::new(Self {
             session_id,
             workspace,
+            extra_read_roots,
             runner: Arc::clone(&parts.runner),
             subagents: parts.subagents,
+            mcp: parts.mcp.manager,
             connection,
             context_tokens: parts.context_tokens,
             client_can_read_files,
@@ -100,6 +113,21 @@ impl SessionRuntime {
         });
 
         let forwarder = EventForwarder::new(Arc::clone(&session));
+        let mut warnings = parts.capability_report.warning_lines();
+        if parts.capability_report.request_budget.is_some() {
+            warnings.insert(1, OVERSIZED_SELECTION_HINT.to_string());
+        }
+        if !warnings.is_empty()
+            && let Err(error) = forwarder
+                .send_fresh_progress_notice(warnings.join("\n"))
+                .await
+        {
+            tracing::warn!(
+                session_id = %session.session_id,
+                %error,
+                "could not send the capability warnings to the ACP client"
+            );
+        }
         let forwarder_handle = tokio::spawn(forwarder.run(parts.event_rx));
 
         *session.engine_handle.lock().await = Some(engine_handle);
@@ -128,7 +156,7 @@ impl SessionRuntime {
         resource: &ResourceLink,
         request_cancellation: &RequestCancellation,
     ) -> Result<String, AcpError> {
-        let path = resolve_resource_path(&self.workspace, &resource.uri)?;
+        let path = self.readable_resource_path(&resource.uri)?;
         if self.client_can_read_files {
             match self
                 .connection
@@ -153,6 +181,9 @@ impl SessionRuntime {
             }
         }
 
+        // Resolved again: the link may have been retargeted while the client
+        // was being asked.
+        let path = self.readable_resource_path(&resource.uri)?;
         tokio::fs::read_to_string(&path).await.map_err(|error| {
             AcpError::invalid_params().data(format!(
                 "cannot read resource link {} at {}: {error}",
@@ -160,6 +191,15 @@ impl SessionRuntime {
                 path.display()
             ))
         })
+    }
+
+    fn readable_resource_path(&self, uri: &str) -> Result<PathBuf, AcpError> {
+        let path = resolve_resource_path(&self.workspace, &self.extra_read_roots, uri)?;
+        if self.runner.execution_context().is_protected(&path) {
+            return Err(AcpError::invalid_params()
+                .data(format!("resource link is inside a protected path: {uri:?}")));
+        }
+        Ok(path)
     }
 
     pub fn shutdown_token(&self) -> CancellationToken {
@@ -235,6 +275,7 @@ impl SessionRuntime {
     /// client. A denied or malformed response is always fail-closed.
     pub(crate) async fn spawn_permission(
         self: &Arc<Self>,
+        issuing_message_id: MessageId,
         request_id: String,
         call: ApprovalCall,
         identity: crate::event_map::AcpCallIdentity,
@@ -255,7 +296,7 @@ impl SessionRuntime {
                 .await
                 && let Err(error) = session
                     .runner
-                    .resolve_approval_call(request_id, call.id, decision)
+                    .resolve_approval_call(issuing_message_id, request_id, call.id, decision)
                     .await
             {
                 tracing::debug!(
@@ -343,19 +384,23 @@ impl SessionRuntime {
         request_cancellation: Option<RequestCancellation>,
     ) -> Option<ApprovalDecision> {
         let input = parse_tool_args(&call.args);
-        let title = format!("{} ({})", call.name, call.reason);
-        let tool_call = ToolCallUpdate::new(
-            AcpToolCallId::new(acp_call_id),
-            ToolCallUpdateFields::new()
-                .title(title)
-                .status(ToolCallStatus::Pending)
-                .raw_input(input),
-        )
-        .meta(Some(meta));
+        let fields = ToolCallUpdateFields::new()
+            .status(ToolCallStatus::Pending)
+            .raw_input(input);
+        let fields = match CallFields::of(call) {
+            Some(shown) => fields
+                .title(shown.title)
+                .kind(shown.kind)
+                .content(shown.content)
+                .locations(shown.locations),
+            None => fields.title(format!("{} ({})", call.name, call.reason)),
+        };
+        let tool_call =
+            ToolCallUpdate::new(AcpToolCallId::new(acp_call_id), fields).meta(Some(meta));
         let request = RequestPermissionRequest::new(
             SessionId::new(self.session_id.clone()),
             tool_call,
-            permission_options(),
+            permission_options(call),
         );
         let sent = self.connection.send_request(request);
         let request_id = sent.id().clone();
@@ -559,6 +604,10 @@ impl SessionRuntime {
         self.forwarder_stop.cancel();
         let forwarder = self.forwarder_handle.lock().await.take();
         join_or_abort("acp-forwarder", forwarder).await;
+
+        // Last, because the actor and its children use their tools. The manager
+        // logs the servers that did not stop.
+        self.mcp.shutdown().await;
     }
 
     async fn cancel_all_child_permissions(&self) {
@@ -572,7 +621,11 @@ impl SessionRuntime {
     }
 }
 
-fn resolve_resource_path(workspace: &Path, uri: &str) -> Result<PathBuf, AcpError> {
+fn resolve_resource_path(
+    workspace: &Path,
+    extra_read_roots: &[PathBuf],
+    uri: &str,
+) -> Result<PathBuf, AcpError> {
     let parsed = url::Url::parse(uri).map_err(|error| {
         AcpError::invalid_params().data(format!("invalid resource link URI {uri:?}: {error}"))
     })?;
@@ -594,6 +647,12 @@ fn resolve_resource_path(workspace: &Path, uri: &str) -> Result<PathBuf, AcpErro
     let resolved = match std::fs::canonicalize(&path) {
         Ok(path) => path,
         Err(_) => {
+            // The client would follow a dangling link to a target nothing checked.
+            if std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_symlink()) {
+                return Err(AcpError::invalid_params().data(format!(
+                    "resource link is a symlink that does not resolve: {uri:?}"
+                )));
+            }
             let parent = path.parent().ok_or_else(|| {
                 AcpError::invalid_params().data(format!(
                     "resource link has no readable parent directory: {uri:?}"
@@ -610,23 +669,33 @@ fn resolve_resource_path(workspace: &Path, uri: &str) -> Result<PathBuf, AcpErro
             })?)
         }
     };
-    if !resolved.starts_with(&workspace) {
+    if !std::iter::once(&workspace)
+        .chain(extra_read_roots.iter())
+        .any(|root| resolved.starts_with(root))
+    {
         return Err(AcpError::invalid_params().data(format!(
-            "resource link is outside the session workspace: {uri:?}"
+            "resource link is outside the session read roots: {uri:?}"
         )));
     }
     Ok(resolved)
 }
 
+const ALLOW_ONCE: &str = "allow_once";
+const ALLOW_SESSION: &str = "allow_session";
+const ALLOW_WORKSPACE: &str = "allow_workspace";
+const DENY: &str = "deny";
+
+/// Decodes any known option id, offered or not: the engine checks the choice
+/// against its offer and refuses the call when they disagree.
 fn permission_decision(outcome: RequestPermissionOutcome) -> ApprovalDecision {
     match outcome {
         RequestPermissionOutcome::Cancelled => ApprovalDecision::Deny,
         RequestPermissionOutcome::Selected(SelectedPermissionOutcome { option_id, .. }) => {
             match option_id.to_string().as_str() {
-                "allow_once" => ApprovalDecision::AllowOnce,
-                "allow_session" => ApprovalDecision::AllowSession,
-                "allow_workspace" => ApprovalDecision::AllowWorkspace,
-                "deny" => ApprovalDecision::Deny,
+                ALLOW_ONCE => ApprovalDecision::AllowOnce,
+                ALLOW_SESSION => ApprovalDecision::AllowSession,
+                ALLOW_WORKSPACE => ApprovalDecision::AllowWorkspace,
+                DENY => ApprovalDecision::Deny,
                 unknown => {
                     tracing::warn!(
                         option_id = unknown,
@@ -640,23 +709,40 @@ fn permission_decision(outcome: RequestPermissionOutcome) -> ApprovalDecision {
     }
 }
 
-fn permission_options() -> Vec<PermissionOption> {
-    vec![
-        PermissionOption::new("allow_once", "Allow once", PermissionOptionKind::AllowOnce),
-        PermissionOption::new(
-            "allow_session",
-            "Allow for this session",
+fn permission_options(call: &ApprovalCall) -> Vec<PermissionOption> {
+    call.offer()
+        .choices()
+        .map(|choice| permission_option(choice, call.external_files()))
+        .collect()
+}
+
+fn permission_option(
+    choice: ApprovalDecision,
+    files: Option<&ExternalFilesView>,
+) -> PermissionOption {
+    // Both reusable choices are `AllowAlways` to ACP; the ids keep their
+    // process and workspace lifetimes apart when the result is decoded.
+    let (id, name, kind) = match choice {
+        ApprovalDecision::AllowOnce => (
+            ALLOW_ONCE,
+            files.map_or_else(|| ALLOW_ONCE_NAME.to_string(), once_name),
+            PermissionOptionKind::AllowOnce,
+        ),
+        ApprovalDecision::AllowSession => (
+            ALLOW_SESSION,
+            files
+                .and_then(session_name)
+                .unwrap_or_else(|| ALLOW_SESSION_NAME.to_string()),
             PermissionOptionKind::AllowAlways,
         ),
-        // Both durable options use AllowAlways; the IDs retain their distinct
-        // process and workspace lifetimes when the result is decoded.
-        PermissionOption::new(
-            "allow_workspace",
-            "Allow for this project (8h)",
+        ApprovalDecision::AllowWorkspace => (
+            ALLOW_WORKSPACE,
+            "Allow for this project (8h)".to_string(),
             PermissionOptionKind::AllowAlways,
         ),
-        PermissionOption::new("deny", "Deny", PermissionOptionKind::RejectOnce),
-    ]
+        ApprovalDecision::Deny => (DENY, "Deny".to_string(), PermissionOptionKind::RejectOnce),
+    };
+    PermissionOption::new(id, name, kind)
 }
 
 fn parse_tool_args(args: &str) -> serde_json::Value {
@@ -692,6 +778,44 @@ async fn join_or_abort<T>(name: &'static str, handle: Option<JoinHandle<T>>) {
                 tracing::debug!(task = name, %error, "ACP task failed after shutdown abort");
             }
             tracing::debug!(task = name, "aborted task after ACP shutdown timeout");
+        }
+    }
+}
+
+#[cfg(test)]
+mod resource_path_tests {
+    use super::resolve_resource_path;
+    use std::path::PathBuf;
+
+    #[test]
+    fn resource_links_accept_additional_roots_and_reject_symlink_escapes() {
+        let base = tempfile::tempdir().expect("base directory");
+        let workspace = base.path().join("workspace");
+        let extra = base.path().join("extra");
+        let outside = base.path().join("outside");
+        std::fs::create_dir_all(&workspace).expect("workspace directory");
+        std::fs::create_dir_all(&extra).expect("additional directory");
+        std::fs::create_dir_all(&outside).expect("outside directory");
+        std::fs::write(extra.join("inside.txt"), "inside").expect("additional file");
+        std::fs::write(outside.join("secret.txt"), "outside").expect("outside file");
+        let extra = std::fs::canonicalize(extra).expect("canonical additional directory");
+        let workspace = std::fs::canonicalize(workspace).expect("canonical workspace");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.join("secret.txt"), extra.join("escape.txt"))
+            .expect("symlink outside the root");
+
+        let link = url::Url::from_file_path(extra.join("inside.txt")).expect("file URI");
+        let resolved =
+            resolve_resource_path(&workspace, std::slice::from_ref(&extra), link.as_str())
+                .expect("file link in an additional root");
+        assert_eq!(resolved, extra.join("inside.txt"));
+
+        #[cfg(unix)]
+        {
+            let link = url::Url::from_file_path(extra.join("escape.txt")).expect("file URI");
+            let error = resolve_resource_path(&workspace, &[PathBuf::from(&extra)], link.as_str())
+                .expect_err("symlink outside every root");
+            assert!(format!("{error:?}").contains("outside the session read roots"));
         }
     }
 }

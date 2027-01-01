@@ -1,9 +1,8 @@
 //! End-to-end agent behavior, scripted and free.
 //!
 //! These drive the real binary against a scripted model: real HTTP, real SSE
-//! parsing, real tool dispatch, real sandbox. What is asserted here could
-//! previously only be checked by paying a provider and reading the screen,
-//! which is why several of these properties had no test at all.
+//! parsing, real tool dispatch, real sandbox. Without this, what is asserted
+//! here could only be checked by paying a provider and reading the screen.
 //!
 //! Included by path rather than through `support/mod.rs`, which is tmux-only
 //! and would drag a terminal harness into runs that need none.
@@ -11,6 +10,10 @@
 #[path = "support/mock_llm.rs"]
 mod mock_llm;
 
+#[path = "support/access.rs"]
+mod access;
+
+use access::{AccessFixture, PROTECTED_CONTENT, WORKSPACE_CONTENT, read_refusal, write_refusal};
 use mock_llm::{Fault, Headless, MockLlm, Turn};
 use serde_json::json;
 
@@ -23,6 +26,275 @@ const FAST_RETRY: &str =
 
 fn with_fast_retry(mock: &MockLlm) -> Headless {
     Headless::new(mock).with_home_file(".pluto/config.toml", FAST_RETRY)
+}
+
+#[test]
+fn headless_applies_the_path_policy_and_reports_a_bad_root() {
+    let fixture = AccessFixture::new();
+    let mock = MockLlm::serving(&fixture.turns("home"));
+    let run = Headless::new(&mock)
+        .home_inside_workspace()
+        .with_home_file(".pluto/config.toml", &fixture.access_section())
+        .with_home_file(".pluto/token.txt", PROTECTED_CONTENT)
+        .with_file("notes.md", WORKSPACE_CONTENT)
+        .run("probe the path policy");
+
+    fixture.assert_policy_held(&mock.conversation_requests(), run.workspace());
+    let missing = fixture.missing_root().display().to_string();
+    assert!(
+        run.stderr.contains("pluto run: skipped read root") && run.stderr.contains(&missing),
+        "{}",
+        run.stderr
+    );
+    assert_eq!(
+        run.terminal_status(),
+        Some("completed"),
+        "{}",
+        run.summary()
+    );
+}
+
+/// `pluto run` has nobody to ask, whatever the flags and the config say.
+#[test]
+fn headless_never_asks_for_external_files() {
+    let outside = tempfile::tempdir().expect("outside folder");
+    let folder = outside.path().canonicalize().expect("canonical folder");
+    std::fs::write(folder.join("file.txt"), "OUTSIDE-CONTENT").expect("outside file");
+    let (read, new) = (folder.join("file.txt"), folder.join("new.txt"));
+    let child_task = |turn: Turn| turn.when_user_contains_once("CHILD_TASK");
+    let read_call =
+        |id: &str| Turn::text("").calling("read_file", id, json!({"absolute_path": read}));
+    for (config, flags) in [
+        ("", &[][..]),
+        ("", &["--yolo"]),
+        ("[access]\nenabled_external_approvals = true\n", &["--yolo"]),
+        ("[access]\nenabled_external_approvals = false\n", &[]),
+    ] {
+        let case = format!("{config:?} {flags:?}");
+        let mock = MockLlm::serving_in_order(&[
+            read_call("read"),
+            Turn::text("").calling("list_directory", "list", json!({"absolute_path": folder})),
+            Turn::text("").calling(
+                "search_files",
+                "search",
+                json!({"pattern": "OUTSIDE", "path": folder}),
+            ),
+            Turn::text("").calling(
+                "write_file",
+                "write",
+                json!({"absolute_path": new, "content": "x"}),
+            ),
+            Turn::text("").calling(
+                "delegate",
+                "delegate",
+                json!({"agent": "build", "prompt": "CHILD_TASK"}),
+            ),
+            Turn::text("").calling_raw(
+                "subagent_result",
+                "collect",
+                r#"{"mode":"all","ids":["{{subagent_id:delegate}}"]}"#,
+            ),
+            child_task(read_call("child-read")),
+            child_task(Turn::text("CHILD_DONE")),
+            Turn::text("ROOT_DONE"),
+        ]);
+        let mut headless = Headless::new(&mock).with_home_file(".pluto/config.toml", config);
+        for flag in flags {
+            headless = headless.arg(*flag);
+        }
+        let run = headless.run("use the outside folder");
+
+        assert_eq!(run.exit_code, 0, "{case}: {}", run.summary());
+        assert_eq!(run.terminal_status(), Some("completed"), "{case}");
+        assert!(
+            !run.kinds().iter().any(|kind| kind.contains("approval")),
+            "{case}: {}",
+            run.summary()
+        );
+        let workspace = run.workspace().canonicalize().expect("workspace");
+        let results = run.tool_results();
+        for (name, expected) in [
+            ("read_file", read_refusal(&read, &workspace)),
+            ("list_directory", read_refusal(&folder, &workspace)),
+            ("search_files", read_refusal(&folder, &workspace)),
+            ("write_file", write_refusal(&new, &workspace)),
+        ] {
+            let result = results
+                .iter()
+                .find(|result| result.name == name)
+                .unwrap_or_else(|| panic!("{case}: no {name}: {}", run.summary()));
+            assert_eq!(result.output, expected, "{case}");
+            assert_eq!(result.status, "error", "{case}");
+        }
+        let requests = mock.conversation_requests();
+        let sent = serde_json::to_string(&requests).expect("serialize requests");
+        assert!(!sent.contains("OUTSIDE-CONTENT"), "{case}: {sent}");
+        assert!(!new.exists(), "{case}");
+        let child = requests
+            .iter()
+            .flat_map(|request| request["messages"].as_array())
+            .flatten()
+            .find(|message| message["tool_call_id"] == "child-read")
+            .unwrap_or_else(|| panic!("{case}: the child read nothing: {sent}"));
+        assert_eq!(child["content"], read_refusal(&read, &workspace), "{case}");
+        for request in &requests {
+            let system = request["messages"][0]["content"].as_str().expect("system");
+            assert!(
+                system.contains("approval prompts are NOT available in this runtime."),
+                "{case}: {system}"
+            );
+        }
+    }
+}
+
+#[test]
+fn headless_sends_repository_instructions_and_warns_about_a_cut_file() {
+    let mock = MockLlm::serving(&[Turn::text("done")]);
+    let run = Headless::new(&mock)
+        .with_home_file(
+            ".pluto/config.toml",
+            "[instructions]\nmax_file_bytes = 64\n",
+        )
+        .with_home_file(".pluto/AGENTS.md", &"global rule\n".repeat(20))
+        .with_file("AGENTS.md", "WORKSPACE_RULE_SENTINEL\n")
+        .with_home_file(".pluto/skills/broken/SKILL.md", "SKILL_SENTINEL\n")
+        .run("hello");
+
+    assert!(
+        run.stderr.contains("pluto run: skipped skill ")
+            && run
+                .stderr
+                .contains(".pluto/skills/broken/SKILL.md: does not start with")
+            && !run.stderr.contains("SKILL_SENTINEL"),
+        "{}",
+        run.stderr
+    );
+    let requests = mock.conversation_requests();
+    let sent = serde_json::to_string(&requests).expect("serialize requests");
+    assert!(sent.contains("WORKSPACE_RULE_SENTINEL"), "{sent}");
+    assert!(sent.contains("global rule"), "{sent}");
+    assert!(
+        run.stderr.contains("pluto run: cut instructions ")
+            && run.stderr.contains(".pluto/AGENTS.md")
+            && run
+                .stderr
+                .contains("64-byte limit set by [instructions] max_file_bytes"),
+        "{}",
+        run.stderr
+    );
+    assert_eq!(
+        run.terminal_status(),
+        Some("completed"),
+        "{}",
+        run.summary()
+    );
+}
+
+/// What the model read back for the call `id`.
+fn tool_result<'a>(requests: &'a [serde_json::Value], id: &str) -> &'a str {
+    requests
+        .iter()
+        .flat_map(|request| request["messages"].as_array().into_iter().flatten())
+        .find(|message| message["tool_call_id"] == id)
+        .and_then(|message| message["content"].as_str())
+        .unwrap_or_else(|| panic!("no result for {id}: {requests:#?}"))
+}
+
+#[test]
+fn headless_lists_a_skill_and_serves_it_on_demand() {
+    let mock = MockLlm::serving(&[
+        Turn::text("Loading.").calling("load_skill", "l1", json!({"name": "release"})),
+        Turn::text("Reading.").calling(
+            "read_skill_file",
+            "r1",
+            json!({"name": "release", "path": "steps.md"}),
+        ),
+        Turn::text("done"),
+    ]);
+    let run = Headless::new(&mock)
+        .with_home_file(
+            ".agents/skills/release/SKILL.md",
+            "---\ndescription: cuts a release\n---\nBODY_SENTINEL\n",
+        )
+        .with_home_file(".agents/skills/release/steps.md", "STEP_SENTINEL\n")
+        .run("release it");
+
+    assert_eq!(
+        run.terminal_status(),
+        Some("completed"),
+        "{}",
+        run.summary()
+    );
+    let requests = mock.conversation_requests();
+    let system = requests[0]["messages"][0]["content"].as_str().unwrap();
+    assert!(
+        system.contains("<skill name=\"release\" source=\"home\">cuts a release</skill>"),
+        "{system}"
+    );
+    assert!(!system.contains("BODY_SENTINEL"), "{system}");
+    assert!(tool_result(&requests, "l1").contains("BODY_SENTINEL"));
+    assert!(tool_result(&requests, "r1").contains("STEP_SENTINEL"));
+    for request in &requests {
+        assert_eq!(request["messages"][0], requests[0]["messages"][0]);
+        assert_eq!(request["tools"], requests[0]["tools"]);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_sandbox_lets_bash_read_home_skills_but_not_pluto_home_ones() {
+    if !require_seatbelt("the_sandbox_lets_bash_read_home_skills_but_not_pluto_home_ones") {
+        return;
+    }
+    let skill = "---\ndescription: d\n---\nbody\n";
+    let mock = MockLlm::serving(&[
+        Turn::text("Loading.").calling("load_skill", "l1", json!({"name": "own"})),
+        Turn::text("Trying.").running(
+            "b1",
+            "cat \"$HOME/.agents/skills/shared/script\"; \
+             cat \"$HOME/.claude/skills/other/script\"; \
+             cat \"$HOME/.pluto/skills/own/script\"",
+        ),
+        Turn::text("done"),
+    ]);
+    let run = Headless::new(&mock)
+        .with_home_file(".agents/skills/shared/SKILL.md", skill)
+        .with_home_file(".agents/skills/shared/script", "AGENTS_SCRIPT")
+        .with_home_file(".claude/skills/other/SKILL.md", skill)
+        .with_home_file(".claude/skills/other/script", "CLAUDE_SCRIPT")
+        .with_home_file(".pluto/skills/own/SKILL.md", skill)
+        .with_home_file(".pluto/skills/own/script", "PLUTO_SCRIPT")
+        .run("run them");
+
+    let requests = mock.conversation_requests();
+    let note = "sandboxed bash cannot read";
+    assert!(
+        tool_result(&requests, "l1").contains(note),
+        "{}",
+        run.summary()
+    );
+    let output = tool_result(&requests, "b1");
+    assert!(output.contains("AGENTS_SCRIPT"), "{output}");
+    assert!(output.contains("CLAUDE_SCRIPT"), "{output}");
+    assert!(!output.contains("PLUTO_SCRIPT"), "{output}");
+    assert!(output.contains("Operation not permitted"), "{output}");
+}
+
+/// Nobody is there to change the selection, so the run stops at construction.
+#[test]
+fn an_oversized_selection_stops_the_run_before_any_request() {
+    let mock = MockLlm::serving(&[Turn::text("unreachable")]);
+    let run = Headless::new(&mock).context_limit(8_000).run("hello");
+
+    assert_ne!(run.exit_code, 0, "{}", run.summary());
+    assert!(
+        run.stderr
+            .contains("does not fit the estimated model context window of 8000 tokens"),
+        "{}",
+        run.stderr
+    );
+    assert!(mock.requests().is_empty(), "{:#?}", mock.requests());
+    assert!(run.events.is_empty(), "{}", run.summary());
 }
 
 /// The loop everything else depends on: a scripted call is dispatched, its
@@ -63,14 +335,14 @@ fn a_tool_call_round_trips_and_the_conversation_continues() {
         run.summary()
     );
     let schema: serde_json::Value =
-        serde_json::from_str(include_str!("../../docs/pluto.events.v5.schema.json"))
-            .expect("v5 event schema is valid JSON");
-    let validator = jsonschema::validator_for(&schema).expect("v5 schema compiles");
+        serde_json::from_str(include_str!("../../docs/pluto.events.v6.schema.json"))
+            .expect("v6 event schema is valid JSON");
+    let validator = jsonschema::validator_for(&schema).expect("v6 schema compiles");
     for event in &run.events {
         validator
             .validate(event)
-            .unwrap_or_else(|error| panic!("event violates v5 schema: {error}: {event}"));
-        assert_eq!(event["schema_version"], "pluto.events/v5");
+            .unwrap_or_else(|error| panic!("event violates v6 schema: {error}: {event}"));
+        assert_eq!(event["schema_version"], "pluto.events/v6");
     }
 }
 
@@ -1304,10 +1576,9 @@ fn a_malformed_tool_call_is_reported_to_the_model_rather_than_faulting_the_turn(
     );
 }
 
-/// An upstream that stops mid-argument and still reports `tool_calls` used to
-/// poison the session: the fragment was replayed on the next request, and the
-/// endpoint refused it every time after. The mock enforces the endpoint's rule,
-/// so this passes only if the fragment never reaches the wire.
+/// An upstream can stop mid-argument and still report `tool_calls`; replaying
+/// the fragment would get every later request refused. The mock enforces the
+/// endpoint's rule, so this passes only if the fragment never reaches the wire.
 #[test]
 fn a_truncated_tool_call_is_reported_and_the_next_request_is_accepted() {
     let truncated = r#"{"absolute_path": "partial.ts", "content": "export const a = 1; // In prac"#;
@@ -1346,8 +1617,7 @@ fn a_truncated_tool_call_is_reported_and_the_next_request_is_accepted() {
     );
 }
 
-/// The fault that killed two live sessions: an upstream's own 500, delivered
-/// inside a 200 stream before any content. Real HTTP and real SSE parsing, so
+/// An upstream's own 500, delivered inside a 200 stream before any content. Real HTTP and real SSE parsing, so
 /// the classification of the error frame is part of what is tested. The fault
 /// applies to the first request only; a completed run therefore means the
 /// request was sent again.
@@ -1400,7 +1670,7 @@ fn a_400_is_reported_at_once_and_not_retried() {
 }
 
 /// Once text has reached the transcript an error is final: a second request
-/// would print the answer twice. Exactly the behavior before retrying existed.
+/// would print the answer twice.
 #[test]
 fn an_error_after_streamed_text_is_final_and_the_text_is_not_repeated() {
     let mock =
@@ -1561,9 +1831,9 @@ fn cli_seatbelt_guard_accepts_a_permissive_control_profile() {
 
 /// The gap credential-variable stripping cannot close.
 ///
-/// `excluded_environment` hides the key *variable*; the file on disk was always
-/// readable by any approved command. This proves the sandbox closes it in a real
-/// Pluto process — which until now had only been checked by hand.
+/// `excluded_environment` hides the key *variable*, not the file on disk, which
+/// any approved command could read without the sandbox. This proves the sandbox
+/// denies it in a real Pluto process.
 #[cfg(target_os = "macos")]
 #[test]
 fn the_sandbox_stops_a_command_reading_pluto_credentials() {
@@ -1668,14 +1938,13 @@ fn the_sandbox_refuses_a_write_outside_the_workspace() {
     );
 }
 
-/// R16. `~/.pluto` holds credentials, transcripts and logs; transcripts hold
-/// whole files from the workspace. Created with the process umask, that
-/// directory and the database under it were world-readable on an ordinary
-/// system.
+/// `~/.pluto` holds credentials, transcripts and logs; transcripts hold whole
+/// files from the workspace. Created with the process umask, that directory and
+/// the database under it would be world-readable on an ordinary system.
 ///
-/// Run under a deliberately permissive umask, because the default one hides
-/// the defect: `create_dir_all` produces 0700 under `umask 077` whatever the
-/// code intends.
+/// Run under a deliberately permissive umask, because a strict one proves
+/// nothing: `create_dir_all` produces 0700 under `umask 077` whatever the code
+/// intends.
 #[cfg(unix)]
 #[test]
 fn an_installation_is_private_under_a_permissive_umask() {
@@ -1722,14 +1991,14 @@ fn an_installation_is_private_under_a_permissive_umask() {
     );
 }
 
-/// R06. Pluto used to copy a cloned repository's `pluto.toml` into
-/// `~/.pluto/config.toml` whenever the global config was absent, so the
-/// repository set the approval policy for every later session.
+/// A cloned repository's `pluto.toml` must never become
+/// `~/.pluto/config.toml`, even when the global config is absent: the
+/// repository would set the approval policy for every later session.
 ///
 /// Pluto reads no workspace-local config at all, so the property holds by
 /// construction rather than by a check — which is exactly why it is worth a
-/// test: nothing would fail if someone added such a reader tomorrow. Both
-/// names are planted, the legacy one and the one a future reader would use.
+/// test: nothing else would fail if someone added such a reader. Both
+/// `pluto.toml` and the name a future reader would use are planted.
 ///
 /// Asserted through behavior, not the file alone: `auto_approve` from the
 /// hostile file would run the command, and the paired
@@ -1801,7 +2070,7 @@ fn without_a_sandbox_the_same_command_is_denied_instead_of_confined() {
 // ---------------------------------------------------------------------------
 
 /// `tests/fixtures/recorded_session.json` is a curated, sanitized slice of a
-/// real 155-turn session — one turn per distinct call shape, covering all six
+/// real session — one turn per distinct call shape, covering all six
 /// tools, with machine paths and prose stripped.
 ///
 /// The database it came from is deliberately *not* committed: it is a megabyte
@@ -2459,8 +2728,9 @@ fn failed_compaction_trim_preserves_checkpoint_pins_and_complete_tool_groups() {
         .events
         .iter()
         .position(|event| {
+            // `elided` counts stubs that are sent; here every stubbed result
+            // is dropped again.
             event["kind"] == "context_compaction_failed"
-                && event["elided"].as_u64().unwrap_or_default() > 0
                 && event["dropped"].as_u64().unwrap_or_default() > 0
         })
         .unwrap_or_else(|| {
@@ -2470,7 +2740,7 @@ fn failed_compaction_trim_preserves_checkpoint_pins_and_complete_tool_groups() {
                 .filter(|event| event["kind"] == "context_compaction_failed")
                 .collect::<Vec<_>>();
             panic!(
-                "a provider failure must reach stage-two trimming after elision; failures={failures:#?}\n{}",
+                "a provider failure must reach stage-two trimming; failures={failures:#?}\n{}",
                 run.summary()
             )
         });

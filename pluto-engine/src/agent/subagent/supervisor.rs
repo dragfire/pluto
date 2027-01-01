@@ -4045,26 +4045,14 @@ impl SubagentSupervisor {
         let Some(cell) = self.child(id) else {
             return self.retired_approval_outcome(id).await;
         };
-        let expected = cell
+        // Only the child's actor checks the answers themselves.
+        if !cell
             .pending_approvals
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(request_id)
-            .map(|calls| {
-                calls
-                    .iter()
-                    .map(|call| ToolCallId::from(call.id.as_str()))
-                    .collect::<HashSet<_>>()
-            });
-        let Some(expected) = expected else {
+            .contains_key(request_id)
+        {
             return Ok(ApprovalRouteOutcome::AlreadyResolved);
-        };
-        let provided = decisions
-            .iter()
-            .map(|(call_id, _)| call_id.clone())
-            .collect::<HashSet<_>>();
-        if decisions.len() != provided.len() || provided != expected {
-            return Err(SubagentError::InvalidHostResponse);
         }
         let (reply, response) = oneshot::channel();
         if cell
@@ -5970,12 +5958,12 @@ mod occurrence_replay_tests {
             .send(AgentEvent::ApprovalRequested {
                 request_id: "approval-queued".to_string(),
                 issuing_message_id: crate::history::MessageId::from(1),
-                calls: vec![ApprovalCall {
-                    id: "tool-1".to_string(),
-                    name: "bash".to_string(),
-                    args: "{}".to_string(),
-                    reason: crate::tools::ApprovalReason::ExplicitHostRequest,
-                }],
+                calls: vec![ApprovalCall::new(
+                    "tool-1",
+                    "bash",
+                    "{}",
+                    crate::tools::ApprovalReason::ExplicitHostRequest,
+                )],
             })
             .await
             .expect("child event receiver remains open");
@@ -6158,7 +6146,7 @@ mod retained_lifecycle_tests {
             TokenUsage, ToolCall,
         },
         registry::{Named, Registry},
-        store::WorkspaceKey,
+        store::{WorkspaceKey, assert_extends},
         tools::{ExecutionContext, ExecutionGrant, Tool, ToolOutput, ToolRegistry},
     };
     use async_stream::stream;
@@ -6473,7 +6461,9 @@ mod retained_lifecycle_tests {
         ) -> crate::tools::Result<ToolOutput> {
             let started = Arc::clone(&self.started);
             let release = Arc::clone(&self.release);
-            let output = context.resolve_write_target(&self.relative_path)?;
+            let output =
+                crate::tools::TargetPath::from(context.resolve_write_target(&self.relative_path)?);
+            let workspace = context.workspace_root().to_path_buf();
             let ledger = context.change_handle();
             let writer = context.writer_id().clone();
             let _worker = context
@@ -6491,6 +6481,7 @@ mod retained_lifecycle_tests {
                         ledger,
                         &writer,
                         &output,
+                        &workspace,
                         "",
                         crate::tools::ChangeKind::Created,
                         "mutation committed",
@@ -6864,6 +6855,60 @@ mod retained_lifecycle_tests {
         assert!(requests[1].iter().any(|message| {
             message.role == Role::User && message.content == "verify the first answer"
         }));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_childs_requests_append_across_its_tool_round_and_a_follow_up() {
+        let (release, released) = std_mpsc::channel();
+        release.send(()).unwrap();
+        let mut tools = ToolRegistry::new();
+        tools.add(Arc::new(TrackedMutationTool {
+            started: Arc::new(Notify::new()),
+            release: Arc::new(Mutex::new(released)),
+            relative_path: "out.txt".to_string(),
+        }));
+        let mut harness = harness(
+            "child-prefix-root",
+            ProviderMode::MutationThenComplete,
+            tools,
+            None,
+        )
+        .await;
+        let first = harness
+            .supervisor
+            .spawn_child(spawn_request(harness.occurrence.clone(), harness.operation))
+            .await
+            .expect("first child registers");
+        wait_for_terminal(&mut harness.events, &first.id).await;
+        let occurrence = append_delegate_occurrences(&harness.history, "child-prefix-root", 1)
+            .await
+            .remove(0);
+        let second = harness
+            .supervisor
+            .spawn_child(SpawnRequest {
+                occurrence,
+                operation_id: Some(harness.operation),
+                target: SpawnTarget::Continue(first.id.clone()),
+                prompt: "verify the first answer".to_string(),
+                title: None,
+            })
+            .await
+            .expect("finished child conversation continues");
+        wait_for_terminal(&mut harness.events, &second.id).await;
+
+        let requests = harness
+            .factory
+            .provider
+            .request_histories
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0][0].role, Role::System);
+        assert!(requests[1].iter().any(|message| message.role == Role::Tool));
+        for (index, pair) in requests.windows(2).enumerate() {
+            assert_extends(&pair[0], &pair[1], &format!("child request {}", index + 1));
+            assert!(pair[1].len() > pair[0].len());
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

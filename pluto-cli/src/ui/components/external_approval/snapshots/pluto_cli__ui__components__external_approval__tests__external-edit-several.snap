@@ -1,0 +1,53 @@
+---
+source: pluto-cli/src/ui/components/external_approval/tests.rs
+expression: "golden(&screen, 80, 60)"
+---
+────────────────────────────────────────────────────────────────────────────────
+
+▸ Approve external file write?
+
+edit_file: Edits 3 files outside the workspace.
+  /data/a.toml
+  /data/b.toml
+  /srv/c.toml
+
+Arguments:
+  │ {
+  │   "files": [
+  │     {
+  │       "absolute_path": "/data/a.toml",
+  │       "edits": [
+  │         {
+  │           "new_text": "b",
+  │           "old_text": "a"
+  │         }
+  │       ]
+  │     },
+  │     {
+  │       "absolute_path": "/data/b.toml",
+  │       "edits": [
+  │         {
+  │           "new_text": "b",
+  │           "old_text": "a"
+  │         }
+  │       ]
+  │     },
+  │     {
+  │       "absolute_path": "/srv/c.toml",
+  │       "edits": [
+  │         {
+  │           "new_text": "b",
+  │           "old_text": "a"
+  │         }
+  │       ]
+  │     }
+  │   ]
+  │ }
+
+▸ 1. Approve once
+     This call only.
+  2. Reject
+  3. Reject with feedback
+
+↑/↓ select · 1/2/3 choose · ↵ confirm
+────────────────────────────────────────────────────────────────────────────────

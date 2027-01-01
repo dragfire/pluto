@@ -14,8 +14,8 @@ concurrency:
 
 jobs:
   # The gate AGENTS.md calls the definition of green, on both supported
-  # systems. `fast` alone left the workspace build — the one that ships, and
-  # the one feature unification changes — and the terminal suites to be
+  # systems. `fast` alone would leave the workspace build — the one that ships,
+  # and the one feature unification changes — and the terminal suites to be
   # discovered at release time.
   full-gate:
     strategy:
@@ -42,9 +42,7 @@ jobs:
       - name: Run full gate
         run: cargo xtask full
 
-  # The declared minimum, built and tested rather than asserted. The README
-  # promised 1.85 for a graph whose floor was 1.94, so nothing on the promised
-  # version could build at all.
+  # The declared minimum, built and tested rather than asserted.
   msrv:
     runs-on: ubuntu-24.04
     steps:

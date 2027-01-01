@@ -6,8 +6,8 @@
 /// glyph would put the caret in the wrong column rather than merely look odd.
 ///
 /// U+276F is East Asian *Ambiguous*, so a terminal configured to render
-/// ambiguous width as 2 will disagree with `unicode-width`. That was already
-/// true of the U+203A it replaces; it is not a new exposure.
+/// ambiguous width as 2 will disagree with `unicode-width`. U+203A has the same
+/// exposure.
 pub(crate) const PROMPT_MARKER: &str = "\u{276F}";
 
 pub mod agent_picker;
@@ -21,12 +21,14 @@ pub mod contract;
 pub mod experiments;
 pub mod filter_list;
 pub mod frame;
+pub(crate) mod mcp_report;
 pub mod modal;
 pub mod model_picker;
 pub mod overlay;
 pub mod permissions_picker;
 pub mod plan;
 pub mod profile;
+pub(crate) mod program_status;
 pub mod provider_setup;
 pub mod screen;
 pub mod session_picker;

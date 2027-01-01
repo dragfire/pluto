@@ -44,9 +44,9 @@ replaces it on the next request without adding synthetic conversation messages.
 | `name` | file stem | A value that disagrees with the stem wins, and is warned about. |
 | `provider` | unpinned | Unpinned agents follow whatever model is active, which keeps "which agent" and "which model" independent choices. A value pins the agent to one model regardless of `/model`. |
 | `description` | none | Shown beside the name in `/agent` and the picker. |
-| `tools` | `"all"` | `"all"`, `"none"`, or a list of tool names. Registered tools include `read_file`, `list_directory`, `write_file`, `edit_file`, `search_files`, `bash`, `bash_output`, `bash_kill`, and the root-only delegation tools listed below. Naming `"bash"` in a list also allows `bash_output` and `bash_kill`. See [shell and background tool access](#shell-and-background-tool-access) and [filesystem write and revision guarantees](#filesystem-writes-and-revision-evidence). |
+| `tools` | `"all"` | `"all"`, `"none"`, or a list of tool names. Registered tools include `read_file`, `list_directory`, `write_file`, `edit_file`, `search_files`, `bash`, `bash_output`, `bash_kill`, the [skill tools](#skills) `load_skill` and `read_skill_file`, the [tools of MCP servers](#tools-of-mcp-servers), and the root-only delegation tools listed below. Naming `"bash"` in a list also allows `bash_output` and `bash_kill`. See [shell and background tool access](#shell-and-background-tool-access) and [filesystem write and revision guarantees](#filesystem-writes-and-revision-evidence). |
 | `budget` | see below | Per-prompt-turn resource limits. A TOML table, so it must come after every scalar key in the block. |
-| `max_history_bytes` | derived | Omit it: the budget is then sized from the serving model's context window, and re-sized on every model switch. |
+| `max_history_bytes` | derived | Omit it: the budget is then sized from the serving model's context window, and re-sized on every model switch. A value larger than the estimated room left in the model window is an [error, not a clamp](CONFIGURATION.md), as is a prompt and tool list that leave under 4 KiB for history. |
 
 An unknown key is an error, not a silently ignored setting — a `max_tokens` typo
 for `max_history_bytes` would otherwise run the agent under a limit nobody chose.
@@ -54,9 +54,8 @@ The same rule is what rejects the removed `max_turns` key.
 
 ### Shell and background tool access
 
-`ToolFilter::is_allowed` treats shell access and its background companions as
-a unit when filtering a `Subset`, while still letting you allow a companion
-alone:
+`ToolFilter` treats shell access and its background companions as a unit when
+filtering a `Subset`, while still letting you allow a companion alone:
 
 | `tools` setting | `bash` | `bash_output` | `bash_kill` |
 |---|---|---|---|
@@ -81,7 +80,7 @@ optional per-call `timeout_secs` from 1 to 2,592,000 seconds. Omitting
 lifetime rules, not prompt-turn lifetime rules: they survive turn completion
 (`Idle`), `Esc` cancellation, turn faults or budget stops, and the spawning
 subagent finishing or being cancelled. They stop on `bash_kill`, their
-`timeout_secs`, or session/runtime shutdown (TUI quit, `/new` or `/resume`,
+`timeout_secs`, or session/runtime shutdown (TUI quit, `/resume`,
 ACP `Session::shutdown`, or `pluto run` exit), and never reattach after a Pluto
 restart or process crash. Each runtime permits at most 8 active jobs and
 retains 32 unpinned terminal jobs with 256 KiB rings per output stream.
@@ -94,6 +93,37 @@ and count toward the same 8-active-job limit, and any agent with access to
 `bash_output` in that runtime can read them by `task_id`. For argument and
 JSON response details, see [`bash`](TOOLS.md#bash), [`bash_output`](TOOLS.md#bash_output),
 and [`bash_kill`](TOOLS.md#bash_kill).
+
+### Skills
+
+`"all"` includes `load_skill` and `read_skill_file`. A list includes only the
+ones it names; neither implies the other, and `plan` has neither.
+
+| Names | The agent gets |
+|---|---|
+| both | the skill list, instructions, and bundled files |
+| `load_skill` only | the list and instructions; it is not told about `read_skill_file`, so it cannot page a cut skill |
+| `read_skill_file` only | no list, so it has no names to read from |
+
+Naming them is not an error when no skill is installed. A child agent follows its
+own list. See [Skills](CONFIGURATION.md#skills).
+
+### Tools of MCP servers
+
+`"all"` includes every tool of every [MCP server](CONFIGURATION.md#mcp). A list
+includes only what it names:
+
+| Entry in `tools` | The agent gets |
+|---|---|
+| `"mcp__docs__*"` | every tool of the server `docs` |
+| `"mcp__docs__search"` | that one tool |
+
+`*` works only at the end of `mcp__<server>__`. An entry for a server that is not
+configured, or that failed, is not an error. The built-in `plan` agent has none of
+these tools.
+
+A child agent follows its own list and uses the servers of its parent. Each of its
+calls [asks for approval](TOOLS.md#tools-of-mcp-servers) like one of the parent.
 
 ### Filesystem writes and revision evidence
 
@@ -187,6 +217,10 @@ Pass the terminal child ID as `continue_from` to continue its conversation
 with a new prompt. The continuation runs under the current parent turn and
 returns a new run ID for report collection. The previous run keeps its report.
 
+Root and child agents also receive the repository's `AGENTS.md` files after
+their own prompt; `CLAUDE.md` is not used on its own. See
+[`[instructions]`](CONFIGURATION.md#instructions).
+
 The child runtime appends reporting instructions to the child's system prompt;
 it does not change the root prompt or add a catalog setting. A child report uses
 `Summary`, `Verification`, and `Unresolved` sections (or `Remaining work` for
@@ -207,13 +241,14 @@ its transcript. Press `Esc` to return to the list. Press `m` to message or
 `c` to cancel a running child. When the parent is idle, press `f` on a finished
 child to continue its conversation in a new turn.
 
-The TUI also exposes the selected live child as a visible cancellation target.
-`Alt+j` / `Alt+k` selects root or child work, `Esc` cancels
-that selected child, and `Ctrl+o` opens its transcript. A transcript opened
-from the child band closes to the parent with `Esc`. With no selected child,
-`Esc` keeps its normal root-cancellation behavior. Child output and token use
-stay scoped to the child view; they do not replace the root response or root
-context meter.
+The TUI also exposes a selected live child as a visible cancellation target.
+`Alt+j` / `Alt+k` selects root or child work, and `Esc` cancels a selected live
+child when its row is visible. If a live child is selected but its row is not
+visible, `Esc` does nothing. If no child is selected or the selected child has
+finished, `Esc` cancels the busy root turn. `Ctrl+o` opens the selected child's
+transcript. A transcript opened from the child band closes to the parent with
+`Esc`. Child output and token use stay scoped to the child view; they do not
+replace the root response or root context meter.
 Host-bound child tool calls enter the same approval modal. Pluto routes each
 decision by child ID and request ID. Root approvals have priority.
 

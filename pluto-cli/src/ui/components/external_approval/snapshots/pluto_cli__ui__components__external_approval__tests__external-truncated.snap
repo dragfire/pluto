@@ -1,0 +1,78 @@
+---
+source: pluto-cli/src/ui/components/external_approval/tests.rs
+expression: "golden(&screen, 80, 120)"
+---
+────────────────────────────────────────────────────────────────────────────────
+
+▸ Approve external file write?
+
+write_file: Creates 1 file outside the workspace.
+  /data/new.txt
+    new file
+
+Arguments:
+  │ {
+  │   "absolute_path": "/data/new.txt",
+  │   "content": "a line of the file\na line of the file\na line of the file\n
+  │ a line of the file\na line of the file\na line of the file\na line of the fi
+  │ le\na line of the file\na line of the file\na line of the file\na line of th
+  │ e file\na line of the file\na line of the file\na line of the file\na line o
+  │ f the file\na line of the file\na line of the file\na line of the file\na li
+  │ ne of the file\na line of the file\na line of the file\na line of the file\n
+  │ a line of the file\na line of the file\na line of the file\na line of the fi
+  │ le\na line of the file\na line of the file\na line of the file\na line of th
+  │ e file\na line of the file\na line of the file\na line of the file\na line o
+  │ f the file\na line of the file\na line of the file\na line of the file\na li
+  │ ne of the file\na line of the file\na line of the file\na line of the file\n
+  │ a line of the file\na line of the file\na line of the file\na line of the fi
+  │ le\na line of the file\na line of the file\na line of the file\na line of th
+  │ e file\na line of the file\na line of the file\na line of the file\na line o
+  │ f the file\na line of the file\na line of the file\na line of the file\na li
+  │ ne of the file\na line of the file\na line of the file\na line of the file\n
+  │ a line of the file\na line of the file\na line of the file\na line of the fi
+  │ le\na line of the file\na line of the file\na line of the file\na line of th
+  │ e file\na line of the file\na line of the file\na line of the file\na line o
+  │ f the file\na line of the file\na line of the file\na line of the file\na li
+  │ ne of the file\na line of the file\na line of the file\na line of the file\n
+  │ a line of the file\na line of the file\na line of the file\na line of the fi
+  │ le\na line of the file\na line of the file\na line of the file\na line of th
+  │ e file\na line of the file\na line of the file\na line of the file\na line o
+  │ f the file\na line of the file\na line of the file\na line of the file\na li
+  │ ne of the file\na line of the file\na line of the file\na line of the file\n
+  │ a line of the file\na line of the file\na line of the file\na line of the fi
+  │ le\na line of the file\na line of the file\na line of the file\na line of th
+  │ e file\na line of the file\na line of the file\na line of the file\na line o
+  │ f the file\na line of the file\na line of the file\na line of the file\na li
+  │ ne of the file\na line of the file\na line of the file\na line of the file\n
+  │ a line of the file\na line of the file\na line of the file\na line of the fi
+  │ le\na line of the file\na line of the file\na line of the file\na line of th
+  │ e file\na line of the file\na line of the file\na line of the file\na line o
+  │ f the file\na line of the file\na line of the file\na line of the file\na li
+  │ ne of the file\na line of the file\na line of the file\na line of the file\n
+  │ a line of the file\na line of the file\na line of the file\na line of the fi
+  │ le\na line of the file\na line of the file\na line of the file\na line of th
+  │ e file\na line of the file\na line of the file\na line of the file\na line o
+  │ f the file\na line of the file\na line of the file\na line of the file\na li
+  │ ne of the file\na line of the file\na line of the file\na line of the file\n
+  │ a line of the file\na line of the file\na line of the file\na line of the fi
+  │ le\na line of the file\na line of the file\na line of the file\na line of th
+  │ e file\na line of the file\na line of the file\na line of the file\na line o
+  │ f the file\na line of the file\na line of the file\na line of the file\na li
+  │ ne of the file\na line of the file\na line of the file\na line of the file\n
+  │ a line of the file\na line of the file\na line of the file\na line of the fi
+  │ le\na line of the file\na line of the file\na line of the file\na line of th
+  │ e file\na line of the file\na line of the file\na line of the file\na line o
+  │ f the file\na line of the file\na line of the file\na line of the file\na li
+  │ ne of the file\na line of the file\na line of the file\na line of the file\n
+  │ a line of the file\na line of the file\na line of the file\na line of the fi
+  │ le\na line of the file\na line of the file\na line of the file\na line of th
+  │ e file\na line of the file\na li
+[truncated] 3979 more bytes
+
+▸ 1. Approve once
+     This call only.
+  2. Reject
+  3. Reject with feedback
+
+↑/↓ select · 1/2/3 choose · ↵ confirm
+────────────────────────────────────────────────────────────────────────────────

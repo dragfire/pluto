@@ -132,8 +132,7 @@ async fn picker_ctrl_r_survives_escape_and_publishes_a_model_that_receives_a_req
     session.send_enter().unwrap();
     wait(&session, |p| p.contains("Select a model"));
     session.send_key("C-r").unwrap();
-    // The in-flight state now rides the provider-tab row rather than owning a
-    // line of its own, so this waits on that text, not on the old line.
+    // The in-flight state renders on the provider-tab row.
     wait(&session, |p| p.contains("refreshing…"));
     session.send_escape().unwrap();
     let pane = wait(&session, |p| {

@@ -53,11 +53,11 @@
 //!
 //! Each is checked by the named predicate. The two that carry most of the weight
 //! compare *sequences*, not counts: history is an exact prefix, and the band is a
-//! located window of the retained rows. Counting was tried first and accepted
-//! four plainly wrong observations — a notice that only reached scrollback, rows
-//! erased where everything fit, and a blank row moved out of its place in either
-//! history or the band. `mod oracle` holds one accepted observation and one
-//! rejected corruption for each.
+//! located window of the retained rows. Counts are not enough: they accept a
+//! notice that only reached scrollback, rows erased where everything fit, and a
+//! blank row moved out of its place in either history or the band. `mod oracle`
+//! holds one accepted observation and one rejected corruption for each
+//! contract.
 //!
 //! 1. **Ordinary rendering preserves history as an exact prefix** — `P1`
 //!    (append-only across the transition) and `history_prefix` (the rows).
@@ -78,8 +78,8 @@
 //!    is caught by the band never being read as starting before history ends.
 //! 6. **Fresh cement appears under a short overlay when space exists** —
 //!    `placed_rows`, as membership: the appended row's index must lie inside the
-//!    band. Searching history and screen together for its text accepted a notice
-//!    that only reached scrollback, which is not a notice appearing.
+//!    band. Searching history and screen together for its text would accept a
+//!    notice that only reached scrollback, which is not a notice appearing.
 //! 7. **Ordinary rendering preserves shell output** — `history_prefix` for the
 //!    rows the band evicted, `screen_layout` for the rows still above the band.
 //! 8. **Volatile UI and padding do not leak into history** — `history_prefix`.
@@ -96,34 +96,26 @@
 //!     [`Action::FailDuring`] fails a frame that moves rows, requires the error
 //!     to reach the caller, checks what a partial write still may not have done
 //!     (`partial_frame`), and halts: an output failure ends the driver's
-//!     rendering lifecycle, which `FrameDriver`'s own documentation now states.
+//!     rendering lifecycle, as `FrameDriver`'s own documentation states.
 //!
 //! Physical checks (`P1`, `W1`, `C1`, and the placement half of `screen_layout`)
 //! are kept apart from logical preservation checks: a correct final screen does
 //! not prove history was never rewritten, and an append-only history does not
 //! prove the right rows are in it.
 //!
-//! # Conflicts with current behavior
+//! # Scope decisions
 //!
-//! Reconciling the contracts above against the driver found two places where a
-//! contract as written did not describe the code. Neither was weakened; the
-//! first was fixed in the driver and the second is a stated scope decision.
-//!
-//! - **Contract 2.** Two purges used to be decided by the driver rather than
-//!   authorized by the caller: an ordinary update was promoted to a
-//!   reconstruction whenever `on_resize` had armed `pending_resize`, and the
-//!   overlay-close path purged when `canonical_offset()` was `None`. Both are
-//!   gone. The driver holds no schedule and no row cap; a frame it cannot place
-//!   returns `FrameOutcome::ReconstructionRequired` before any output, and the
+//! - **Contract 2.** The driver holds no schedule and no row cap, and MUST NOT
+//!   decide on a purge itself. A frame it cannot place returns
+//!   `FrameOutcome::ReconstructionRequired` before any output, and the
 //!   coordinator replaces history under its own policy. [`Authorization`] has one
 //!   arm as a result, and `P1` checks the contract in its literal form: a purge
 //!   with no caller-issued reconstruction behind it fails.
 //! - **Contract 7.** `ClearVisibleAndScrollback` destroys the shell's output,
 //!   and `InlineViewport::layout_after_purge` deliberately drops the shell
 //!   floor with it. Contract 7 therefore governs ordinary rendering only: a
-//!   reconstruction ends the shell rows' lifetime. That is an explicit scope
-//!   decision, and it is the direction the reported defect gets wrong — the
-//!   driver went on believing shell rows had survived a purge.
+//!   reconstruction ends the shell rows' lifetime, and the driver must not go on
+//!   believing they survived it.
 //!
 //! # What the harness drives
 //!
@@ -131,14 +123,13 @@
 //! `render_with_intent` for updates and previews, `render_reflow_with_emission`
 //! for a caller-owned reconstruction. There is no second routing path.
 //!
-//! [`Scenario`] plays the coordinator as well as the caller, because after the
-//! change above they are the same role: it owns the replay policy ([`POLICY`]),
-//! it honours a refused frame by reconstructing under that policy, and it counts
-//! the refusals so a regression can assert its sequence still reaches one. What
-//! it cannot cover is the scheduling around a refusal — the debounce, the
-//! blocked-and-re-armed request, the deferral that must not be lost — which lives
-//! in `ActiveRenderer` and is tested at that boundary in
-//! `pluto-cli/tests/render_coordination.rs`.
+//! [`Scenario`] plays the coordinator as well as the caller, since they are the
+//! same role: it owns the replay policy ([`POLICY`]), it honours a refused frame
+//! by reconstructing under that policy, and it counts the refusals so a
+//! regression can assert its sequence still reaches one. What it cannot cover is
+//! the scheduling around a refusal — the debounce, the blocked-and-re-armed
+//! request, the deferral that must not be lost — which lives in `ActiveRenderer`
+//! and is tested at that boundary in `pluto-cli/src/runtime/renderer.rs`.
 
 use std::collections::HashSet;
 use std::io::{Error, ErrorKind};
@@ -186,9 +177,9 @@ pub enum Mutation {
 /// the event loop decides when to draw — once per pass, after however many events
 /// arrived. One frame therefore carries every change since the last one, and a
 /// harness that draws after each change never builds a frame that both grows an
-/// overlay over band rows *and* appends cement. That is the shape that bypassed
-/// the refusal check: the coverage and the eviction were created together, so a
-/// preflight asking what was already hidden saw nothing.
+/// overlay over band rows *and* appends cement. That shape can bypass the
+/// refusal check: the coverage and the eviction are created together, so a
+/// preflight asking what is already hidden sees nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Change {
     Append(Cement),
@@ -280,9 +271,9 @@ struct Transition {
     /// not redraw the band
     /// (`an_overlay_shrinking_back_does_not_reclaim_rows_it_never_redrew`).
     ///
-    /// The row's *identity*, not its text and not its index. Text dropped the
+    /// The row's *identity*, not its text and not its index. Text would drop the
     /// obligation for a blank row — exactly the row whose position is hardest to
-    /// observe — and named two rows at once when a token repeats. An index moves
+    /// observe — and name two rows at once when a token repeats. An index moves
     /// under the transition itself: a refused frame is reconstructed inside the
     /// same transition, which replaces the retained sequence, and the index then
     /// refers to a different row than the one appended.
@@ -303,9 +294,9 @@ struct Transition {
     /// Identities, not a count. Nothing redraws the transcript into the band while
     /// an overlay is up, so a row that was absent stays absent and a row that was
     /// visible stays visible — and a count cannot say that. Reduced to
-    /// `absent_before.len()`, the rule accepted a grow-only preview that swapped a
-    /// visible row for a covered one: the number missing held, the rows changed, and
-    /// nothing had authorized hiding the one that vanished.
+    /// `absent_before.len()`, the rule would accept a grow-only preview that swaps a
+    /// visible row for a covered one: the number missing holds, the rows change, and
+    /// nothing has authorized hiding the one that vanished.
     ///
     /// A transition that draws nothing (a resize notification, a change, a frame
     /// that failed part-way) leaves the carried set alone rather than emptying it.
@@ -1140,8 +1131,8 @@ impl Scenario {
         }
         // Deliberately nothing about coverage here. A band grows and a close
         // repairs at the *frame*, not at the change: an overlay set to zero and
-        // back with no frame between never closed anything, and crediting the
-        // repair to the change excused rows the overlay was still covering.
+        // back with no frame between never closes anything, and crediting the
+        // repair to the change would excuse rows the overlay is still covering.
         self.undrawn = true;
     }
 
@@ -1171,8 +1162,8 @@ impl Scenario {
     /// band gains rows when the block or the overlay shrinks or the pane grows, and
     /// nothing redraws the transcript into them until the close; the close is what
     /// redraws them, and only when a frame performs one. An overlay set to zero and
-    /// back with no frame between closed nothing, and crediting the repair to the
-    /// change excused rows the overlay was still covering.
+    /// back with no frame between closes nothing, and crediting the repair to the
+    /// change would excuse rows the overlay is still covering.
     /// Whether this frame performs a close, which owes every covered row back.
     fn before_draw(&self) -> bool {
         self.previous
@@ -1542,8 +1533,8 @@ fn partial_frame(
 /// the band, and `[end, len)`, which it hides behind the band or which arrived
 /// with no band to land in.
 ///
-/// Naming the runs replaces an allowance — "as many rows as the tallest pane
-/// could have been showing" — that permitted erasing rows nothing covered.
+/// Name the runs rather than allowing "as many rows as the tallest pane could
+/// have been showing": such an allowance permits erasing rows nothing covered.
 fn placed_rows(
     model: &Reference,
     transition: &Transition,
@@ -1561,8 +1552,8 @@ fn placed_rows(
     // T2a. Contracts 3 and 5, as identities. A frame that places no cement does not
     // redraw the band, so a row that was absent stays absent and a row that was
     // visible stays visible. A count of them cannot say that: reduced to
-    // `absent_before.len()`, the rule accepted a grow-only preview that swapped a
-    // visible row for a covered one — the number held and the rows changed.
+    // `absent_before.len()`, the rule would accept a grow-only preview that swaps a
+    // visible row for a covered one — the number holds and the rows change.
     //
     // Gated on the repaint, because an append *does* replace the band from the
     // canonical frame, and a covered row legitimately returns with it once the band
@@ -1680,9 +1671,9 @@ fn check(
             ));
         }
         // `None`: this transition computed no coverage of its own, so whatever the
-        // last one established still stands. Returning an empty set instead reset
-        // it, and the next preview was then held to losing a row an overlay had
-        // been covering since before it ran.
+        // last one established still stands. Returning an empty set instead would
+        // reset it, and the next preview would be held to losing a row an overlay
+        // had been covering since before it ran.
         return Ok(None);
     }
     let purged = observation.purged();
@@ -1767,8 +1758,8 @@ fn check(
         // A transition that did not place the band is not asked *where* the rows
         // are — that is the previous layout's answer — but it is still asked
         // whether they are anywhere. Forgiving position is not forgiving loss: a
-        // preview that erased the transcript and re-parked the caret correctly
-        // passed every other check in this file.
+        // preview that erases the transcript and re-parks the caret correctly
+        // passes every other check in this file.
         absent = absent_indices(model, *band, banked.retained);
         placement = placed_rows(model, transition, *band, banked, &absent);
         if placement.is_ok() {
@@ -1799,16 +1790,13 @@ fn check(
     Ok(Some(absent))
 }
 
-/// A systematic corruption sweep over the predicates, from an external audit of
-/// this specification.
+/// A systematic corruption sweep over the predicates.
 ///
 /// Kept as its own layer rather than folded into `oracle`: it enumerates
 /// mutations mechanically across a matrix of states — delete, duplicate and
 /// reorder every row of history and of the band, drop the live block, move the
 /// caret, issue an unauthorized purge — where `oracle` hand-builds one accepted
-/// and one rejected observation per contract. The two find different things. This
-/// layer found that a resize preview accepted a deleted transcript row after the
-/// hand-built version had already been fixed to catch a deleted composer.
+/// and one rejected observation per contract. The two find different things.
 #[cfg(test)]
 mod audit;
 
@@ -1818,8 +1806,7 @@ mod audit;
 /// pin which one is wrong, in both directions: each contract gets an observation
 /// it must accept and a targeted corruption it must reject. A predicate that
 /// accepts its own corruption is a predicate the sweep cannot enforce, however
-/// many cases it runs — and four of these corruptions were accepted by the
-/// counting predicates this replaced.
+/// many cases it runs.
 #[cfg(test)]
 mod oracle {
     use super::{Observation, Reference, Transition, check};
@@ -1862,7 +1849,7 @@ mod oracle {
     /// The same, for a fixture whose state includes rows coverage is hiding.
     ///
     /// The transition states what it covered; the predicate never infers that from
-    /// the rows observed missing, which is what let a frame covering nothing delete
+    /// the rows observed missing, which would let a frame covering nothing delete
     /// a visible row.
     fn accepts_covering(
         model: &Reference,
@@ -1897,8 +1884,8 @@ mod oracle {
         );
     }
 
-    /// Contract 6. A notice that only reached scrollback has not appeared, and the
-    /// old predicate searched history and screen together, so it accepted one.
+    /// Contract 6. A notice that only reached scrollback has not appeared, so
+    /// searching history and screen together is not enough.
     #[test]
     fn a_notice_only_in_scrollback_is_not_a_notice_appearing() {
         let model = model(4, &[super::Cement::Unique; 2], 1);
@@ -1922,8 +1909,8 @@ mod oracle {
     }
 
     /// Contract 3. Three transcript rows above a two-row block in a five-row pane
-    /// all fit, so coverage is hiding none of them. The old allowance — "as many
-    /// rows as the tallest pane could have shown" — accepted all three erased.
+    /// all fit, so coverage is hiding none of them. An allowance of "as many rows
+    /// as the tallest pane could have shown" would accept all three erased.
     #[test]
     fn erasing_rows_that_fit_is_not_coverage_hiding_them() {
         let model = model(5, &[super::Cement::Unique; 3], 1);
@@ -1937,8 +1924,8 @@ mod oracle {
     }
 
     /// Contract 3, on blank rows. `[A, "", B]` and `[A, B, ""]` hold the same rows
-    /// and the same number of blanks; only one of them is the transcript. The old
-    /// predicate counted blanks and accepted both.
+    /// and the same number of blanks; only one of them is the transcript, so
+    /// counting blanks is not enough.
     #[test]
     fn a_blank_row_moved_out_of_its_place_is_rejected() {
         let model = model(
@@ -2003,8 +1990,7 @@ mod oracle {
         rejects(&model, &leaked, &[&rows[0]], "native scrollback row 1");
     }
 
-    /// Contract 3. A row in history *and* the band is the duplication that both
-    /// terminal defects reaching a user were.
+    /// Contract 3. A row in history *and* the band at once is a duplication.
     #[test]
     fn a_row_in_history_and_the_band_at_once_is_rejected() {
         let model = model(4, &[super::Cement::Unique; 2], 0);
@@ -2104,18 +2090,15 @@ mod oracle {
         rejects(&model, &garbled, &[], "window of the retained transcript");
     }
 
-    /// Exceptional states are the part of an oracle that rots: each one was
-    /// written to excuse one thing and quietly excused everything alongside it.
-    /// A review found nine such gaps; these are the ones expressible against a
-    /// hand-built observation.
+    /// Exceptional states are where an oracle rots: an excuse for one thing must
+    /// not excuse everything alongside it.
     mod exceptions {
         use super::{accepts, model, rejects, seen};
         use crate::rowspec::{Cement, Transition, check};
 
         /// A preview does not place the band. It does redraw the volatile block at
-        /// the new size — that is the whole of what it is for — so a preview that
-        /// dropped the composer was the strongest evidence the old blanket
-        /// exemption was wrong: it passed every test in the suite.
+        /// the new size — that is the whole of what it is for — so it must not be
+        /// blanket-exempt: a preview that drops the composer is wrong.
         #[test]
         fn a_preview_still_owes_the_volatile_block() {
             let model = model(4, &[Cement::Unique; 2], 0);
@@ -2145,7 +2128,7 @@ mod oracle {
         }
 
         /// A blank row appended under a short overlay is owed in the band like any
-        /// other. Naming the owed row by its text dropped the obligation for
+        /// other. Naming the owed row by its text would drop the obligation for
         /// exactly the row whose position is hardest to see.
         #[test]
         fn a_blank_row_appended_under_an_overlay_is_still_owed_in_the_band() {
@@ -2170,8 +2153,8 @@ mod oracle {
         }
 
         /// Older rows already in native scrollback need no screen space, so they
-        /// must not make "everything fits" false. While they did, an erased visible
-        /// row stopped being a failure the longer a session ran.
+        /// must not make "everything fits" false, or an erased visible row stops
+        /// being a failure the longer a session runs.
         #[test]
         fn rows_already_in_history_do_not_excuse_erasing_the_visible_ones() {
             let model = model(4, &[Cement::Unique; 4], 1);

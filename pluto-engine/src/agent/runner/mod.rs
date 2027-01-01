@@ -3,7 +3,9 @@
 //! task spawning.
 
 mod actor;
+mod approval;
 mod compaction;
+mod frame;
 mod grants;
 mod selection;
 mod subagent;
@@ -11,9 +13,19 @@ mod tasks;
 mod turn;
 
 #[cfg(test)]
+mod approval_tests;
+#[cfg(test)]
 mod background_tests;
 #[cfg(test)]
+mod cache_tests;
+#[cfg(test)]
 mod children_wait_tests;
+#[cfg(test)]
+mod external_access_tests;
+#[cfg(test)]
+mod external_files_tests;
+#[cfg(test)]
+mod external_scope_tests;
 #[cfg(test)]
 mod tests;
 
@@ -43,12 +55,17 @@ use super::protocol::{
     AgentEvent, AgentInput, AgentState, ApprovalDecision, CompactionFailure, SteerRequest,
 };
 use super::spec::{Agent, ToolFilter};
+use super::tool_pattern::ToolPattern;
 use super::{AgentError, Result};
 use crate::agent::child::ChildActivitySink;
 use crate::agent::child::SubagentRuntimeBridge;
 use crate::config::{CompactionMode, ReasoningEffort, RetryConfig};
-use crate::history::{History, Message, Role};
+use crate::context::SessionPromptSnapshot;
+use crate::history::{History, Message, MessageId, Role};
+use crate::instructions::Deliveries;
+use crate::mcp::McpRuntime;
 use crate::providers::{LlmProviderRegistry, ToolCall, ToolCallId};
+use crate::skills::{SKILL_TOOL_NAMES, SkillCatalog};
 use crate::store::{HistoryStore as _, WorkspaceKey};
 use crate::tools::{ExecutionContext, ToolRegistry};
 /// Smallest history budget an agent may declare.
@@ -94,6 +111,9 @@ pub struct AgentRunner {
     /// Where this runner's grants are scoped, derived once from the execution
     /// context so the store key and the confinement root cannot drift apart.
     workspace: WorkspaceKey,
+    prompt_snapshot: Arc<SessionPromptSnapshot>,
+    /// Nested instruction files this runner's history carries.
+    instruction_deliveries: Deliveries,
     /// Messages the last trim dropped, so the user is told once per boundary
     /// move rather than once per turn. History is re-trimmed from scratch on
     /// every call, so the same drop reports itself again and again; only a
@@ -223,6 +243,8 @@ impl AgentRunner {
             reasoning_effort: RwLock::new(None),
             grants: SharedApprovalGrants::default(),
             workspace,
+            prompt_snapshot: Arc::default(),
+            instruction_deliveries: Deliveries::default(),
             trim_reported: AtomicUsize::new(0),
             compaction_mode: RwLock::new(CompactionMode::default()),
             compaction_retry: Mutex::new(CompactionRetry::default()),
@@ -232,6 +254,29 @@ impl AgentRunner {
             one_run: None,
             child_activity_sink,
         }
+    }
+
+    pub(crate) fn with_prompt_snapshot(mut self, snapshot: Arc<SessionPromptSnapshot>) -> Self {
+        self.prompt_snapshot = snapshot;
+        self
+    }
+
+    /// Registers the tools of the MCP servers. They get only the room that the
+    /// rest of a request leaves, so this comes after
+    /// [`Self::with_prompt_snapshot`].
+    pub(crate) fn with_mcp_tools(mut self, mcp: &mut McpRuntime) -> Self {
+        let room = self.room_for_more_tools();
+        crate::tools::mcp::register(&mut self.tools, mcp, room);
+        self
+    }
+
+    pub(crate) fn prompt_snapshot(&self) -> &Arc<SessionPromptSnapshot> {
+        &self.prompt_snapshot
+    }
+
+    /// The skills found when this runtime was built, shared with its children.
+    pub fn skills(&self) -> &Arc<SkillCatalog> {
+        &self.prompt_snapshot.skills
     }
 
     /// Set the policy for retrying a failed model request. The default retries
@@ -264,6 +309,13 @@ impl AgentRunner {
     /// ledger through here.
     pub fn execution_context(&self) -> &ExecutionContext {
         &self.execution_context
+    }
+
+    /// The result of `call_id` is no longer in the conversation, so what it
+    /// established stops being answered for.
+    fn forget_call(&self, call_id: &str) {
+        self.execution_context.forget_call(call_id);
+        self.instruction_deliveries.release(call_id);
     }
 
     /// The workspace this runner's persisted grants belong to.
@@ -360,13 +412,17 @@ impl AgentRunner {
         Ok(())
     }
 
+    /// Answer every call of the approval request that
+    /// [`AgentEvent::ApprovalRequested`] announced with these two ids.
     pub async fn resolve_approval(
         &self,
+        issuing_message_id: MessageId,
         request_id: impl Into<ToolCallId>,
         decision: ApprovalDecision,
     ) -> Result<()> {
         self.input_tx
             .send(AgentInput::ApprovalResolved {
+                issuing_message_id,
                 request_id: request_id.into(),
                 decision,
             })
@@ -382,12 +438,14 @@ impl AgentRunner {
     /// a decision and then dispatches each call with its own grant.
     pub async fn resolve_approval_call(
         &self,
+        issuing_message_id: MessageId,
         request_id: impl Into<ToolCallId>,
         call_id: impl Into<ToolCallId>,
         decision: ApprovalDecision,
     ) -> Result<()> {
         self.input_tx
             .send(AgentInput::ApprovalCallResolved {
+                issuing_message_id,
                 request_id: request_id.into(),
                 call_id: call_id.into(),
                 decision,
@@ -403,8 +461,8 @@ impl AgentRunner {
     /// ~96% of all events, and their payload is the model's output — spraying
     /// it into a file on disk is exactly what a debug log should not do. But a
     /// `Notice` recorded as a bare `event_kind="notice"` cannot be told apart
-    /// from any other notice afterwards, which left "the model request ended
-    /// without a reply" uncountable across a 199 MB log; and `usage` is what
+    /// from any other notice afterwards, which would leave "the model request
+    /// ended without a reply" uncountable; and `usage` is what
     /// distinguishes a provider that returned nothing from a model that spent
     /// its whole output budget in the reasoning channel and had the truncation
     /// reported as `stop`.
@@ -505,8 +563,12 @@ impl AgentRunner {
         let handle = self.execution_context.change_handle();
         // Resolve here, where the `ExecutionContext` is: the ledger module has
         // no business owning a second copy of the workspace confinement rules.
-        let selected =
-            path.map(|raw| (raw.to_string(), self.execution_context.resolve_lookup(raw)));
+        let selected = path.map(|raw| {
+            (
+                raw.to_string(),
+                self.execution_context.canonicalize_for_ledger_lookup(raw),
+            )
+        });
         let outcomes = tokio::task::spawn_blocking(move || match selected {
             Some((raw, key)) => {
                 let outcome = crate::tools::session_changes::render_change(handle, &raw, key);
@@ -537,9 +599,17 @@ impl AgentRunner {
                 self.spec().provider_id()
             )));
         }
-        if let ToolFilter::Subset(names) = self.spec().allowed_tools() {
-            for name in names {
-                if self.tools.get(&name).is_none() {
+        if let ToolFilter::Subset(patterns) = self.spec().allowed_tools() {
+            for pattern in patterns {
+                let name = match &pattern {
+                    ToolPattern::Exact(name) => name.as_str(),
+                    // The extension behind a namespace may have failed to start.
+                    ToolPattern::NamespaceAll { .. } => continue,
+                };
+                // Registered only when there is a skill, so naming one is not
+                // an error without.
+                let absent_skill_tool = SKILL_TOOL_NAMES.contains(&name);
+                if self.tools.get(name).is_none() && !absent_skill_tool {
                     return Err(AgentError::Configuration(format!(
                         "agent '{}' allows unregistered tool '{}'",
                         self.spec().name(),
@@ -549,6 +619,12 @@ impl AgentRunner {
             }
         }
         Ok(())
+    }
+
+    /// Whether the active agent may call `name`. Every check of a model's call
+    /// goes through here.
+    fn may_call(&self, name: &str) -> bool {
+        self.spec().allowed_tools().admits_call(&self.tools, name)
     }
 
     fn validate_model_tool_calls(&self, calls: &[ToolCall]) -> Result<()> {
@@ -565,7 +641,7 @@ impl AgentRunner {
                     call.id.as_str()
                 )));
             }
-            if !self.spec().allowed_tools().is_allowed(&call.name) {
+            if !self.may_call(&call.name) {
                 return Err(AgentError::Configuration(format!(
                     "agent '{}' cannot use tool '{}'",
                     self.spec().name(),

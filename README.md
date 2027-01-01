@@ -70,17 +70,18 @@ menu selection instead.
 
 Use Pluto in a workspace you trust. Prompts and relevant source context are sent
 to the selected model provider, and session history is stored under `~/.pluto/`.
-Tools can read and change workspace files. Bash uses an available sandbox when
-possible; sandboxed commands can still access the network. When no sandbox is
-available, Pluto asks before running a command on the host. `/yolo` toggles
-automatic approval of permission requests; enable it only when you trust the
-requested operations.
+Tools can read and change workspace files. Pluto asks before its file tools touch
+[files outside the workspace](docs/TOOLS.md#files-outside-the-workspace), also
+with `/yolo`. Bash uses an available sandbox when possible; sandboxed commands
+can still access the network. When no sandbox is available, Pluto asks before
+running a command on the host. `/yolo` toggles automatic approval of other
+permission requests; enable it only when you trust the requested operations.
 
 ## Other interfaces
 
 Run this from the repository root. `pluto run` prints the final answer to
 stdout and writes structured events to the `--events` JSONL file
-(`pluto.events/v5`). The prompt, state, and events paths are created outside
+(`pluto.events/v6`). The prompt, state, and events paths are created outside
 the task workspace. This example uses the model you configured above:
 
 ```bash
@@ -103,7 +104,7 @@ protocol messages. See the [ACP and Zed setup](docs/TOOLS.md#zed-setup).
 - [Configuration and providers](docs/CONFIGURATION.md)
 - [Built-in tools and approvals](docs/TOOLS.md)
 - [Custom agents](docs/AGENTS_AUTHORING.md)
-- [Headless event schema, v5](docs/pluto.events.v5.schema.json)
+- [Headless event schema, v6](docs/pluto.events.v6.schema.json)
 - [Architecture](docs/ARCHITECTURE.md) · [roadmap](docs/ROADMAP.md)
 
 ## Contributing

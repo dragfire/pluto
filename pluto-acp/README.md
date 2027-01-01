@@ -35,9 +35,11 @@ cancelled permission requests, and transport errors all deny.
 
 ## Not supported
 
-MCP. `mcpServers` is rejected explicitly rather than accepted and ignored — an
-ignored server list would look like it worked. Leave Zed's MCP forwarding
-disabled for this agent entry until Pluto advertises the capability.
+MCP servers that the client sends. `mcpServers` is rejected explicitly rather
+than accepted and ignored — an ignored server list would look like it worked.
+Leave Zed's MCP forwarding disabled for this agent entry until Pluto advertises
+the capability. Pluto uses the servers of its own
+[`config.toml`](../docs/CONFIGURATION.md#mcp).
 
 ## Tests
 

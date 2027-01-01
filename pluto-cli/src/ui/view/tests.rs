@@ -1,14 +1,12 @@
 //! Golden and unit tests for the composed render frame.
 //!
-//! Split out of `view.rs`, which was 24 lines of facade and 2790 of tests. The
-//! module path is unchanged (`ui::view::tests`), so the committed snapshot
-//! names under `ui/snapshots/` are unaffected.
+//! The module path is `ui::view::tests`; the committed snapshot names depend on
+//! it.
 
 use super::{Frame, layout, render_history_tail};
 use crate::ui::command::test_registry;
 use crate::ui::components::transcript::{render_item, render_tool};
 use crate::ui::contract::Key;
-use crate::ui::modal::approval::ApprovalAction;
 use crate::ui::provider_setup::ProviderOption;
 use crate::ui::screen::Screen;
 use crate::ui::screen::statusline::{StatusLineConfig, UiLayout};
@@ -27,7 +25,7 @@ use pluto_engine::history::{
 };
 use pluto_engine::identity::SubagentId;
 use pluto_engine::providers::ToolCallId;
-use pluto_engine::tools::ApprovalReason;
+use pluto_engine::tools::{ALL_APPROVAL_REASONS, ApprovalReason};
 use pluto_tui::render::Region;
 use pluto_tui::render::ReplayScope;
 use pluto_tui::render::{Span, encode_line};
@@ -316,9 +314,9 @@ fn wraps_wide_characters_by_display_width() {
 
 #[test]
 fn newline_terminated_reasoning_keeps_single_separator() {
-    // Streamed reasoning commonly ends with a newline. Wrapping that used
-    // to leave a stray blank row inside the reasoning block, which stacked
-    // onto the one-block separator -> two blank rows between entries.
+    // Streamed reasoning commonly ends with a newline. Wrapping it must not
+    // leave a blank row inside the reasoning block, which would stack onto the
+    // one-block separator -> two blank rows between entries.
     let mut screen = Screen::new();
     screen.set_input("q".to_string());
     screen.submit_input();
@@ -922,9 +920,8 @@ fn a_cemented_prompt_uses_the_prompt_role() {
 /// A prompt and a reply must not share an ink, or a wrapped prompt runs
 /// into the answer beneath it.
 ///
-/// Also asserts `prompt` is distinct from `user`: they were briefly the
-/// same value, and reusing `user` for the prompt would recolor the command
-/// palette, every picker and the approval dialog, which all ink
+/// Also asserts `prompt` is distinct from `user`: reusing `user` for the prompt
+/// would recolor the command palette, every picker and the approval dialog, which all ink
 /// person-controlled *options* with that role.
 #[test]
 fn the_prompt_role_is_distinct_from_the_roles_it_sits_between() {
@@ -1716,7 +1713,7 @@ fn file_mutations_render_as_a_colored_diff() {
     assert!(!rows.iter().any(|row| row.contains("ctrl+o")), "{rows:?}");
 
     // And so is a long one: no expand hint, no expand ordinal, and every
-    // insertion on screen. Not seeing the tail of an edit was the defect.
+    // insertion on screen.
     let long = 40;
     let frame = layout(&screen_with(hunk(long)), 60, 60, &Theme::dark());
     let rows = lines_in(&frame, Region::Cement);
@@ -1848,10 +1845,9 @@ fn golden_renders_ok_and_err_tools() {
 
 /// Each subagent tool's cemented row, at a width a real transcript uses.
 ///
-/// Goldens rather than assertions alone because the defect these replaced was
-/// purely a matter of what reached the row: a `delegate` call rendered its
-/// whole prompt as its target. A snapshot is what makes a field arriving back
-/// in one of these rows visible in review.
+/// Goldens rather than assertions alone because the property is what reaches
+/// the row: a field such as a `delegate` call's whole prompt arriving as the
+/// target is only visible in review through a snapshot.
 #[test]
 fn golden_renders_subagent_tool_rows() {
     let awaited = serde_json::json!({
@@ -1912,7 +1908,7 @@ fn golden_renders_subagent_tool_rows() {
         ),
         (
             // A page whose every row was unreadable. Its total has to count
-            // those slots: omitting them read `Collected 0 of 0 outcomes`,
+            // those slots: omitting them would read `Collected 0 of 0 outcomes`,
             // which says the call asked for nothing and got nothing.
             "subagent-result-unreadable",
             "subagent_result",
@@ -2439,10 +2435,59 @@ fn frame_text(screen: &Screen, width: u16) -> Vec<String> {
         .collect()
 }
 
+#[test]
+fn golden_context_prompt_cache_states() {
+    let usage = |input_tokens, cached_input_tokens, cache_write_tokens| AgentEvent::StreamUsage {
+        input_tokens,
+        output_tokens: 1,
+        cached_input_tokens,
+        cache_write_tokens,
+    };
+    for (name, events) in [
+        ("none", vec![]),
+        (
+            "unreported",
+            vec![AgentEvent::RequestUsageUnreported, usage(1_000, None, 500)],
+        ),
+        ("one", vec![usage(1_000, Some(0), 0)]),
+        ("zero-input", vec![usage(0, Some(0), 0)]),
+        (
+            "partial",
+            vec![
+                usage(1_200_000, Some(1_092_000), 40_000),
+                AgentEvent::RequestUsageUnreported,
+                usage(100_000, Some(12), 0),
+            ],
+        ),
+    ] {
+        let mut screen = Screen::new();
+        for event in events {
+            screen.on_event(event);
+        }
+        let report = screen.context_report();
+        screen.on_progress(report);
+        for width in [100u16, 32] {
+            let rows = frame_text(&screen, width);
+            let start = rows
+                .iter()
+                .position(|row| row.contains("Prompt cache"))
+                .expect("the report names the prompt cache");
+            let end = rows
+                .iter()
+                .rposition(|row| row.contains("switches") || row.contains("no requests yet"))
+                .unwrap_or(rows.len() - 1);
+            insta::assert_snapshot!(
+                format!("context-cache-{name}-{width}"),
+                rows[start..=end.max(start)].join("\n")
+            );
+        }
+    }
+}
+
 /// The fault block promises "send a follow-up to resume from saved history".
 /// It has to still be there afterwards. A live `LiveContent::Error` is replaced
-/// by the next submission, so the block deleted itself the instant the user did
-/// what it asked — the recovery text was true and the screen was not. Drives
+/// by the next submission, so a live block would delete itself the instant the
+/// user did what it asked. Drives
 /// two real submissions rather than inspecting the live slot, because the
 /// deletion only happens on the second one.
 #[test]
@@ -2651,8 +2696,8 @@ fn golden_turn_outcome_blocks() {
 
 /// Enter a busy turn through the same submission boundary as production. The
 /// band is rendering-only; setup deliberately does not construct a live state
-/// by hand because doing so would not prove the experiment branch is selected
-/// after a real prompt.
+/// by hand because doing so would not prove the band appears after a real
+/// prompt.
 fn state_band_busy_screen(layout_kind: UiLayout) -> Screen {
     let mut screen = Screen::new();
     screen.set_layout(layout_kind);
@@ -3134,7 +3179,7 @@ fn state_band_bounds_every_variable_height_state_above_the_composer() {
 }
 
 /// The band is the single owner of the live turn phase: the inline transcript
-/// must not repeat it, and the status line no longer carries a phase segment at
+/// must not repeat it, and the status line carries no phase segment at
 /// all. Two surfaces announcing the same fact in different words is what this
 /// guards against.
 #[test]
@@ -3170,8 +3215,8 @@ fn the_state_band_is_the_only_owner_of_the_turn_phase() {
     );
 }
 
-/// `terminal-blocks` keeps its structured outcome in durable history. The
-/// state-band experiment must not duplicate that dedicated terminal surface.
+/// A terminal block keeps its structured outcome in durable history. The
+/// state band must not duplicate that dedicated terminal surface.
 #[test]
 fn state_band_moves_current_terminal_block_without_duplication() {
     let mut fault = terminal_event_screen(UiLayout::Transcript, fault_event());
@@ -3341,8 +3386,7 @@ fn state_band_chrome_never_cements_streaming_markdown_early() {
 }
 
 /// The state-band fixtures cover connecting, fresh and quiet model updates,
-/// tool execution, held approval, constrained approval, Zen, and narrow width
-/// without moving any shipped snapshots.
+/// tool execution, held approval, constrained approval, Zen, and narrow width.
 #[test]
 fn golden_state_band() {
     let connecting = || state_band_busy_screen(UiLayout::Transcript);
@@ -3494,8 +3538,6 @@ fn palette_root_highlights_the_subsequence_match() {
     )));
 }
 
-/// These are intentionally new snapshots. The twelve shipped palette goldens
-/// remain the byte-level off-path contract.
 #[test]
 fn golden_palette_root() {
     for (name, input, busy, width) in [
@@ -3660,7 +3702,7 @@ fn golden_budget_exhausted_after_partial_work() {
 /// composes; retyping it would pin this test's opinion of it and go on
 /// passing after the real wording changed. Each state pairs a transcript
 /// notice with an overlay, and the pairing is the contract: an explanation
-/// with no remedy on screen is the failure this whole path replaced.
+/// with no remedy on screen is the failure this path exists to prevent.
 #[test]
 fn golden_onboarding_states() {
     fn failure(name: &str, reason: &str) -> pluto_engine::providers::ProviderFailure {
@@ -3921,12 +3963,9 @@ fn golden_permissions_lists_grants_and_distinguishes_the_two_empties() {
     insta::assert_snapshot!("permissions-empty", render(&empty));
 }
 
-/// The `/resume` picker had no golden at any width, so the one overlay whose
-/// rows carry four optional segments — message count, originating workspace,
-/// the current-session marker, and a filter that hides all of them — was
-/// never read back as a user reads it. Added when the picker views moved
-/// onto shared chrome; the frames here were verified byte-identical against
-/// the pre-refactor renderer.
+/// `/resume` is the one overlay whose rows carry four optional segments:
+/// message count, originating workspace, the current-session marker, and a
+/// filter that hides all of them.
 #[test]
 fn golden_session_picker() {
     let render = |screen: &Screen| {
@@ -4079,8 +4118,7 @@ fn golden_unified_palette_wide() {
     insta::assert_snapshot!("unified-palette-80", picker_palette_lines(&palette, 80));
 }
 
-/// The experimental branch gets a narrow frame of its own; legacy snaps above
-/// stay untouched so review can compare both contracts side by side.
+/// The palette gets a narrow frame of its own.
 #[test]
 fn golden_unified_palette_narrow() {
     let palette = palette_picker_fixture();
@@ -4191,12 +4229,7 @@ fn unified_picker_reports_hidden_filtered_rows() {
 }
 
 fn approval_call(id: &str, command: &str, reason: ApprovalReason) -> ApprovalCall {
-    ApprovalCall {
-        id: id.to_string(),
-        name: "bash".to_string(),
-        args: format!(r#"{{"command":"{command}"}}"#),
-        reason,
-    }
+    ApprovalCall::new(id, "bash", format!(r#"{{"command":"{command}"}}"#), reason)
 }
 
 fn rendered(screen: &Screen, width: u16, height: u16) -> String {
@@ -4218,15 +4251,12 @@ fn prompt_for(calls: Vec<ApprovalCall>) -> Screen {
     screen
 }
 
-/// The prompt every user sees by default, which had never been rendered by
-/// any test.
+/// The prompt every user sees by default.
 ///
-/// Both existing approval goldens use `ExplicitHostRequest` — the rare
-/// case, where the model deliberately asks to leave the sandbox. With no
-/// `[tools.external_runner]` configured, which is the shipped default,
-/// every prompt is `SandboxUnavailable` instead. That screen appeared in
-/// zero snapshots, so the line that repeated on all of them was invisible
-/// to review; it took running the real binary to notice.
+/// The other approval goldens use `ExplicitHostRequest` — the rare case, where
+/// the model deliberately asks to leave the sandbox. With no
+/// `[tools.external_runner]` configured, which is the shipped default, every
+/// prompt is `SandboxUnavailable` instead.
 #[test]
 fn golden_approval_in_the_default_no_sandbox_configuration() {
     let screen = prompt_for(vec![approval_call(
@@ -4281,36 +4311,55 @@ fn golden_approval_wraps_a_long_command_at_a_narrow_width() {
 /// while still not saying that. The two goldens above cover the wording.
 #[test]
 fn every_approval_action_can_be_selected_and_marks_exactly_one_row() {
-    let mut screen = prompt_for(vec![approval_call(
-        "call-nav",
-        "ls",
-        ApprovalReason::SandboxUnavailable,
-    )]);
+    const REUSABLE: &[&str] = &[
+        "1. Approve once",
+        "2. Approve for this session",
+        "3. Approve for this project (8h)",
+        "4. Reject",
+        "5. Reject with feedback",
+    ];
+    const ONCE: &[&str] = &["1. Approve once", "2. Reject", "3. Reject with feedback"];
 
-    for index in 0..ApprovalAction::COUNT {
-        let text = rendered(&screen, 80, 40);
-        let marked = text.lines().filter(|line| line.contains('▸')).count();
-        // The heading carries a marker too, so the action list contributes
-        // exactly one more.
-        assert_eq!(
-            marked, 2,
-            "selection {index} marked {marked} rows, expected the heading plus one action:\n{text}"
-        );
+    for reason in ALL_APPROVAL_REASONS {
+        let labels = match reason {
+            ApprovalReason::ExplicitHostRequest
+            | ApprovalReason::SandboxUnavailable
+            | ApprovalReason::ExternalNetworkRequest => REUSABLE,
+            ApprovalReason::McpToolCall
+            | ApprovalReason::ExternalFileRead
+            | ApprovalReason::ExternalFileWrite => ONCE,
+        };
+        let mut screen = prompt_for(vec![approval_call("call-nav", "ls", *reason)]);
 
-        let expected = ApprovalAction::from_index(index).expect("index within COUNT");
-        assert!(
-            text.lines()
-                .any(|line| line.contains('▸') && line.contains(expected.label())),
-            "selection {index} did not mark {:?}:\n{text}",
-            expected
-        );
-        for action in ApprovalAction::ALL {
-            assert!(
-                text.contains(action.label()),
-                "row {action:?} missing at selection {index}:\n{text}"
+        // One step past the end, because the selection wraps.
+        for index in 0..=labels.len() {
+            let text = rendered(&screen, 80, 40);
+            let rows: Vec<&str> = text
+                .lines()
+                .filter(|line| labels.iter().any(|label| line.ends_with(label)))
+                .collect();
+            let expected: Vec<String> = labels
+                .iter()
+                .enumerate()
+                .map(|(row, label)| {
+                    let marker = if row == index % labels.len() {
+                        "▸"
+                    } else {
+                        " "
+                    };
+                    format!("{marker} {label}")
+                })
+                .collect();
+            assert_eq!(rows, expected, "{reason:?}:\n{text}");
+            assert_eq!(
+                text.lines()
+                    .filter(|line| line.contains("pprove ") || line.contains("Reject"))
+                    .count(),
+                labels.len(),
+                "{reason:?} shows a row that is not offered:\n{text}"
             );
+            screen.move_approval(1);
         }
-        screen.move_approval(1);
     }
 }
 
@@ -4358,12 +4407,12 @@ fn golden_approval_hides_composer_and_renders_selection() {
     screen.on_event(AgentEvent::ApprovalRequested {
         issuing_message_id: pluto_engine::history::MessageId::from(1),
         request_id: "approval-golden".to_string(),
-        calls: vec![ApprovalCall {
-            id: "call-golden".to_string(),
-            name: "bash".to_string(),
-            args: r#"{"command":"ls -la ~/.config/nvim/ 2>/dev/null","cwd":"/Users/devajitasem/dev/pluto"}"#.to_string(),
-            reason: ApprovalReason::ExplicitHostRequest,
-        }],
+        calls: vec![ApprovalCall::new(
+            "call-golden",
+            "bash",
+            r#"{"command":"ls -la ~/.config/nvim/ 2>/dev/null","cwd":"/Users/devajitasem/dev/pluto"}"#,
+            ApprovalReason::ExplicitHostRequest,
+        )],
     });
     let frame = layout(&screen, 80, 40, &Theme::dark());
     assert!(screen.approval().is_some());
@@ -4399,12 +4448,12 @@ fn golden_rejection_restores_composer_after_feedback_choice() {
     screen.on_event(AgentEvent::ApprovalRequested {
         issuing_message_id: pluto_engine::history::MessageId::from(1),
         request_id: "approval-rejection".to_string(),
-        calls: vec![ApprovalCall {
-            id: "call-rejection".to_string(),
-            name: "bash".to_string(),
-            args: r#"{"command":"ls -la ~/.config/nvim/"}"#.to_string(),
-            reason: ApprovalReason::ExplicitHostRequest,
-        }],
+        calls: vec![ApprovalCall::new(
+            "call-rejection",
+            "bash",
+            r#"{"command":"ls -la ~/.config/nvim/"}"#,
+            ApprovalReason::ExplicitHostRequest,
+        )],
     });
     screen.select_approval(3);
     assert!(screen.confirm_approval().is_some());
@@ -4414,7 +4463,7 @@ fn golden_rejection_restores_composer_after_feedback_choice() {
         frame
             .lines
             .iter()
-            .any(|line| line.plain_text().contains("Rejected: Running:"))
+            .any(|line| line.plain_text().contains("Rejected: ls -la"))
     );
     assert!(
         frame
@@ -4437,9 +4486,8 @@ fn golden_rejection_restores_composer_after_feedback_choice() {
 /// summary is lifted into the headline.
 ///
 /// Kept out of `canonical_screen` deliberately. That screen is the baseline
-/// every other golden shares, and widening it to cover these would have
-/// reflowed every committed snapshot for content most of them are not
-/// about.
+/// every other golden shares, and widening it to cover these would reflow
+/// every committed snapshot for content most of them are not about.
 fn mutation_screen() -> Screen {
     let mut screen = Screen::new();
     let report = |operation: &str, path: &str, added: usize, removed: usize, diff: &str| {

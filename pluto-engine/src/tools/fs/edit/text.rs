@@ -62,7 +62,7 @@ pub(super) fn line_of(text: &str, offset: usize) -> usize {
 /// mistaken for file content.
 ///
 /// Every caller presents the result as "the file actually reads: …" and then
-/// tells the model to re-anchor on it, so a bare `…` was an invitation to paste
+/// tells the model to re-anchor on it, so a bare `…` is an invitation to paste
 /// the ellipsis straight back into an `old_text` that then cannot match
 /// anything. The marker therefore sits on its own line, in brackets, and says
 /// what it is.
@@ -75,9 +75,8 @@ pub(super) fn elide(text: &str) -> String {
     if text.len() <= NEAR_MISS_ECHO_LIMIT {
         return text.to_string();
     }
-    // Walk back to a char boundary *before* slicing. The limit is a byte count
-    // and lands inside a multi-byte character often enough that one `é` in the
-    // echoed span was already enough to panic this worker once.
+    // Walk back to a char boundary *before* slicing: the limit is a byte count,
+    // and slicing inside a multi-byte character panics.
     let mut window = NEAR_MISS_ECHO_LIMIT;
     while !text.is_char_boundary(window) {
         window -= 1;
@@ -166,10 +165,10 @@ pub(super) fn locate_drifted_anchor(text: &str, old_text: &str) -> Option<Drifte
     //
     // `normalize_whitespace` deletes whitespace runs at line edges, so a match
     // that begins at the first non-blank character of a line maps back to *that
-    // character*, not to the start of the line. The span was then half a line
-    // wide at its head: the file side arrived without its indentation while the
-    // anchor side still carried its own, so the two could not be compared
-    // line-for-line and a perfectly ordinary reindented block was refused.
+    // character*, not to the start of the line. Without this walk the span is
+    // half a line wide at its head: the file side lacks its indentation while the
+    // anchor side carries its own, so the two cannot be compared line-for-line
+    // and an ordinary reindented block is refused.
     // Only whitespace is crossed, so this can never widen the span onto content.
     let line_start = text[..from].rfind('\n').map_or(0, |at| at + 1);
     let from = if text[line_start..from]

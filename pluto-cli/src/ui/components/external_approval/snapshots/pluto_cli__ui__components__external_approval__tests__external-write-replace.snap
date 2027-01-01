@@ -1,0 +1,26 @@
+---
+source: pluto-cli/src/ui/components/external_approval/tests.rs
+expression: "golden(&screen, 80, 40)"
+---
+────────────────────────────────────────────────────────────────────────────────
+
+▸ Approve external file write?
+
+write_file: Replaces the whole content of 1 file outside the workspace.
+  /private/etc/hosts
+    asked for: /etc/hosts
+
+Arguments:
+  │ {
+  │   "absolute_path": "/etc/hosts",
+  │   "content": "127.0.0.1 localhost\n",
+  │   "mode": "overwrite"
+  │ }
+
+▸ 1. Approve once
+     This call only.
+  2. Reject
+  3. Reject with feedback
+
+↑/↓ select · 1/2/3 choose · ↵ confirm
+────────────────────────────────────────────────────────────────────────────────

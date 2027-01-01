@@ -622,6 +622,9 @@ pub enum MessageRejectionReason {
 /// The outcome of routing an exact child approval decision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ApprovalRouteOutcome {
+    /// The request is closed. A call given an answer it was not offered was
+    /// refused, and so was every call if the answers did not name exactly the
+    /// waiting ones.
     Applied,
     Withdrawn,
     AlreadyResolved,
@@ -2137,7 +2140,7 @@ mod tests {
         let operation = OperationId::generate().unwrap();
         let (_root, ctx) = context();
         let registry = build_registry(&host, DelegationCapability::operation_only());
-        let names = registry.exposed_tool_names(|_| true);
+        let names = registry.exposed_tool_names(&crate::agent::ToolFilter::All);
         let mut expected_names = SUBAGENT_TOOL_NAMES
             .iter()
             .map(|name| (*name).to_string())
@@ -3455,7 +3458,8 @@ mod tests {
             crate::tools::session_changes::record_change(
                 ctx.change_handle(),
                 &writer,
-                &ctx.resolve_write_target(path).unwrap(),
+                &crate::tools::TargetPath::from(ctx.resolve_write_target(path).unwrap()),
+                ctx.workspace_root(),
                 "",
                 crate::tools::ChangeKind::Created,
                 "content",

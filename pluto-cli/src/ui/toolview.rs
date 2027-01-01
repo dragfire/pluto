@@ -473,8 +473,8 @@ pub(crate) fn running_activity_summary(name: &str, count: usize) -> String {
 /// the diff of that change *is* the result.
 ///
 /// Callers use this to decide what gets *promoted* out of the activity rail
-/// into a block of its own. It no longer says anything about headline shape: a
-/// mutation renders as `Edited src/main.rs +3 -1`, in the same verb/target
+/// into a block of its own. It says nothing about headline shape: a mutation
+/// renders as `Edited src/main.rs +3 -1`, in the same verb/target
 /// columns every other tool aligns on, with the counts inked like the diff rows
 /// they count.
 pub(crate) fn is_mutation(name: &str) -> bool {
@@ -920,8 +920,8 @@ pub(crate) struct ToolView {
     /// How many body lines render before the expand hint, or `None` for a body
     /// that always renders whole.
     ///
-    /// A mutation is `None`: the diff *is* the result, and a budget here meant a
-    /// `write_file` showed no diff at all and a routine edit showed half of one.
+    /// A mutation is `None`: the diff *is* the result, and a budget here would
+    /// hide some or all of it.
     /// What a mutation body holds is already bounded upstream, by the engine's
     /// `MAX_DIFF_LINES` — a model-context budget, not a display one.
     budget: Option<usize>,
@@ -1113,10 +1113,10 @@ fn diff_body(rows: &[DiffRow], count: usize, width: u16, theme: &Theme) -> Vec<R
 
 /// How wide a diff can afford to number itself.
 ///
-/// One gutter, or none. A second column carrying the old-side number was tried
-/// and removed: it cost roughly ten columns of code on every row to restate
-/// what the row's own `+`/`-` sign already says, and [`DiffRow::gutter`] picks
-/// the side that is not redundant. At a narrow width the number goes before the
+/// One gutter, or none. A second column carrying the old-side number would cost
+/// roughly ten columns of code on every row to restate what the row's own
+/// `+`/`-` sign already says, and [`DiffRow::gutter`] picks the side that is
+/// not redundant. At a narrow width the number goes before the
 /// line it labels does.
 fn gutter_for(rows: &[DiffRow], width: u16) -> Gutter {
     let columns = gutter_columns(rows);
@@ -1358,8 +1358,8 @@ fn subagent_view(
         budget: Some(MAX_TOOL_BODY_LINES),
         target_elided: row.target.is_elided(),
         // `None` when the body is the raw output of a call this row did not
-        // recognize: that text is an error message, and cutting it is how the
-        // reason went missing in the first place.
+        // recognize: that text is an error message, and cutting it would lose
+        // the reason.
         line_columns: row.line_columns,
         target: row.target,
     }
@@ -1803,13 +1803,11 @@ fn elide_front(text: &str, columns: u16) -> (String, bool) {
 
 /// How one known tool names the thing it acts on.
 ///
-/// Deliberately per-tool rather than one struct with serde aliases. The alias
-/// form treated `absolute_path`, `pattern` and `command` as interchangeable
-/// names for a single field, which is wrong twice over: `search_files` has its
-/// own `path` argument naming the directory to search *under* while its
-/// `pattern` is what identifies the call, so a shared `path` alias would have
-/// named the wrong one; and a key no tool declares silently produced "no
-/// target" rather than a miss anyone could see.
+/// Deliberately per-tool rather than one struct with serde aliases, which would
+/// treat `absolute_path`, `pattern` and `command` as interchangeable:
+/// `search_files` has its own `path` naming the directory to search *under*
+/// while its `pattern` identifies the call, and a key no tool declares would
+/// silently produce "no target".
 struct Identity {
     /// Argument keys that may hold the identifying value, in priority order.
     keys: &'static [&'static str],
@@ -2211,7 +2209,7 @@ mod tests {
         use strum::IntoEnumIterator;
 
         let root = pluto_engine::tools::build_registry();
-        let mut registered = root.exposed_tool_names(|_| true);
+        let mut registered = root.exposed_tool_names(&pluto_engine::agent::ToolFilter::All);
         // The subagent tools are registered by `register_tools`, which needs a
         // live host, so `build_registry` does not contain them. Their names are
         // published as constants that each `Named::name()` returns, and the
@@ -2579,10 +2577,10 @@ mod tests {
         // degrade to it rather than vanishing.
         assert_eq!(call_label("edit_file", "{partial"), "edit_file({partial)");
         // A well-formed payload with no identifying key shows no target at all.
-        // Falling back to the payload here is what put a literal
-        // `{"path": "src/ui/view.rs"}` in a transcript headline the moment a
-        // caller keyed the path differently: valid JSON, so the parse
-        // succeeded, and the raw object went straight to the screen.
+        // Falling back to the payload here would put a literal
+        // `{"path": "src/ui/view.rs"}` in a transcript headline when a caller
+        // keys the path differently: valid JSON, so the parse succeeds, and the
+        // raw object goes straight to the screen.
         assert_eq!(call_label("read_file", "{}"), "read_file()");
         assert_eq!(
             call_label("read_file", r#"{"path":"src/ui/view.rs"}"#),
@@ -3291,8 +3289,8 @@ b
         }
     }
 
-    /// A create renders its whole body: not seeing what was written was the
-    /// defect. It still drops the hunk headers, and still reports no removals.
+    /// A create renders its whole body, so what was written is visible. It
+    /// still drops the hunk headers, and still reports no removals.
     #[test]
     fn a_create_shows_its_whole_body_and_drops_the_empty_removal_count() {
         let diff = (0..60)

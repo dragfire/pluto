@@ -19,8 +19,8 @@ use std::path::{Path, PathBuf};
 /// Directories a package manager must write to for a build that fetches.
 ///
 /// Relative to the user's home, and deliberately named one level down from the
-/// tool's home directory. `.cargo` as a whole was writable here once, which
-/// made `~/.cargo/credentials.toml` deletable and `~/.cargo/bin/cargo`
+/// tool's home directory. Making `.cargo` as a whole writable would leave
+/// `~/.cargo/credentials.toml` deletable and `~/.cargo/bin/cargo`
 /// replaceable — the second is worse than the first, because a planted binary
 /// there is executed by the *next ordinary host command*, outside any sandbox.
 /// Denying reads of a credential does nothing about either.
@@ -76,6 +76,11 @@ const DENIED_HOME_PATHS: &[&str] = &[
     ".m2/settings.xml",
     ".gradle/gradle.properties",
 ];
+
+/// The credential stores below `home`, whether they exist or not.
+pub(crate) fn credential_paths(home: &Path) -> impl Iterator<Item = PathBuf> {
+    DENIED_HOME_PATHS.iter().map(|path| home.join(path))
+}
 
 /// Paths a command may read but must not modify, relative to the home
 /// directory.
@@ -586,7 +591,7 @@ mod tests {
         assert!(profile.contains(r#"(subpath "/Users/tester/.cargo/credentials.toml")"#));
     }
 
-    /// R04. Denying reads of a credential leaves it deletable, and the tool
+    /// Denying reads of a credential leaves it deletable, and the tool
     /// home a build writes to holds the executables the *host* runs next.
     #[test]
     fn credentials_and_installed_executables_are_denied_writes() {

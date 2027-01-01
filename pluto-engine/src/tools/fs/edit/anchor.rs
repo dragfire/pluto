@@ -33,12 +33,8 @@ pub(super) fn explain_confusable_anchor(
     // Neither side carries a look-alike, so folding changed nothing and a
     // fold-match would just be the exact match the caller already ruled out.
     //
-    // Testing *both* sides is the whole point. An earlier version tested only
-    // the anchor and returned here whenever the anchor was clean — which is the
-    // common case, not the rare one: models type ASCII, and it is files that
-    // acquire non-breaking spaces and curly quotes from editors, documentation,
-    // and paste. A live session hit exactly that, got a bare "not found", and
-    // spent six turns guessing at the whitespace.
+    // Test *both* sides. A clean anchor is the common case: models type ASCII,
+    // and it is files that acquire non-breaking spaces and curly quotes.
     if folded_old == old_text && folded_text == text {
         return None;
     }
@@ -79,9 +75,8 @@ pub(super) fn explain_missing_anchor(
     // reports a merely reindented deletion hunk as applied.
     if let Some(DriftedMatch { from, to }) = locate_drifted_anchor(text, old_text) {
         // Counted from the matched span rather than probed at `to - 1`,
-        // which is an arbitrary byte and lands inside a multi-byte
-        // character often enough that a one-line file containing `é` was
-        // enough to panic the worker. A trailing newline belongs to the
+        // which is an arbitrary byte and can land inside a multi-byte
+        // character, panicking the worker. A trailing newline belongs to the
         // line the match ends on, not to the next one.
         let matched = &text[from..to];
         let first_line = line_of(text, from);
@@ -109,7 +104,8 @@ pub(super) fn explain_missing_anchor(
     // The empty-`new_text` case is already safe and must stay so:
     // `"".match_indices("")` yields a match at every position, so the second
     // `next()` is `Some` and the probe declines. Special-casing empty
-    // `new_text` would reintroduce exactly the defect this guard removes.
+    // `new_text` would reintroduce exactly the false positive this guard
+    // prevents.
     if !old_text.contains(new_text) {
         let mut applied = text.match_indices(new_text);
         if let Some((at, _)) = applied.next()
@@ -148,8 +144,8 @@ pub(super) fn explain_partial_anchor(
 ) -> Option<Rejection> {
     // Leading blank lines are skipped to find the needle, so the count of what
     // remains has to be skipped past too. Counting all of `old_text`'s lines
-    // overshot the echoed span by exactly the number of blanks dropped here,
-    // and the message called the needle "its first line" when it was not.
+    // would overshoot the echoed span by the number of blanks dropped here,
+    // and the message would call the needle "its first line" when it is not.
     let mut remaining = old_text.lines().skip_while(|line| line.trim().is_empty());
     let needle = remaining.next().map(str::trim)?;
     let span = 1 + remaining.count();
@@ -181,7 +177,7 @@ pub(super) fn explain_partial_anchor(
 
 /// One hunk's match: the byte range it claims and what replaces it.
 ///
-/// A named struct rather than the `(usize, usize, Cow<str>, usize)` this was:
+/// A named struct rather than a `(usize, usize, Cow<str>, usize)` tuple:
 /// the overlap scan reads four fields of two spans at once, and `span.3` versus
 /// `other.0` is unreadable at exactly the point where confusing an offset for a
 /// batch index silently mis-reports which hunks collided.

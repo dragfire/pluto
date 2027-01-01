@@ -252,6 +252,15 @@ mod tests {
     }
 
     #[test]
+    fn program_status_from_content_cannot_reach_the_terminal() {
+        for terminator in ["\x07", "\x1b\\"] {
+            let input = format!("before\x1b]7501;state=done:app=pluto{terminator}after");
+            assert_eq!(for_layout(&input), "beforeafter");
+            assert_eq!(for_emission(&input), "beforeafter");
+        }
+    }
+
+    #[test]
     fn a_tab_becomes_measurable_columns_for_layout_and_nothing_on_the_wire() {
         assert_eq!(for_layout("a\tb"), "a    b");
         assert_eq!(for_emission("a\tb"), "ab");

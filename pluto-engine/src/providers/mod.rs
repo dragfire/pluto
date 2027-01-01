@@ -395,11 +395,9 @@ pub struct TokenUsage {
     /// `input_tokens` and `cached_input_tokens` would double-count.
     pub input_tokens: u64,
     pub output_tokens: u64,
-    /// The share of `input_tokens` served from cache, when the provider says.
-    /// Zero means "no cache activity reported", which a provider that does not
-    /// report caching at all is indistinguishable from — deliberately, since
-    /// neither case gives us anything to act on.
-    pub cached_input_tokens: u64,
+    /// The share of `input_tokens` served from cache. `None` when the provider
+    /// reported no count, which is not the same as a reported 0.
+    pub cached_input_tokens: Option<u64>,
     /// Input tokens written to cache on this request. Separate from
     /// `cached_input_tokens` because a run that writes the cache on every
     /// request and reads it on none is paying a premium for nothing, and that
@@ -463,16 +461,12 @@ pub struct ToolCall {
 /// A tool call's argument string, classified once at the provider boundary.
 ///
 /// A model can stop mid-argument and still report `finish_reason:
-/// "tool_calls"`; one session was lost to a `write_file` call cut off at 1766
-/// bytes. The tool layer rejected it correctly, but the string went into
-/// durable history and was replayed on every later request, which the provider
-/// then refused ("tool arguments must be a stringified JSON object") for good.
-/// The type makes that replay unrepresentable: the only way to put arguments
-/// on the wire is [`Self::wire`], and it never returns a malformed string.
+/// "tool_calls"`. Replaying that fragment from history makes a provider refuse
+/// every later request, so the only way to put arguments on the wire is
+/// [`Self::wire`], which never returns a malformed string.
 ///
-/// Serde keeps the on-disk shape a bare string, so rows written before this
-/// type existed load through the classifying `From<String>` and are repaired
-/// without a migration.
+/// Serde keeps the on-disk shape a bare string; stored rows load through the
+/// classifying `From<String>` and are repaired without a migration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolCallArgs {
     /// Parsed as a JSON object at the provider boundary.
@@ -630,8 +624,8 @@ pub type LlmProviderRegistry = Registry<dyn LlmProvider>;
 /// finds every site through the exhaustive matches, rather than a stringly
 /// typed comparison that can silently miss one.
 ///
-/// `google` is deliberately absent: it was removed as a provider, and a
-/// variant here would make it constructible again. Its bare-vs-catalog
+/// `google` is deliberately absent: it is a retired provider, and a variant
+/// here would make it constructible. Its bare-vs-catalog
 /// handling stays hand-written in [`build_registry`] and [`register_catalog`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -655,9 +649,7 @@ const PROVIDER_KINDS: [ProviderKind; 4] = [
 /// A provider name that is not one of the closed [`ProviderKind`] variants.
 ///
 /// The valid-kinds list is generated from [`ProviderKind::as_str`] rather
-/// than hand-typed into the message, so it cannot drift the way the old
-/// hard-coded error text once did — it named `google` after `google` had
-/// already been removed as a provider.
+/// than hand-typed into the message, so it cannot drift from the enum.
 #[derive(Debug, thiserror::Error)]
 #[error(
     "unknown provider {found:?}; expected one of: {}",
@@ -851,9 +843,8 @@ fn provider_kind_is_configured(
 /// of the two — [`ProviderKind::build_for_model`] takes the override when it
 /// is present — but which one it reads depends on config that can be edited
 /// and reloaded mid-session, and hiding a credential variable the process
-/// does not currently read costs nothing. Hiding only the default is what let
-/// `api_key_env = "MY_TOKEN"` authenticate the engine while leaving `MY_TOKEN`
-/// readable by `bash`.
+/// does not currently read costs nothing. Hiding only the default would leave
+/// a custom `api_key_env` variable readable by `bash`.
 ///
 /// The result is sorted and deduplicated: two configured routes may name the
 /// same variable, and `bash` removes each name once regardless of order.
@@ -884,10 +875,8 @@ pub fn credential_environment(
 /// Point an OpenAI-compatible base URL at its chat-completions endpoint, so a
 /// config may give either form.
 ///
-/// Public because every entry point has to agree on it. `pluto run` built its
-/// provider from the raw value instead, so the same `base_url` that worked in
-/// the TUI produced a 404 from a bare API root — and the 404 arrived as an HTML
-/// page, which is not a diagnosis.
+/// Public because every entry point (the TUI and `pluto run`) must apply it: a
+/// raw API root answers 404 with an HTML page, which is not a diagnosis.
 pub fn chat_completions_url(base_url: &str) -> String {
     if base_url.ends_with("/chat/completions") {
         base_url.to_string()
@@ -1114,12 +1103,9 @@ fn endpoint_config(config: &ProvidersConfig, kind: ProviderKind) -> Option<&Endp
 
 /// What a provider name means, decided once.
 ///
-/// Three consumers need this answer — the registry builder, the catalog
-/// registrar, and the credential-hiding list — and before this they each
-/// answered it themselves, two of them with a bare `== "google"`. The enum is
-/// matched exhaustively (no `_` arm), so retiring another provider is a
-/// compile error at every site that has an opinion about it, rather than a
-/// string comparison someone forgets to add in one of three places.
+/// The registry builder, the catalog registrar and the credential-hiding list
+/// all need this answer. Match it exhaustively (no `_` arm), so retiring a
+/// provider is a compile error at every site that has an opinion about it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EndpointKind<'a> {
     /// A closed built-in: base URL, credential variable and anonymous
@@ -1379,8 +1365,8 @@ fn register_catalog(
         let kind = match classify_endpoint(&entry.provider) {
             EndpointKind::BuiltIn(kind) => kind,
             // Reported with its own message rather than through the generic
-            // unknown-provider branch, whose list of valid names no longer
-            // mentions a retired provider and would therefore be misleading.
+            // unknown-provider branch, whose list of valid names does not
+            // mention a retired provider and would therefore be misleading.
             EndpointKind::Retired(provider) => {
                 failures.push(ProviderFailure::new(
                     id,
@@ -1809,9 +1795,6 @@ mod catalog_tests {
         assert!(error.to_string().contains("supports_tools = true"));
     }
 
-    /// One classification, three consumers. Before this, the registry
-    /// builder, the catalog registrar and the credential list each decided
-    /// what a name meant on their own, two of them with a bare `== "google"`.
     #[test]
     fn a_section_name_classifies_the_same_way_everywhere() {
         for kind in PROVIDER_KINDS {
@@ -1852,8 +1835,7 @@ mod catalog_tests {
 
     /// An unrecognized provider name has to name the offender and every valid
     /// kind, generated from `ProviderKind` itself rather than a hand-typed
-    /// list that can drift out from under the enum — which is exactly what
-    /// happened to the old error text after `google` was removed.
+    /// list that can drift out from under the enum.
     #[test]
     fn an_unknown_provider_name_is_rejected_naming_the_offender_and_every_valid_kind() {
         let error = ProviderKind::try_from("bogus").unwrap_err().to_string();
@@ -1863,17 +1845,11 @@ mod catalog_tests {
         }
     }
 
-    /// Regression for the defect this module exists to prevent: `google` was
-    /// accepted by `[providers.google]`, registered as a usable provider, and
-    /// its `stream` was `unimplemented!()` — selecting it panicked the process
-    /// on the first message.
-    ///
-    /// The section must not produce a registered provider. It must also not
-    /// stop the registry building: a stale, unreferenced `[providers.google]`
-    /// is dead configuration, and a real config in the wild had one while
-    /// using an entirely different default model. Refusing to start over it
-    /// would break sessions that never asked for google — the fatal case is a
-    /// catalog entry naming it, covered below.
+    /// A `[providers.google]` section must not produce a registered provider.
+    /// It must also not stop the registry building: unreferenced, it is dead
+    /// configuration, and refusing to start over it would break sessions that
+    /// never asked for google. The fatal case is a catalog entry naming it,
+    /// covered below.
     #[tokio::test]
     async fn a_stray_google_section_is_ignored_rather_than_registered_or_fatal() {
         let mut config = ProvidersConfig::default();
@@ -1899,7 +1875,7 @@ mod catalog_tests {
 
     /// A catalog entry naming `provider = "google"` is reported with its own
     /// message rather than falling into the generic "unknown provider" branch,
-    /// whose list no longer mentions google as a valid option and would
+    /// whose list does not mention google as a valid option and would
     /// therefore be actively misleading.
     #[test]
     fn a_catalog_entry_naming_google_is_reported_with_a_clear_reason() {
@@ -1919,11 +1895,11 @@ mod catalog_tests {
     }
 }
 
-/// Guards against the class of bug the `google` incident was: a provider
-/// registered by configuration whose `stream` panics instead of returning an
-/// `Err`. Every provider config can actually build has to survive a real
-/// request/response cycle without panicking, exercised against a local
-/// `wiremock` endpoint so the test needs no network and no credentials.
+/// Guards against a provider registered by configuration whose `stream` panics
+/// instead of returning an `Err`. Every provider config can actually build has
+/// to survive a real request/response cycle without panicking, exercised
+/// against a local `wiremock` endpoint so the test needs no network and no
+/// credentials.
 #[cfg(test)]
 mod usable_registry_tests {
     use std::panic::AssertUnwindSafe;
@@ -1978,10 +1954,9 @@ mod usable_registry_tests {
         (text, Ok(()))
     }
 
-    /// R15. Debug logging recorded assembled tool arguments, reasoning and
-    /// every response chunk by default, so an ordinary install kept a second
-    /// copy of the conversation and the user's source in a file with
-    /// different access rules and no retention bound.
+    /// Assembled tool arguments, reasoning and response chunks must stay out of
+    /// the default log: otherwise an ordinary install keeps a second copy of the
+    /// conversation and the user's source in a file with different access rules.
     ///
     /// Driven through the real parser at TRACE with a capturing subscriber:
     /// the question is what reaches a log, not what a predicate returns.
@@ -2027,8 +2002,8 @@ mod usable_registry_tests {
         assert!(captured.contains("assembled tool calls"), "{captured}");
     }
 
-    /// R11. Every field of `StreamChunk` defaults, so an upstream error frame
-    /// decoded as an empty chunk and the turn ended as a successful empty
+    /// Every field of `StreamChunk` defaults, so an unchecked upstream error
+    /// frame decodes as an empty chunk and the turn ends as a successful empty
     /// answer.
     #[tokio::test]
     async fn a_midstream_error_frame_fails_the_turn() {
@@ -2046,12 +2021,9 @@ mod usable_registry_tests {
         assert_eq!(text, vec!["partial".to_string()]);
     }
 
-    /// F02/R11. OpenRouter's documented mid-stream error carries a top-level
-    /// `error` *and* `choices`, with `finish_reason: "error"`. The envelope
-    /// check exempted every frame containing `choices`, so the production
-    /// shape of a supported provider's failure — the one the docs describe —
-    /// was the shape that got through, and `on_eof` then accepted the recorded
-    /// finish reason as proof of success.
+    /// OpenRouter's documented mid-stream error carries a top-level `error`
+    /// *and* `choices`, with `finish_reason: "error"`, so the envelope check
+    /// must not exempt frames that contain `choices`.
     #[tokio::test]
     async fn the_documented_openrouter_midstream_error_shape_fails_the_turn() {
         let (text, outcome) = stream_outcome(
@@ -2103,8 +2075,8 @@ mod usable_registry_tests {
     }
 
     /// `finish_reason: "error"` on its own, with no error envelope to catch.
-    /// The reason mapping's catch-all turned it into `EndTurn`, which is a
-    /// claim that the model finished. Text from the frames before it is still
+    /// The reason mapping's catch-all must not turn it into `EndTurn`, which
+    /// claims that the model finished. Text from the frames before it is still
     /// delivered; the failing frame itself is not half-processed, exactly as
     /// with an error envelope.
     #[tokio::test]
@@ -2212,8 +2184,8 @@ mod usable_registry_tests {
             .mount(&server)
             .await;
 
-        let tools =
-            crate::tools::build_registry().schemas_matching(|name| name == "list_directory");
+        let tools = crate::tools::build_registry()
+            .schemas_matching(&crate::agent::ToolFilter::subset(["list_directory"]).unwrap());
         let provider = openai_compatible(
             reqwest::Client::new(),
             &format!("{}/chat/completions", server.uri()),
@@ -2260,8 +2232,8 @@ mod usable_registry_tests {
 
         // Every provider the catalog currently accepts (`openrouter`,
         // `opencode`, `lmstudio`) is an `OpenAiCompatibleProvider` under a
-        // different name; `google` is deliberately absent — it is no longer
-        // something config accepts (see `catalog_tests`).
+        // different name; `google` is deliberately absent — config does not
+        // accept it (see `catalog_tests`).
         let providers: Vec<Arc<dyn LlmProvider>> = vec![
             Arc::new(openai::OpenAiCompatibleProvider::new(
                 client.clone(),
@@ -2325,8 +2297,7 @@ mod usable_registry_tests {
     /// The catalog path (`register_catalog`) and the bare path
     /// (`build_registry`'s `[providers.lmstudio]` handling) both bottom out
     /// in `ProviderKind::build`. This asserts they actually agree rather than
-    /// being tested in isolation and drifting apart the way the pre-refactor
-    /// duplication did: both a bare `[providers.lmstudio]` provider and a
+    /// being tested in isolation: both a bare `[providers.lmstudio]` provider and a
     /// `[models.x]` catalog entry naming `provider = "lmstudio"`, given the
     /// same base URL override and model, must post to the identical
     /// endpoint. `expect(2)` on one mock is what proves it — two providers
@@ -2462,11 +2433,9 @@ mod usable_registry_tests {
         assert!(registry.get("openai-compatible").is_none());
     }
 
-    /// Providers fail independently. A config accumulates sections over time
-    /// and one of them going bad — a `base_url` deleted, a key revoked — used
-    /// to discard every working provider beside it and abort the process
-    /// before the UI existed. The usable ones must survive, and the unusable
-    /// one must be named.
+    /// Providers fail independently: one bad section must not discard the
+    /// working providers beside it. The usable ones survive and the unusable
+    /// one is named.
     #[tokio::test]
     async fn one_unusable_section_does_not_discard_the_usable_ones() {
         let mut config = ProvidersConfig::default();
@@ -2541,9 +2510,7 @@ mod usable_registry_tests {
 #[cfg(test)]
 pub(crate) mod test_fixtures {
     /// A `write_file` argument string cut off mid-comment at exactly 1766
-    /// bytes: the length, the truncation point and the serde error of the one
-    /// that poisoned a live session. Built rather than copied so no workspace
-    /// content is committed.
+    /// bytes. Built rather than copied so no workspace content is committed.
     pub(crate) fn truncated_write_file_args() -> String {
         const TOTAL: usize = 1766;
         const HEAD: &str = r#"{"absolute_path": "/workspace/src/engine/Collider.ts", "content": ""#;

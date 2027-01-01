@@ -13,7 +13,7 @@ use pluto_engine::agent::{
     BudgetKind, BudgetWarning, LlmPhase, PromptTurnBudget, SteerRequest, ToolFilter, resolve_agent,
     transition,
 };
-use pluto_engine::history::{History, Message, Role};
+use pluto_engine::history::{History, Message, MessageId, Role};
 use pluto_engine::providers::{
     LlmProvider, LlmRequestOptions, ProviderError, StreamEvent, TokenStream, TokenUsage, ToolCall,
     ToolCallDraft, ToolCallId,
@@ -239,11 +239,7 @@ fn resolves_built_in_and_custom_agents() {
     let plan = resolve_agent("plan", "configured-provider", &[]).unwrap();
     assert_eq!(
         plan.tools,
-        ToolFilter::Subset(vec![
-            "read_file".to_string(),
-            "list_directory".to_string(),
-            "search_files".to_string(),
-        ])
+        ToolFilter::subset(["read_file", "list_directory", "search_files"]).unwrap()
     );
 
     let custom = AgentSpec {
@@ -493,6 +489,7 @@ mod transition_awaiting_approval {
         let next = transition(
             state(),
             &AgentInput::ApprovalResolved {
+                issuing_message_id: MessageId::from(1),
                 request_id: "host-1".into(),
                 decision: ApprovalDecision::AllowOnce,
             },
@@ -511,6 +508,7 @@ mod transition_awaiting_approval {
         let next = transition(
             original.clone(),
             &AgentInput::ApprovalResolved {
+                issuing_message_id: MessageId::from(1),
                 request_id: "stale".into(),
                 decision: ApprovalDecision::AllowOnce,
             },
@@ -927,11 +925,8 @@ mod run_loop_integration {
 
     /// A provider configured mid-session becomes usable without restarting.
     ///
-    /// The registry used to be built once at launch, so the first run of a
-    /// fresh install ended with "restart pluto to use it" — the first thing a
-    /// new user had to do was quit. `reload_providers` swaps the registry and
-    /// the resolver together, and the selection that failed before the reload
-    /// succeeds after it.
+    /// `reload_providers` swaps the registry and the resolver together, and the
+    /// selection that fails before the reload succeeds after it.
     #[tokio::test]
     async fn reloading_providers_makes_a_previously_unknown_provider_selectable() {
         let store = Arc::new(History::in_memory().await.unwrap());
@@ -1147,22 +1142,27 @@ mod run_loop_integration {
 
     #[test]
     fn tool_filter_all_allows_everything() {
-        assert!(ToolFilter::All.is_allowed("bash"));
-        assert!(ToolFilter::All.is_allowed("anything"));
+        let registry = pluto_engine::tools::build_registry();
+        assert!(ToolFilter::All.admits_call(&registry, "bash"));
+        assert!(ToolFilter::All.admits_call(&registry, "anything"));
     }
 
     #[test]
     fn tool_filter_none_allows_nothing() {
-        assert!(!ToolFilter::None.is_allowed("bash"));
-        assert!(!ToolFilter::None.is_allowed("anything"));
+        let registry = pluto_engine::tools::build_registry();
+        assert!(!ToolFilter::None.admits_call(&registry, "bash"));
+        assert!(!ToolFilter::None.admits_call(&registry, "anything"));
     }
 
     #[test]
     fn tool_filter_subset_allows_only_listed() {
-        let f = ToolFilter::Subset(vec!["read_file".into(), "bash".into()]);
-        assert!(f.is_allowed("read_file"));
-        assert!(f.is_allowed("bash"));
-        assert!(!f.is_allowed("edit_file"));
+        let registry = pluto_engine::tools::build_registry();
+        let f = ToolFilter::subset(["read_file", "bash", "unregistered"]).unwrap();
+        assert!(f.admits_call(&registry, "read_file"));
+        assert!(f.admits_call(&registry, "bash"));
+        assert!(f.admits_call(&registry, "unregistered"));
+        assert!(!f.admits_call(&registry, "edit_file"));
+        assert!(!f.admits_call(&registry, "anything"));
     }
 
     #[tokio::test]
@@ -1266,12 +1266,15 @@ mod run_loop_integration {
             .await
             .unwrap();
 
-        let approval = tokio::time::timeout(Duration::from_secs(1), async {
+        let (issuing_message_id, approval) = tokio::time::timeout(Duration::from_secs(1), async {
             loop {
-                if let AgentEvent::ApprovalRequested { request_id, .. } =
-                    event_rx.recv().await.unwrap()
+                if let AgentEvent::ApprovalRequested {
+                    issuing_message_id,
+                    request_id,
+                    ..
+                } = event_rx.recv().await.unwrap()
                 {
-                    break request_id;
+                    break (issuing_message_id, request_id);
                 }
             }
         })
@@ -1280,6 +1283,7 @@ mod run_loop_integration {
         assert!(!marker.exists());
         input_tx
             .send(AgentInput::ApprovalResolved {
+                issuing_message_id,
                 request_id: approval.into(),
                 decision: ApprovalDecision::AllowOnce,
             })
@@ -1407,10 +1411,12 @@ mod run_loop_integration {
             loop {
                 match event_rx.recv().await.unwrap() {
                     AgentEvent::ApprovalRequested {
-                        request_id, calls, ..
+                        issuing_message_id,
+                        request_id,
+                        calls,
                     } => {
                         assert_eq!(calls[0].id, "ask-first");
-                        break request_id;
+                        break (issuing_message_id, request_id);
                     }
                     AgentEvent::Error(message) => panic!("unexpected error: {message}"),
                     _ => {}
@@ -1421,7 +1427,8 @@ mod run_loop_integration {
         .unwrap();
         input_tx
             .send(AgentInput::ApprovalResolved {
-                request_id: first_request.into(),
+                issuing_message_id: first_request.0,
+                request_id: first_request.1.into(),
                 decision: ApprovalDecision::AllowOnce,
             })
             .await
@@ -1523,12 +1530,15 @@ mod run_loop_integration {
             .await
             .unwrap();
 
-        let approval = tokio::time::timeout(Duration::from_secs(1), async {
+        let (issuing_message_id, approval) = tokio::time::timeout(Duration::from_secs(1), async {
             loop {
-                if let AgentEvent::ApprovalRequested { request_id, .. } =
-                    event_rx.recv().await.unwrap()
+                if let AgentEvent::ApprovalRequested {
+                    issuing_message_id,
+                    request_id,
+                    ..
+                } = event_rx.recv().await.unwrap()
                 {
-                    break request_id;
+                    break (issuing_message_id, request_id);
                 }
             }
         })
@@ -1536,6 +1546,7 @@ mod run_loop_integration {
         .unwrap();
         input_tx
             .send(AgentInput::ApprovalResolved {
+                issuing_message_id,
                 request_id: approval.into(),
                 decision: ApprovalDecision::Deny,
             })
@@ -1549,7 +1560,7 @@ mod run_loop_integration {
                 match event_rx.recv().await.unwrap() {
                     AgentEvent::ToolResult { output, status, .. } => {
                         assert_eq!(status, pluto_engine::agent::ToolStatus::Err);
-                        assert!(output.contains("user denied host execution"));
+                        assert!(output.contains("the user denied this call"));
                         saw_denied_result = true;
                     }
                     AgentEvent::TextChunk(text) if text == "recovered" => saw_recovery = true,
@@ -1607,21 +1618,24 @@ mod run_loop_integration {
             .await
             .unwrap();
 
-        let (request_id, calls) = tokio::time::timeout(Duration::from_secs(1), async {
-            loop {
-                match event_rx.recv().await.unwrap() {
-                    AgentEvent::ApprovalRequested {
-                        request_id, calls, ..
-                    } => {
-                        break (request_id, calls);
+        let (issuing_message_id, request_id, calls) =
+            tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    match event_rx.recv().await.unwrap() {
+                        AgentEvent::ApprovalRequested {
+                            issuing_message_id,
+                            request_id,
+                            calls,
+                        } => {
+                            break (issuing_message_id, request_id, calls);
+                        }
+                        AgentEvent::Error(message) => panic!("unexpected error: {message}"),
+                        _ => {}
                     }
-                    AgentEvent::Error(message) => panic!("unexpected error: {message}"),
-                    _ => {}
                 }
-            }
-        })
-        .await
-        .unwrap();
+            })
+            .await
+            .unwrap();
         assert_eq!(calls.len(), 2);
         assert_eq!(
             calls[0].args,
@@ -1631,6 +1645,7 @@ mod run_loop_integration {
 
         input_tx
             .send(AgentInput::ApprovalCallResolved {
+                issuing_message_id,
                 request_id: request_id.clone().into(),
                 call_id: "allow-call".into(),
                 decision: ApprovalDecision::AllowOnce,
@@ -1639,6 +1654,7 @@ mod run_loop_integration {
             .unwrap();
         input_tx
             .send(AgentInput::ApprovalCallResolved {
+                issuing_message_id,
                 request_id: request_id.into(),
                 call_id: "deny-call".into(),
                 decision: ApprovalDecision::Deny,
@@ -1659,7 +1675,7 @@ mod run_loop_integration {
                         id, status, output, ..
                     } if id == "deny-call" => {
                         assert_eq!(status, pluto_engine::agent::ToolStatus::Err);
-                        assert!(output.contains("user denied host execution"));
+                        assert!(output.contains("the user denied this call"));
                         saw_deny = true;
                     }
                     AgentEvent::Error(message) => panic!("mixed approval faulted: {message}"),
@@ -1780,7 +1796,7 @@ tools = ["read_file", "bash"]
         let spec: AgentSpec = toml::from_str(toml).unwrap();
         assert_eq!(
             spec.tools,
-            ToolFilter::Subset(vec!["read_file".into(), "bash".into()])
+            ToolFilter::subset(["read_file", "bash"]).unwrap()
         );
     }
 
@@ -2131,11 +2147,10 @@ tools = "maybe"
             .collect()
     }
 
-    /// Regression: a large generated file used to be invisible until its
-    /// complete tool-call JSON reached the runner. Drive the production runner
-    /// boundary rather than asserting the parser's struct directly: the UI
-    /// only receives this liveness event if the runner forwards it ahead of
-    /// the real `ToolStarted` lifecycle.
+    /// A large generated file must be visible before its complete tool-call
+    /// JSON arrives. Drive the production runner boundary rather than asserting
+    /// the parser's struct: the UI only receives this liveness event if the
+    /// runner forwards it ahead of the real `ToolStarted` lifecycle.
     #[tokio::test]
     async fn file_tool_draft_is_forwarded_before_execution_starts() {
         let (_runner, events) = run_scripted_turn(
@@ -2243,8 +2258,8 @@ tools = "maybe"
         );
     }
 
-    /// Regression: a turn that dispatched tools and then closed on reasoning
-    /// alone. Tool activity is not evidence of a reply — the cemented tool
+    /// A turn that dispatches tools and then closes on reasoning alone. Tool
+    /// activity is not evidence of a reply — the cemented tool
     /// rails sit above a turn that silently ended, which reads as one still
     /// thinking, so the empty final response gets the same notice a
     /// first-call empty reply gets.
@@ -2553,7 +2568,7 @@ tools = "maybe"
             .expect("actor loop failed");
     }
 
-    /// The lost-prompt defect, at the actor-loop level: a `Prompt` sent while
+    /// At the actor-loop level: a `Prompt` sent while
     /// `CancelRequested` is still in flight (the engine has not yet reached
     /// `Idle`/emitted `PromptTurnCancelled`) must be dropped, not silently start a
     /// second turn interleaved with the first's teardown. This is the engine
@@ -2581,27 +2596,39 @@ tools = "maybe"
             .send(AgentInput::Prompt("hi".into()))
             .await
             .unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        wait_until_event(&mut event_rx, "the partial reply", |event| {
+            matches!(event, AgentEvent::TextChunk(_))
+        })
+        .await;
 
-        // Back-to-back on the same channel, no gap: exactly the sequence the
-        // review called out — CancelRequested, then a new Prompt, before the
-        // engine has reported LlmCancelled/PromptTurnCancelled.
+        // Back-to-back on the same channel, no gap: CancelRequested, then a
+        // new Prompt, before the engine has reported
+        // LlmCancelled/PromptTurnCancelled.
         input_tx.send(AgentInput::CancelRequested).await.unwrap();
         input_tx
             .send(AgentInput::Prompt("new request".into()))
             .await
             .unwrap();
 
-        let mut events = vec![];
-        while let Ok(Some(event)) =
-            tokio::time::timeout(std::time::Duration::from_millis(500), event_rx.recv()).await
-        {
-            events.push(event);
-        }
+        let mut events = wait_until_event(&mut event_rx, "the cancellation", |event| {
+            matches!(event, AgentEvent::PromptTurnCancelled)
+        })
+        .await;
 
         // The engine settles at Idle — not mid-way through a second turn it
         // silently started for the dropped prompt.
         assert_eq!(runner.state(&session_id).await.unwrap(), AgentState::Idle);
+
+        // Shutdown queues behind anything the prompt left, so the join settles it.
+        runner.shutdown().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), loop_handle)
+            .await
+            .expect("actor did not stop after shutdown")
+            .expect("actor task panicked")
+            .expect("actor loop failed");
+        while let Ok(event) = event_rx.try_recv() {
+            events.push(event);
+        }
 
         // Exactly one PromptTurnCancelled: the dropped prompt did not trigger a
         // second cancellation or a phantom completion.
@@ -2621,8 +2648,28 @@ tools = "maybe"
                 .iter()
                 .any(|message| message.content == "new request")
         );
+    }
 
-        loop_handle.abort();
+    /// Returns every event up to and including the first that `matches`.
+    async fn wait_until_event(
+        event_rx: &mut mpsc::Receiver<AgentEvent>,
+        what: &str,
+        matches: impl Fn(&AgentEvent) -> bool,
+    ) -> Vec<AgentEvent> {
+        let mut seen = Vec::new();
+        let found = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let event = event_rx.recv().await.expect("event channel closed");
+                let found = matches(&event);
+                seen.push(event);
+                if found {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(found.is_ok(), "timed out waiting for {what}; saw {seen:?}");
+        seen
     }
 
     /// Faulted recovery: a Prompt after Faulted returns to AwaitingLlm.
@@ -2630,16 +2677,31 @@ tools = "maybe"
     async fn faulted_recovery() {
         // A 400 is not retryable, so the turn faults at once. A transport
         // error would be retried first and not reach `Faulted` in time.
-        let provider = MockProvider::new(
+        let provider = MultiTurnProvider::new(
             "mock",
-            vec![StreamEvent::Error(ProviderError::Rejected {
-                provider: "mock".to_string(),
-                status: 400,
-                message: "bad request".to_string(),
-                hint: String::new(),
-            })],
+            vec![
+                vec![StreamEvent::Error(ProviderError::Rejected {
+                    provider: "mock".to_string(),
+                    status: 400,
+                    message: "bad request".to_string(),
+                    hint: String::new(),
+                })],
+                vec![
+                    StreamEvent::TextChunk("recovered".into()),
+                    StreamEvent::Done {
+                        stop_reason: pluto_engine::providers::StopReason::EndTurn,
+                        usage: None,
+                    },
+                ],
+            ],
         );
-        let (runner, input_tx, input_rx, _event_rx) = build_mock_runner(provider, vec![]).await;
+        let (runner, input_tx, input_rx, mut event_rx) = build_runner_with_context(
+            "mock",
+            Arc::new(provider),
+            vec![],
+            ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
+        )
+        .await;
         let session_id = "test-faulted".to_string();
 
         let runner_clone = Arc::clone(&runner);
@@ -2651,7 +2713,12 @@ tools = "maybe"
             .send(AgentInput::Prompt("hi".into()))
             .await
             .unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        wait_until_event(&mut event_rx, "the fault", |event| {
+            matches!(event, AgentEvent::Error(_))
+        })
+        .await;
+        let faulted = runner.state(&session_id).await.unwrap();
+        assert!(matches!(faulted, AgentState::Faulted(_)), "{faulted:?}");
 
         // Second message should recover: Faulted + Prompt → AwaitingLlm.
         input_tx
@@ -2659,7 +2726,10 @@ tools = "maybe"
             .await
             .unwrap();
 
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        wait_until_event(&mut event_rx, "the recovered reply", |event| {
+            matches!(event, AgentEvent::PromptTurnComplete { .. })
+        })
+        .await;
         assert_eq!(runner.state(&session_id).await.unwrap(), AgentState::Idle);
 
         loop_handle.abort();
@@ -2740,9 +2810,9 @@ tools = "maybe"
                     AgentEvent::BudgetExhausted { kind, limit, usage } => {
                         break (kind, limit, usage);
                     }
-                    // The whole point of the redesign: exhaustion is not an
-                    // error, so one arriving here is a regression rather than
-                    // an alternative spelling of the same outcome.
+                    // Exhaustion is not an error, so one arriving here is a
+                    // regression rather than an alternative spelling of the
+                    // same outcome.
                     AgentEvent::Error(message) => {
                         panic!("budget exhaustion must not surface as an error: {message}")
                     }
@@ -2947,19 +3017,25 @@ tools = "maybe"
             .await
             .unwrap();
 
-        let request_id = tokio::time::timeout(Duration::from_secs(1), async {
-            loop {
-                match event_rx.recv().await.unwrap() {
-                    AgentEvent::ApprovalRequested { request_id, .. } => break request_id,
-                    AgentEvent::Error(message) => panic!("unexpected error: {message}"),
-                    _ => {}
+        let (issuing_message_id, request_id) =
+            tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    match event_rx.recv().await.unwrap() {
+                        AgentEvent::ApprovalRequested {
+                            issuing_message_id,
+                            request_id,
+                            ..
+                        } => break (issuing_message_id, request_id),
+                        AgentEvent::Error(message) => panic!("unexpected error: {message}"),
+                        _ => {}
+                    }
                 }
-            }
-        })
-        .await
-        .unwrap();
+            })
+            .await
+            .unwrap();
         input_tx
             .send(AgentInput::ApprovalResolved {
+                issuing_message_id,
                 request_id: request_id.into(),
                 decision: ApprovalDecision::AllowSession,
             })
@@ -3064,19 +3140,25 @@ tools = "maybe"
             .await
             .unwrap();
 
-        let request_id = tokio::time::timeout(Duration::from_secs(1), async {
-            loop {
-                match event_rx.recv().await.unwrap() {
-                    AgentEvent::ApprovalRequested { request_id, .. } => break request_id,
-                    AgentEvent::Error(message) => panic!("unexpected error: {message}"),
-                    _ => {}
+        let (issuing_message_id, request_id) =
+            tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    match event_rx.recv().await.unwrap() {
+                        AgentEvent::ApprovalRequested {
+                            issuing_message_id,
+                            request_id,
+                            ..
+                        } => break (issuing_message_id, request_id),
+                        AgentEvent::Error(message) => panic!("unexpected error: {message}"),
+                        _ => {}
+                    }
                 }
-            }
-        })
-        .await
-        .unwrap();
+            })
+            .await
+            .unwrap();
         input_tx
             .send(AgentInput::ApprovalResolved {
+                issuing_message_id,
                 request_id: request_id.into(),
                 decision,
             })
@@ -3220,11 +3302,8 @@ tools = "maybe"
     }
 
     /// The budget is per-prompt-turn, not session-lifetime: several sequential
-    /// prompts, each far under the limit, must all succeed. Before the
-    /// original fix, the counter was declared once outside the input loop and
-    /// only ever incremented, so this session died partway through even
-    /// though no single prompt came close to the limit. The tracker keeps that
-    /// property by construction — it is rebuilt on every accepted prompt.
+    /// prompts, each far under the limit, must all succeed. The tracker has
+    /// this property by construction — it is rebuilt on every accepted prompt.
     #[tokio::test]
     async fn multi_prompt_budget_is_per_prompt_turn_not_session_lifetime() {
         let store = Arc::new(History::in_memory().await.unwrap());
@@ -3785,19 +3864,24 @@ tools = "maybe"
             .await
             .unwrap();
 
-        let request_id = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                if let AgentEvent::ApprovalRequested { request_id, .. } =
-                    event_rx.recv().await.unwrap()
-                {
-                    break request_id;
+        let (issuing_message_id, request_id) =
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let AgentEvent::ApprovalRequested {
+                        issuing_message_id,
+                        request_id,
+                        ..
+                    } = event_rx.recv().await.unwrap()
+                    {
+                        break (issuing_message_id, request_id);
+                    }
                 }
-            }
-        })
-        .await
-        .expect("approval request timed out");
+            })
+            .await
+            .expect("approval request timed out");
         input_tx
             .send(AgentInput::ApprovalResolved {
+                issuing_message_id,
                 request_id: request_id.into(),
                 decision: ApprovalDecision::AllowOnce,
             })
@@ -4044,9 +4128,9 @@ tools = "maybe"
     /// which asserts a two-message history. These cover the *loop-less* half:
     /// the mock drivers replace `run_loop` on the channel boundary, so nothing
     /// consumes `AgentInput::Prompt` and no accept path records it — the
-    /// frontend calls `record_prompt` itself. A frontend that also wrote the
-    /// message directly to the store (as `pluto-cli` once did) would duplicate
-    /// it, which is what these tests exist to catch.
+    /// frontend calls `record_prompt` itself. A frontend that also writes the
+    /// message directly to the store would duplicate it, which is what these
+    /// tests exist to catch.
     mod prompt_recording {
         use super::*;
 
@@ -4147,7 +4231,7 @@ tools = "maybe"
                         "reader",
                         "mock",
                         1,
-                        ToolFilter::Subset(vec!["read_file".to_string()]),
+                        ToolFilter::subset(["read_file"]).unwrap(),
                     )),
                     other => Err(format!("unknown agent: {other}").into()),
                 }
@@ -4405,8 +4489,7 @@ tools = "maybe"
                 &queued,
                 AgentEvent::AgentSwitchQueued { agent } if agent == "reader"
             ));
-            // Still the old agent: a queued switch that had already taken
-            // effect would be the bug this design exists to prevent.
+            // Still the old agent: a queued switch must not take effect yet.
             assert_eq!(runner.selection().agent, "test");
 
             input_tx.send(AgentInput::CancelRequested).await.unwrap();
@@ -4472,9 +4555,9 @@ tools = "maybe"
             handle.await.unwrap().unwrap();
         }
 
-        /// The turn limit used to be read once at boot, so a swapped-in agent
-        /// ran under the previous agent's budget. The tracker snapshots the
-        /// spec at the accepted prompt, which must be the *current* agent's.
+        /// A swapped-in agent must run under its own budget, not the previous
+        /// agent's: the tracker snapshots the spec at the accepted prompt,
+        /// which must be the *current* agent's.
         #[tokio::test]
         async fn a_swapped_in_agent_brings_its_own_budget() {
             let provider = LoopingProvider {
@@ -4818,17 +4901,22 @@ tools = "maybe"
                 .await
                 .unwrap();
 
-            let request_id = tokio::time::timeout(Duration::from_secs(30), async {
-                loop {
-                    match event_rx.recv().await.unwrap() {
-                        AgentEvent::ApprovalRequested { request_id, .. } => break request_id,
-                        AgentEvent::Error(message) => panic!("unexpected error: {message}"),
-                        _ => {}
+            let (issuing_message_id, request_id) =
+                tokio::time::timeout(Duration::from_secs(30), async {
+                    loop {
+                        match event_rx.recv().await.unwrap() {
+                            AgentEvent::ApprovalRequested {
+                                issuing_message_id,
+                                request_id,
+                                ..
+                            } => break (issuing_message_id, request_id),
+                            AgentEvent::Error(message) => panic!("unexpected error: {message}"),
+                            _ => {}
+                        }
                     }
-                }
-            })
-            .await
-            .expect("the tool must ask for approval");
+                })
+                .await
+                .expect("the tool must ask for approval");
 
             // Twice the whole budget, spent entirely in AwaitingApproval.
             // There is no timer running here at all — that absence is the
@@ -4837,6 +4925,7 @@ tools = "maybe"
 
             input_tx
                 .send(AgentInput::ApprovalResolved {
+                    issuing_message_id,
                     request_id: request_id.into(),
                     decision: ApprovalDecision::AllowOnce,
                 })
@@ -4869,18 +4958,15 @@ tools = "maybe"
         /// actor, staggered across the timer so no single interleaving is
         /// assumed.
         ///
-        /// This is a liveness check, not the regression guard for the
-        /// input-drain bug it was written alongside. The window in which
-        /// cleanup can swallow a queued control input is the sub-millisecond
-        /// span of `halt_background_work` plus the drain itself, and this test
-        /// verifiably does *not* hit it: reintroducing the bug leaves it
-        /// green, because a shutdown arriving even slightly later is received
-        /// normally on the next pass of the loop. The guard for that bug is
+        /// This is a liveness check, not a guard against cleanup swallowing a
+        /// queued control input. That window is the sub-millisecond span of
+        /// `halt_background_work` plus the drain, and this test does *not* hit
+        /// it: a shutdown arriving even slightly later is received on the next
+        /// pass of the loop. The guard is
         /// `runner::tests::cleanup_drops_prompt_turn_traffic_and_keeps_control_inputs`,
-        /// which drives the drain directly and does fail when it regresses.
-        /// What this test still earns: it exercises the real actor across the
-        /// deadline and would catch a shutdown path that deadlocks or never
-        /// terminates.
+        /// which drives the drain directly. This test exercises the real actor
+        /// across the deadline and catches a shutdown path that deadlocks or
+        /// never terminates.
         #[tokio::test]
         async fn a_shutdown_racing_the_deadline_still_stops_the_actor() {
             for offset_millis in [0, 500, 1_000, 1_050, 1_500] {
@@ -5121,10 +5207,8 @@ tools = "maybe"
     /// A real history trim must revoke the evidence a mutation established.
     ///
     /// Driven through the runner's own trim handling, not a hand-placed
-    /// `forget_call`. An earlier version of this guard performed a real write
-    /// and then called `forget_call` itself, which proved the runner *records*
-    /// artifacts but never that anything invalidates them: deleting the trim
-    /// loop entirely left it green.
+    /// `forget_call`: calling it from the test would prove that the runner
+    /// *records* artifacts but never that anything invalidates them.
     ///
     /// Here the write result is large, the history budget is small, and the
     /// second request's assembly elides that result. The runner turns the
@@ -5843,8 +5927,7 @@ mod provider_retry {
         }
     }
 
-    /// The failure that took down the live sessions: an upstream's own 500,
-    /// reported inside a 200 stream.
+    /// An upstream's own 500, reported inside a 200 stream.
     fn upstream_500() -> ProviderError {
         ProviderError::Protocol {
             provider: "flaky".to_string(),

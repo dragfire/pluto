@@ -14,7 +14,10 @@ use crate::identity::OperationIdGenerationError;
 use crate::providers::ProviderError;
 use crate::tools::ToolError;
 
+mod approval;
+mod approval_text;
 mod budget;
+mod cache_usage;
 mod catalog;
 pub(crate) mod child;
 mod compaction;
@@ -25,11 +28,15 @@ mod resolve;
 mod runner;
 mod spec;
 pub(crate) mod subagent;
+mod tool_pattern;
 
+pub use approval::{ApprovalCall, ApprovalOffer, ExternalFileView, ExternalFilesView, McpToolView};
+pub use approval_text::ArgumentPreview;
 pub use budget::{
     BudgetKind, BudgetUsage, BudgetWarning, DEFAULT_MAX_ACTIVE_SECS, DEFAULT_MAX_MODEL_REQUESTS,
     DEFAULT_MAX_MODEL_SILENCE_SECS, PromptTurnBudget,
 };
+pub use cache_usage::{CacheHit, CacheUsageSummary};
 pub use catalog::{
     AgentCatalog, AgentCatalogBuilder, AgentCatalogError, AgentDefinition, AgentLoadFailure,
     AgentSource,
@@ -45,19 +52,20 @@ pub use compaction::{
 };
 pub use fsm::transition;
 pub use protocol::{
-    AgentCapabilitySnapshot, AgentEvent, AgentInput, AgentState, AgentTransition, ApprovalCall,
-    ApprovalDecision, CompactionBudgetDecision, CompactionFailure, ContextBudgetSource,
-    ContextSnapshot, LlmPhase, MAX_PENDING_STEER_BYTES, MAX_PENDING_STEERS, SteerId,
-    SteerRejection, SteerRequest, SubagentContinuationRequest, SubagentSteerAck, ToolBatchCall,
-    ToolStatus, WORKSPACE_GRANT_TTL,
+    AgentCapabilitySnapshot, AgentEvent, AgentInput, AgentState, AgentTransition, ApprovalDecision,
+    CompactionBudgetDecision, CompactionFailure, ContextBudgetSource, ContextSnapshot, LlmPhase,
+    MAX_PENDING_STEER_BYTES, MAX_PENDING_STEERS, SteerId, SteerRejection, SteerRequest,
+    SubagentContinuationRequest, SubagentSteerAck, ToolBatchCall, ToolStatus, WORKSPACE_GRANT_TTL,
 };
 pub use resolve::resolve_agent;
 pub use runner::{AgentRunner, AgentSelection, SpecResolver};
+pub(crate) use spec::AuthoredToolFilter;
 pub use spec::{Agent, AgentSpec, RESERVED_AGENTS, ToolFilter};
 pub use subagent::{
     SUBAGENT_DRAIN_TIMEOUT, SUBAGENT_JOIN_TIMEOUT, SubagentOccupancySnapshot,
     SubagentRuntimeHandle, SupervisorDrainReport,
 };
+pub use tool_pattern::{ExactToolName, ToolFilterError, ToolPattern};
 
 pub use crate::context::{BYTES_PER_TOKEN, DEFAULT_MAX_HISTORY_BYTES, ResolvedHistoryBudget};
 

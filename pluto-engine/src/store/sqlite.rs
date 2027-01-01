@@ -23,7 +23,7 @@ use crate::{
         SubagentFinalizationCheckpoint, SubagentMode, SubagentOperationScope, SubagentPage,
         SubagentPageEntry, SubagentRecord, SubagentRecordStatus, SubagentRegistration,
         SubagentRegistrationResult, SubagentTerminalStatus, SubagentTerminalUpdate,
-        SubagentTerminalWrite, ToolOutcome, WorkspaceKey,
+        SubagentTerminalWrite, ToolOutcome, WorkspaceKey, flatten,
     },
     tools::{ApprovalReason, GrantKey, GrantScope, PermissionRule},
 };
@@ -493,6 +493,19 @@ fn decode_entry(session_id: &str, raw: RawEntry) -> Result<(MessageId, HistoryEn
     };
     if entry_kind == "turn_interrupted" {
         return Ok((id, HistoryEntry::TurnInterrupted { cause: cause()? }));
+    }
+    if entry_kind == "attachment" {
+        let call_id = tool_call_id.ok_or_else(|| HistoryError::InvalidEntry {
+            session_id: session_id.to_string(),
+            detail: "attachment entry has no tool_call_id".to_string(),
+        })?;
+        return Ok((
+            id,
+            HistoryEntry::Attachment {
+                tool_call_id: ToolCallId::new(call_id),
+                content,
+            },
+        ));
     }
     if entry_kind == "tool_cancelled" {
         let call_id = tool_call_id.ok_or_else(|| HistoryError::InvalidEntry {
@@ -1751,7 +1764,8 @@ impl HistoryStore for SqliteStore {
                 HistoryEntry::Message(_)
                 | HistoryEntry::ToolCancelled { .. }
                 | HistoryEntry::TurnInterrupted { .. }
-                | HistoryEntry::AgentTransition { .. } => Err(HistoryError::InvalidEntry {
+                | HistoryEntry::AgentTransition { .. }
+                | HistoryEntry::Attachment { .. } => Err(HistoryError::InvalidEntry {
                     session_id: session_id.to_string(),
                     detail: "checkpoint query decoded a non-summary entry".to_string(),
                 }),
@@ -1787,10 +1801,7 @@ impl HistoryStore for SqliteStore {
             .map(|(_, entry)| crate::context::history_entry_bytes(entry))
             .sum();
 
-        let covered: Vec<Message> = covered
-            .into_iter()
-            .map(|(_, entry)| entry.into_message())
-            .collect();
+        let covered = flatten(covered.into_iter().map(|(_, entry)| entry));
         let tail: Vec<HistoryEntry> = tail.into_iter().map(|(_, entry)| entry).collect();
 
         // The same definition the in-request trim uses, applied to the span the
@@ -1895,13 +1906,20 @@ impl HistoryStore for SqliteStore {
                 HistoryEntry::ToolCancelled { tool_call_id, .. } => {
                     pending.remove(tool_call_id.as_str());
                 }
-                HistoryEntry::TurnInterrupted { .. } | HistoryEntry::AgentTransition { .. } => {}
+                HistoryEntry::TurnInterrupted { .. }
+                | HistoryEntry::AgentTransition { .. }
+                | HistoryEntry::Attachment { .. } => {}
                 HistoryEntry::Summary { .. } => continue,
             }
             // Recorded only where no call is outstanding, which is what keeps a
             // boundary from splitting a tool-call group and opening the tail
-            // with a result whose call is gone.
-            if index < ceiling && pending.is_empty() {
+            // with a result whose call is gone. Nor may it part a result from
+            // its attachment.
+            let attachment_follows = matches!(
+                entries.get(index + 1),
+                Some((_, HistoryEntry::Attachment { .. }))
+            );
+            if index < ceiling && pending.is_empty() && !attachment_follows {
                 boundary = Some(*id);
             }
         }
@@ -1911,6 +1929,31 @@ impl HistoryStore for SqliteStore {
     async fn append_message_identified(&self, session_id: &str, msg: Message) -> Result<MessageId> {
         let mut connection = self.pool.acquire().await?;
         append_message_identified_to(&mut connection, session_id, &msg).await
+    }
+
+    async fn save_attached_result(
+        &self,
+        session_id: &str,
+        result: Message,
+        tool_call_id: &ToolCallId,
+        attachment: &str,
+    ) -> Result<()> {
+        // Immediate, so no other writer's row can land between the two.
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        append_message_identified_to(&mut transaction, session_id, &result).await?;
+        sqlx::query(
+            "INSERT INTO messages
+             (session_id, role, content, tool_call_id, entry_kind, created_at_ms)
+             VALUES (?, 'system', ?, ?, 'attachment', ?)",
+        )
+        .bind(session_id)
+        .bind(attachment)
+        .bind(tool_call_id.as_str())
+        .bind(now_unix_millis())
+        .execute(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
+        Ok(())
     }
 
     async fn save_messages(&self, session_id: &str, messages: &[Message]) -> Result<()> {
@@ -2128,6 +2171,14 @@ impl HistoryStore for SqliteStore {
             // would cost them every working grant beside it. Warn rather than
             // discard silently — the row is still there on the next load.
             let decoded = ApprovalReasonDto::decode(&reason).and_then(|reason| {
+                if !reason.may_found_rule() {
+                    return Err(HistoryError::InvalidGrant {
+                        detail: format!(
+                            "approval reason {:?} allows no stored grant",
+                            ApprovalReasonDto::encode(reason)
+                        ),
+                    });
+                }
                 let key = GrantKeyDto::decode(&key_kind, &key_json)?;
                 PermissionRule::from_call(
                     tool.clone(),
@@ -2151,7 +2202,7 @@ impl HistoryStore for SqliteStore {
                     grant_id = id,
                     %tool,
                     %error,
-                    "skipping an undecodable permission grant"
+                    "skipping an unusable permission grant"
                 ),
             }
         }
@@ -2903,12 +2954,18 @@ impl ApprovalReasonDto {
     const EXPLICIT_HOST_REQUEST: &'static str = "explicit_host_request";
     const SANDBOX_UNAVAILABLE: &'static str = "sandbox_unavailable";
     const EXTERNAL_NETWORK_REQUEST: &'static str = "external_network_request";
+    const MCP_TOOL_CALL: &'static str = "mcp_tool_call";
+    const EXTERNAL_FILE_READ: &'static str = "external_file_read";
+    const EXTERNAL_FILE_WRITE: &'static str = "external_file_write";
 
     fn encode(reason: ApprovalReason) -> &'static str {
         match reason {
             ApprovalReason::ExplicitHostRequest => Self::EXPLICIT_HOST_REQUEST,
             ApprovalReason::SandboxUnavailable => Self::SANDBOX_UNAVAILABLE,
             ApprovalReason::ExternalNetworkRequest => Self::EXTERNAL_NETWORK_REQUEST,
+            ApprovalReason::McpToolCall => Self::MCP_TOOL_CALL,
+            ApprovalReason::ExternalFileRead => Self::EXTERNAL_FILE_READ,
+            ApprovalReason::ExternalFileWrite => Self::EXTERNAL_FILE_WRITE,
         }
     }
 
@@ -2917,6 +2974,9 @@ impl ApprovalReasonDto {
             Self::EXPLICIT_HOST_REQUEST => Ok(ApprovalReason::ExplicitHostRequest),
             Self::SANDBOX_UNAVAILABLE => Ok(ApprovalReason::SandboxUnavailable),
             Self::EXTERNAL_NETWORK_REQUEST => Ok(ApprovalReason::ExternalNetworkRequest),
+            Self::MCP_TOOL_CALL => Ok(ApprovalReason::McpToolCall),
+            Self::EXTERNAL_FILE_READ => Ok(ApprovalReason::ExternalFileRead),
+            Self::EXTERNAL_FILE_WRITE => Ok(ApprovalReason::ExternalFileWrite),
             other => Err(HistoryError::InvalidGrant {
                 detail: format!("unknown approval reason {other:?}"),
             }),
@@ -4206,9 +4266,9 @@ mod tests {
     /// The session database must be owner-only from the moment it exists.
     ///
     /// `restrict_database_files` runs only after the pool has connected and
-    /// migrated, so before it a fresh database sat at the process umask. A
-    /// transcript quotes workspace source; another local user reading it for
-    /// even the length of a migration is the bug this closes.
+    /// migrated, so it cannot cover a fresh database until then. A transcript
+    /// quotes workspace source; another local user MUST NOT be able to read it
+    /// even for the length of a migration.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_new_database_is_owner_only_from_the_moment_it_exists() {
@@ -4366,14 +4426,20 @@ mod tests {
     /// every existing grant back into a prompt with no error anywhere.
     #[test]
     fn the_stored_reason_vocabulary_is_stable() {
-        assert_eq!(
-            ApprovalReasonDto::encode(ApprovalReason::SandboxUnavailable),
-            "sandbox_unavailable"
-        );
-        assert_eq!(
-            ApprovalReasonDto::encode(ApprovalReason::ExplicitHostRequest),
-            "explicit_host_request"
-        );
+        for (reason, stored) in [
+            (ApprovalReason::ExplicitHostRequest, "explicit_host_request"),
+            (ApprovalReason::SandboxUnavailable, "sandbox_unavailable"),
+            (
+                ApprovalReason::ExternalNetworkRequest,
+                "external_network_request",
+            ),
+            (ApprovalReason::McpToolCall, "mcp_tool_call"),
+            (ApprovalReason::ExternalFileRead, "external_file_read"),
+            (ApprovalReason::ExternalFileWrite, "external_file_write"),
+        ] {
+            assert_eq!(ApprovalReasonDto::encode(reason), stored);
+            assert_eq!(ApprovalReasonDto::decode(stored).unwrap(), reason);
+        }
         assert!(ApprovalReasonDto::decode("no_such_reason").is_err());
     }
 
@@ -5283,9 +5349,7 @@ mod tests {
 
     /// Every role a conversation uses must survive the round trip it will
     /// actually make. `Role` carries two independent encodings — serde's and
-    /// sqlx's — and they had drifted apart: rows written as `"User"` could not
-    /// be decoded as `user`, so a whole session failed to load with
-    /// `invalid value "\"User\"" for enum Role`.
+    /// sqlx's — and if they disagree a whole session fails to load.
     #[tokio::test]
     async fn every_role_survives_a_save_and_load() {
         use crate::providers::{ToolCall, ToolCallId};
@@ -5498,9 +5562,18 @@ mod tests {
         use super::super::SqliteStore;
         use crate::history::{Message, Role};
         use crate::providers::{ToolCall, ToolCallId};
-        use crate::store::{HistoryEntry, HistoryStore, MessageId, ToolOutcome};
+        use crate::store::{
+            HistoryEntry, HistoryStore, MessageId, ToolOutcome, assert_extends, msg_bytes,
+        };
 
         const SESSION: &str = "checkpoint-session";
+
+        fn say(text: &str) -> Message {
+            Message {
+                role: Role::Assistant,
+                ..user(text)
+            }
+        }
 
         fn user(text: &str) -> Message {
             Message {
@@ -5720,6 +5793,63 @@ mod tests {
             let compacted = store.load_compacted(SESSION).await.unwrap();
             assert_eq!(compacted.pinned.len(), 1, "{:?}", compacted.pinned);
             assert_eq!(compacted.pinned[0].content, "the original task");
+        }
+
+        #[tokio::test]
+        async fn one_checkpoint_keeps_its_pins_until_a_newer_prompt_reaches_the_tail() {
+            let directory = tempfile::tempdir().unwrap();
+            let database = directory.path().join("history.db");
+            let store = seeded(database.to_str().unwrap()).await;
+            store
+                .save_messages(SESSION, &[user("second instruction"), say("working")])
+                .await
+                .unwrap();
+            let boundary = store
+                .checkpoint_boundary(SESSION, 0)
+                .await
+                .unwrap()
+                .unwrap();
+            store
+                .save_checkpoint(SESSION, boundary, "SUMMARY")
+                .await
+                .unwrap();
+            store
+                .save_messages(SESSION, &[say("still working")])
+                .await
+                .unwrap();
+            let load = async || store.load_compacted(SESSION).await.unwrap();
+
+            let before = load().await;
+            let pinned: Vec<&str> = before.pinned.iter().map(|m| m.content.as_str()).collect();
+            assert_eq!(pinned, ["the original task", "second instruction"]);
+
+            store
+                .save_messages(SESSION, &[say("no new prompt")])
+                .await
+                .unwrap();
+            let appended = load().await;
+            assert_eq!(appended.checkpoint, before.checkpoint);
+            assert_extends(
+                &before.clone().into_messages(),
+                &appended.clone().into_messages(),
+                "an append without a prompt",
+            );
+
+            store
+                .save_messages(SESSION, &[user("third instruction")])
+                .await
+                .unwrap();
+            let shrunk = load().await;
+            assert_eq!(shrunk.checkpoint, before.checkpoint);
+            assert_eq!(shrunk.pinned, before.pinned[..1]);
+            let mut expected = appended.into_messages();
+            expected.remove(1);
+            assert_extends(&expected, &shrunk.clone().into_messages(), "after the pin");
+
+            assert_eq!(
+                msg_bytes(&load().await.into_messages()),
+                msg_bytes(&shrunk.into_messages())
+            );
         }
 
         /// A boundary inside a tool-call group opens the tail with a result

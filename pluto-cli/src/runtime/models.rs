@@ -15,8 +15,7 @@ use pluto_engine::models::{
 use crate::config::ensure_config_file;
 use crate::paths::StateLayout;
 
-/// Kept as the public hosted freshness name for callers and tests that used
-/// the old runtime constant. LM Studio uses the engine's 60-second window.
+/// The hosted freshness window. LM Studio uses the engine's 60-second window.
 pub const STALE_AFTER: Duration = HOSTED_STALE_AFTER;
 
 pub async fn run(args: &[String]) -> i32 {

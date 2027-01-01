@@ -40,6 +40,7 @@ pub const ACTIVITY_COMMAND: &str = "pluto.ui.activity";
 pub const COMPACT_COMMAND: &str = "pluto.context.compact";
 /// Displays the most recent engine-owned request-sizing snapshot.
 pub const CONTEXT_COMMAND: &str = "pluto.context.show";
+pub const MCP_COMMAND: &str = "pluto.session.mcp";
 /// Show this session's cumulative workspace changes. The optional argument is
 /// a single path to narrow the report to.
 pub const DIFF_COMMAND: &str = "pluto.session.diff";
@@ -224,14 +225,9 @@ pub enum CommandAvailability {
 /// One selectable value of an enum argument, with the text the palette shows
 /// for it and any aliases that also resolve to it.
 ///
-/// Plain data. The previous version validated the canonical against
-/// [`valid_segment`], the display against emptiness, and the aliases against
-/// each other, which forced a `model_id` constructor whose only purpose was to
-/// opt a `provider/model` id back out of the slash rule it broke by design.
-/// Every value here is either a literal written a few lines below or an id the
-/// catalog already accepted, so the validation rejected nothing that reached it
-/// — and rejecting *anything* discarded the entire registry, taking thirteen
-/// working commands down with one bad catalog row.
+/// Plain data, deliberately unvalidated: every value is a literal or an id the
+/// catalog already accepted (a `provider/model` id contains `/`), and rejecting
+/// one would discard the entire registry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnumValue {
     canonical: Arc<str>,
@@ -581,11 +577,8 @@ impl CommandRegistryBuilder {
             by_id: HashMap::new(),
             by_group_id: HashMap::new(),
         };
-        // Local, not a field. This was retained on the registry for the process
-        // lifetime under a name that reads as a lookup index, but nothing ever
-        // looked anything up in it — `command_exact_at_path` scans, and the
-        // group entries were stored as `usize::MAX - index`, a sentinel no
-        // reader ever decoded. It is a set of claimed paths, used once, here.
+        // Local, not a field: a set of claimed paths, used once, here. Lookup
+        // (`command_exact_at_path`) scans.
         let mut claimed: HashMap<CommandPath, PathOwner> = HashMap::new();
         for (index, command) in registry.commands.iter().enumerate() {
             if registry.by_id.insert(command.id.clone(), index).is_some() {
@@ -696,10 +689,8 @@ impl CommandRegistry {
         items
     }
 
-    /// Palette-only command discovery in stable display order. The shipped
-    /// completion contract is intentionally left in [`Self::completion`]; this
-    /// matcher is opt-in at the screen boundary so Tab completion and every
-    /// flag-off palette keep their existing prefix behavior.
+    /// Palette-only command discovery in stable display order. Tab completion
+    /// stays on [`Self::completion`] and keeps its prefix behavior.
     pub fn palette_completion(&self, path: &CommandPath, prefix: &str) -> Vec<CompletionItem> {
         let mut matches = self.palette_matches(path, prefix);
         matches.sort_by_key(|candidate| (candidate.group.order(), candidate.source_order));
@@ -982,8 +973,8 @@ pub fn parse(
     // `/` is legal in an enum argument (a `provider/model` id), so it is only
     // rejected here — inside the matched command's path — never in the trailing
     // argument. Registered paths cannot contain `/` by construction, so this
-    // guard is mostly documentary; without the old blanket check, an argument
-    // like `opencode/deepseek-v4-flash-free` parses and resolves normally.
+    // guard is mostly documentary. A blanket check would reject an argument
+    // like `opencode/deepseek-v4-flash-free`.
     if tokens[..consumed].iter().any(|token| token.contains('/')) {
         return Err(CommandParseError::MalformedPath);
     }
@@ -1208,7 +1199,7 @@ mod tests {
     #[test]
     fn builtins_are_catalog_backed_and_deterministic() {
         let registry = test_registry();
-        assert_eq!(registry.commands().len(), 19);
+        assert_eq!(registry.commands().len(), 20);
         assert_eq!(registry.commands()[0].path().display(), "/theme");
         let theme = registry.command_by_str(THEME_SELECT_COMMAND).unwrap();
         let ArgumentSchema::Enum(values) = theme.schema() else {
@@ -1327,10 +1318,8 @@ mod tests {
     /// already holds, is an authoring mistake that must name itself rather than
     /// leaving whichever entry lost the race silently missing from the palette.
     ///
-    /// Worth separating from the scaffolding it resembles: identifier *format*
-    /// checks over constructors that no longer validate assert nothing, but
-    /// collision detection is live behavior in `build`, so these four errors
-    /// need coverage of their own.
+    /// Collision detection is live behavior in `build`, so these errors need
+    /// coverage of their own.
     #[test]
     fn build_reports_what_collided_and_with_what() {
         let path = |segments: &[&str]| CommandPath::new(segments.iter().copied()).unwrap();

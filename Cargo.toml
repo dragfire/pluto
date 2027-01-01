@@ -23,10 +23,8 @@ default-members = [
 # `rust-version.workspace = true`.
 #
 # 1.94 is the dependency graph's floor, not edition 2024's: `sqlx 0.9`
-# declares `rust-version = "1.94.0"`, and the edition minimum this used to
-# state (1.85) could not build the project at all. Raising it needs a verified
-# build on the new number — see the `msrv` CI job — because a promise nobody
-# executes is how the last one drifted.
+# declares `rust-version = "1.94.0"`. Raising it needs a verified build on the
+# new number — see the `msrv` CI job — because an unexecuted promise drifts.
 [workspace.package]
 license = "MIT OR Apache-2.0"
 rust-version = "1.94"

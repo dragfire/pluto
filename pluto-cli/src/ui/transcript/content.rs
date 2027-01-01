@@ -40,7 +40,7 @@ pub enum LiveContent {
     /// text, and every such row must answer that key. Holding it here rather
     /// than in the neighbouring `ActivityReceipt` also keeps the home
     /// unconditional — a segment whose reasoning arrived before its first call
-    /// has no receipt to hide the text in, which is how it used to be lost.
+    /// has no receipt to hide the text in.
     ThoughtReceipt {
         elapsed: Duration,
         thought: String,
@@ -129,9 +129,6 @@ pub enum LiveContent {
     /// cannot carry them. Keeping the payload typed is also what keeps the
     /// words out of `screen::agent` — the module that decides a turn stopped
     /// must not own how that is said.
-    ///
-    /// Only reachable with the `terminal-blocks` experiment on; with it off,
-    /// `Screen::on_budget_exhausted` still cements the shipped `Notice`.
     BudgetExhausted {
         kind: BudgetKind,
         limit: u64,
@@ -226,13 +223,13 @@ impl ActivityCall {
 /// Keyed on `(name, status)` alone, deliberately.
 ///
 /// This runs for every call, at three sites, on every repaint — the fold, the
-/// rail's visible count, and the receipt. An earlier version also deserialized
-/// the output to confirm it was a well-formed report, which put a `PlanReport`
-/// parse and its allocations on the 80ms repaint path once per call per site.
-/// The parse bought only the case of a *successful* call whose output is not a
-/// report, which the engine cannot produce — `update_plan` returns a serialized
-/// `PlanReport` or an error — and which `Screen::accept_task_list` already
-/// warns about if a foreign transcript ever supplies one.
+/// rail's visible count, and the receipt. Do not deserialize the output here:
+/// that puts a `PlanReport` parse and its allocations on the 80ms repaint path
+/// once per call per site, and buys only the case of a *successful* call whose
+/// output is not a report, which the engine cannot produce — `update_plan`
+/// returns a serialized `PlanReport` or an error — and which
+/// `Screen::accept_task_list` already warns about if a foreign transcript ever
+/// supplies one.
 ///
 /// Deriving rather than storing keeps a restored session classifying old calls
 /// exactly as this one does.
@@ -981,9 +978,8 @@ fn opens_list_item(line: &str) -> bool {
 ///
 /// Keyed by the engine's call id, because `spawn_tool_task` runs calls
 /// concurrently. A single in-flight slot cannot represent that: a second
-/// dispatch orphaned the first as a spinner row that never resolved, the first result
-/// was cemented under the second call's name and arguments, and the second
-/// result — finding nothing to pair with — was discarded silently.
+/// dispatch would orphan the first, and results would pair with the wrong call
+/// or be discarded silently.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RunningTool {
     pub(crate) id: String,

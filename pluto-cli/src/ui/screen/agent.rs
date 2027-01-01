@@ -9,6 +9,7 @@ use crate::ui::plan::{PlanExtractError, extract_plan_artifact};
 use crate::ui::toolview;
 
 use super::Screen;
+use super::turn::TurnOutcome;
 use crate::ui::transcript::{ActivityDetail, ActivityState, LiveContent, ToolCallPreparation};
 
 impl Screen {
@@ -19,10 +20,9 @@ impl Screen {
     /// mid-flight (in-flight tool `JoinHandle`s, a not-yet-aborted LLM
     /// stream) and could still emit events between now and then.
     pub fn begin_cancel(&mut self) {
-        // A rail with calls still in flight stays live. Cementing it here froze
-        // those rows at `•` — cement is never revised, so their results had
-        // nowhere to land and were re-pushed into the next rail, rendering the
-        // same call twice. The calls are still running until `PromptTurnCancelled`
+        // A rail with calls still in flight stays live. Cementing it here would
+        // freeze those rows at `•` — cement is never revised, so their results
+        // would be re-pushed into the next rail, rendering the same call twice. The calls are still running until `PromptTurnCancelled`
         // confirms otherwise, and `on_turn_cancelled` cements the final receipt
         // once they have resolved.
         if !self.transcript.has_unresolved_rail() {
@@ -46,7 +46,9 @@ impl Screen {
                 self.on_tool_call_preparing(name, args_bytes)
             }
             AgentEvent::ApprovalRequested {
-                request_id, calls, ..
+                issuing_message_id,
+                request_id,
+                calls,
             } => {
                 self.transcript.clear_tool_call_preparation();
                 if self.transcript.activity_detail() == ActivityDetail::Verbose {
@@ -58,7 +60,7 @@ impl Screen {
                     self.transcript
                         .cement_and_replace_live(LiveContent::Activity(ActivityState::new()));
                 }
-                self.show_root_approval(request_id, calls);
+                self.show_root_approval(issuing_message_id, request_id, calls);
             }
             AgentEvent::ToolBatch {
                 issuing_message_id,
@@ -77,14 +79,17 @@ impl Screen {
             AgentEvent::StreamUsage {
                 input_tokens,
                 output_tokens,
-                // The status line reports how full the window is and what the
-                // session spent; the cached share changes neither. Bound and
-                // dropped here rather than stored: a field kept "for later" is
-                // a field no producer consumes, which is dead code behind an
-                // `#[allow]` waiting to happen.
-                cached_input_tokens: _,
-                cache_write_tokens: _,
-            } => self.tokens.record_usage(input_tokens, output_tokens),
+                cached_input_tokens,
+                cache_write_tokens,
+            } => {
+                self.tokens.record_usage(input_tokens, output_tokens);
+                self.context.cache_mut().record(
+                    input_tokens,
+                    cached_input_tokens,
+                    cache_write_tokens,
+                );
+            }
+            AgentEvent::RequestUsageUnreported => self.context.cache_mut().record_unreported(),
             AgentEvent::AuxiliaryUsage { usage } => {
                 if let Some(usage) = usage {
                     self.tokens
@@ -153,9 +158,10 @@ impl Screen {
             | AgentEvent::AgentSwitchQueued { .. }
             | AgentEvent::AgentSwitchRejected { .. } => {}
             AgentEvent::Subagent { .. } => {}
-            AgentEvent::BudgetExhausted { kind, limit, usage } => {
-                self.cement_terminal(LiveContent::BudgetExhausted { kind, limit, usage })
-            }
+            AgentEvent::BudgetExhausted { kind, limit, usage } => self.cement_terminal(
+                LiveContent::BudgetExhausted { kind, limit, usage },
+                TurnOutcome::Done,
+            ),
             AgentEvent::BudgetWarning(warning) => self
                 .transcript
                 .cement(LiveContent::Notice(warning.message().to_string())),
@@ -236,18 +242,17 @@ impl Screen {
         }
     }
 
-    /// Record hidden tool-argument traffic as a provider update, and only
-    /// render the safe file-mutation wording while the phased-live experiment
-    /// is enabled. A partial call never reaches the execution bookkeeping.
+    /// Record hidden tool-argument traffic as a provider update, and render the
+    /// safe wording for file mutations only. A partial call never reaches the
+    /// execution bookkeeping.
     pub fn on_tool_call_preparing(&mut self, name: String, args_bytes: usize) {
         if self.turn.is_cancelling() {
             return;
         }
         self.close_compact_reasoning_window();
-        // Hidden argument traffic is provider activity regardless of which
-        // experiments are on: without this tick the state band declares
-        // an idle wait mid-stream while a long tool call is arriving.
-        // Only the rendered wording is gated.
+        // Hidden argument traffic is provider activity for every tool: without
+        // this tick the state band declares an idle wait mid-stream while a
+        // long tool call is arriving.
         self.turn.note_model_update();
         self.turn.mark_busy();
         if toolview::is_file_mutation_tool(&name) {
@@ -315,7 +320,7 @@ impl Screen {
         self.context.finish_compaction();
         self.end_turn();
         self.settle_task_list_if_ready();
-        self.turn.finish_turn();
+        self.turn.finish_turn(TurnOutcome::Done);
         self.settle_approval_after_root_turn();
     }
 
@@ -324,7 +329,7 @@ impl Screen {
         self.end_turn();
         self.transcript
             .cement(LiveContent::Notice("Interrupted by user".to_string()));
-        self.turn.finish_turn();
+        self.turn.finish_turn(TurnOutcome::Idle);
         self.settle_approval_after_root_turn();
     }
 
@@ -336,7 +341,7 @@ impl Screen {
     /// whether they survive their own recovery is the inconsistency this pair
     /// exists to remove.
     pub fn on_error(&mut self, message: String) {
-        self.cement_terminal(LiveContent::Error(message));
+        self.cement_terminal(LiveContent::Error(message), TurnOutcome::Error);
     }
 
     /// A notice ends the turn, so it clears the same in-flight state
@@ -345,7 +350,7 @@ impl Screen {
     /// aborted without ever reporting a result would otherwise keep rendering
     /// as running under a turn that is over.
     pub fn on_notice(&mut self, message: String) {
-        self.cement_terminal(LiveContent::Notice(message));
+        self.cement_terminal(LiveContent::Notice(message), TurnOutcome::Done);
     }
 
     /// Deliberately not `cement_terminal`: a progress message (including a
@@ -362,12 +367,12 @@ impl Screen {
     /// The one path every terminal turn-status event takes. Extracted so a
     /// variant that renders differently cannot also clear differently: what a
     /// turn ending normally clears is a routing decision, not a rendering one.
-    fn cement_terminal(&mut self, content: LiveContent) {
+    fn cement_terminal(&mut self, content: LiveContent, outcome: TurnOutcome) {
         self.context.finish_compaction();
         self.settle_live_region();
         self.transcript.cement(content);
         self.transcript.end_turn_dispatch();
-        self.turn.finish_turn();
+        self.turn.finish_turn(outcome);
         self.settle_approval_after_root_turn();
     }
 

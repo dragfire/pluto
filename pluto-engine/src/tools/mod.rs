@@ -2,16 +2,28 @@ pub mod background;
 pub mod bash;
 pub mod context;
 pub mod diff;
+pub(crate) mod external;
 pub mod fs;
 pub mod grants;
+mod lookup;
+pub(crate) mod mcp;
+#[cfg(test)]
+pub(crate) mod namespace_tests;
+mod origin;
 pub mod plan;
+#[cfg(test)]
+pub(crate) mod race;
+pub(crate) mod reach;
 pub mod sandbox;
 pub mod search;
 pub mod session_changes;
+pub(crate) mod skills;
 pub mod subagent;
+mod view;
+pub(crate) mod walk;
 pub mod web_search;
 
-use std::{fmt, sync::Arc};
+use std::{collections::BTreeSet, fmt, sync::Arc};
 
 use async_trait::async_trait;
 use serde::de::Error as _;
@@ -19,6 +31,8 @@ use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
+use crate::access::ExternalAccessMode;
+use crate::agent::ToolFilter;
 use crate::providers::{ToolCall, ToolCallArgs};
 use crate::registry::{Named, Registry};
 
@@ -34,18 +48,26 @@ pub use background::{
 };
 pub use context::{
     ApprovalPolicy, ExecutionContext, ExecutionPolicy, MutationAdmissionError, MutationDrain,
-    MutationSupervisor, WorkspacePath,
+    MutationSupervisor, TargetBoundary, TargetPath, WorkspacePath,
+};
+pub use external::{
+    CanonicalTarget, ExternalAction, ExternalFilesystemRequest, ExternalOperation,
+    ExternalReadGrant, ExternalTarget, PathArgument,
 };
 pub use grants::{GrantKey, GrantScope, PermissionRule};
+pub(crate) use origin::NAMESPACE_PREFIX;
+pub use origin::{NamespaceId, NamespaceIdError, ToolOrigin};
 pub use plan::{PlanItem, PlanReport, PlanStatus};
+pub use reach::ApprovedFile;
 pub use sandbox::{ExternalRunnerConfig, SandboxBackend};
 pub use session_changes::{ChangeKind, ChangeLedgerHandle, DiffError, DiffOutcome};
 pub use subagent::{
     ChildCleanup, ChildCleanupOutcome, CleanupIncompleteReason, CleanupReport, DelegateMode,
     MessageRejectionReason, SubagentCleanup, SubagentError, SubagentHost, TerminalStatus,
 };
+pub use view::FilteredToolView;
 
-#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, Serialize, Deserialize, strum::VariantArray)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalReason {
     /// The model explicitly requested execution with the host policy.
@@ -55,6 +77,53 @@ pub enum ApprovalReason {
     SandboxUnavailable,
     /// The tool sends model-derived data to an external network service.
     ExternalNetworkRequest,
+    /// The call runs a tool on an MCP server outside Pluto's control.
+    McpToolCall,
+    /// The call reads a file outside the workspace and the configured roots.
+    ExternalFileRead,
+    /// The call writes a file outside the workspace.
+    ExternalFileWrite,
+}
+
+/// Every reason, in declaration order.
+pub const ALL_APPROVAL_REASONS: &[ApprovalReason] =
+    <ApprovalReason as strum::VariantArray>::VARIANTS;
+
+impl ApprovalReason {
+    /// Whether only the user's answer to this exact call can authorize it.
+    ///
+    /// Automatic approval and a generic host grant never do.
+    pub fn requires_explicit_answer(self) -> bool {
+        match self {
+            Self::ExternalFileRead | Self::ExternalFileWrite => true,
+            Self::ExplicitHostRequest
+            | Self::SandboxUnavailable
+            | Self::ExternalNetworkRequest
+            | Self::McpToolCall => false,
+        }
+    }
+
+    /// Whether approving one call may found a [`PermissionRule`] for later ones.
+    pub fn may_found_rule(self) -> bool {
+        match self {
+            Self::ExplicitHostRequest | Self::SandboxUnavailable | Self::ExternalNetworkRequest => {
+                true
+            }
+            Self::McpToolCall | Self::ExternalFileRead | Self::ExternalFileWrite => false,
+        }
+    }
+
+    /// Whether an answer that allows the call may cover no other call.
+    pub fn is_allowed_alone(self) -> bool {
+        match self {
+            Self::McpToolCall => true,
+            Self::ExplicitHostRequest
+            | Self::SandboxUnavailable
+            | Self::ExternalNetworkRequest
+            | Self::ExternalFileRead
+            | Self::ExternalFileWrite => false,
+        }
+    }
 }
 
 /// How a call that requires host approval got — or did not get — it.
@@ -134,26 +203,76 @@ impl fmt::Display for ApprovalReason {
             Self::ExternalNetworkRequest => {
                 formatter.write_str("sends your query to an outside service")
             }
+            Self::McpToolCall => formatter.write_str("calls a tool on an MCP server"),
+            Self::ExternalFileRead => formatter.write_str("reads a file outside the workspace"),
+            Self::ExternalFileWrite => formatter.write_str("writes a file outside the workspace"),
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Why a call needs host approval.
+///
+/// The external file reasons are not among them, because such a call must say
+/// which files it means: see [`ExecutionRequirement::ExternalFilesystem`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostApprovalReason {
+    ExplicitHostRequest,
+    SandboxUnavailable,
+    ExternalNetworkRequest,
+    McpToolCall,
+}
+
+impl From<HostApprovalReason> for ApprovalReason {
+    fn from(reason: HostApprovalReason) -> Self {
+        match reason {
+            HostApprovalReason::ExplicitHostRequest => Self::ExplicitHostRequest,
+            HostApprovalReason::SandboxUnavailable => Self::SandboxUnavailable,
+            HostApprovalReason::ExternalNetworkRequest => Self::ExternalNetworkRequest,
+            HostApprovalReason::McpToolCall => Self::McpToolCall,
+        }
+    }
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+#[error("host approval cannot cover a call that {0}")]
+pub struct NotAHostApprovalReason(ApprovalReason);
+
+impl TryFrom<ApprovalReason> for HostApprovalReason {
+    type Error = NotAHostApprovalReason;
+
+    fn try_from(reason: ApprovalReason) -> std::result::Result<Self, Self::Error> {
+        match reason {
+            ApprovalReason::ExplicitHostRequest => Ok(Self::ExplicitHostRequest),
+            ApprovalReason::SandboxUnavailable => Ok(Self::SandboxUnavailable),
+            ApprovalReason::ExternalNetworkRequest => Ok(Self::ExternalNetworkRequest),
+            ApprovalReason::McpToolCall => Ok(Self::McpToolCall),
+            ApprovalReason::ExternalFileRead | ApprovalReason::ExternalFileWrite => {
+                Err(NotAHostApprovalReason(reason))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
 pub enum ExecutionRequirement {
     #[default]
     Sandboxed,
-    HostApproval(ApprovalReason),
+    HostApproval(HostApprovalReason),
+    ExternalFilesystem(ExternalFilesystemRequest),
 }
 
 impl ExecutionRequirement {
-    pub fn approval_reason(self) -> Option<ApprovalReason> {
+    pub fn approval_reason(&self) -> Option<ApprovalReason> {
         match self {
             Self::Sandboxed => None,
-            Self::HostApproval(reason) => Some(reason),
+            Self::HostApproval(reason) => Some((*reason).into()),
+            Self::ExternalFilesystem(request) => Some(request.approval_reason()),
         }
     }
 }
 
+/// What one call may do. Not `Clone`, and dispatch consumes it, so it cannot
+/// serve a second call.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ExecutionGrant(GrantKind);
 
@@ -161,8 +280,10 @@ pub struct ExecutionGrant(GrantKind);
 enum GrantKind {
     #[default]
     Sandboxed,
-    HostApproved,
+    HostApproved(HostApprovalReason),
+    ExternalFilesystem(ExternalFilesystemRequest),
     HostDenied,
+    AnswerRejected,
 }
 
 impl ExecutionGrant {
@@ -170,16 +291,80 @@ impl ExecutionGrant {
         Self(GrantKind::Sandboxed)
     }
 
-    pub(crate) fn host_approved() -> Self {
-        Self(GrantKind::HostApproved)
+    /// What the tool may act on, if this grant is for exactly what the call
+    /// needs now. A read that nobody was asked about because `scopes` cover it
+    /// gets a grant for the files `required` names.
+    fn authorize(
+        self,
+        required: ExecutionRequirement,
+        scopes: &external::ExternalReadScopes,
+    ) -> Result<Self> {
+        use ExecutionRequirement as Required;
+
+        match (self.0, required) {
+            (GrantKind::HostDenied, _) => Err(ToolError::HostApprovalDenied),
+            (GrantKind::AnswerRejected, _) => Err(ToolError::ApprovalAnswerRejected),
+            (GrantKind::Sandboxed, Required::Sandboxed) => Ok(Self::sandboxed()),
+            (GrantKind::Sandboxed, Required::HostApproval(_)) => {
+                Err(ToolError::HostApprovalRequired)
+            }
+            (GrantKind::Sandboxed, Required::ExternalFilesystem(request))
+                if scopes.cover(&request) =>
+            {
+                Ok(Self::external_filesystem(request))
+            }
+            (GrantKind::Sandboxed, Required::ExternalFilesystem(request)) => Err(
+                ToolError::ExternalApprovalRequired(request.approval_reason()),
+            ),
+            (GrantKind::HostApproved(approved), Required::HostApproval(needed))
+                if approved == needed =>
+            {
+                Ok(Self::host_approved(approved))
+            }
+            (GrantKind::ExternalFilesystem(approved), Required::ExternalFilesystem(needed))
+                if approved == needed =>
+            {
+                Ok(Self::external_filesystem(approved))
+            }
+            (GrantKind::HostApproved(_) | GrantKind::ExternalFilesystem(_), _) => {
+                Err(ToolError::ApprovalMismatch)
+            }
+        }
+    }
+
+    /// The files this grant lets a filesystem tool reach beyond its configured
+    /// roots.
+    pub(crate) fn into_file_authority(self) -> reach::FileAuthority {
+        match self.0 {
+            GrantKind::ExternalFilesystem(request) => reach::FileAuthority::external(request),
+            GrantKind::Sandboxed
+            | GrantKind::HostApproved(_)
+            | GrantKind::HostDenied
+            | GrantKind::AnswerRejected => reach::FileAuthority::default(),
+        }
+    }
+
+    pub(crate) fn host_approved(reason: HostApprovalReason) -> Self {
+        Self(GrantKind::HostApproved(reason))
+    }
+
+    /// Only for a request the user allowed. Outside this file,
+    /// `execution_grant_for_call` is the one caller in production.
+    pub(crate) fn external_filesystem(request: ExternalFilesystemRequest) -> Self {
+        Self(GrantKind::ExternalFilesystem(request))
     }
 
     pub(crate) fn host_denied() -> Self {
         Self(GrantKind::HostDenied)
     }
 
+    /// The user's answer could not be accepted, which is not a denial.
+    pub(crate) fn answer_rejected() -> Self {
+        Self(GrantKind::AnswerRejected)
+    }
+
     pub(crate) fn is_host_approved(&self) -> bool {
-        self.0 == GrantKind::HostApproved
+        matches!(self.0, GrantKind::HostApproved(_))
     }
 }
 
@@ -204,8 +389,19 @@ pub enum ToolError {
     },
     #[error("host execution was not approved")]
     HostApprovalRequired,
-    #[error("user denied host execution")]
+    #[error("the user denied this call, so it was not run")]
     HostApprovalDenied,
+    #[error(
+        "the approval answer did not match what was offered for this call, so the call was not run"
+    )]
+    ApprovalAnswerRejected,
+    #[error("the call {0}, which was not approved, so it was not run")]
+    ExternalApprovalRequired(ApprovalReason),
+    #[error(
+        "what this call needs is not what was approved, so it was not run. Something it depends \
+         on changed in between; issue the call again to ask for approval"
+    )]
+    ApprovalMismatch,
 }
 
 impl ToolError {
@@ -218,6 +414,9 @@ impl ToolError {
             Self::ExecutionWithArtifact { .. } => "execution_with_artifact",
             Self::HostApprovalRequired => "host_approval_required",
             Self::HostApprovalDenied => "host_approval_denied",
+            Self::ApprovalAnswerRejected => "approval_answer_rejected",
+            Self::ExternalApprovalRequired(_) => "external_approval_required",
+            Self::ApprovalMismatch => "approval_mismatch",
         }
     }
 
@@ -230,7 +429,7 @@ impl ToolError {
     /// `UnknownTool` carries its name: a tool name is the same class of
     /// lifecycle metadata as the provider and model this log line already
     /// names, and which tool the model asked for is the whole diagnostic
-    /// value of an unknown-tool line. The two approval variants are fixed
+    /// value of an unknown-tool line. The approval variants are fixed
     /// text. The full message still goes to the tool result the model reads
     /// and, with `payload_logging_enabled`, to the log.
     pub fn safe_detail(&self) -> String {
@@ -241,7 +440,11 @@ impl ToolError {
             | Self::ExecutionWithArtifact { message, .. } => {
                 format!("message_bytes={}", message.len())
             }
-            Self::HostApprovalRequired | Self::HostApprovalDenied => self.to_string(),
+            Self::HostApprovalRequired
+            | Self::HostApprovalDenied
+            | Self::ApprovalAnswerRejected
+            | Self::ExternalApprovalRequired(_)
+            | Self::ApprovalMismatch => self.to_string(),
         }
     }
 }
@@ -292,7 +495,10 @@ impl ToolError {
             | Self::InvalidArguments(_)
             | Self::Execution { .. }
             | Self::HostApprovalRequired
-            | Self::HostApprovalDenied => None,
+            | Self::HostApprovalDenied
+            | Self::ApprovalAnswerRejected
+            | Self::ExternalApprovalRequired(_)
+            | Self::ApprovalMismatch => None,
         }
     }
 }
@@ -319,12 +525,10 @@ pub type Result<T> = std::result::Result<T, ToolError>;
 ///
 /// The two are a pair: a tool that touches the ledger without attaching this
 /// leaves evidence a trim can never revoke, so the freshness gate keeps
-/// vouching for bytes the model can no longer see. `edit_file` and
-/// `write_file` shipped exactly that way before they carried it.
+/// vouching for bytes the model can no longer see.
 /// Several paths, not one: `edit_file`'s multi-file batch refreshes the read
 /// ledger for every file it wrote, so a result that could name only one of them
-/// left the rest authorized after a trim — the exact failure this type exists
-/// to prevent, surviving in the case it was hardest to notice.
+/// would leave the rest authorized after a trim.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolResultMetadata {
     pub artifact_paths: Vec<String>,
@@ -357,6 +561,9 @@ impl ToolResultMetadata {
 pub struct ToolOutput {
     pub content: String,
     pub metadata: Option<ToolResultMetadata>,
+    /// The files a successful call read or changed. Unlike `metadata`, this
+    /// says nothing about the read ledger.
+    pub files: Vec<TouchedFile>,
 }
 
 impl From<String> for ToolOutput {
@@ -364,8 +571,17 @@ impl From<String> for ToolOutput {
         Self {
             content,
             metadata: None,
+            files: Vec::new(),
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TouchedFile {
+    /// Canonical, as the tool resolved it.
+    pub path: std::path::PathBuf,
+    /// The result text shows the whole file.
+    pub shown_whole: bool,
 }
 
 /// The JSON schema a tool advertises for its arguments, derived from `T`.
@@ -373,8 +589,8 @@ impl From<String> for ToolOutput {
 /// `schemars::schema_for!` walks the derived `JsonSchema` impl and cannot fail,
 /// and serializing the `RootSchema` it returns cannot fail either: every map in
 /// it is keyed by `String` and every value is a JSON-representable `Schema`
-/// node. One helper states that once, instead of seven `schema()` impls each
-/// carrying their own `unwrap` on a production path.
+/// node. One helper states that once, instead of every `schema()` impl
+/// carrying its own `unwrap` on a production path.
 ///
 /// The fallback is deliberate rather than an `unwrap` in disguise: if a future
 /// `JsonSchema` impl did produce something unserializable, the model loses a
@@ -385,6 +601,42 @@ pub(crate) fn schema_json<T: schemars::JsonSchema>() -> serde_json::Value {
         tracing::error!(%error, "could not serialize a tool's argument schema");
         serde_json::json!({"type": "object"})
     })
+}
+
+/// Recursively sort every JSON object key while preserving array element
+/// order (never reorder `required`, `enum`, or any other array). Rebuilding
+/// each object by inserting keys in ascending order yields identical iteration
+/// order under both `serde_json` map implementations (`BTreeMap` and
+/// `preserve_order`'s `IndexMap`).
+pub fn canonicalize_json_keys(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut pairs: Vec<(&String, &serde_json::Value)> = map.iter().collect();
+            pairs.sort_by(|left, right| left.0.cmp(right.0));
+            let mut sorted = serde_json::Map::with_capacity(pairs.len());
+            for (key, entry) in pairs {
+                sorted.insert(key.clone(), canonicalize_json_keys(entry));
+            }
+            serde_json::Value::Object(sorted)
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(canonicalize_json_keys).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+/// Complete provider-facing tool schema with recursively canonical object keys.
+fn complete_tool_schema(tool: &dyn Tool) -> serde_json::Value {
+    let envelope = serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": tool.name(),
+            "description": tool.description(),
+            "parameters": tool.schema(),
+        }
+    });
+    canonicalize_json_keys(&envelope)
 }
 
 /// How this tool can change workspace files.
@@ -407,15 +659,30 @@ pub enum WriteCapability {
 pub struct ToolInvocation {
     pub occurrence: Option<crate::history::ToolCallOccurrence>,
     pub operation_id: Option<crate::identity::OperationId>,
+    /// Names exposed to the agent that made the call, when the runtime knows
+    /// them.
+    pub offered: Option<BTreeSet<String>>,
 }
 
 #[async_trait]
 pub trait Tool: Named + Send + Sync + fmt::Debug {
-    fn description(&self) -> &'static str;
+    fn description(&self) -> &str;
     fn schema(&self) -> serde_json::Value;
+    /// Decides which namespace wildcards match this tool; its name never does.
+    fn origin(&self) -> ToolOrigin {
+        ToolOrigin::Native
+    }
+    /// What [`Tool::origin`] calls this tool. It can hold any character.
+    fn name_at_origin(&self) -> &str {
+        self.name()
+    }
     fn write_capability(&self) -> WriteCapability {
         WriteCapability::ReadOnly
     }
+    /// What the call needs before it may run.
+    ///
+    /// Asked when the call is planned and again just before it runs. The call
+    /// is refused if the second answer is not what was granted.
     fn execution_requirement(
         &self,
         _raw_args: &str,
@@ -427,7 +694,8 @@ pub trait Tool: Named + Send + Sync + fmt::Debug {
     ///
     /// Only meaningful for a tool whose [`Tool::execution_requirement`] can
     /// return [`ExecutionRequirement::HostApproval`]; nothing asks an
-    /// auto-sandboxed tool for a key.
+    /// auto-sandboxed tool for a key, and approval of external files is never
+    /// reused.
     ///
     /// The tool answers rather than the runner because the argument schema is
     /// the tool's own. A runner that matched on tool names would need a new arm
@@ -458,44 +726,22 @@ pub type ToolRegistry = Registry<dyn Tool>;
 
 impl ToolRegistry {
     pub fn schemas(&self) -> Vec<serde_json::Value> {
-        self.schemas_matching(|_| true)
+        self.schemas_matching(&ToolFilter::All)
     }
 
-    /// Return schemas for tools accepted by `allowed`.
-    pub fn schemas_matching(&self, allowed: impl Fn(&str) -> bool) -> Vec<serde_json::Value> {
-        let mut tools = self
-            .items()
-            .filter(|(_, tool)| allowed(tool.name()))
-            .map(|(_, tool)| tool.clone())
-            .collect::<Vec<_>>();
-        tools.sort_by(|left, right| left.name().cmp(right.name()));
-        tools
-            .into_iter()
-            .map(|tool| {
-                serde_json::json!({
-                    "type": "function",
-                    "function": {
-                        "name": tool.name(),
-                        "description": tool.description(),
-                        "parameters": tool.schema(),
-                    }
-                })
-            })
-            .collect()
+    /// Return schemas for tools `filter` admits.
+    pub fn schemas_matching(&self, filter: &ToolFilter) -> Vec<serde_json::Value> {
+        FilteredToolView::new(self, filter).schemas()
     }
 
     /// Names exposed by the same registry filter used to build provider
     /// schemas. Keeping this derived from the registry, rather than the
     /// configured filter strings, prevents stale claims after a switch.
-    pub fn exposed_tool_names(&self, allowed: impl Fn(&str) -> bool) -> Vec<String> {
-        let mut names = self
-            .items()
-            .filter(|(_, tool)| allowed(tool.name()))
-            .map(|(_, tool)| tool.name().to_string())
-            .collect::<Vec<_>>();
-        names.sort();
-        names.dedup();
-        names
+    pub fn exposed_tool_names(&self, filter: &ToolFilter) -> Vec<String> {
+        FilteredToolView::new(self, filter)
+            .exposed_names()
+            .map(str::to_string)
+            .collect()
     }
 
     /// Executes a single tool call, returning the tool's output on success or
@@ -528,6 +774,7 @@ impl ToolRegistry {
             ToolInvocation {
                 occurrence: Some(occurrence),
                 operation_id,
+                offered: None,
             },
         )
         .await
@@ -544,16 +791,10 @@ impl ToolRegistry {
         match self.get(&call.name) {
             Some(tool) => {
                 let args = executable_args(call)?;
-                let requirement = tool.execution_requirement(args, ctx)?;
-                if requirement.approval_reason().is_some() {
-                    match &grant.0 {
-                        GrantKind::HostApproved => {}
-                        GrantKind::HostDenied => return Err(ToolError::HostApprovalDenied),
-                        GrantKind::Sandboxed => {
-                            return Err(ToolError::HostApprovalRequired);
-                        }
-                    }
-                }
+                // Built again, because the filesystem may have changed since
+                // the user was asked.
+                let required = self.look_up_requirement(call, ctx).await?;
+                let grant = grant.authorize(required, ctx.read_scopes())?;
                 tool.execute_invocation(args, ctx, grant, &invocation).await
             }
             None => Err(ToolError::UnknownTool(call.name.clone())),
@@ -568,6 +809,33 @@ impl ToolRegistry {
         match self.get(&call.name) {
             Some(tool) => tool.execution_requirement(executable_args(call)?, ctx),
             None => Err(ToolError::UnknownTool(call.name.clone())),
+        }
+    }
+
+    /// [`Self::execution_requirement`], on a thread of its own if it may look
+    /// up paths, so that one on a dead mount holds up this call only. Dropping
+    /// the future abandons the lookup at once.
+    pub(crate) async fn look_up_requirement(
+        &self,
+        call: &ToolCall,
+        ctx: &ExecutionContext,
+    ) -> std::result::Result<ExecutionRequirement, ToolError> {
+        match ctx.external_access() {
+            // No tool looks up a path to say what it needs here.
+            ExternalAccessMode::RejectOutsideConfiguredRoots => {
+                self.execution_requirement(call, ctx)
+            }
+            ExternalAccessMode::ScopedApprovalInteractive => {
+                let Some(tool) = self.get(&call.name) else {
+                    return Err(ToolError::UnknownTool(call.name.clone()));
+                };
+                let args = executable_args(call)?.to_string();
+                let context = ctx.same_context();
+                ctx.lookups()
+                    .run(move || tool.execution_requirement(&args, &context))
+                    .await
+                    .map_err(anyhow::Error::from)?
+            }
         }
     }
 
@@ -637,7 +905,7 @@ pub fn build_registry_with_web_search(
 }
 
 fn build_base_registry() -> ToolRegistry {
-    let mut reg: ToolRegistry = Registry::new();
+    let mut reg = ToolRegistry::new();
     let tools: Vec<Arc<dyn Tool>> = vec![
         Arc::new(fs::ReadFileTool),
         Arc::new(fs::ListDirectoryTool),
@@ -659,6 +927,7 @@ fn build_base_registry() -> ToolRegistry {
 
 #[cfg(test)]
 mod tests {
+    use super::external::PathAccess;
     use super::*;
 
     /// `schema_json` is the only place a tool's argument schema is serialized.
@@ -705,8 +974,8 @@ mod tests {
             .collect();
         assert!(names.iter().any(|name| name == "edit_file"));
         assert!(names.iter().any(|name| name == "list_directory"));
-        // The tool the removed `list_dir` was replaced by is spelled in full;
-        // the old name stays unknown rather than quietly aliasing to it.
+        // `list_dir` stays unknown rather than quietly aliasing to
+        // `list_directory`.
         assert!(!names.iter().any(|name| name == "list_dir"));
     }
 
@@ -796,9 +1065,8 @@ mod tests {
     #[test]
     fn schema_filter_hides_tools_an_agent_cannot_use() {
         let registry = build_registry();
-        let schemas = registry.schemas_matching(|name| {
-            matches!(name, "read_file" | "list_directory" | "search_files")
-        });
+        let filter = ToolFilter::subset(["read_file", "list_directory", "search_files"]).unwrap();
+        let schemas = registry.schemas_matching(&filter);
         let names = schemas
             .iter()
             .map(|schema| schema["function"]["name"].as_str().unwrap())
@@ -806,12 +1074,10 @@ mod tests {
 
         assert_eq!(names, vec!["list_directory", "read_file", "search_files"]);
         assert_eq!(
-            registry.exposed_tool_names(|name| {
-                matches!(name, "read_file" | "list_directory" | "search_files")
-            }),
+            registry.exposed_tool_names(&filter),
             vec!["list_directory", "read_file", "search_files"]
         );
-        assert!(registry.exposed_tool_names(|_| false).is_empty());
+        assert!(registry.exposed_tool_names(&ToolFilter::None).is_empty());
     }
 
     #[test]
@@ -831,7 +1097,7 @@ mod tests {
             build_registry_with_web_search(Some(&config), &credentials, reqwest::Client::new())
                 .unwrap();
         let names: Vec<_> = registry
-            .schemas_matching(|name| name == "web_search")
+            .schemas_matching(&ToolFilter::subset(["web_search"]).unwrap())
             .into_iter()
             .map(|schema| schema["function"]["name"].as_str().unwrap().to_string())
             .collect();
@@ -961,7 +1227,7 @@ mod tests {
 
         assert_eq!(
             registry.execution_requirement(&call, &context).unwrap(),
-            ExecutionRequirement::HostApproval(ApprovalReason::ExternalNetworkRequest)
+            ExecutionRequirement::HostApproval(HostApprovalReason::ExternalNetworkRequest)
         );
         let error = registry
             .execute_call(&call, &context, ExecutionGrant::sandboxed())
@@ -1082,6 +1348,163 @@ mod tests {
         assert!(matches!(error, ToolError::HostApprovalRequired));
     }
 
+    /// One of each kind of requirement, and for external files one that
+    /// differs from the first in each thing a request records.
+    fn distinct_requirements() -> Vec<ExecutionRequirement> {
+        let file = |name: &str| CanonicalTarget::Existing(format!("/outside/{name}").into());
+        let first = || (PathArgument::InFiles(0), "a", file("a"));
+        let second = || (PathArgument::InFiles(1), "b", file("b"));
+        let external = |access, targets| {
+            ExecutionRequirement::ExternalFilesystem(ExternalFilesystemRequest::for_test(
+                access, targets, None,
+            ))
+        };
+        let read = |targets| external(PathAccess::ReadFile, targets);
+        vec![
+            ExecutionRequirement::Sandboxed,
+            ExecutionRequirement::HostApproval(HostApprovalReason::ExplicitHostRequest),
+            ExecutionRequirement::HostApproval(HostApprovalReason::SandboxUnavailable),
+            ExecutionRequirement::HostApproval(HostApprovalReason::ExternalNetworkRequest),
+            ExecutionRequirement::HostApproval(HostApprovalReason::McpToolCall),
+            read(vec![first(), second()]),
+            external(PathAccess::ReadTree, vec![first(), second()]),
+            external(PathAccess::Edit, vec![first(), second()]),
+            external(PathAccess::PreviewEdit, vec![first(), second()]),
+            external(PathAccess::Append, vec![first(), second()]),
+            external(PathAccess::Overwrite, vec![first(), second()]),
+            read(vec![second(), first()]),
+            read(vec![first()]),
+            read(vec![first(), second(), second()]),
+            read(vec![(PathArgument::InFiles(2), "a", file("a")), second()]),
+            read(vec![
+                (PathArgument::InFiles(0), "other/a", file("a")),
+                second(),
+            ]),
+            read(vec![(PathArgument::InFiles(0), "a", file("c")), second()]),
+            read(vec![
+                (
+                    PathArgument::InFiles(0),
+                    "a",
+                    CanonicalTarget::New {
+                        parent: "/outside".into(),
+                        file_name: "a".into(),
+                    },
+                ),
+                second(),
+            ]),
+        ]
+    }
+
+    #[derive(Debug)]
+    struct Guarded {
+        /// An index into [`distinct_requirements`].
+        required: usize,
+        executions: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Named for Guarded {
+        fn name(&self) -> &'static str {
+            "guarded"
+        }
+    }
+
+    #[async_trait]
+    impl Tool for Guarded {
+        fn description(&self) -> &'static str {
+            "has one fixed requirement"
+        }
+        fn schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+        fn execution_requirement(
+            &self,
+            _raw_args: &str,
+            _ctx: &ExecutionContext,
+        ) -> Result<ExecutionRequirement> {
+            Ok(distinct_requirements().swap_remove(self.required))
+        }
+        async fn execute(
+            &self,
+            _raw_args: &str,
+            _ctx: &ExecutionContext,
+            _grant: ExecutionGrant,
+        ) -> Result<ToolOutput> {
+            self.executions
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(ToolOutput::from("ran".to_string()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_grant_runs_only_a_call_that_needs_exactly_what_it_grants() {
+        let grant_for = |requirement| match requirement {
+            ExecutionRequirement::Sandboxed => ExecutionGrant::sandboxed(),
+            ExecutionRequirement::HostApproval(reason) => ExecutionGrant::host_approved(reason),
+            ExecutionRequirement::ExternalFilesystem(request) => {
+                ExecutionGrant::external_filesystem(request)
+            }
+        };
+        let workspace = tempfile::tempdir().unwrap();
+        let context = ExecutionContext::with_test_policy(workspace.path().to_path_buf());
+        let call = call_with("guarded", "{}");
+
+        for (required, requirement) in distinct_requirements().into_iter().enumerate() {
+            let tool = Arc::new(Guarded {
+                required,
+                executions: Default::default(),
+            });
+            let mut registry = ToolRegistry::new();
+            registry.add(tool.clone());
+            let run = |grant| registry.execute_call(&call, &context, grant);
+
+            for (granted, for_grant) in distinct_requirements().into_iter().enumerate() {
+                let case = format!("{for_grant:?} granted, {requirement:?} needed");
+                let result = run(grant_for(for_grant)).await;
+                if granted == required {
+                    assert_eq!(result.unwrap().content, "ran", "{case}");
+                    continue;
+                }
+                let error = result.expect_err(&case);
+                let expected = match &requirement {
+                    ExecutionRequirement::HostApproval(_) if granted == 0 => {
+                        "host_approval_required"
+                    }
+                    ExecutionRequirement::ExternalFilesystem(_) if granted == 0 => {
+                        "external_approval_required"
+                    }
+                    ExecutionRequirement::Sandboxed
+                    | ExecutionRequirement::HostApproval(_)
+                    | ExecutionRequirement::ExternalFilesystem(_) => "approval_mismatch",
+                };
+                assert_eq!(error.kind(), expected, "{case}");
+            }
+            for (grant, expected) in [
+                (ExecutionGrant::host_denied(), "host_approval_denied"),
+                (
+                    ExecutionGrant::answer_rejected(),
+                    "approval_answer_rejected",
+                ),
+            ] {
+                let error = run(grant).await.unwrap_err();
+                assert_eq!(error.kind(), expected, "{requirement:?}");
+            }
+            assert_eq!(counted(&tool.executions), 1, "{requirement:?}");
+        }
+    }
+
+    #[test]
+    fn host_approval_covers_every_reason_except_external_files() {
+        for reason in ALL_APPROVAL_REASONS.iter().copied() {
+            match HostApprovalReason::try_from(reason) {
+                Ok(host) => {
+                    assert_eq!(ApprovalReason::from(host), reason);
+                    assert!(!reason.requires_explicit_answer(), "{reason:?}");
+                }
+                Err(_) => assert!(reason.requires_explicit_answer(), "{reason:?}"),
+            }
+        }
+    }
+
     /// Counts every way a call can reach tool code, so "never executes" is an
     /// observation rather than an inference from an error being returned.
     #[derive(Debug, Default)]
@@ -1146,7 +1569,7 @@ mod tests {
     #[tokio::test]
     async fn a_malformed_call_is_refused_before_any_tool_code_runs() {
         let tripwire = Arc::new(Tripwire::default());
-        let mut registry: ToolRegistry = Registry::new();
+        let mut registry = ToolRegistry::new();
         registry.add(tripwire.clone());
         let workspace = tempfile::tempdir().unwrap();
         let context = ExecutionContext::with_test_policy(workspace.path().to_path_buf());

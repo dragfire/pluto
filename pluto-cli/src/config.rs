@@ -119,6 +119,23 @@ enabled = true
 # timeout_secs = 30
 # default_max_results = 5
 
+# MCP servers whose tools the agents can call. A server is a program that runs
+# with your own rights, outside Pluto's sandbox, or a service at a URL. Servers
+# here are your configuration. The TUI asks before starting entries from the
+# workspace's .mcp.json; `pluto run` and `pluto acp` skip them unless you pass
+# --trust-project-mcp.
+# [mcp.servers.docs]             # example of a program
+# transport = "stdio"
+# command = "npx"
+# args = ["-y", "@example/docs-server"]
+# env = { DOCS_TOKEN = "${env:DOCS_TOKEN}" }  # passes your variable on, and
+#                                             # hides it from bash
+# [mcp.servers.search]           # example of a service
+# transport = "http"             # `https`, or `http` on this machine
+# url = "https://example.com/mcp"
+# headers = { Authorization = "Bearer ${env:SEARCH_TOKEN}" }  # with your
+#                                             # variable in its place
+
 # [context]
 # compaction = "summarize"       # "summarize" checkpoints older context;
 #                                # "trim" elides tool output and drops messages
@@ -329,8 +346,7 @@ fn parse_config_doc(content: &str, path: &Path) -> Result<toml_edit::DocumentMut
 
 /// The `section.key` assignment shared by the persist writers: create missing
 /// sections as regular tables and keep whatever decor the user wrote. A
-/// section that exists but is not a table is a config error, same as the old
-/// `toml::Value` writers reported.
+/// section that exists but is not a table is a config error.
 fn set_config_value(
     doc: &mut toml_edit::DocumentMut,
     section: &str,
@@ -551,6 +567,7 @@ mod tests {
             "[providers]",
             "[tools]",
             "[tools.web_search]",
+            "[mcp.servers.docs]",
             "[context]",
             "[theme]",
             "[ui]",
@@ -738,6 +755,35 @@ mod tests {
             .find(|block| block.starts_with("[providers.openrouter.extra_body]"))
             .expect("CONFIGURATION.md documents the extra_body example");
         validate("docs/CONFIGURATION.md", from_reference);
+    }
+
+    #[test]
+    fn the_documented_mcp_examples_are_usable_servers() {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/CONFIGURATION.md");
+        let reference = fs::read_to_string(path).expect("read docs/CONFIGURATION.md");
+        for (header, lines, variable) in [
+            ("[mcp.servers.docs]", 5, "DOCS_TOKEN"),
+            ("[mcp.servers.search]", 4, "SEARCH_TOKEN"),
+        ] {
+            let from_template: Vec<_> = super::DEFAULT_CONFIG
+                .lines()
+                .map(|line| line.trim_start_matches("# "))
+                .skip_while(|line| !line.starts_with(header))
+                .take(lines)
+                .collect();
+            let mut blocks = reference.split("```toml\n").skip(1);
+            let from_reference = blocks.find(|block| block.starts_with(header)).unwrap();
+            let from_reference = from_reference.split("```").next().unwrap();
+
+            for example in [from_template.join("\n").as_str(), from_reference] {
+                let config: pluto_engine::config::EngineConfig = toml::from_str(example).unwrap();
+                let (servers, failures) = config.mcp.servers();
+                assert_eq!((servers.len(), failures), (1, vec![]), "{example}");
+                let names = config.mcp.named_variables();
+                assert_eq!(names.first().unwrap().as_str(), variable);
+            }
+        }
     }
 
     /// The config file is user-facing documentation as much as configuration:

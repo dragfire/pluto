@@ -78,9 +78,8 @@ pub struct Screen {
     ascii_glyphs: bool,
     /// Everything in front of the transcript, in one priority-ordered stack.
     ///
-    /// Approval and overlay were separate `Option` fields with the precedence
-    /// between them spelled out once in the renderer and again in the key
-    /// router — in opposite orders. See `ui::modal`.
+    /// One stack, not separate approval and overlay fields, so precedence
+    /// between them is defined once. See `ui::modal`.
     modals: ModalStack,
     /// Status-line configuration, its editor draft, and the transcript/zen
     /// layout the line belongs to. See `statusline`.

@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -16,6 +16,7 @@ use pluto_engine::config::{EngineConfig, ModelDescriptor};
 use pluto_engine::history::SubagentMode;
 use pluto_engine::history::{History, WorkspaceKey};
 use pluto_engine::identity::SubagentId;
+use pluto_engine::mcp::{McpProjectConfig, McpRuntimeInput};
 use pluto_engine::providers;
 use pluto_engine::providers::ToolCallId;
 use pluto_engine::runtime::HeadlessOptions;
@@ -23,20 +24,24 @@ use pluto_engine::tools::subagent::{
     ApprovalRouteOutcome, CleanupEventOutcome, CleanupIncompleteReason, SubagentEvent,
     SubagentStatus,
 };
-use pluto_engine::tools::{ApprovalPolicy, ApprovalReason, MutationDrain};
+use pluto_engine::tools::{ALL_APPROVAL_REASONS, ApprovalPolicy, ApprovalReason, MutationDrain};
+
+use crate::paths::HostPaths;
 use serde::Serialize;
 
-use super::session;
+use super::end_signals::{EndSignal, EndSignals};
+use super::{report, session, start_with_notice};
 use crate::config::ensure_config_file;
 use crate::paths::StateLayout;
 
-/// v5 adds scoped child lifecycle events. Older schema files stay on disk
-/// unchanged as historical contracts; the binary emits the newest only.
+/// The approval reasons are a closed enum in the schema, so a new reason needs
+/// a new version. Older schema files stay on disk unchanged as historical
+/// contracts; the binary emits the newest only.
 ///
-/// v3 added `progress` and `session_diff`. `session_diff` predates it and was
-/// emitted under the v2 discriminator without ever appearing in its enum, so v2
-/// streams from that period do not validate against v2.
-const EVENT_SCHEMA: &str = "pluto.events/v5";
+/// `progress` and `session_diff` are listed from v3. Some v2 streams carry
+/// `session_diff`, which the v2 enum does not list, so they do not validate
+/// against v2.
+const EVENT_SCHEMA: &str = "pluto.events/v6";
 
 /// One rendered `/diff` file in a `SessionDone` payload: the workspace-relative
 /// path, what the session did to it, and the unified diff against the session
@@ -87,6 +92,8 @@ struct RunArgs {
     /// window. Same precedence as the interactive setting: a stated intent
     /// outranks the catalog.
     context_limit: Option<u32>,
+    trust_project_mcp: bool,
+    help: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -378,7 +385,7 @@ pub async fn run(raw_args: &[String]) -> i32 {
     match run_inner(raw_args).await {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("pluto run: {error:#}");
+            report(format_args!("pluto run: {error:#}"));
             1
         }
     }
@@ -386,6 +393,10 @@ pub async fn run(raw_args: &[String]) -> i32 {
 
 async fn run_inner(raw_args: &[String]) -> Result<i32> {
     let args = parse_args(raw_args)?;
+    if args.help {
+        print_help();
+        return Ok(0);
+    }
     // The global root supplies config, credentials and the model cache.
     // `--state-dir` overrides only where this run's database lives.
     let global = StateLayout::from_home()?;
@@ -424,8 +435,8 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
         bail!("prompt file is empty");
     }
 
-    // `pluto.db` inside the override directory. A `visor.db` left there by a
-    // pre-rename run is not opened and not merged.
+    // `pluto.db` inside the override directory. A `visor.db` there is not
+    // opened and not merged.
     let db_path = StateLayout::at(&state_dir).db();
     let store = Arc::new(History::connect(&db_path).await?);
     let history = Arc::clone(&store);
@@ -435,6 +446,25 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
     } else {
         config.tools.approval
     };
+    let host_paths = HostPaths::from_home()?;
+    let project = McpProjectConfig::read(&workspace, &config.mcp);
+    let approved = if args.trust_project_mcp {
+        project
+            .servers()
+            .iter()
+            .map(|server| {
+                server
+                    .trust_fingerprint()
+                    .map(|fingerprint| (server.key().to_string(), fingerprint))
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?
+    } else {
+        Vec::new()
+    };
+    let mcp = McpRuntimeInput::with_project(&config.mcp, project, approved)?;
+    let notice = mcp
+        .startup_notice()
+        .map(|notice| format!("pluto run: {notice}"));
     let mut runtime_options = HeadlessOptions::new(
         store,
         workspace,
@@ -451,6 +481,10 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
         runtime.max_file_bytes,
     )
     .with_approval(approval)
+    .with_access(config.access.clone())
+    .with_instructions(config.instructions.clone())
+    .with_protected_roots(host_paths.protected_roots)
+    .with_prompt_sources(host_paths.prompt_sources)
     .with_extra_body(runtime.extra_body.clone())
     .with_retry_policy(
         config
@@ -468,7 +502,8 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
             .catalog_id
             .as_deref()
             .and_then(|id| model_descriptors.get(id)),
-    ));
+    ))
+    .with_mcp(mcp);
     if let Some(web_search) = &config.tools.web_search {
         runtime_options = runtime_options.with_web_search(web_search.clone(), credentials.clone());
     }
@@ -481,8 +516,64 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
             sandbox_runner.args.clone(),
         )?;
     }
-    let mut runtime_session =
-        session::RuntimeSession::new(pluto_engine::runtime::build_headless(runtime_options)?);
+    let end_signals = EndSignals::listen(runtime_options.starts_mcp_servers());
+    let parts = tokio::select! {
+        signal = end_signals.received() => return Ok(signal.exit_code()),
+        parts = start_with_notice(
+            notice,
+            pluto_engine::runtime::build_headless(runtime_options),
+        ) => parts?,
+    };
+    let warnings = parts.capability_report.warning_lines();
+    let mut runtime_session = session::RuntimeSession::new(parts);
+    // Before anything is written, because that can block.
+    let _exit_limit = end_signals.limit_exit(runtime_session.mcp());
+    // Straight to stderr: a `Notice` event is terminal here and would end the
+    // run before the first model turn.
+    for line in warnings {
+        report(format_args!("pluto run: {line}"));
+    }
+    let outcome = run_session(
+        &mut runtime_session,
+        &end_signals,
+        PromptRun {
+            history,
+            workspace_key,
+            events_path,
+            runtime,
+            prompt,
+            diff: args.diff,
+        },
+    )
+    .await;
+    runtime_session.shutdown_mcp().await;
+    outcome
+}
+
+struct PromptRun {
+    history: Arc<History>,
+    workspace_key: WorkspaceKey,
+    events_path: PathBuf,
+    runtime: ResolvedRuntime,
+    prompt: String,
+    diff: Option<String>,
+}
+
+/// Runs the prompt and stops the actor and its children, but not the MCP
+/// servers.
+async fn run_session(
+    runtime_session: &mut session::RuntimeSession,
+    end_signals: &EndSignals,
+    run: PromptRun,
+) -> Result<i32> {
+    let PromptRun {
+        history,
+        workspace_key,
+        events_path,
+        runtime,
+        prompt,
+        diff,
+    } = run;
     let runner = Arc::clone(runtime_session.runner());
     let subagents = runtime_session.subagents().cloned();
     let mut event_rx = runtime_session.take_event_rx()?;
@@ -506,6 +597,7 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
     let mut child_scopes = HashMap::new();
     let mut terminal_status = None;
     let mut record_final_diff = false;
+    let mut cancelled_by = None;
 
     let run_result = async {
         loop {
@@ -516,13 +608,13 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
                         Ok(Err(error)) => format!("agent loop failed: {error:#}"),
                         Err(error) => format!("agent loop task failed: {error}"),
                     };
-                    eprintln!("pluto infrastructure: {message}");
+                    report(format_args!("pluto infrastructure: {message}"));
                     recorder.record(EventData::Error { message })?;
                     terminal_status = Some("infrastructure_failure");
                     return Ok(1);
                 }
-                signal = tokio::signal::ctrl_c() => {
-                    signal.context("unable to install cancellation handler")?;
+                signal = end_signals.prompt_cancelled(), if cancelled_by.is_none() => {
+                    cancelled_by = Some(signal?);
                     runner.cancel().await?;
                 }
                 event = event_rx.recv() => {
@@ -541,7 +633,9 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
                         // the real call remains `ToolStarted` below.
                         AgentEvent::ToolCallPreparing { .. } => {}
                         AgentEvent::ApprovalRequested {
-                            request_id, calls, ..
+                            issuing_message_id,
+                            request_id,
+                            calls,
                         } => {
                             // Headless mode has no authenticated human interaction
                             // channel. Fail closed and return tool errors to the
@@ -552,7 +646,11 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
                                 reasons: calls.iter().map(|call| call.reason).collect(),
                             })?;
                             runner
-                                .resolve_approval(request_id, ApprovalDecision::Deny)
+                                .resolve_approval(
+                                    issuing_message_id,
+                                    request_id,
+                                    ApprovalDecision::Deny,
+                                )
                                 .await?;
                         }
                         // The roster only exists to let the TUI group calls it has
@@ -584,7 +682,7 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
                             recorder.record(EventData::Usage {
                                 input_tokens,
                                 output_tokens,
-                                cached_input_tokens,
+                                cached_input_tokens: cached_input_tokens.unwrap_or(0),
                                 cache_write_tokens,
                             })?;
                         }
@@ -592,11 +690,12 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
                             recorder.record(EventData::AuxiliaryUsage {
                                 input_tokens: usage.input_tokens,
                                 output_tokens: usage.output_tokens,
-                                cached_input_tokens: usage.cached_input_tokens,
+                                cached_input_tokens: usage.cached_input_tokens.unwrap_or(0),
                                 cache_write_tokens: usage.cache_write_tokens,
                             })?;
                         }
                         AgentEvent::AuxiliaryUsage { usage: None }
+                        | AgentEvent::RequestUsageUnreported
                         | AgentEvent::ContextSnapshot(_) => {}
                         AgentEvent::Subagent { id, ordinal, event } => {
                             record_subagent_event(
@@ -611,7 +710,7 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
                             .await?;
                         }
                         AgentEvent::BudgetWarning(warning) => {
-                            eprintln!("pluto: {}", warning.message());
+                            report(format_args!("pluto: {}", warning.message()));
                             recorder.record(EventData::Warning {
                                 warning: warning.as_str(),
                                 message: warning.message(),
@@ -623,10 +722,10 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
                         // "the task needs more budget" without parsing prose, and
                         // exit code 3 says the same thing to a shell.
                         AgentEvent::BudgetExhausted { kind, limit, usage } => {
-                            eprintln!(
+                            report(format_args!(
                                 "pluto: stopped after exhausting its {} budget ({limit})",
                                 kind.label()
-                            );
+                            ));
                             recorder.record(EventData::BudgetExhausted {
                                 budget: kind.as_str(),
                                 limit,
@@ -645,7 +744,8 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
                         }
                         AgentEvent::PromptTurnCancelled => {
                             terminal_status = Some("cancelled");
-                            return Ok(130);
+                            let signal = cancelled_by.unwrap_or(EndSignal::Interrupt);
+                            return Ok(signal.exit_code());
                         }
                         // Headless is launched with one agent on one model and
                         // never switches, so these cannot occur here.
@@ -662,7 +762,7 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
                         // stdout. The reason goes to stderr so the run does not
                         // exit 0 with no explanation anywhere.
                         AgentEvent::Notice(message) => {
-                            eprintln!("pluto: {message}");
+                            report(format_args!("pluto: {message}"));
                             terminal_status = Some("completed");
                             return Ok(0);
                         }
@@ -670,7 +770,7 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
                         // from an active turn. They must not terminate a
                         // headless run before the model's actual response.
                         AgentEvent::Progress(message) => {
-                            eprintln!("pluto: {message}");
+                            report(format_args!("pluto: {message}"));
                             recorder.record(EventData::Progress { message })?;
                         }
                         // Waiting for owned children and ending that wait are
@@ -678,29 +778,29 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
                         // boundaries in the headless event log.
                         AgentEvent::ChildrenWaitStarted => {
                             let message = "Waiting for subagents".to_string();
-                            eprintln!("pluto: {message}");
+                            report(format_args!("pluto: {message}"));
                             recorder.record(EventData::Progress { message })?;
                         }
                         AgentEvent::ChildrenWaitEnded => {
                             let message = "Finished waiting for subagents".to_string();
-                            eprintln!("pluto: {message}");
+                            report(format_args!("pluto: {message}"));
                             recorder.record(EventData::Progress { message })?;
                         }
                         // Nonterminal, exactly like `Progress`: compaction happens
                         // inside a turn that is still waiting for the model.
                         AgentEvent::ContextCompacting => {
-                            eprintln!("pluto: Summarizing context…");
+                            report("pluto: Summarizing context…");
                             recorder.record(EventData::ContextCompacting)?;
                         }
                         AgentEvent::ContextCompacted {
                             reclaimed_bytes,
                             covered_entries,
                         } => {
-                            eprintln!(
+                            report(format_args!(
                                 "pluto: Context summarized ({covered_entries} entries, \
                                  {} KB reclaimed)",
                                 reclaimed_bytes / 1024
-                            );
+                            ));
                             recorder.record(EventData::ContextCompacted {
                                 reclaimed_bytes,
                                 covered_entries,
@@ -712,10 +812,10 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
                             dropped,
                         } => {
                             let message = reason.message();
-                            eprintln!(
+                            report(format_args!(
                                 "pluto: context summarization failed — {message}; trimmed instead \
                                  (elided {elided}, dropped {dropped})"
-                            );
+                            ));
                             recorder.record(EventData::ContextCompactionFailed {
                                 reason,
                                 message,
@@ -724,7 +824,7 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
                             })?;
                         }
                         AgentEvent::Error(message) => {
-                            eprintln!("pluto agent: {message}");
+                            report(format_args!("pluto agent: {message}"));
                             recorder.record(EventData::Error { message })?;
                             terminal_status = Some("faulted");
                             return Ok(2);
@@ -747,7 +847,7 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
     .await;
     if let Ok(code) = &run_result {
         if record_final_diff {
-            record_diff(args.diff.clone(), &runner, &mut recorder).await?;
+            record_diff(diff, &runner, &mut recorder).await?;
         }
         if let Some(status) = terminal_status {
             recorder.record(EventData::Terminal { status })?;
@@ -1054,6 +1154,7 @@ async fn record_subagent_inner_event(
         | AgentEvent::ToolCallPreparing { .. }
         | AgentEvent::ToolBatch { .. }
         | AgentEvent::AuxiliaryUsage { usage: None }
+        | AgentEvent::RequestUsageUnreported
         | AgentEvent::ContextSnapshot(_) => None,
         AgentEvent::ApprovalRequested {
             request_id, calls, ..
@@ -1117,13 +1218,13 @@ async fn record_subagent_inner_event(
         } => Some(EventData::Usage {
             input_tokens,
             output_tokens,
-            cached_input_tokens,
+            cached_input_tokens: cached_input_tokens.unwrap_or(0),
             cache_write_tokens,
         }),
         AgentEvent::AuxiliaryUsage { usage: Some(usage) } => Some(EventData::AuxiliaryUsage {
             input_tokens: usage.input_tokens,
             output_tokens: usage.output_tokens,
-            cached_input_tokens: usage.cached_input_tokens,
+            cached_input_tokens: usage.cached_input_tokens.unwrap_or(0),
             cache_write_tokens: usage.cache_write_tokens,
         }),
         AgentEvent::BudgetWarning(warning) => Some(EventData::Warning {
@@ -1304,24 +1405,12 @@ fn approval_route_label(outcome: ApprovalRouteOutcome) -> &'static str {
 fn approval_reason_categories(
     reasons: impl IntoIterator<Item = ApprovalReason>,
 ) -> Vec<ApprovalReason> {
-    let mut present = [false; 3];
-    for reason in reasons {
-        let slot = match reason {
-            ApprovalReason::ExplicitHostRequest => 0,
-            ApprovalReason::SandboxUnavailable => 1,
-            ApprovalReason::ExternalNetworkRequest => 2,
-        };
-        present[slot] = true;
-    }
-    [
-        ApprovalReason::ExplicitHostRequest,
-        ApprovalReason::SandboxUnavailable,
-        ApprovalReason::ExternalNetworkRequest,
-    ]
-    .into_iter()
-    .zip(present)
-    .filter_map(|(reason, present)| present.then_some(reason))
-    .collect()
+    let present: HashSet<ApprovalReason> = reasons.into_iter().collect();
+    ALL_APPROVAL_REASONS
+        .iter()
+        .copied()
+        .filter(|reason| present.contains(reason))
+        .collect()
 }
 
 fn bounded_event_text(text: &str, max_bytes: usize) -> String {
@@ -1503,6 +1592,16 @@ fn parse_args(args: &[String]) -> Result<RunArgs> {
             index += 1;
             continue;
         }
+        if flag == "--trust-project-mcp" {
+            parsed.trust_project_mcp = true;
+            index += 1;
+            continue;
+        }
+        if flag == "--help" || flag == "-h" {
+            parsed.help = true;
+            index += 1;
+            continue;
+        }
         // Valueless, like `--yolo`: handled before the value lookup below so it
         // cannot swallow the next flag.
         if flag == "--no-sandbox" {
@@ -1558,6 +1657,18 @@ fn parse_args(args: &[String]) -> Result<RunArgs> {
         index += 2;
     }
     Ok(parsed)
+}
+
+fn print_help() {
+    println!(
+        "Usage: pluto run --prompt-file PATH --workspace PATH --state-dir PATH --events PATH [OPTIONS]"
+    );
+    println!(
+        "  --trust-project-mcp  Use all valid MCP servers in <workspace>/.mcp.json for this run only."
+    );
+    println!(
+        "  --yolo               Auto-approve tool calls. This does not trust project MCP servers."
+    );
 }
 
 fn resolve_runtime(
@@ -1816,24 +1927,23 @@ mod tests {
     ///
     /// The sample list below is checked against the schema's `kind` enum in
     /// both directions, and `kind_of` matches `EventData` exhaustively. A
-    /// hand-maintained list alone is what let `session_diff` ship for releases
-    /// under a discriminator whose enum never listed it.
+    /// hand-maintained list alone can emit a kind whose enum never lists it.
     #[test]
     fn every_emitted_event_kind_conforms_to_the_published_schema() {
         let schema_source = fs::read_to_string(
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .parent()
                 .expect("workspace root")
-                .join("docs/pluto.events.v5.schema.json"),
+                .join("docs/pluto.events.v6.schema.json"),
         )
-        .expect("read the published v5 schema");
+        .expect("read the published v6 schema");
         let schema: serde_json::Value =
             serde_json::from_str(&schema_source).expect("the published schema is valid JSON");
         assert_eq!(
             schema["properties"]["schema_version"]["const"], EVENT_SCHEMA,
             "the schema file and the emitted discriminator disagree"
         );
-        let validator = jsonschema::validator_for(&schema).expect("compile the v5 schema");
+        let validator = jsonschema::validator_for(&schema).expect("compile the v6 schema");
 
         let usage = pluto_engine::agent::BudgetUsage {
             model_requests: 800,
@@ -2359,11 +2469,14 @@ mod tests {
         .await
         .expect("record bounded progress");
         let calls = (0..300)
-            .map(|index| pluto_engine::agent::ApprovalCall {
-                id: format!("approval-call-{index}"),
-                name: "bash".to_string(),
-                args: "{}".to_string(),
-                reason: ApprovalReason::SandboxUnavailable,
+            .zip(ALL_APPROVAL_REASONS.iter().cycle())
+            .map(|(index, reason)| {
+                pluto_engine::agent::ApprovalCall::new(
+                    format!("approval-call-{index}"),
+                    "bash",
+                    "{}",
+                    *reason,
+                )
             })
             .collect();
         record_subagent_inner_event(
@@ -2384,11 +2497,11 @@ mod tests {
         let schema_path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .expect("workspace root")
-            .join("docs/pluto.events.v5.schema.json");
+            .join("docs/pluto.events.v6.schema.json");
         let schema: serde_json::Value =
             serde_json::from_slice(&fs::read(schema_path).expect("read schema"))
                 .expect("parse schema");
-        let validator = jsonschema::validator_for(&schema).expect("compile v5 schema");
+        let validator = jsonschema::validator_for(&schema).expect("compile v6 schema");
         let records = fs::read_to_string(&path)
             .expect("read event records")
             .lines()
@@ -2411,16 +2524,25 @@ mod tests {
         assert!(records[3]["message"].as_str().unwrap().len() <= 4 * 1024);
         assert!(records[4]["request_id"].as_str().unwrap().len() <= 256);
         assert_eq!(records[4]["calls"], 300);
-        assert_eq!(records[4]["reasons"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            records[4]["reasons"],
+            serde_json::json!([
+                "explicit_host_request",
+                "sandbox_unavailable",
+                "external_network_request",
+                "mcp_tool_call",
+                "external_file_read",
+                "external_file_write",
+            ])
+        );
 
         let mut oversized_tool_result = records[2].clone();
         oversized_tool_result["output"] = serde_json::Value::String("x".repeat(8 * 1024 + 1));
         assert!(validator.validate(&oversized_tool_result).is_err());
     }
 
-    /// Valueless flags must not swallow the flag after them. `--yolo` had this
-    /// test; `--no-sandbox` is parsed the same way and needs the same guard,
-    /// because getting it wrong silently drops whatever follows.
+    /// Valueless flags must not swallow the flag after them: getting it wrong
+    /// silently drops whatever follows.
     #[test]
     fn parse_args_accepts_no_sandbox_without_consuming_the_next_flag() {
         let args = vec![
@@ -2451,11 +2573,28 @@ mod tests {
         assert_eq!(parsed.model.as_deref(), Some("test-model"));
     }
 
+    #[test]
+    fn trust_project_mcp_is_valueless_and_independent_of_yolo() {
+        let parsed = parse_args(&[
+            "--trust-project-mcp".to_string(),
+            "--model".to_string(),
+            "test-model".to_string(),
+        ])
+        .unwrap();
+        assert!(parsed.trust_project_mcp);
+        assert!(!parsed.yolo);
+        assert_eq!(parsed.model.as_deref(), Some("test-model"));
+
+        let parsed = parse_args(&["--yolo".to_string()]).unwrap();
+        assert!(parsed.yolo);
+        assert!(!parsed.trust_project_mcp);
+    }
+
     /// An API root must reach the same endpoint here as it does in the TUI.
-    /// Passing the resolved `base_url` straight to the provider made an
+    /// Passing the resolved `base_url` straight to the provider would make an
     /// identical `[providers.*]` entry work interactively and 404 under
-    /// `pluto run` — and the 404 came back as an HTML page, so the failure
-    /// named nothing.
+    /// `pluto run` — and the 404 comes back as an HTML page, so the failure
+    /// names nothing.
     #[test]
     fn a_bare_api_root_reaches_chat_completions() {
         let resolved = |base: &str| {
@@ -2748,9 +2887,9 @@ max_output_size = 4000
         );
     }
 
-    /// `--max-turns` was removed, not renamed. The unknown-argument path is
-    /// what makes a stale wrapper script fail loudly rather than silently run
-    /// under a default budget nobody chose.
+    /// The unknown-argument path makes a wrapper script passing `--max-turns`
+    /// fail loudly rather than silently run under a default budget nobody
+    /// chose.
     #[test]
     fn the_removed_max_turns_flag_is_rejected() {
         let error = parse_args(&["--max-turns".to_string(), "40".to_string()])
@@ -2835,7 +2974,7 @@ max_output_size = 4000
 
         assert_eq!(run_inner(&args).await.unwrap(), 0);
         let recorded = fs::read_to_string(events).unwrap();
-        assert!(recorded.contains("\"schema_version\":\"pluto.events/v5\""));
+        assert!(recorded.contains("\"schema_version\":\"pluto.events/v6\""));
         assert!(recorded.contains("\"status\":\"completed\""));
         assert!(recorded.contains("\"content\":\"done\""));
         assert!(!recorded.contains("private"));

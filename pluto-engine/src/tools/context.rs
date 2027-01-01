@@ -1,14 +1,27 @@
 use anyhow::{Context, Result};
 use std::collections::{BTreeSet, HashMap};
+use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Duration;
 
+use crate::access::{
+    ExternalAccessMode, ReadScopeDisplay, contains, lies_in_any, normalize_protected_root,
+    normalize_protected_roots,
+};
 use crate::identity::{SubagentId, WriterId};
+use crate::pinned::{EntryKind, FileIdentity};
 
+use super::TouchedFile;
 use super::background::BackgroundCommandManager;
+use super::external::{
+    Anchor, CanonicalTarget, ExternalOperation, ExternalPath, ExternalReadGrant,
+    ExternalReadScopes, PathAccess,
+};
+use super::lookup::PathLookups;
 use super::plan::{PlanLedger, PlanLedgerHandle};
-use super::sandbox::{ExternalRunnerConfig, SandboxBackend};
+use super::reach::ApprovedFile;
+use super::sandbox::{ExternalRunnerConfig, SandboxBackend, credential_paths};
 use super::session_changes::{ChangeLedger, ChangeLedgerHandle};
 
 const DEFAULT_MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
@@ -288,10 +301,9 @@ impl ReadLedgerHandle {
 /// Free function rather than a method on either ledger type because both the
 /// handle and the context write records and neither owns the rule.
 ///
-/// `digest` is the revision being recorded, which `RevisionOnly` needs: the
-/// first version of this took only the evidence kind, and a ranged
-/// `include_metadata` read of a file the session had just written whole
-/// therefore erased its own visibility. The stateful sweep caught it.
+/// `digest` is the revision being recorded, which `RevisionOnly` needs: without
+/// it, a ranged `include_metadata` read of a file the session had just written
+/// whole would erase its own visibility.
 fn resolve_visibility(previous: Option<&ReadRecord>, digest: &str, evidence: ReadEvidence) -> bool {
     // Both non-`Whole` arms ask the same question — "is the content that was
     // visible the content this call is speaking about?" — and differ only in
@@ -321,6 +333,13 @@ fn resolve_visibility(previous: Option<&ReadRecord>, digest: &str, evidence: Rea
 /// left the rest authorized after a trim elided the result that showed them.
 type ArtifactLedger = Arc<Mutex<HashMap<String, Vec<String>>>>;
 
+/// The user's home directory and the credential stores in it.
+#[derive(Debug, Clone)]
+struct Home {
+    directory: PathBuf,
+    credentials: Vec<PathBuf>,
+}
+
 #[derive(Debug)]
 pub struct ExecutionContext {
     /// Private: holding a `&Path` to the root is not a capability over it, and
@@ -328,6 +347,15 @@ pub struct ExecutionContext {
     /// of through the resolvers. See [`Self::workspace_root`].
     workspace_root: PathBuf,
     policy: ExecutionPolicy,
+    read_roots: Vec<PathBuf>,
+    protected_roots: Vec<PathBuf>,
+    /// Without it, no external folder is read and no session scope is offered,
+    /// because the credential stores to leave out are unknown.
+    home: Option<Home>,
+    external_access: ExternalAccessMode,
+    read_scope_display: ReadScopeDisplay,
+    read_scopes: ExternalReadScopes,
+    lookups: PathLookups,
     read_ledger: ReadLedger,
     artifact_ledger: ArtifactLedger,
     changes: ChangeLedger,
@@ -377,10 +405,9 @@ impl std::fmt::Debug for MutationProgressObserver {
 /// Ownership of the blocking workers that change files.
 ///
 /// `spawn_blocking` closures cannot be aborted — the pinned Tokio source says
-/// so — so cancelling a tool call aborted the async wrapper and left the
-/// worker running: the turn reported cancelled and the composer came back
-/// while a rename was still to come. This gives those workers a token to stop
-/// at and a place to be waited on.
+/// so — so aborting a tool call's async wrapper leaves the worker running: a
+/// turn could report cancelled while a rename is still to come. This gives those
+/// workers a token to stop at and a place to be waited on.
 #[derive(Debug, Clone)]
 pub struct MutationSupervisor {
     state: Arc<Mutex<MutationSupervisorState>>,
@@ -678,14 +705,93 @@ impl AsRef<Path> for WorkspacePath {
     }
 }
 
+/// Canonical file target used by internal filesystem workers. Unlike
+/// [`WorkspacePath`], a `TargetPath` may represent an externally authorized
+/// target, so labels are computed against a workspace root at call sites.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TargetPath {
+    canonical: PathBuf,
+}
+
+impl TargetPath {
+    pub fn as_path(&self) -> &Path {
+        &self.canonical
+    }
+
+    pub fn into_path_buf(self) -> PathBuf {
+        self.canonical
+    }
+
+    pub fn display_label(&self, workspace_root: &Path) -> String {
+        match self.canonical.strip_prefix(workspace_root) {
+            Ok(relative) => relative.display().to_string(),
+            Err(_) => self.canonical.display().to_string(),
+        }
+    }
+}
+
+impl From<WorkspacePath> for TargetPath {
+    fn from(path: WorkspacePath) -> Self {
+        Self {
+            canonical: path.absolute,
+        }
+    }
+}
+
+/// The one way to a target outside the workspace.
+impl From<&ApprovedFile> for TargetPath {
+    fn from(file: &ApprovedFile) -> Self {
+        Self {
+            canonical: file.path().to_path_buf(),
+        }
+    }
+}
+
+impl std::ops::Deref for TargetPath {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.canonical
+    }
+}
+
+impl AsRef<Path> for TargetPath {
+    fn as_ref(&self) -> &Path {
+        &self.canonical
+    }
+}
+
+/// What a write is held to, from the first look at its target to the rename.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TargetBoundary {
+    WorkspaceRoot {
+        root: PathBuf,
+        protected_roots: Vec<PathBuf>,
+    },
+    /// Exactly the external file the user approved.
+    ExternalFile(ApprovedFile),
+}
+
+impl TargetBoundary {
+    /// What a result says it changed. An external file is left out, so that no
+    /// instruction file outside the workspace is attached for it.
+    pub(super) fn touched(&self, target: &TargetPath) -> Option<TouchedFile> {
+        match self {
+            Self::WorkspaceRoot { .. } => Some(TouchedFile {
+                path: target.as_path().to_path_buf(),
+                shown_whole: false,
+            }),
+            Self::ExternalFile(_) => None,
+        }
+    }
+}
+
 impl ExecutionContext {
     /// A context under `ExecutionPolicy::default()`, whose limits are sized
     /// for tests: a 4 KiB output budget truncates ordinary source files
     /// mid-read, and an empty exclusion list leaves provider credentials
     /// readable by `bash`. Named for its audience so production paths reach
-    /// for [`Self::with_policy`] and a configured policy instead — the
-    /// interactive TUI once took these defaults by calling a plausible-looking
-    /// `new`, and paginated every read for it.
+    /// for [`Self::with_policy`] and a configured policy instead.
     pub fn with_test_policy(workspace_root: PathBuf) -> Self {
         Self::with_policy(workspace_root, ExecutionPolicy::default())
     }
@@ -712,9 +818,17 @@ impl ExecutionContext {
         // Canonicalize eagerly so the root itself is a clean absolute path.
         // If the path doesn't exist yet, fall back to the original.
         let workspace_root = std::fs::canonicalize(&workspace_root).unwrap_or(workspace_root);
+        let read_roots = vec![workspace_root.clone()];
         Self {
             workspace_root,
             policy,
+            read_roots,
+            protected_roots: Vec::new(),
+            home: None,
+            external_access: ExternalAccessMode::RejectOutsideConfiguredRoots,
+            read_scope_display: ReadScopeDisplay::default(),
+            read_scopes: ExternalReadScopes::default(),
+            lookups: PathLookups::default(),
             read_ledger: ReadLedger::default(),
             artifact_ledger: ArtifactLedger::default(),
             changes: ChangeLedger::default(),
@@ -728,21 +842,42 @@ impl ExecutionContext {
 
     /// Build an isolated child context for one subagent.
     ///
-    /// A child shares the workspace policy and session change ledger, while
-    /// read visibility, artifacts, plan state, and mutation admission remain
-    /// local to its execution.
+    /// A child shares the workspace policy, the session's external read scopes,
+    /// and its change ledger, while read visibility, artifacts, plan state, and
+    /// mutation admission remain local to its execution.
     pub fn child(&self, id: SubagentId) -> Self {
+        Self {
+            read_ledger: ReadLedger::default(),
+            artifact_ledger: ArtifactLedger::default(),
+            plan: PlanLedger::default(),
+            mutations: MutationSupervisor::default(),
+            writer_id: WriterId::Subagent(id),
+            mutation_progress: None,
+            ..self.same_context()
+        }
+    }
+
+    /// This context again, for a thread that may outlive the borrow. Every
+    /// ledger is the same one, so this is not a context for another agent.
+    pub(super) fn same_context(&self) -> Self {
         Self {
             workspace_root: self.workspace_root.clone(),
             policy: self.policy.clone(),
-            read_ledger: ReadLedger::default(),
-            artifact_ledger: ArtifactLedger::default(),
+            read_roots: self.read_roots.clone(),
+            protected_roots: self.protected_roots.clone(),
+            home: self.home.clone(),
+            external_access: self.external_access,
+            read_scope_display: self.read_scope_display,
+            read_scopes: self.read_scopes.clone(),
+            lookups: self.lookups.clone(),
+            read_ledger: Arc::clone(&self.read_ledger),
+            artifact_ledger: Arc::clone(&self.artifact_ledger),
             changes: Arc::clone(&self.changes),
-            plan: PlanLedger::default(),
-            mutations: MutationSupervisor::default(),
+            plan: Arc::clone(&self.plan),
+            mutations: self.mutations.clone(),
             background: self.background.clone(),
-            writer_id: WriterId::Subagent(id),
-            mutation_progress: None,
+            writer_id: self.writer_id.clone(),
+            mutation_progress: self.mutation_progress.clone(),
         }
     }
 
@@ -760,6 +895,77 @@ impl ExecutionContext {
     /// The canonical workspace root every path check compares against.
     pub fn workspace_root(&self) -> &Path {
         &self.workspace_root
+    }
+
+    pub fn read_roots(&self) -> &[PathBuf] {
+        &self.read_roots
+    }
+
+    pub fn protected_roots(&self) -> &[PathBuf] {
+        &self.protected_roots
+    }
+
+    pub fn external_access(&self) -> ExternalAccessMode {
+        self.external_access
+    }
+
+    pub fn with_read_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.read_roots = normalize_configured_roots(&self.workspace_root, roots);
+        self
+    }
+
+    pub fn with_protected_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.protected_roots = normalize_protected_roots(&roots);
+        self
+    }
+
+    pub fn with_external_access(mut self, mode: ExternalAccessMode) -> Self {
+        self.external_access = mode;
+        self
+    }
+
+    /// Tell the context which home directory holds the user's credential
+    /// stores. The engine never looks for it itself.
+    pub fn with_home_dir(mut self, home: &Path) -> Self {
+        let directory = normalize_protected_root(home);
+        let credentials = credential_paths(&directory).collect();
+        self.home = Some(Home {
+            directory,
+            credentials,
+        });
+        self
+    }
+
+    pub fn with_read_scope_display(mut self, display: ReadScopeDisplay) -> Self {
+        self.read_scope_display = display;
+        self
+    }
+
+    pub(crate) fn read_scope_display(&self) -> ReadScopeDisplay {
+        self.read_scope_display
+    }
+
+    /// The external reads allowed for this session.
+    pub(crate) fn read_scopes(&self) -> &ExternalReadScopes {
+        &self.read_scopes
+    }
+
+    pub(super) fn lookups(&self) -> &PathLookups {
+        &self.lookups
+    }
+
+    /// The credential stores in the home directory, if that is known.
+    pub(super) fn credentials(&self) -> &[PathBuf] {
+        self.home
+            .as_ref()
+            .map_or(&[], |home| home.credentials.as_slice())
+    }
+
+    /// Whether `canonical` lies in a protected root under any name. Unless its
+    /// own name says so, that takes one metadata lookup for each component and
+    /// one or two for each root.
+    pub fn is_protected(&self, canonical: &Path) -> bool {
+        lies_in_any(canonical, &self.protected_roots)
     }
 
     /// The supervisor owning this context's file-mutation workers.
@@ -820,16 +1026,23 @@ impl ExecutionContext {
     /// it — at which point "unchanged since you read it" is no longer a useful
     /// answer, because the model can no longer see what it read.
     pub fn forget_read(&self, raw_path: &str) {
-        match self.resolve_existing(raw_path) {
-            Ok(path) => {
-                self.ledger().remove(path.as_path());
+        match self.canonicalize_for_ledger_lookup(raw_path) {
+            Some(path) => {
+                self.ledger().remove(&path);
             }
             // A path that no longer resolves cannot be read either, so its
             // ledger entry is unreachable rather than wrong.
-            Err(error) => {
-                tracing::debug!(%raw_path, %error, "not forgetting an unresolvable read");
+            None => {
+                tracing::debug!(%raw_path, "not forgetting an unresolvable read");
             }
         }
+    }
+
+    /// Canonicalize a path for read-ledger or change-ledger key lookup ONLY.
+    /// Never use this helper to authorize a read or write.
+    pub(crate) fn canonicalize_for_ledger_lookup(&self, raw: &str) -> Option<PathBuf> {
+        let candidate = self.candidate(raw).ok()?;
+        std::fs::canonicalize(candidate).ok()
     }
 
     /// A handle to the read ledger that can cross into a blocking worker.
@@ -940,15 +1153,51 @@ impl ExecutionContext {
         Ok(WorkspacePath { absolute, relative })
     }
 
-    /// Resolve `raw` for a *lookup* rather than an operation: the same
-    /// canonicalization and confinement, but a miss is `None` instead of an
-    /// error, because "not a path this session touched" is an ordinary answer.
-    pub fn resolve_lookup(&self, raw: &str) -> Option<WorkspacePath> {
-        self.resolve_existing(raw).ok()
-    }
-
     pub fn resolve_sandboxed(&self, raw: &str) -> Result<WorkspacePath> {
         self.resolve_existing(raw)
+    }
+
+    pub fn canonicalize_read_candidate(&self, raw: &str) -> Result<PathBuf> {
+        let candidate = self.candidate(raw)?;
+        std::fs::canonicalize(&candidate).map_err(|error| {
+            anyhow::anyhow!(
+                "Unable to resolve existing path '{}': {error}. Paths resolve \
+                 against the workspace root '{}'.",
+                candidate.display(),
+                self.workspace_root.display()
+            )
+        })
+    }
+
+    pub fn resolve_configured_read_target(&self, raw: &str) -> Result<PathBuf> {
+        let canonical = self.canonicalize_read_candidate(raw)?;
+        self.ensure_unprotected(raw, &canonical)?;
+        anyhow::ensure!(
+            self.is_in_read_roots(&canonical),
+            "Permission denied: '{}' resolves outside configured read roots and \
+             external read is not allowed by current runtime policy (workspace root '{}')",
+            raw,
+            self.workspace_root.display()
+        );
+        Ok(canonical)
+    }
+
+    /// Write target and its commit boundary. Only workspace targets resolve.
+    pub fn resolve_authorized_write_target(
+        &self,
+        raw: &str,
+    ) -> Result<(TargetPath, TargetBoundary)> {
+        let path = self.resolve_write_target(raw)?;
+        self.ensure_unprotected(raw, path.as_path())?;
+        Ok((TargetPath::from(path), self.write_boundary()))
+    }
+
+    /// What a staged write is revalidated against at commit.
+    pub fn write_boundary(&self) -> TargetBoundary {
+        TargetBoundary::WorkspaceRoot {
+            root: self.workspace_root.clone(),
+            protected_roots: self.protected_roots.clone(),
+        }
     }
 
     pub fn resolve_existing(&self, raw: &str) -> Result<WorkspacePath> {
@@ -970,6 +1219,16 @@ impl ExecutionContext {
     }
 
     pub fn resolve_write_target(&self, raw: &str) -> Result<WorkspacePath> {
+        let (mut resolved, missing) = self.nearest_existing(raw)?;
+        self.ensure_in_workspace(raw, &resolved)?;
+        resolved.extend(missing);
+        self.ensure_in_workspace(raw, &resolved)?;
+        self.workspace_path(raw, resolved)
+    }
+
+    /// The canonical nearest existing ancestor of `raw`, and the missing names
+    /// below it, outermost first.
+    fn nearest_existing(&self, raw: &str) -> Result<(PathBuf, Vec<OsString>)> {
         let candidate = self.candidate(raw)?;
         let mut ancestor = candidate.as_path();
         let mut missing = Vec::new();
@@ -982,13 +1241,128 @@ impl ExecutionContext {
                 anyhow::anyhow!("Permission denied: '{}' has no existing ancestor", raw)
             })?;
         }
-        let mut resolved = std::fs::canonicalize(ancestor)?;
-        self.ensure_in_workspace(raw, &resolved)?;
-        for component in missing.iter().rev() {
-            resolved.push(component);
+        missing.reverse();
+        Ok((std::fs::canonicalize(ancestor)?, missing))
+    }
+
+    /// Where `raw` leads if the call needs the user's approval to go there, or
+    /// `None` if it may go there without.
+    ///
+    /// A protected path is an error, because no approval covers one.
+    pub(super) fn resolve_external(
+        &self,
+        access: PathAccess,
+        raw: &str,
+    ) -> Result<Option<ExternalPath>> {
+        let operation = ExternalOperation::from(access);
+        let (existing, missing) = match operation {
+            ExternalOperation::Read => (self.canonicalize_read_candidate(raw)?, Vec::new()),
+            ExternalOperation::Write => self.nearest_existing(raw)?,
+        };
+        let mut path = existing.clone();
+        path.extend(&missing);
+        self.ensure_unprotected(raw, &path)?;
+        let allowed = match operation {
+            ExternalOperation::Read => self.is_in_read_roots(&path),
+            ExternalOperation::Write => path.starts_with(&self.workspace_root),
+        };
+        if allowed {
+            return Ok(None);
         }
-        self.ensure_in_workspace(raw, &resolved)?;
-        self.workspace_path(raw, resolved)
+        let canonical = self.external_target(access, raw, &existing, missing)?;
+        let found = std::fs::symlink_metadata(&existing)
+            .with_context(|| format!("Unable to look at '{}'", existing.display()))?;
+        let is_folder = access == PathAccess::ReadTree && found.is_dir();
+        anyhow::ensure!(
+            !is_folder || self.home.is_some(),
+            "Permission denied: '{raw}' is a folder outside the workspace, and the credential \
+             files to leave out of it are not known, because there is no home directory"
+        );
+        let credential = lies_in_any(&path, self.credentials());
+        let scope = self.home.as_ref().and_then(|home| match access {
+            _ if credential => None,
+            PathAccess::ReadFile | PathAccess::ReadTree if found.is_file() => {
+                Some(ExternalReadGrant::File { canonical: path })
+            }
+            // `/` contains every home directory.
+            PathAccess::ReadTree if is_folder && !contains(&path, &home.directory) => {
+                Some(ExternalReadGrant::DirSubtree {
+                    canonical_dir: path,
+                })
+            }
+            PathAccess::ReadFile
+            | PathAccess::ReadTree
+            | PathAccess::Edit
+            | PathAccess::PreviewEdit
+            | PathAccess::Create
+            | PathAccess::Overwrite
+            | PathAccess::Append => None,
+        });
+        Ok(Some(ExternalPath {
+            canonical,
+            anchor: Anchor {
+                path: existing,
+                identity: FileIdentity::of(&found)
+                    .context("files outside the workspace cannot be checked on this platform")?,
+                kind: EntryKind::from(&found),
+            },
+            credential,
+            scope,
+        }))
+    }
+
+    /// The target below `existing`, or why nothing can be created there.
+    fn external_target(
+        &self,
+        access: PathAccess,
+        raw: &str,
+        existing: &Path,
+        mut missing: Vec<OsString>,
+    ) -> Result<CanonicalTarget> {
+        let Some(file_name) = missing.pop() else {
+            return Ok(CanonicalTarget::Existing(existing.to_path_buf()));
+        };
+        // `Path::exists` is also false for a dangling link, a name below a
+        // regular file, and a directory that may not be searched.
+        let first_missing = existing.join(missing.first().unwrap_or(&file_name));
+        #[cfg(test)]
+        super::race::reached(super::race::Moment::LookUp, &first_missing);
+        let obstacle = match std::fs::symlink_metadata(first_missing) {
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound && access.allows_missing() =>
+            {
+                None
+            }
+            Err(error) => Some(error.to_string()),
+            // Created since the search for the nearest existing directory, for
+            // example by another call for the same folder. The write checks what
+            // is there then.
+            Ok(found) if !found.is_symlink() && access.allows_missing() => None,
+            Ok(_) => Some("part of it exists but cannot be followed".to_string()),
+        };
+        if let Some(obstacle) = obstacle {
+            anyhow::bail!(
+                "Unable to resolve path '{raw}': {obstacle}. Paths resolve against the \
+                 workspace root '{}'.",
+                self.workspace_root.display()
+            );
+        }
+        let mut parent = existing.to_path_buf();
+        parent.extend(missing);
+        Ok(CanonicalTarget::New { parent, file_name })
+    }
+
+    fn is_in_read_roots(&self, canonical: &Path) -> bool {
+        self.read_roots
+            .iter()
+            .any(|root| canonical.starts_with(root))
+    }
+
+    fn ensure_unprotected(&self, raw: &str, canonical: &Path) -> Result<()> {
+        if self.is_protected(canonical) {
+            return Err(protected_path_error(raw));
+        }
+        Ok(())
     }
 
     fn candidate(&self, raw: &str) -> Result<PathBuf> {
@@ -1020,9 +1394,66 @@ impl ExecutionContext {
     }
 }
 
+fn protected_path_error(raw: &str) -> anyhow::Error {
+    anyhow::anyhow!("Permission denied: '{raw}' is inside a protected path")
+}
+
+fn canonical_roots(roots: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut out = BTreeSet::new();
+    for root in roots {
+        match std::fs::canonicalize(&root) {
+            Ok(canonical) => {
+                out.insert(canonical);
+            }
+            Err(error) => {
+                tracing::warn!(path = %root.display(), %error, "ignoring unresolvable path root");
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
+fn normalize_configured_roots(workspace_root: &Path, roots: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut extras = BTreeSet::new();
+    for root in canonical_roots(roots) {
+        if root != workspace_root {
+            extras.insert(root);
+        }
+    }
+    let mut out = Vec::with_capacity(extras.len() + 1);
+    out.push(workspace_root.to_path_buf());
+    out.extend(extras);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_protected_root_created_after_the_context_is_still_protected() {
+        let root = tempfile::tempdir().unwrap();
+        let real = root.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        // Missing, and spelled through a symlinked ancestor.
+        let context = ExecutionContext::with_test_policy(root.path().to_path_buf())
+            .with_protected_roots(vec![link.join(".pluto/state")]);
+
+        std::fs::create_dir_all(real.join(".pluto/state")).unwrap();
+        let secret = real.join(".pluto/state/token");
+        std::fs::write(&secret, "secret").unwrap();
+        let secret = secret.to_str().unwrap();
+
+        for error in [
+            context.resolve_configured_read_target(secret).unwrap_err(),
+            context.resolve_authorized_write_target(secret).unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("protected path"), "{error}");
+        }
+    }
     use std::fs::{self, File};
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
@@ -1089,7 +1520,8 @@ mod tests {
         crate::tools::session_changes::record_change(
             root.change_handle(),
             root.writer_id(),
-            &path,
+            &TargetPath::from(path.clone()),
+            root.workspace_root(),
             "session floor\n",
             crate::tools::ChangeKind::Modified,
             "root change\n",
@@ -1099,7 +1531,8 @@ mod tests {
         crate::tools::session_changes::record_change(
             child.change_handle(),
             child.writer_id(),
-            &child_path,
+            &TargetPath::from(child_path.clone()),
+            child.workspace_root(),
             "root change\n",
             crate::tools::ChangeKind::Modified,
             "child change\n",
@@ -1115,7 +1548,7 @@ mod tests {
         let rendered = crate::tools::session_changes::render_change(
             child.change_handle(),
             "tracked.txt",
-            Some(child_path),
+            Some(child_path.as_path().to_path_buf()),
         );
         let crate::tools::DiffOutcome::Rendered { diff, .. } = rendered else {
             panic!("shared change ledger did not render the session floor")
@@ -1300,7 +1733,7 @@ mod tests {
         assert!(ctx.resolve_write_target("escape/file").is_err());
     }
 
-    /// R10. A root that cannot be canonicalized is not a root: every path
+    /// A root that cannot be canonicalized is not a root: every path
     /// check compares against it, so keeping the unresolved path silently
     /// weakens all of them.
     #[test]
@@ -1314,7 +1747,7 @@ mod tests {
             error.to_string().contains("could not be resolved"),
             "{error}"
         );
-        // The lenient constructor is test-only and keeps the old behavior.
+        // The lenient constructor is test-only and keeps the unresolved root.
         assert_eq!(
             ExecutionContext::with_policy(missing.clone(), ExecutionPolicy::default())
                 .workspace_root(),
@@ -1322,8 +1755,8 @@ mod tests {
         );
     }
 
-    /// R08. `settle` must not return while a blocking worker is still able to
-    /// touch the filesystem. Aborting the async wrapper never stopped one.
+    /// `settle` must not return while a blocking worker is still able to touch
+    /// the filesystem. Aborting the async wrapper does not stop one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn settle_waits_for_a_worker_that_has_already_started() {
         let context = ExecutionContext::with_test_policy(std::env::temp_dir());

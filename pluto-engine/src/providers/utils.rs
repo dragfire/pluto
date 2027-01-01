@@ -284,7 +284,7 @@ impl ToolCallAssembler {
 mod tests {
     use super::{StreamEvent, ThinkSplitter, ToolCallAssembler};
 
-    /// R12. `eventsource` buffers until a frame terminator, so a response
+    /// `eventsource` buffers until a frame terminator, so a response
     /// that never sends one grows a single frame without limit.
     ///
     /// Driven with a small limit and a lazily generated stream, so the test
@@ -324,7 +324,7 @@ mod tests {
         );
     }
 
-    /// R12. Backpressure bounds how many events are queued, not how large one
+    /// Backpressure bounds how many events are queued, not how large one
     /// is. Many small fragments reach the same memory as one huge one, so the
     /// cap has to be on the accumulation.
     #[test]

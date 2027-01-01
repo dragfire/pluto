@@ -241,9 +241,14 @@ fn compose_live_tail(
     let mut child_session_body = None;
     let front_is_overlay = match screen.modals().top() {
         Some(Modal::Approval(_)) => {
-            ApprovalView::render_with_cement_boundary(
+            let boundary = hints.cement_before_front_surface
+                || matches!(ctx.lines.last(), Some(line) if line.region == Region::Cement);
+            let approval_rows = (term_height.max(1) as usize)
+                .saturating_sub(tail_without_spacer.lines.len() + usize::from(boundary));
+            ApprovalView::render_limited(
                 &mut front,
                 hints.cement_before_front_surface,
+                approval_rows,
             );
             true
         }
@@ -466,9 +471,8 @@ fn render_overlay(
     None
 }
 
-/// The portion below the state band. It is rendered into the final context on
-/// the legacy path and into a scratch context on the experiment path so the
-/// latter can reserve its exact height before choosing band detail.
+/// The portion below the state band. It is also rendered into a scratch context
+/// so its exact height can be reserved before choosing band detail.
 fn render_input_tail(ctx: &mut ViewContext) {
     InputView.render(ctx);
     // Zen hides ordinary status metrics, but an automatic host-approval

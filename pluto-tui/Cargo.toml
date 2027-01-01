@@ -11,6 +11,7 @@ default = []
 markdown = ["dep:pulldown-cmark", "dep:syntect", "dep:two-face"]
 
 [dependencies]
+base64 = "0.22.1"
 crossterm = "0.29.0"
 unicode-segmentation = "1.13"
 unicode-width = "0.2"

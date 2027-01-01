@@ -1,0 +1,33 @@
+---
+source: pluto-cli/src/ui/components/external_approval/tests.rs
+expression: "golden(&screen, 80, 40)"
+---
+────────────────────────────────────────────────────────────────────────────────
+
+▸ Call MCP tool?
+
+Server: docs
+Tool: search_docs
+  The server runs it outside Pluto's sandbox.
+
+Arguments:
+  │ {
+  │   "command": "ls",
+  │   "filter": {
+  │     "all": true,
+  │     "tag": [
+  │       "a",
+  │       "b"
+  │     ]
+  │   },
+  │   "limit": 10,
+  │   "query": "parser"
+  │ }
+
+▸ 1. Approve once
+     This call only.
+  2. Reject
+  3. Reject with feedback
+
+↑/↓ select · 1/2/3 choose · ↵ confirm
+────────────────────────────────────────────────────────────────────────────────

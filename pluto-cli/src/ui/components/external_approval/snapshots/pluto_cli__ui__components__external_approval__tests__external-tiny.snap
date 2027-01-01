@@ -1,0 +1,14 @@
+---
+source: pluto-cli/src/ui/components/external_approval/tests.rs
+expression: "golden(&screen, 23, 10)"
+---
+▸ Approve external file
+  read?
+  "/data/shared/a-fol
+    der-…102 more…r-4/d
+    ecember/totals.csv"
+16 lines not shown
+▸ 1. Approve once
+  2. Approve for this …
+  3. Reject
+  4. Reject with feedb…

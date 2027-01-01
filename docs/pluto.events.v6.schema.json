@@ -1,0 +1,1302 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pluto.dev/schemas/pluto.events.v6.schema.json",
+  "title": "Pluto event stream record",
+  "description": "v6 adds the approval reasons mcp_tool_call, external_file_read, and external_file_write to approval_denied and subagent_approval records. Every other v5 contract remains unchanged.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "sequence",
+    "timestamp",
+    "session_id",
+    "pluto_version",
+    "provider_id",
+    "model_id",
+    "kind"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "pluto.events/v6"
+    },
+    "sequence": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "session_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "pluto_version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "provider_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "model_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "subagent_id": {
+      "type": "string",
+      "pattern": "^sa_[0-9a-f]{32}$"
+    },
+    "parent_session_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "kind": {
+      "enum": [
+        "session_started",
+        "user_prompt",
+        "assistant_delta",
+        "tool_started",
+        "tool_result",
+        "approval_denied",
+        "usage",
+        "auxiliary_usage",
+        "progress",
+        "session_diff",
+        "warning",
+        "budget_exhausted",
+        "error",
+        "terminal",
+        "context_compacting",
+        "context_compacted",
+        "context_compaction_failed",
+        "subagent_spawned",
+        "subagent_state",
+        "subagent_terminal",
+        "subagent_cleanup",
+        "subagent_message",
+        "subagent_approval",
+        "subagent_turn_status",
+        "subagent_notice",
+        "subagent_error",
+        "subagent_budget_exhausted",
+        "subagent_unscoped"
+      ]
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "required": [
+          "subagent_id"
+        ]
+      },
+      "then": {
+        "required": [
+          "parent_session_id"
+        ]
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "parent_session_id"
+        ]
+      },
+      "then": {
+        "required": [
+          "subagent_id"
+        ]
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "kind",
+          "subagent_id"
+        ],
+        "properties": {
+          "kind": {
+            "const": "assistant_delta"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "content": {
+            "type": "string",
+            "maxLength": 8192
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "kind",
+          "subagent_id"
+        ],
+        "properties": {
+          "kind": {
+            "const": "tool_started"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "args": {
+            "type": "string",
+            "maxLength": 8192
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "kind",
+          "subagent_id"
+        ],
+        "properties": {
+          "kind": {
+            "const": "tool_result"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "output": {
+            "type": "string",
+            "maxLength": 8192
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "kind",
+          "subagent_id"
+        ],
+        "properties": {
+          "kind": {
+            "const": "progress"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "message": {
+            "type": "string",
+            "maxLength": 4096
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "subagent_spawned"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "required": [
+          "subagent_id",
+          "parent_session_id",
+          "ordinal",
+          "agent",
+          "title",
+          "mode",
+          "child_session_id",
+          "parent_issuing_message_id",
+          "parent_call_id"
+        ],
+        "properties": {
+          "ordinal": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 65535
+          },
+          "agent": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160
+          },
+          "title": {
+            "type": "string",
+            "maxLength": 120
+          },
+          "mode": {
+            "enum": [
+              "await",
+              "spawn",
+              "detached"
+            ]
+          },
+          "child_session_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "parent_issuing_message_id": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "parent_call_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "subagent_state"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "required": [
+          "subagent_id",
+          "parent_session_id",
+          "ordinal",
+          "agent",
+          "title",
+          "status",
+          "terminal_status"
+        ],
+        "properties": {
+          "ordinal": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 65535
+          },
+          "agent": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160
+          },
+          "title": {
+            "type": "string",
+            "maxLength": 120
+          },
+          "status": {
+            "enum": [
+              "working",
+              "waiting_approval",
+              "waiting_writer",
+              "cancelling",
+              "finished"
+            ]
+          },
+          "terminal_status": {
+            "enum": [
+              "completed",
+              "cancelled",
+              "killed",
+              "failed",
+              "budget_exhausted",
+              null
+            ]
+          }
+        },
+        "if": {
+          "properties": {
+            "status": {
+              "const": "finished"
+            }
+          },
+          "required": [
+            "status"
+          ]
+        },
+        "then": {
+          "required": [
+            "terminal_status"
+          ],
+          "properties": {
+            "terminal_status": {
+              "type": "string",
+              "enum": [
+                "completed",
+                "cancelled",
+                "killed",
+                "failed",
+                "budget_exhausted"
+              ]
+            }
+          }
+        },
+        "else": {
+          "properties": {
+            "terminal_status": {
+              "type": "null"
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "subagent_terminal"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "required": [
+          "subagent_id",
+          "parent_session_id",
+          "status",
+          "tracked_file_count",
+          "shared_file_count",
+          "verification_count",
+          "unresolved_count",
+          "outcome_truncated",
+          "usage"
+        ],
+        "properties": {
+          "status": {
+            "enum": [
+              "completed",
+              "cancelled",
+              "killed",
+              "failed",
+              "budget_exhausted"
+            ]
+          },
+          "tracked_file_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "shared_file_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "verification_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "unresolved_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "outcome_truncated": {
+            "type": "boolean"
+          },
+          "usage": {
+            "type": "object",
+            "required": [
+              "round_trips",
+              "active_millis",
+              "tool_calls",
+              "reported_input_tokens",
+              "reported_output_tokens",
+              "cached_input_tokens",
+              "cache_write_tokens"
+            ],
+            "properties": {
+              "round_trips": { "type": "integer", "minimum": 0 },
+              "active_millis": { "type": "integer", "minimum": 0 },
+              "tool_calls": { "type": "integer", "minimum": 0 },
+              "reported_input_tokens": { "type": "integer", "minimum": 0 },
+              "reported_output_tokens": { "type": "integer", "minimum": 0 },
+              "cached_input_tokens": { "type": "integer", "minimum": 0 },
+              "cache_write_tokens": { "type": "integer", "minimum": 0 }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "subagent_cleanup"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "required": [
+          "subagent_id",
+          "parent_session_id",
+          "id",
+          "outcome",
+          "reason"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^sa_[0-9a-f]{32}$"
+          },
+          "outcome": {
+            "enum": [
+              "finalized",
+              "finalization_failed",
+              "aborted",
+              "panicked",
+              "incomplete"
+            ]
+          },
+          "reason": {
+            "enum": [
+              "producer_stop_pending",
+              "mutations_still_running",
+              "finalization_pending",
+              "event_relay_pending",
+              null
+            ]
+          }
+        },
+        "if": {
+          "properties": {
+            "outcome": {
+              "const": "incomplete"
+            }
+          },
+          "required": [
+            "outcome"
+          ]
+        },
+        "then": {
+          "required": [
+            "reason"
+          ],
+          "properties": {
+            "reason": {
+              "type": "string",
+              "enum": [
+                "producer_stop_pending",
+                "mutations_still_running",
+                "finalization_pending",
+                "event_relay_pending"
+              ]
+            }
+          }
+        },
+        "else": {
+          "properties": {
+            "reason": {
+              "const": null
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "subagent_message"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "required": [
+          "subagent_id",
+          "parent_session_id",
+          "request_id",
+          "disposition",
+          "text_bytes",
+          "reason"
+        ],
+        "properties": {
+          "request_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "disposition": {
+            "enum": [
+              "routed",
+              "rejected"
+            ]
+          },
+          "reason": {
+            "enum": [
+              "queue_full",
+              "payload_too_large",
+              "duplicate_pending",
+              "admission_closed",
+              "persistence_failed",
+              null
+            ]
+          },
+          "text_bytes": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "if": {
+          "properties": {
+            "disposition": {
+              "const": "rejected"
+            }
+          },
+          "required": [
+            "disposition"
+          ]
+        },
+        "then": {
+          "required": [
+            "reason"
+          ],
+          "properties": {
+            "reason": {
+              "type": "string",
+              "enum": [
+                "queue_full",
+                "payload_too_large",
+                "duplicate_pending",
+                "admission_closed",
+                "persistence_failed"
+              ]
+            }
+          }
+        },
+        "else": {
+          "properties": {
+            "reason": {
+              "const": null
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "subagent_approval"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "required": [
+          "subagent_id",
+          "parent_session_id",
+          "request_id",
+          "decision",
+          "route",
+          "route_error",
+          "calls",
+          "reasons"
+        ],
+        "properties": {
+          "request_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "decision": {
+            "enum": [
+              "deny",
+              "withdraw"
+            ]
+          },
+          "route": {
+            "enum": [
+              "applied",
+              "withdrawn",
+              "already_resolved",
+              "route_failed",
+              "handle_unavailable"
+            ]
+          },
+          "route_error": {
+            "enum": [
+              "approval_route_failed",
+              "subagent_handle_unavailable",
+              null
+            ]
+          },
+          "calls": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "reasons": {
+            "type": "array",
+            "items": {
+              "enum": [
+                "explicit_host_request",
+                "sandbox_unavailable",
+                "external_network_request",
+                "mcp_tool_call",
+                "external_file_read",
+                "external_file_write"
+              ]
+            },
+            "maxItems": 6
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "subagent_turn_status"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "required": [
+          "subagent_id",
+          "parent_session_id",
+          "status"
+        ],
+        "properties": {
+          "status": {
+            "enum": [
+              "completed",
+              "cancelled",
+              "nested_subagent_unsupported"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "subagent_notice"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "required": [
+          "subagent_id",
+          "parent_session_id",
+          "message"
+        ],
+        "properties": {
+          "message": {
+            "type": "string",
+            "maxLength": 4108
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "subagent_error"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "required": [
+          "subagent_id",
+          "parent_session_id",
+          "message"
+        ],
+        "properties": {
+          "message": {
+            "type": "string",
+            "maxLength": 4108
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "subagent_budget_exhausted"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "required": [
+          "subagent_id",
+          "parent_session_id",
+          "budget",
+          "limit",
+          "usage"
+        ],
+        "properties": {
+          "budget": {
+            "enum": [
+              "round_trips",
+              "active_time",
+              "total_tokens",
+              "no_progress"
+            ]
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "usage": {
+            "type": "object",
+            "required": [
+              "round_trips",
+              "active_millis",
+              "tool_calls",
+              "reported_input_tokens",
+              "reported_output_tokens"
+            ],
+            "properties": {
+              "round_trips": { "type": "integer", "minimum": 0 },
+              "active_millis": { "type": "integer", "minimum": 0 },
+              "tool_calls": { "type": "integer", "minimum": 0 },
+              "reported_input_tokens": { "type": "integer", "minimum": 0 },
+              "reported_output_tokens": { "type": "integer", "minimum": 0 },
+              "cached_input_tokens": { "type": "integer", "minimum": 0 },
+              "cache_write_tokens": { "type": "integer", "minimum": 0 }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "subagent_unscoped"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "required": [
+          "id",
+          "ordinal",
+          "event",
+          "reason"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^sa_[0-9a-f]{32}$"
+          },
+          "ordinal": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 65535
+          },
+          "event": {
+            "enum": [
+              "spawned",
+              "state",
+              "inner",
+              "terminal",
+              "cleanup",
+              "approval_withdrawn",
+              "message"
+            ]
+          },
+          "reason": {
+            "enum": [
+              "spawn_scope_mismatch",
+              "child_identity_mismatch",
+              "spawn_metadata_missing"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "enum": [
+              "subagent_spawned",
+              "subagent_state",
+              "subagent_terminal",
+              "subagent_cleanup",
+              "subagent_message",
+              "subagent_approval",
+              "subagent_turn_status",
+              "subagent_notice",
+              "subagent_error",
+              "subagent_budget_exhausted"
+            ]
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "required": [
+          "subagent_id",
+          "parent_session_id"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "auxiliary_usage"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "required": [
+          "input_tokens",
+          "output_tokens",
+          "cached_input_tokens",
+          "cache_write_tokens"
+        ],
+        "properties": {
+          "input_tokens": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "output_tokens": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cached_input_tokens": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cache_write_tokens": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "budget_exhausted"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "required": [
+          "budget",
+          "limit",
+          "usage"
+        ],
+        "properties": {
+          "budget": {
+            "enum": [
+              "round_trips",
+              "active_time",
+              "total_tokens",
+              "no_progress"
+            ]
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "usage": {
+            "type": "object",
+            "required": [
+              "round_trips",
+              "active_millis",
+              "tool_calls",
+              "reported_input_tokens",
+              "reported_output_tokens"
+            ],
+            "properties": {
+              "round_trips": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "active_millis": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "tool_calls": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "reported_input_tokens": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "reported_output_tokens": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "cached_input_tokens": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "cache_write_tokens": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "warning"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "required": [
+          "warning",
+          "message"
+        ],
+        "properties": {
+          "warning": {
+            "enum": [
+              "token_usage_unavailable",
+              "no_progress_suspected"
+            ]
+          },
+          "message": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "progress"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "required": [
+          "message"
+        ],
+        "properties": {
+          "message": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "session_diff"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "required": [
+          "path",
+          "files"
+        ],
+        "properties": {
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "path",
+                "operation",
+                "lines_added",
+                "lines_removed",
+                "diff"
+              ],
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "operation": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "lines_added": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "lines_removed": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "diff": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "tool_result"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "required": [
+          "id",
+          "name",
+          "output",
+          "status"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "output": {
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "ok",
+              "error",
+              "cancelled"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "terminal"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "status": {
+            "enum": [
+              "completed",
+              "cancelled",
+              "faulted",
+              "budget_exhausted",
+              "infrastructure_failure"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "context_compacted"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "required": [
+          "reclaimed_bytes",
+          "covered_entries"
+        ],
+        "properties": {
+          "reclaimed_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "covered_entries": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "context_compaction_failed"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "required": [
+          "reason",
+          "message",
+          "elided",
+          "dropped"
+        ],
+        "properties": {
+          "reason": {
+            "description": "The serialized CompactionFailure: provider and unusable carry detail strings, ineffective carries reclaimed and required byte counts, and abandoned is a unit variant.",
+            "oneOf": [
+              {
+                "type": "string",
+                "const": "abandoned"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "provider"
+                ],
+                "properties": {
+                  "provider": {
+                    "type": "string"
+                  }
+                },
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "required": [
+                  "unusable"
+                ],
+                "properties": {
+                  "unusable": {
+                    "type": "string"
+                  }
+                },
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "required": [
+                  "ineffective"
+                ],
+                "properties": {
+                  "ineffective": {
+                    "type": "object",
+                    "required": [
+                      "reclaimed_bytes",
+                      "required_bytes"
+                    ],
+                    "properties": {
+                      "reclaimed_bytes": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "required_bytes": {
+                        "type": "integer",
+                        "minimum": 0
+                      }
+                    },
+                    "additionalProperties": false
+                  }
+                },
+                "additionalProperties": false
+              }
+            ]
+          },
+          "message": {
+            "type": "string",
+            "minLength": 1
+          },
+          "elided": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "dropped": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      }
+    }
+  ],
+  "additionalProperties": true
+}

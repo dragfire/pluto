@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 pub trait Named {
-    fn name(&self) -> &'static str;
+    fn name(&self) -> &str;
 }
 
 #[derive(Debug)]
@@ -48,7 +48,7 @@ impl<T: ?Sized> Registry<T> {
 
 impl<T: Named + ?Sized> Registry<T> {
     pub fn add(&mut self, item: Arc<T>) {
-        let name = item.name();
+        let name = item.name().to_owned();
         self.register(name, item);
     }
 }

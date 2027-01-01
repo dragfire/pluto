@@ -9,7 +9,7 @@ use crate::registry::Named;
 use crate::tools::background;
 use crate::tools::sandbox::{self, SEATBELT_EXECUTABLE, SandboxBackend};
 use crate::tools::{
-    ApprovalReason, ExecutionContext, ExecutionGrant, ExecutionRequirement, GrantKey, Tool,
+    ExecutionContext, ExecutionGrant, ExecutionRequirement, GrantKey, HostApprovalReason, Tool,
     ToolError, ToolOutput, schema_json,
 };
 
@@ -79,9 +79,9 @@ fn validate_background_args(args: &BashArgs) -> crate::tools::Result<()> {
 
 // NOTE: `///` on this type and its variants is not a code comment — `schemars`
 // copies it into the schema's `description`, so it is prompt text the model
-// reads. Keep implementation notes on `//` lines like this one; without the
-// variant docs the enum shipped as two bare strings whose only meaning was
-// their names, and "sandboxed" reads as a guarantee it does not provide.
+// reads. Keep implementation notes on `//` lines like this one. Keep the
+// variant docs: without them the values are bare names, and "sandboxed" reads
+// as a guarantee it does not provide.
 #[derive(Clone, Copy, Default, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum BashExecution {
@@ -278,16 +278,16 @@ impl Tool for BashTool {
                 ExecutionRequirement::Sandboxed
             }
             BashExecution::Sandboxed => {
-                ExecutionRequirement::HostApproval(ApprovalReason::SandboxUnavailable)
+                ExecutionRequirement::HostApproval(HostApprovalReason::SandboxUnavailable)
             }
             BashExecution::Host => {
-                ExecutionRequirement::HostApproval(ApprovalReason::ExplicitHostRequest)
+                ExecutionRequirement::HostApproval(HostApprovalReason::ExplicitHostRequest)
             }
         })
     }
 
     /// Keyed on the command only. `execution` is deliberately absent: it is
-    /// what produces the [`ApprovalReason`], and the reason is already part of
+    /// what produces the [`HostApprovalReason`], and the reason is already part of
     /// rule identity, so folding it in here would be a second, weaker copy of
     /// the same check.
     ///
@@ -568,11 +568,10 @@ mod tests {
 
     /// Schema descriptions are prompt text, not documentation.
     ///
-    /// The two `execution` values shipped as bare strings, leaving the model to
-    /// infer their meaning from the words alone — and "sandboxed" reads as a
-    /// guarantee. This also guards the trap that produced it: a `///` on the
-    /// enum is copied into the schema, so an implementation note written that
-    /// way becomes something the model reads.
+    /// Each `execution` value needs a description, or the model infers its
+    /// meaning from the word alone — and "sandboxed" reads as a guarantee. A
+    /// `///` on the enum is copied into the schema, so an implementation note
+    /// written that way becomes something the model reads.
     #[test]
     fn every_execution_mode_explains_itself_in_the_schema() {
         let schema = BashTool.schema();
@@ -682,15 +681,10 @@ mod tests {
         assert!(output.contains("4 BYTES OMITTED"));
     }
 
-    /// Regression test for unbounded-memory buffering: feed far more bytes
-    /// than the limit and assert on what the collector actually *held*
-    /// (its internal buffers), not merely on the string it returns. Before
-    /// the streaming fix, the equivalent code path (`bounded_head_tail`)
-    /// only truncated after `wait_with_output()` had already materialized
-    /// the entire child output in memory — this test would not have caught
-    /// that regression because it never went through the collect path at
-    /// all. It exists to pin the invariant that feeding is O(limit) memory
-    /// regardless of how many bytes are fed.
+    /// Feeding must stay O(limit) memory however many bytes are fed, so assert
+    /// on what the collector *holds*, not only on the string it returns. This
+    /// does not cover the process collect path: output materialized before it
+    /// reaches the collector would pass.
     #[test]
     fn bounded_collector_memory_is_bounded_regardless_of_total_fed() {
         let limit = 4_096;
@@ -769,7 +763,7 @@ mod tests {
             BashTool
                 .execution_requirement(r#"{"command":"pwd"}"#, &context)
                 .unwrap(),
-            ExecutionRequirement::HostApproval(ApprovalReason::SandboxUnavailable)
+            ExecutionRequirement::HostApproval(HostApprovalReason::SandboxUnavailable)
         );
         let policy = ExecutionPolicy::new(Duration::from_secs(2), 4_096, Vec::new())
             .unwrap()
@@ -787,7 +781,7 @@ mod tests {
             BashTool
                 .execution_requirement(r#"{"command":"pwd","execution":"host"}"#, &context,)
                 .unwrap(),
-            ExecutionRequirement::HostApproval(ApprovalReason::ExplicitHostRequest)
+            ExecutionRequirement::HostApproval(HostApprovalReason::ExplicitHostRequest)
         );
     }
 
@@ -917,10 +911,10 @@ mod tests {
         report
     }
 
-    /// R04. The sandbox denied *reads* of credential paths and left the
-    /// directories they sit in writable, so a command could still truncate,
-    /// unlink or rename a credential store, and could replace an executable
-    /// under `~/.cargo/bin` that the host runs next, outside any sandbox.
+    /// Denying *reads* of credential paths is not enough. If their directories
+    /// stay writable a command can truncate, unlink or rename a credential
+    /// store, or replace an executable under `~/.cargo/bin` that the host runs
+    /// next, outside any sandbox.
     ///
     /// The fake home is a `tempfile` directory, which macOS places under
     /// `/var/folders` — outside `/private/tmp` and `/private/var/tmp`, the two
@@ -1055,7 +1049,7 @@ mod tests {
             .execute(
                 r#"{"command":"printf retained","execution":"sandboxed"}"#,
                 &context,
-                ExecutionGrant::host_approved(),
+                ExecutionGrant::host_approved(HostApprovalReason::SandboxUnavailable),
             )
             .await
             .unwrap()
@@ -1115,7 +1109,7 @@ mod tests {
             .execute(
                 &serde_json::json!({"command": command, "execution": "host"}).to_string(),
                 &context,
-                ExecutionGrant::host_approved(),
+                ExecutionGrant::host_approved(HostApprovalReason::ExplicitHostRequest),
             )
             .await
             .unwrap()
@@ -1128,9 +1122,8 @@ mod tests {
         }
     }
 
-    /// R02. A built-in provider authenticating through `api_key_env` used to
-    /// leave that variable readable: the exclusion list was derived from the
-    /// provider kind's *default* name, while the provider read the override.
+    /// A built-in provider authenticating through `api_key_env` must have that
+    /// variable excluded, not only the provider kind's *default* name.
     ///
     /// The list comes from the real derivation rather than being written out
     /// here — supplying the names would test only that `env_remove` works,
@@ -1164,7 +1157,7 @@ mod tests {
             .execute(
                 &serde_json::json!({"command": command, "execution": "host"}).to_string(),
                 &context,
-                ExecutionGrant::host_approved(),
+                ExecutionGrant::host_approved(HostApprovalReason::ExplicitHostRequest),
             )
             .await
             .unwrap()
@@ -1181,8 +1174,8 @@ mod tests {
         assert!(!output.contains("overridden-secret"), "{output}");
     }
 
-    /// R09. The request write sat before the timeout started and before the
-    /// process group was owned, so a runner that never read its stdin hung
+    /// The request write must come after the process group is owned and under
+    /// the timeout: a runner that never reads its stdin would otherwise hang
     /// forever with nothing to kill it.
     ///
     /// The outer timeout is the assertion: it is an order of magnitude above
@@ -1299,7 +1292,7 @@ mod tests {
             .execute(
                 &serde_json::json!({"command": command, "execution": "host"}).to_string(),
                 &context,
-                ExecutionGrant::host_approved(),
+                ExecutionGrant::host_approved(HostApprovalReason::ExplicitHostRequest),
             )
             .await
             .unwrap()

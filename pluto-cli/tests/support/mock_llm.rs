@@ -18,8 +18,7 @@
 //! Every run is hermetic: its own workspace, its own state directory, and its
 //! own `HOME`. The last one matters more than it looks — headless Pluto reads
 //! `$HOME/.pluto/config.toml`, so without it these tests would pass or fail
-//! based on the developer's personal configuration. A pre-existing test did
-//! exactly that and broke the day a sandbox backend was added.
+//! based on the developer's personal configuration.
 
 #![allow(dead_code)] // Each test file uses a different slice of the harness.
 
@@ -71,6 +70,7 @@ struct FileReleaseGate {
 struct ScriptedUsage {
     prompt_tokens: u64,
     completion_tokens: u64,
+    cached_tokens: u64,
 }
 
 /// How a request for a turn fails. Mirrors `mock-llm`'s `Fault`.
@@ -169,6 +169,18 @@ impl Turn {
         self.usage = Some(ScriptedUsage {
             prompt_tokens: input_tokens,
             completion_tokens: output_tokens,
+            cached_tokens: 0,
+        });
+        self.omit_usage = false;
+        self
+    }
+
+    /// Report input tokens of which `cached_tokens` came from the cache.
+    pub fn with_cached_usage(mut self, input_tokens: u64, cached_tokens: u64) -> Self {
+        self.usage = Some(ScriptedUsage {
+            prompt_tokens: input_tokens,
+            completion_tokens: 1,
+            cached_tokens,
         });
         self.omit_usage = false;
         self
@@ -343,9 +355,9 @@ impl MockLlm {
     }
 
     /// `--port 0`: the server binds an OS-assigned port and reports it on
-    /// stdout. Picking a free port here and passing it in was a race — under
-    /// parallel test load the port could be claimed between the check and the
-    /// child's bind, after which requests reached a stranger and failed as a
+    /// stdout. Picking a free port here and passing it in would race: under
+    /// parallel test load the port can be claimed between the check and the
+    /// child's bind, after which requests reach a stranger and fail as a
     /// transport error.
     fn spawn_owning(
         fixture: &std::path::Path,
@@ -494,6 +506,7 @@ pub struct Headless {
     workspace: tempfile::TempDir,
     output: tempfile::TempDir,
     extra_args: Vec<String>,
+    environment: Vec<(String, String)>,
     /// File-creation mask for the child, when a test needs the permissive one
     /// that hides a missing chmod.
     umask: Option<u32>,
@@ -525,6 +538,7 @@ impl Headless {
             workspace: tempfile::tempdir().expect("workspace"),
             output: tempfile::tempdir().expect("output"),
             extra_args: Vec::new(),
+            environment: Vec::new(),
             umask: None,
             max_model_requests: 8,
         }
@@ -536,6 +550,17 @@ impl Headless {
 
     pub fn home(&self) -> &Path {
         self.home.path()
+    }
+
+    /// Move `HOME` to `<workspace>/home`. Call before writing home files.
+    pub fn home_inside_workspace(mut self) -> Self {
+        self.home = tempfile::Builder::new()
+            .prefix("home")
+            .rand_bytes(0)
+            .tempdir_in(self.workspace.path())
+            .expect("home inside the workspace");
+        std::fs::create_dir_all(self.home.path().join(".pluto")).expect("pluto home");
+        self
     }
 
     /// The JSONL event log. Each event is flushed as it is recorded, so a test
@@ -581,6 +606,12 @@ impl Headless {
 
     pub fn arg(mut self, argument: impl Into<String>) -> Self {
         self.extra_args.push(argument.into());
+        self
+    }
+
+    /// Set a variable for the run only.
+    pub fn env(mut self, name: &str, value: &str) -> Self {
+        self.environment.push((name.into(), value.into()));
         self
     }
 
@@ -646,6 +677,7 @@ impl Headless {
                 self.max_model_requests.to_string(),
             ])
             .args(&self.extra_args)
+            .envs(self.environment)
             // The key is never used by the mock, but headless requires the
             // variable to exist.
             .env("PLUTO_MOCK_TEST_KEY", "unused")

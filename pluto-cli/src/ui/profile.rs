@@ -8,24 +8,24 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use pluto_engine::agent::{
-    AgentEvent, ApprovalCall, BudgetUsage, SubagentOccupancySnapshot, ToolBatchCall, ToolStatus,
+    AgentEvent, ApprovalCall, BudgetUsage, ExternalFileView, ExternalFilesView,
+    SubagentOccupancySnapshot, ToolBatchCall, ToolStatus,
 };
 use pluto_engine::history::ToolCallOccurrence;
 use pluto_engine::history::{HistoryEntry, Message, Role};
 use pluto_engine::history::{SubagentMode, SubagentTerminalStatus};
 use pluto_engine::identity::SubagentId;
 use pluto_engine::providers::ToolCallId;
-use pluto_engine::tools::ApprovalReason;
 use pluto_engine::tools::subagent::{
     OutcomeTruncation, SubagentEvent, SubagentOutcome, SubagentSnapshot, SubagentStatus,
 };
+use pluto_engine::tools::{ApprovalReason, ExternalAction, ExternalReadGrant, PathArgument};
 
 use crate::runtime::event_loop::{UiMessage, reduce_ui_message};
 use crate::runtime::renderer::{ActiveRenderer, FrameRequest};
 use crate::ui::command::availability::AvailabilityFacts;
 use crate::ui::command::{CommandRegistry, builtin_registry};
 use crate::ui::contract::{Key, PlutoEvent, Reducer, UiEffect, UiEvent};
-use crate::ui::modal::approval::ApprovalAction;
 use crate::ui::screen::Screen;
 use crate::ui::screen::statusline::{StatusLineConfig, UiLayout};
 use crate::ui::state::{ConfigDefaults, UiState};
@@ -38,6 +38,32 @@ use pluto_tui::geometry::{Position, Size, inline_content_width};
 use pluto_tui::render::{Region, RenderFrame, RenderIntent, RenderLine, ReplayScope, encode_line};
 use pluto_tui::term::VirtualTerminal;
 use pluto_tui::theme::{Theme, ThemeCatalog};
+
+/// Repeated unchanged states through the production status comparison and backend.
+pub fn profile_program_status_workload(iterations: usize) -> Result<()> {
+    let registry = builtin_registry(
+        &ThemeCatalog::load(std::path::Path::new(".")),
+        &std::collections::BTreeMap::new(),
+        &[],
+    )?;
+    let mut state = UiState::new(Arc::new(registry));
+    let mut renderer = ActiveRenderer::with_backend(
+        pluto_tui::backend::CrosstermBackend::with_writer(std::io::sink()),
+        Theme::dark(),
+        80,
+        24,
+        Position::new(0, 0),
+        None,
+    );
+    renderer.report_status(&state);
+    state.reduce(UiEvent::Paste("profile status".into()));
+    state.reduce(UiEvent::Key(Key::Enter));
+    renderer.report_status(&state);
+    for _ in 0..iterations {
+        renderer.report_status(std::hint::black_box(&state));
+    }
+    Ok(())
+}
 
 fn set_input_with_registry(
     screen: &mut Screen,
@@ -862,12 +888,12 @@ pub fn profile_state_band_workload(registry: &CommandRegistry) -> Result<StateBa
     screen.on_event(AgentEvent::ApprovalRequested {
         issuing_message_id: pluto_engine::history::MessageId::from(1),
         request_id: "state-band-profile-approval".into(),
-        calls: vec![ApprovalCall {
-            id: "state-band-profile-call".into(),
-            name: "bash".into(),
-            args: r#"{"command":"cargo test -p pluto-cli","cwd":"/workspace/pluto"}"#.into(),
-            reason: ApprovalReason::ExplicitHostRequest,
-        }],
+        calls: vec![ApprovalCall::new(
+            "state-band-profile-call",
+            "bash",
+            r#"{"command":"cargo test -p pluto-cli","cwd":"/workspace/pluto"}"#,
+            ApprovalReason::ExplicitHostRequest,
+        )],
     });
     render(&screen, &mut previous, &mut metrics)?;
 
@@ -1034,9 +1060,9 @@ pub fn profile_narrow_band_append_workload(appends: usize) -> Result<NarrowBandA
 /// below whatever the shell printed, and the transcript grows into the rows
 /// between that output and the composer. The block descends past them while the
 /// pane has room, so the appends are written in place and cost no terminal
-/// scroll and no scrollback. Scrolling one shell row out per cemented row — the
-/// previous shape — spent a `NewLine` each time and moved visible shell output
-/// into native history to make room on a screen that was mostly empty.
+/// scroll and no scrollback. Scrolling one shell row out per cemented row would
+/// spend a `NewLine` each time and move visible shell output into native history
+/// to make room on a mostly empty screen.
 ///
 /// `FrameDriver::with_viewport` is the production constructor the runtime uses
 /// when it knows where the shell left its cursor, and `CountingBackend` is fed
@@ -1197,6 +1223,73 @@ pub fn profile_approval_workload(
     registry: &CommandRegistry,
     navigation_steps: usize,
 ) -> Result<ApprovalWorkloadMetrics> {
+    let calls = vec![ApprovalCall::new(
+        "profile-approval-call",
+        "bash",
+        r#"{"command":"cargo test -p pluto-cli","cwd":"/workspace/pluto"}"#,
+        ApprovalReason::ExplicitHostRequest,
+    )];
+    profile_approval_calls(registry, navigation_steps, calls)
+}
+
+/// Profile the prompt for external files, which fits itself to the pane on
+/// every frame, with more arguments than there is room for.
+pub fn profile_external_approval_workload(
+    registry: &CommandRegistry,
+    navigation_steps: usize,
+) -> Result<ApprovalWorkloadMetrics> {
+    profile_approval_calls(registry, navigation_steps, external_approval_calls())
+}
+
+/// A folder read and a write of a large file outside the workspace.
+pub(super) fn external_approval_calls() -> Vec<ApprovalCall> {
+    let target = |raw: &str, path: &str, exists| ExternalFileView {
+        argument: PathArgument::Named("absolute_path"),
+        raw: raw.to_string(),
+        path: path.into(),
+        exists,
+        missing_folders: 0,
+        is_credential: false,
+    };
+    let write_args = serde_json::json!({
+        "absolute_path": "/data/reports/new.txt",
+        "content": "one line of the report\n".repeat(400),
+    });
+    vec![
+        ApprovalCall::for_external_files(
+            "profile-external-read",
+            "list_directory",
+            r#"{"absolute_path":"reports","max_depth":3}"#,
+            ExternalFilesView {
+                action: ExternalAction::ReadFolder,
+                targets: vec![target("reports", "/data/reports", true)],
+                session_scope: Some(ExternalReadGrant::DirSubtree {
+                    canonical_dir: "/data/reports".into(),
+                }),
+            },
+        ),
+        ApprovalCall::for_external_files(
+            "profile-external-write",
+            "write_file",
+            write_args.to_string(),
+            ExternalFilesView {
+                action: ExternalAction::Create,
+                targets: vec![target(
+                    "/data/reports/new.txt",
+                    "/data/reports/new.txt",
+                    false,
+                )],
+                session_scope: None,
+            },
+        ),
+    ]
+}
+
+fn profile_approval_calls(
+    registry: &CommandRegistry,
+    navigation_steps: usize,
+    calls: Vec<ApprovalCall>,
+) -> Result<ApprovalWorkloadMetrics> {
     let size = Size::new(100, 30);
     let content_width =
         inline_content_width(size.width).context("approval profile width is too narrow")?;
@@ -1204,12 +1297,7 @@ pub fn profile_approval_workload(
     screen.on_event(AgentEvent::ApprovalRequested {
         issuing_message_id: pluto_engine::history::MessageId::from(1),
         request_id: "profile-approval".into(),
-        calls: vec![ApprovalCall {
-            id: "profile-approval-call".into(),
-            name: "bash".into(),
-            args: r#"{"command":"cargo test -p pluto-cli","cwd":"/workspace/pluto"}"#.into(),
-            reason: ApprovalReason::ExplicitHostRequest,
-        }],
+        calls,
     });
 
     let compiler = FrameCompiler::new(Theme::dark());
@@ -1236,10 +1324,13 @@ pub fn profile_approval_workload(
     };
     // A triangle wave over the whole action list rather than a toggle between
     // the first two rows: the palette's repaint cost depends on which row the
-    // marker leaves and enters, and the old oscillation never moved past row
-    // one — it profiled two rows of a list that had four, and now has five.
-    // Derived from `COUNT` so it keeps covering the list as that changes.
-    let span = ApprovalAction::COUNT.saturating_sub(1).max(1);
+    // marker leaves and enters. Read from the open menu so it keeps covering
+    // the list as that changes.
+    let rows = screen
+        .modals()
+        .approval()
+        .map_or(0, |approval| approval.actions().len());
+    let span = rows.saturating_sub(1).max(1);
     for step in 0..navigation_steps {
         if let Some(approval) = screen.modals_mut().approval_mut() {
             approval.move_selection(if step % (2 * span) < span { 1 } else { -1 });
@@ -2347,6 +2438,15 @@ pub fn run_resize_profiler() -> Result<()> {
         &std::collections::BTreeMap::new(),
         &[],
     )?);
+    let project_mcp: crate::runtime::ProjectMcpProfileMetrics =
+        crate::runtime::profile_project_mcp_workload();
+    println!(
+        "project MCP approval prompt: renders={} elapsed={:.1}ms rows={} bytes={}",
+        project_mcp.renders,
+        project_mcp.elapsed.as_secs_f64() * 1e3,
+        project_mcp.rows,
+        project_mcp.payload_bytes,
+    );
     let cancellation = profile_stream_cancellation_workload(Arc::clone(&registry), 192)?;
     println!(
         "source-backed stream cancellation: frames={} deferred-chunks={} queued={:.1}ms \
@@ -2503,7 +2603,7 @@ mod tests {
         profile_blocked_reflow_workload, profile_busy_phases_workload,
         profile_child_session_view_workload, profile_compact_activity_workload,
         profile_compact_read_burst_workload, profile_composer_history_workload,
-        profile_covered_append_under_bounded_history_workload,
+        profile_covered_append_under_bounded_history_workload, profile_external_approval_workload,
         profile_large_cement_append_workload, profile_palette_coverage_append_workload,
         profile_palette_reflow_workload, profile_production_resize_workload,
         profile_reasoning_fold_workload, profile_startup_floor_append_workload,
@@ -2511,6 +2611,14 @@ mod tests {
         profile_subagent_picker_workload, profile_theme_switch_workload,
     };
     use crate::ui::command::test_registry;
+
+    #[test]
+    fn project_mcp_approval_profile_covers_scrolling_and_rendering() {
+        let metrics = crate::runtime::profile_project_mcp_workload();
+        assert_eq!(metrics.renders, 96);
+        assert!(metrics.rows > 0);
+        assert!(metrics.payload_bytes > 0);
+    }
 
     #[test]
     fn narrow_band_profile_counts_scroll_repair_commands() {
@@ -2619,6 +2727,14 @@ mod tests {
         assert!(metrics.line_breaks > 0);
     }
 
+    #[test]
+    fn external_approval_profile_records_navigation_repaints() {
+        let metrics = profile_external_approval_workload(&test_registry(), 4).unwrap();
+        assert_eq!(metrics.frames, 5);
+        assert!(metrics.payload_bytes > 0);
+        assert!(metrics.line_breaks > 0);
+    }
+
     /// Not `> 0`: while the pane has room above the composer, cement is written
     /// into it rather than scrolled through it, so these turns cost the terminal
     /// no scroll and put nothing in native scrollback. Every line break here
@@ -2649,20 +2765,19 @@ mod tests {
         // whole open/close must not scroll the terminal even once. Every line
         // break here would evict a visible transcript row into native
         // scrollback, where the restore then draws it a second time — one
-        // duplicate per open/close cycle, which is how this was reported.
+        // duplicate per open/close cycle.
         assert_eq!(
             metrics.line_breaks, 0,
             "opening and closing a palette scrolled the terminal"
         );
     }
 
-    /// The cost the reconstruction request introduced, measured.
+    /// What the reconstruction request costs, measured.
     ///
     /// The number that matters is purges per covered append. One bounded replay
     /// restores a canonical offset, so the appends after the first are ordinary;
     /// a purge per append would mean the ordering guarantee costs a
     /// reconstruction every frame, which is the trade this asserts against.
-    /// What the reconstruction request costs, measured rather than reasoned about.
     ///
     /// Two configurations, because they answer different halves of the question.
     /// Under the shipped row cap the replay is complete, so a canonical offset

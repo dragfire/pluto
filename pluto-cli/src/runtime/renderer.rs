@@ -11,6 +11,9 @@ use pluto_tui::geometry::{Position, Size, inline_content_width};
 use pluto_tui::render::{FrameOutcome, ReflowOutcome, RenderFrame, RenderIntent};
 use pluto_tui::theme::Theme;
 
+#[cfg(test)]
+mod program_status_tests;
+
 /// The active render pipeline. Built from the new `FrameCompiler` +
 /// `FrameDriver` path only.
 ///
@@ -38,6 +41,7 @@ pub(crate) struct ActiveRenderer<B: Backend = CrosstermBackend<std::io::Stdout>>
     /// terminal. Settled history is append-only, so ordinary frames can skip
     /// formatting it until one of these facts changes.
     rendered_history: Option<RenderedHistory>,
+    last_status: Option<pluto_tui::program_status::State>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -48,9 +52,9 @@ struct RenderedHistory {
     overlay_active: bool,
     /// The terminal width these row counts were wrapped at. `transcript` is a
     /// function of it, so a width the cache was not built at would number a
-    /// continuing block from a stale offset. That used to rest on the event
-    /// loop never drawing before its reflow landed; comparing it here is what
-    /// makes the cache answer for itself.
+    /// continuing block from a stale offset. Comparing it here, rather than
+    /// relying on the event loop never drawing before its reflow lands, makes
+    /// the cache answer for itself.
     width: u16,
 }
 
@@ -92,12 +96,8 @@ impl From<FrameRequest> for RenderIntent {
 
 /// Whether a reconstruction is owed, and if so whether it can be attempted.
 ///
-/// One representation. Three used to describe it — a deadline, a `blocked`
-/// flag beside it, and a `reflow_deferred` boolean on the renderer — and they
-/// could disagree: `schedule_immediate_reflow` armed the deadline without
-/// clearing `blocked`, so a theme switch under a full-height overlay left the
-/// request both scheduled and blocked, and the refusal route read only the
-/// flag.
+/// One representation: a deadline with a separate `blocked` flag could leave a
+/// request both scheduled and blocked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReflowLifecycle {
     /// Nothing is owed.
@@ -116,15 +116,11 @@ enum ReflowLifecycle {
 /// The reconstruction request, plus the geometry and stream facts that outlive
 /// it.
 ///
-/// The three remaining fields are not lifecycle duplicates:
+/// The fields beside `lifecycle` are not duplicates of it:
 /// `last_observed_size` and `last_reflowed_size` answer "which geometry"
 /// rather than "owed or not", and both are read while the lifecycle is `Idle`;
 /// `resize_during_stream` records that a resize happened during a turn, which
 /// outlives the reconstruction that resize scheduled.
-///
-/// A fourth, `followup_recheck_pending`, was removed with this type: it was set
-/// by the completion call and taken by the next statement, so it could never be
-/// anything but true where it was read.
 #[derive(Debug)]
 struct TranscriptReflowState {
     lifecycle: ReflowLifecycle,
@@ -300,6 +296,32 @@ impl ActiveRenderer<CrosstermBackend<std::io::Stdout>> {
     }
 }
 
+impl<W: std::io::Write> ActiveRenderer<CrosstermBackend<W>> {
+    pub(crate) fn report_status(&mut self, state: &UiState) {
+        let status = crate::ui::program_status::status(state);
+        if self.last_status == Some(status) {
+            return;
+        }
+        let report = match crate::ui::program_status::report(status) {
+            Ok(report) => report,
+            Err(error) => {
+                tracing::debug!(%error, "could not encode terminal program status");
+                return;
+            }
+        };
+        match self.driver.backend_mut().program_status(report) {
+            Ok(()) => self.last_status = Some(status),
+            Err(error) => tracing::debug!(%error, "could not send terminal program status"),
+        }
+    }
+
+    pub(super) fn finish_status(&mut self) {
+        if let Err(error) = self.driver.backend_mut().clear_program_status() {
+            tracing::debug!(%error, "could not clear terminal program status");
+        }
+    }
+}
+
 impl<B: Backend<Error = std::io::Error>> ActiveRenderer<B> {
     /// Build one over a given backend.
     ///
@@ -324,6 +346,7 @@ impl<B: Backend<Error = std::io::Error>> ActiveRenderer<B> {
             resize_reflow_max_rows,
             reconstruction_entries: 0,
             rendered_history: None,
+            last_status: None,
         }
     }
 
@@ -363,10 +386,9 @@ impl<B: Backend<Error = std::io::Error>> ActiveRenderer<B> {
         stream_active: bool,
         now: Instant,
     ) {
-        // Only this schedule records the resize. The driver used to be told as
-        // well, and promoted the next ordinary update into a reconstruction of
-        // its own — two owners, one of them with a row cap this renderer never
-        // chose.
+        // Only this schedule records the resize. Telling the driver as well
+        // would make it a second reconstruction owner, with a row cap this
+        // renderer never chose.
         self.reflow
             .observe_resize(Size::new(width, height), stream_active, now);
     }
@@ -1687,9 +1709,9 @@ mod coordination_tests {
     /// A blocked request is not retried by the refusal route either.
     ///
     /// `mark_blocked` disarms the timer, which stops the *scheduled* retry. The
-    /// refusal route reached the same work by another door: every ordinary update
-    /// was still refused, and answering each refusal formatted the bounded history
-    /// again only to rediscover the same overlay.
+    /// refusal route reaches the same work by another door: every ordinary update
+    /// is still refused, and it must not format the bounded history again only to
+    /// rediscover the same overlay.
     #[test]
     fn a_blocked_request_is_not_re_entered_by_a_refused_update() {
         let (mut state, mut renderer) = blocked_by_a_filling_overlay();
@@ -1720,13 +1742,9 @@ mod coordination_tests {
     /// A theme swap under a filling overlay coalesces into the block rather
     /// than arming a deadline of its own.
     ///
-    /// Three representations used to describe one request — a deadline, a
-    /// `blocked` flag beside it, and a `reflow_deferred` boolean on the
-    /// renderer. `set_theme` armed the deadline and cleared neither flag, so
-    /// the request was scheduled and blocked at once and the timer spent a
-    /// bounded-history formatting on an overlay that was always going to
-    /// refuse it. Nothing about coverage changed, so there is nothing to
-    /// re-evaluate until a frame uncovers the transcript.
+    /// A theme swap changes nothing about coverage, so there is nothing to
+    /// re-evaluate until a frame uncovers the transcript. An armed timer would
+    /// spend a bounded-history formatting on an overlay that must refuse it.
     #[test]
     fn a_theme_swap_while_blocked_arms_no_deadline_of_its_own() {
         let (mut state, mut renderer) = blocked_by_a_filling_overlay();
@@ -1869,9 +1887,9 @@ mod coordination_tests {
     /// A covered append after a bounded replay. The driver cannot place it, this
     /// renderer replaces history, and every canonical row survives exactly once.
     ///
-    /// Before the request existed, the append fell back to a band scroll that
-    /// evicted past the rows the overlay hid, putting native scrollback out of
-    /// canonical order until the overlay closed.
+    /// A band-scroll fallback for the append would evict past the rows the
+    /// overlay hides, putting native scrollback out of canonical order until the
+    /// overlay closed.
     #[test]
     fn a_refused_frame_is_reconstructed_and_loses_no_transcript_row() {
         let mut state = session(8);

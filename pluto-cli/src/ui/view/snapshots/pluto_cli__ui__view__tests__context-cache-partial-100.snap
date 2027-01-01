@@ -1,0 +1,8 @@
+---
+source: pluto-cli/src/ui/view/tests.rs
+expression: "rows[start..=end.max(start)].join(\"\\n\")"
+---
+Prompt cache: 84% of 1,300,000 input tokens (1,092,012 cached, 40,000 written)
+Prompt cache coverage: reported by 2 of 3 requests
+Prompt cache, last request: <1%
+Prompt cache scope: main requests this run, across model and agent switches

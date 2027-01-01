@@ -26,6 +26,8 @@ eventsource-stream = "0.2.3"
 futures = "0.3.32"
 rand = "0.10.1"
 reqwest = { version = "0.13.4", features = ["form", "json", "query", "stream"] }
+# Named only in `src/mcp/rmcp_client.rs`; `cargo xtask` checks that.
+rmcp = { version = "=3.17.1", default-features = false, features = ["client", "transport-async-rw", "transport-streamable-http-client-reqwest"] }
 scraper = "0.27"
 schemars = "1.2.1"
 serde = { version = "1.0.228", features = ["derive"] }
@@ -43,8 +45,12 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 libc = "0.2"
 similar = { version = "3.1.2", default-features = false, features = ["text", "std"] }
 ignore = "0.4.33"
+yaml_serde = "=0.10.7"
 grep-regex = "0.1.14"
 grep-searcher = "0.1.17"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.4", features = ["fs"] }
 
 [dev-dependencies]
 # A crate depending on itself to turn on a feature for its own test targets:

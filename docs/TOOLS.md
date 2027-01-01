@@ -1,16 +1,24 @@
 # Pluto Tools Reference
 
-All built-in tools are registered by `pluto_engine::tools::build_registry`.
+All built-in tools are registered by `pluto_engine::tools::build_registry`,
+except the [skill tools](#load_skill), which exist only when a skill loaded.
+[MCP servers](#tools-of-mcp-servers) add tools of their own.
 Built-in agents have code-defined access: `build` receives every tool, while
 `plan` receives `read_file`, `list_directory`, and `search_files` (and none of
-the shell tools). Custom agents select tools with their
+the shell, skill, or MCP tools). Custom agents select tools with their
 `tools = "all" | "none" | [...]` setting. In a tool-name list, naming `"bash"`
 also allows its companions `bash_output` and `bash_kill`; each companion can
 also be named alone without `"bash"`.
 
+A successful `read_file`, `write_file`, or `edit_file` (including a preview) may
+have nested `AGENTS.md` files appended to the result the model reads. The UI
+shows the tool's own output only. See
+[`[instructions]`](CONFIGURATION.md#instructions).
+
 ## `read_file`
 
-Reads regular UTF-8 files inside the workspace. `absolute_path` is required.
+Reads regular UTF-8 files. For a file outside the workspace, see
+[Files outside the workspace](#files-outside-the-workspace). `absolute_path` is required.
 Optional `start_line` and `end_line` are positive, one-based and inclusive;
 `include_line_numbers`, `include_metadata`, and `force` default to `false`.
 
@@ -30,7 +38,7 @@ the rest of the file.
 
 ## `list_directory`
 
-Lists directory entries inside the workspace. `absolute_path` is optional and
+Lists directory entries. `absolute_path` is optional and
 defaults to the workspace root; `max_depth` defaults to `1` and is capped at
 `8`; `include_ignored` defaults to `false`.
 
@@ -43,7 +51,7 @@ prefer this over `bash("ls")` — shell listings never collapse in the transcrip
 
 ## `write_file`
 
-Atomically mutates a regular UTF-8 file inside the workspace.
+Atomically mutates a regular UTF-8 file.
 
 | Field | Type | Default |
 |---|---|---|
@@ -102,6 +110,59 @@ simply wrong, without hedging about the file having moved, because the
 freshness gate has already proven it has not. Prefer the smallest unique
 `old_text`; large multi-line anchors are the usual cause of a drift miss.
 
+## Files outside the workspace
+
+`read_file`, `list_directory`, and `search_files` read the workspace and the
+[configured read roots](CONFIGURATION.md#access). `write_file` and `edit_file`
+write in the workspace. For any other path they ask the user first:
+
+| Where Pluto runs | `enabled_external_approvals = true` (default) | `false` |
+|---|---|---|
+| TUI | asks, also with `--yolo` or `auto_approve` | refuses |
+| `pluto acp` | asks, also with `--yolo` or `auto_approve` | refuses |
+| `pluto run` | refuses, also with `--yolo` or `auto_approve` | refuses |
+
+Child agents follow the session they belong to. A refusal is a tool error, and
+the turn continues.
+
+The request shows each file or folder by its real path, with links resolved,
+and the path the model wrote if that differs. It says whether the call reads,
+creates, replaces, appends, or edits. A path with a space is quoted. Characters
+that are invisible or change the reading order are escaped, and other characters
+outside ASCII are named. In a small terminal some details are left out, and the
+prompt says what is missing.
+
+Every approval prompt in the TUI ignores keys for its first half second, so that
+text you were typing does not answer it. `Esc` and `Ctrl+C` always work.
+
+| Answer | Covers |
+|---|---|
+| Once | this call, for exactly the paths shown |
+| For this session (reads only) | this call, and every later read of that file, or of that folder and everything inside it, by any agent of the session until the session closes |
+| Reject | nothing; the model is told, and the turn continues |
+
+- **A folder read covers everything inside the folder**, except credential files
+  such as `~/.ssh` and Pluto's own data (`~/.pluto` and `~/.visor`). The result
+  says that something may be missing. Without a known home directory, folders
+  outside the workspace are refused.
+- **A credential file or folder is read only if the request names it.** The
+  request says that it holds credentials, and the answer covers that call only.
+- **Pluto's own data is always refused**, without a question.
+- **A write is asked for every time.** No session answer covers a write, and an
+  answer for a read allows none.
+- **No session answer is offered** for a credential path, for `/`, or for a
+  folder that contains your home directory.
+- **A session answer is not stored.** It ends with the session, so `/resume` and
+  a restart ask again. `/permissions` does not list it.
+- **The answer is for the file you saw.** If the path leads to another file by
+  the time the call runs, the call is refused.
+- An answer does not change what `bash` can reach.
+
+If the model asks for several calls at once, one answer is for all of them, and
+only answers that every call offers are shown. Paths with `..` are refused.
+Platforms other than Unix refuse all files outside the workspace and the read
+roots.
+
 ## `bash`
 
 Runs a shell command. `execution` defaults to `"sandboxed"`: a configured
@@ -113,8 +174,9 @@ sandboxed call asks the user to approve running on the host and then runs with
 the user's full privileges. `execution = "host"` always requests that host
 approval path directly.
 
-Host approval pauses the interactive agent until the user allows that exact
-tool-call batch once or denies it. There is no silent sandbox-to-host fallback:
+Host approval pauses the interactive agent until the user answers for that exact
+tool-call batch: allow once, allow for this session, allow for this workspace
+for 8 hours, or deny. There is no silent sandbox-to-host fallback:
 without a host grant the command does not run, and headless mode has no trusted
 approval channel so it denies every host request (`--no-sandbox` forces the
 unavailable-backend path). `sandbox = "off"` disables confinement entirely and
@@ -221,7 +283,7 @@ subagent that spawned them. They never block on `Esc` and are not killed by the
 | Spawning subagent finishes or is cancelled | Survive; jobs remain visible session-wide |
 | `bash_kill` targets the job | Stop; status becomes `killed` |
 | Per-call `timeout_secs` expires | Stop; status becomes `timed_out` |
-| TUI quit, `/new`, or `/resume` (runtime rebuilt) | Admission closes and all jobs are killed/drained |
+| TUI quit or `/resume` (runtime rebuilt) | Admission closes and all jobs are killed/drained |
 | ACP `Session::shutdown` | Admission closes and all jobs are killed/drained |
 | `pluto run` exit | Headless shutdown kills and drains all jobs before exiting |
 | Pluto process crash or restart | Never reattached or resumed; task IDs are runtime-local |
@@ -486,6 +548,97 @@ The result is JSON with `task_id`, `status`, `already_terminal`, and optional
 Once a single-task `bash_kill` observes terminal state it clears that job's
 pending model completion notice.
 
+## `load_skill`
+
+Registered only when at least one [skill](CONFIGURATION.md#skills) loaded.
+Read-only, and no approval.
+
+| Argument | Notes |
+|---|---|
+| `name` | a skill in the system message's `<available_skills>` list |
+
+It returns the instructions and the bundled file list as they were read at
+startup, never from disk, with the skill's source and directory. An unknown name
+is an error that offers up to five close names. `&`, `<`, and `>` are escaped,
+and the result says so.
+
+The result fits `max_output_bytes`. Longer instructions are cut at a line break
+when possible, and the result names the line of `SKILL.md` where the rest
+starts.
+
+## `read_skill_file`
+
+Registered with `load_skill`.
+
+| Argument | Default | Notes |
+|---|---|---|
+| `name` | required | the skill |
+| `path` | required | relative to the skill directory; `SKILL.md` is allowed |
+| `start_line` | 1 | 1 to 100000 |
+| `max_lines` | 200 | at most 2000 |
+
+It reads the file as it is on disk now, so it can differ from what `load_skill`
+returns. The result fits `max_output_bytes` and says where to continue. A line
+too long for one result is cut and marked. A returned line over 256 KiB, or one
+that is not UTF-8, is an error.
+
+The path must stay inside the skill directory: no absolute path, no `..`, no
+link that leads out, regular files only. A protected path is refused, except
+under `~/.pluto/skills`. These reads count for nothing in the read and revision
+record, and attach no `AGENTS.md`.
+
+## Tools of MCP servers
+
+A tool of a server from [`[mcp]`](CONFIGURATION.md#mcp), `.mcp.json`, or an ACP
+session request is called
+`mcp__<server>__<tool>`. Characters that model providers refuse become `_`, and a
+name over 64 bytes is cut and ends in a digest. If a name is already taken, the
+tool is left out with a warning. The set of tools stays the same for the whole
+session.
+
+`build` has these tools, and `plan` never does. A custom agent gets them with
+`tools = "all"` or a [pattern](AGENTS_AUTHORING.md#tools-of-mcp-servers). A
+subagent uses the servers of its parent.
+
+**Approval.** Every call asks, also when a subagent makes it. One answer covers
+one call. There is no answer for the session or the workspace. The prompt shows
+the server, the name the server uses for the tool, and the arguments with sorted
+keys. Longer arguments are cut after 4 KiB, and the prompt says how much is
+missing. What a server says about its own tools, such as "read-only", changes
+nothing.
+
+`--yolo`, `/yolo`, and `approval = "auto_approve"` approve these calls. Without
+them `pluto run` denies every call at once.
+
+An approved call runs in the server, outside Pluto's sandbox. The rules for paths
+and files do not apply to it. For a server at a URL, the arguments leave your
+machine if the server is elsewhere. A call is sent once. Pluto does not send it
+again after a failure.
+
+**Result.** The model gets the text inside
+`<untrusted_external_content source="mcp:<server>:<tool>">`. `&`, `<`, and `>` in
+it are escaped, so a server cannot end the tag. A note replaces images, audio,
+and other binary content. The result fits `max_output_bytes` and says if it was
+cut. If the tool reports an error, the result says that too.
+
+A call that takes longer than `tool_timeout_secs` fails, and the server is told to
+stop it. The same happens if you cancel the turn. The server may have done the
+work anyway. The next call works as usual.
+
+| Limit | Value |
+|---|---|
+| Name of a tool, as the server spells it | 256 bytes |
+| Description of a tool | 4 KiB, then cut |
+| Input schema of a tool | 64 KiB |
+| Definitions of one server | 1 MiB |
+| Tools a server may list | 10,000, on at most 100 pages |
+| One message of a server | 16 MiB |
+
+Every request repeats the definitions. So together they take at most a quarter of
+the model's window, and never more than half of what the history could use. Tools
+that do not fit are left out with a warning. A server with large definitions takes
+no room from one with small ones.
+
 ## `web_search`
 
 Searches the configured external provider and returns source URLs,
@@ -576,16 +729,30 @@ Tool arguments are `query`, optional `max_results` (1–20), `topic`
 
 `pluto acp` maps each engine approval request to one ACP
 `session/request_permission` request. The request contains the exact tool-call
-id and parsed arguments retained by the engine. The client can select:
+id and parsed arguments retained by the engine, and the options the engine
+offers for that call:
 
 - `allow_once` — authorize only that call;
-- `allow_session` — remember the tool/reason grant for this ACP session;
+- `allow_session` — remember the grant for this ACP session;
+- `allow_workspace` — remember the grant for this workspace for 8 hours;
 - `deny` — return a tool error to the model while sibling calls continue.
 
-Permission responses are scoped to the originating session, request id, and
-call id. Unknown options, cancelled permission requests, and transport errors
-deny the call. ACP sessions do not inherit grants from other sessions or from
-the TUI.
+For [files outside the workspace](#files-outside-the-workspace), the title names
+the tool, the action, and every real path. The name of each option says what the
+option covers, and the content and the locations repeat it at length. A write
+offers `allow_once` and `deny`; a read may also offer `allow_session`.
+Cancelling the turn or closing the connection denies an open request.
+
+For a [tool of an MCP server](#tools-of-mcp-servers), the title names the tool and
+the server, and the content shows the arguments. The options are `allow_once` and
+`deny`.
+
+Permission responses are scoped to the originating session, the assistant
+message that made the call, the request id, and the call id. Unknown options,
+cancelled permission requests, and transport errors deny the call. An option
+that the call was not offered refuses it and remembers nothing. ACP sessions do
+not inherit session grants from other sessions or from the TUI. Workspace grants
+apply to every session in the workspace.
 
 A background `bash` call (`run_in_background: true`) uses the same permission
 flow as a foreground call with the same `execution` mode. The ACP request's raw
@@ -629,11 +796,11 @@ an absolute path to the installed Pluto binary:
 For a checkout under development, use `"command": "cargo"` and
 `"args": ["run", "--quiet", "-p", "pluto-cli", "--", "acp"]` instead.
 Configure the provider and credentials in Pluto's `~/.pluto/config.toml`; Zed
-does not supply the model configuration. Pluto v1 accepts text prompts and file
-resource links, plus empty MCP/additional-directory lists. File links are read
-through Zed when its `fs.readTextFile` capability is available, with a
-workspace-local fallback. Leave Zed MCP forwarding disabled for this entry
-until Pluto advertises that capability.
+does not supply the model configuration. Zed can forward stdio and HTTP MCP
+servers and additional directories to Pluto; text prompts and file links into
+the workspace or additional directories also work. Enable Zed's MCP forwarding
+to send those session inputs; see [ACP session inputs](CONFIGURATION.md#acp-session-inputs)
+for the supported values and their behavior.
 
 Smoke-test the connection by selecting `pluto` in Zed's agent panel, opening a
 project, and sending a short prompt. A tool requiring host access should show

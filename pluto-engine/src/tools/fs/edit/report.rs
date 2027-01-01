@@ -4,7 +4,7 @@
 //! decides anything about an edit.
 
 use super::FilePlan;
-use crate::tools::context::WorkspacePath;
+use crate::tools::context::TargetPath;
 
 use crate::tools::fs::mutation_report;
 
@@ -62,7 +62,7 @@ pub(super) fn extra_report_fields(replacement_count: usize) -> serde_json::Value
 /// a digest a model could pass back as `expected_sha256` for a revision that
 /// does not exist is worse than no digest at all.
 pub(super) fn preview_report(
-    target: &WorkspacePath,
+    target: &TargetPath,
     workspace: &std::path::Path,
     previous: &str,
     updated: &str,

@@ -1,4 +1,4 @@
-//! R07: the file tools must allocate in proportion to their configured
+//! The file tools must allocate in proportion to their configured
 //! limits, not to the size of the file they are pointed at.
 //!
 //! A counting global allocator is the measurement, which is why this is its
@@ -84,8 +84,8 @@ fn the_file_tools_allocate_in_proportion_to_their_limits() {
     };
 
     // A single line larger than the whole limit: refused, and refused without
-    // first materializing it. `read_until` on this file allocated 64 MiB
-    // before the limit was consulted.
+    // first materializing it. A plain `read_until` would allocate the whole
+    // line before the limit was consulted.
     let (result, peak) = peak_during(|| read(&one_long_line, serde_json::json!({})));
     let error = result.expect_err("a line past the scan limit cannot be returned");
     assert!(

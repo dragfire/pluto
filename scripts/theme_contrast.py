@@ -237,8 +237,7 @@ def color_defs_block() -> str:
     """The studio's editable rows: the terminal background, then every role.
 
     Generated from [`ROLES`] so a role cannot be given a palette entry without
-    also getting a control to edit it — which is exactly what happened when
-    `prompt` was added and this table was not.
+    also getting a control to edit it.
     """
     rows = ['      ["terminal", "Terminal background", false]']
     rows += [f'      ["{role}", "{role_label(role)}", true]' for role in ROLES]
@@ -266,10 +265,9 @@ class StudioDriftError(RuntimeError):
     """A studio doc no longer has the shape this generator writes into.
 
     Raised rather than returned: a rewriter that cannot find its target must
-    not hand back the input unchanged. The statusline rewriter used to
-    substitute role-by-role and skip any role whose key was absent, so adding a
-    role left that studio silently missing it — the palettes still matched on
-    every role it *did* know about, so nothing failed.
+    not hand back the input unchanged. Substituting role-by-role and skipping an
+    absent key would leave a studio silently missing a new role, while the
+    palettes still match on every role it *does* know about.
     """
 
 

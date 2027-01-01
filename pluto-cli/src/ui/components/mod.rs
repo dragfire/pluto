@@ -44,6 +44,7 @@ pub mod approval;
 pub(crate) mod background_jobs;
 pub(crate) mod child_session;
 pub mod exit_confirmation;
+mod external_approval;
 pub mod input;
 pub mod model_picker;
 pub mod palette;
