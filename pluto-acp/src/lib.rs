@@ -12,15 +12,15 @@ mod mcp_call;
 mod session;
 mod state;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agent_client_protocol::schema::v1::{
     AgentCapabilities, CancelNotification, ContentBlock, Implementation, InitializeRequest,
-    InitializeResponse, LoadSessionRequest, LoadSessionResponse, NewSessionRequest,
-    NewSessionResponse, PromptRequest, PromptResponse, ResourceLink, SessionCapabilities,
-    SessionId, SessionNotification,
+    InitializeResponse, LoadSessionRequest, LoadSessionResponse, McpServer, NewSessionRequest,
+    NewSessionResponse, PromptRequest, PromptResponse, ResourceLink,
+    SessionAdditionalDirectoriesCapabilities, SessionCapabilities, SessionId, SessionNotification,
 };
 use agent_client_protocol::{
     Agent, Client, ConnectTo, ConnectionTo, Error as AcpError, Result as AcpResult,
@@ -30,6 +30,7 @@ use pluto_engine::agent::AgentCatalog;
 use pluto_engine::config::{EngineConfig, ModelDescriptor};
 use pluto_engine::credentials::Credentials;
 use pluto_engine::history::History;
+use pluto_engine::mcp::{McpLiteralServer, McpLiteralServerError};
 
 pub use session::TurnEnd;
 pub use state::AcpState;
@@ -174,12 +175,18 @@ async fn initialize(
         .await;
 
     // Pluto speaks protocol v1. The ACP builder negotiates the requested
-    // version before this handler runs. Advertise only capabilities backed by
-    // the current engine: durable `session/load`, baseline text/resource-link
-    // prompt input, and no MCP/additional-root integration.
+    // version before this handler runs.
     let capabilities = AgentCapabilities::new()
         .load_session(true)
-        .session_capabilities(SessionCapabilities::new());
+        .mcp_capabilities(
+            agent_client_protocol::schema::v1::McpCapabilities::new()
+                .http(true)
+                .sse(false),
+        )
+        .session_capabilities(
+            SessionCapabilities::new()
+                .additional_directories(SessionAdditionalDirectoriesCapabilities::new()),
+        );
 
     responder.respond(
         InitializeResponse::new(request.protocol_version)
@@ -195,13 +202,21 @@ async fn new_session(
     connection: ConnectionTo<Client>,
 ) -> AcpResult<()> {
     let cwd = validate_workspace(&request.cwd)?;
-    reject_unsupported_session_fields(request.mcp_servers, request.additional_directories)?;
+    let session_mcp = convert_acp_mcp_servers(request.mcp_servers);
+    let extra_read_roots =
+        convert_additional_directories(request.additional_directories, &cwd).await?;
     let session_id = uuid::Uuid::new_v4().to_string();
 
     let starter = Arc::clone(&state);
-    let start = async move {
+    let start = move |session_mcp| async move {
         match starter
-            .create_session(session_id.clone(), cwd, connection)
+            .create_session(
+                session_id.clone(),
+                cwd,
+                session_mcp,
+                extra_read_roots,
+                connection,
+            )
             .await
         {
             Ok(session) => {
@@ -211,7 +226,7 @@ async fn new_session(
             Err(error) => responder.respond_with_error(error),
         }
     };
-    state.run_session_start(start).await
+    state.run_session_start(session_mcp, start).await
 }
 
 async fn load_session(
@@ -221,13 +236,21 @@ async fn load_session(
     connection: ConnectionTo<Client>,
 ) -> AcpResult<()> {
     let cwd = validate_workspace(&request.cwd)?;
-    reject_unsupported_session_fields(request.mcp_servers, request.additional_directories)?;
+    let session_mcp = convert_acp_mcp_servers(request.mcp_servers);
+    let extra_read_roots =
+        convert_additional_directories(request.additional_directories, &cwd).await?;
     let session_id = request.session_id.to_string();
 
     let starter = Arc::clone(&state);
-    let start = async move {
+    let start = move |session_mcp| async move {
         match starter
-            .load_session(session_id.clone(), cwd, connection.clone())
+            .load_session(
+                session_id.clone(),
+                cwd,
+                session_mcp,
+                extra_read_roots,
+                connection.clone(),
+            )
             .await
         {
             Ok((session, replay)) => {
@@ -249,7 +272,7 @@ async fn load_session(
             Err(error) => responder.respond_with_error(error),
         }
     };
-    state.run_session_start(start).await
+    state.run_session_start(session_mcp, start).await
 }
 
 async fn prompt(
@@ -380,20 +403,86 @@ fn validate_workspace(cwd: &Path) -> AcpResult<PathBuf> {
     Ok(canonical)
 }
 
-fn reject_unsupported_session_fields(
-    mcp_servers: Vec<agent_client_protocol::schema::v1::McpServer>,
-    additional_directories: Vec<PathBuf>,
-) -> AcpResult<()> {
-    if !mcp_servers.is_empty() {
-        return Err(
-            AcpError::invalid_params().data("mcpServers are not supported by this ACP version")
-        );
-    }
-    if !additional_directories.is_empty() {
-        return Err(AcpError::invalid_params()
-            .data("additionalDirectories are not supported by this ACP version"));
-    }
-    Ok(())
+async fn convert_additional_directories(
+    paths: Vec<PathBuf>,
+    workspace: &Path,
+) -> AcpResult<Vec<PathBuf>> {
+    let workspace = workspace.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let mut roots = BTreeSet::new();
+        for path in paths {
+            if !path.is_absolute() {
+                return Err(AcpError::invalid_params().data(format!(
+                    "additional directory must be an absolute path: {}",
+                    path.display()
+                )));
+            }
+            let canonical = std::fs::canonicalize(&path).map_err(|error| {
+                AcpError::invalid_params().data(format!(
+                    "cannot resolve additional directory {}: {error}",
+                    path.display()
+                ))
+            })?;
+            let metadata = std::fs::metadata(&canonical).map_err(|error| {
+                AcpError::invalid_params().data(format!(
+                    "cannot inspect additional directory {}: {error}",
+                    path.display()
+                ))
+            })?;
+            if !metadata.is_dir() {
+                return Err(AcpError::invalid_params().data(format!(
+                    "additional directory is not a directory: {}",
+                    path.display()
+                )));
+            }
+            if canonical != workspace {
+                roots.insert(canonical);
+            }
+        }
+        Ok(roots.into_iter().collect())
+    })
+    .await
+    .map_err(|error| {
+        AcpError::internal_error().data(format!("directory validation task failed: {error}"))
+    })?
+}
+
+fn convert_acp_mcp_servers(servers: Vec<McpServer>) -> Vec<McpLiteralServer> {
+    servers
+        .into_iter()
+        .map(|server| match server {
+            McpServer::Stdio(stdio) => match stdio.command.to_str() {
+                Some(command) => McpLiteralServer::stdio(
+                    stdio.name,
+                    command.to_owned(),
+                    stdio.args,
+                    stdio
+                        .env
+                        .into_iter()
+                        .map(|variable| (variable.name, variable.value))
+                        .collect(),
+                ),
+                None => {
+                    McpLiteralServer::unsupported(stdio.name, McpLiteralServerError::NonUtf8Command)
+                }
+            },
+            McpServer::Http(http) => McpLiteralServer::stream_http(
+                http.name,
+                http.url,
+                http.headers
+                    .into_iter()
+                    .map(|header| (header.name, header.value))
+                    .collect(),
+            ),
+            McpServer::Sse(sse) => {
+                McpLiteralServer::unsupported(sse.name, McpLiteralServerError::UnsupportedTransport)
+            }
+            _ => McpLiteralServer::unsupported(
+                "unsupported",
+                McpLiteralServerError::UnsupportedTransport,
+            ),
+        })
+        .collect()
 }
 
 async fn flatten_prompt(
@@ -462,6 +551,9 @@ mod mcp_call_tests;
 #[path = "../../pluto-engine/tests/support/mcp_fixture.rs"]
 pub mod mcp_fixture;
 #[cfg(all(test, unix))]
+#[path = "../../pluto-engine/tests/support/mcp_http.rs"]
+pub mod mcp_http;
+#[cfg(all(test, unix))]
 mod mcp_tests;
 
 #[cfg(test)]
@@ -496,8 +588,22 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_client_command_is_an_unsupported_neutral_candidate() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let command = PathBuf::from(std::ffi::OsString::from_vec(vec![b'/', 0xff]));
+        let converted = convert_acp_mcp_servers(vec![McpServer::Stdio(McpServerStdio::new(
+            "bad-command",
+            command,
+        ))]);
+        assert_eq!(converted.len(), 1);
+        assert!(format!("{:?}", converted[0]).contains("unsupported"));
+    }
+
     #[tokio::test]
-    async fn channel_handshake_session_creation_and_unsupported_input_are_protocol_errors() {
+    async fn channel_handshake_advertises_supported_session_inputs() {
         let workspace = tempfile::tempdir().expect("workspace");
         let (server_transport, client_transport) = Channel::duplex();
         let server =
@@ -511,6 +617,15 @@ mod tests {
                     .block_task()
                     .await?;
                 assert!(initialized.agent_capabilities.load_session);
+                assert!(initialized.agent_capabilities.mcp_capabilities.http);
+                assert!(!initialized.agent_capabilities.mcp_capabilities.sse);
+                assert!(
+                    initialized
+                        .agent_capabilities
+                        .session_capabilities
+                        .additional_directories
+                        .is_some()
+                );
 
                 let session = connection
                     .send_request(NewSessionRequest::new(workspace.path()))
@@ -518,16 +633,16 @@ mod tests {
                     .await?;
                 assert!(!session.session_id.to_string().is_empty());
 
-                let unsupported =
+                let with_client_server =
                     NewSessionRequest::new(workspace.path()).mcp_servers(vec![McpServer::Stdio(
                         McpServerStdio::new("fixture", "/bin/true"),
                     )]);
-                let error = connection
-                    .send_request(unsupported)
+                let session = connection
+                    .send_request(with_client_server)
                     .block_task()
                     .await
-                    .expect_err("MCP must be rejected instead of silently ignored");
-                assert_eq!(error.code, ErrorCode::InvalidParams);
+                    .expect("client-supplied stdio server is accepted");
+                assert!(!session.session_id.to_string().is_empty());
                 Ok(())
             })
             .await;
@@ -960,9 +1075,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn channel_rejects_relative_missing_and_file_additional_directories() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let file = tempfile::NamedTempFile::new().expect("file");
+        let missing = workspace.path().join("missing-directory");
+        let paths = [
+            PathBuf::from("relative-directory"),
+            missing.clone(),
+            file.path().to_path_buf(),
+        ];
+        let (server_transport, client_transport) = Channel::duplex();
+        let server =
+            tokio::spawn(PlutoAcpAgent::new(test_options().await).connect_to(server_transport));
+        let client = Client
+            .builder()
+            .connect_with(client_transport, async move |connection| {
+                for path in paths {
+                    let error = connection
+                        .send_request(
+                            NewSessionRequest::new(workspace.path())
+                                .additional_directories(vec![path.clone()]),
+                        )
+                        .block_task()
+                        .await
+                        .expect_err("invalid additional directory must fail the request");
+                    assert_eq!(error.code, ErrorCode::InvalidParams);
+                    assert!(
+                        format!("{error:?}").contains(&path.display().to_string()),
+                        "{error:?}"
+                    );
+                }
+                Ok(())
+            })
+            .await;
+        assert!(client.is_ok(), "client protocol run failed: {client:?}");
+        assert!(server.await.expect("server task").is_ok());
+    }
+
+    #[tokio::test]
+    async fn additional_directories_are_canonicalized_and_deduplicated() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let workspace_path = workspace
+            .path()
+            .canonicalize()
+            .expect("canonical workspace");
+        let additional = tempfile::tempdir().expect("additional directory");
+        let additional = additional.path().to_path_buf();
+        #[cfg(unix)]
+        let alias = {
+            let alias = workspace.path().join("additional-link");
+            std::os::unix::fs::symlink(&additional, &alias).expect("directory alias");
+            alias
+        };
+        #[cfg(not(unix))]
+        let alias = additional.clone();
+
+        let roots = convert_additional_directories(
+            vec![
+                workspace_path.clone(),
+                additional.clone(),
+                alias,
+                additional.clone(),
+            ],
+            &workspace_path,
+        )
+        .await
+        .expect("valid additional roots");
+        assert_eq!(roots, [additional.canonicalize().expect("canonical root")]);
+    }
+
+    #[tokio::test]
     async fn channel_prompt_forwards_text_and_resource_links() {
         let workspace = tempfile::tempdir().expect("workspace");
-        let attached_path = workspace.path().join("acp.rs");
+        let additional = tempfile::tempdir().expect("additional directory");
+        let attached_path = additional.path().join("acp.rs");
         std::fs::write(&attached_path, "disk file contents").expect("attached file");
         let expected_path = attached_path
             .canonicalize()
@@ -1041,7 +1227,10 @@ mod tests {
                     .block_task()
                     .await?;
                 let session = connection
-                    .send_request(NewSessionRequest::new(workspace.path()))
+                    .send_request(
+                        NewSessionRequest::new(workspace.path())
+                            .additional_directories(vec![additional.path().to_path_buf()]),
+                    )
                     .block_task()
                     .await?;
                 let response = connection

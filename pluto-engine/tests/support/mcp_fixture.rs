@@ -77,6 +77,24 @@ impl McpFixture {
         })
     }
 
+    pub fn client_stdio_server(&self, name: &str, behaviors: &str) -> serde_json::Value {
+        serde_json::json!({
+            "name": name,
+            "command": "/bin/sh",
+            "args": self.client_stdio_args(name, behaviors),
+            "env": [],
+        })
+    }
+
+    pub fn client_stdio_args(&self, name: &str, behaviors: &str) -> Vec<String> {
+        vec![
+            SCRIPT.to_string(),
+            self.reports.path().display().to_string(),
+            name.to_string(),
+            behaviors.to_string(),
+        ]
+    }
+
     fn path(&self, report: &str) -> PathBuf {
         self.reports.path().join(report)
     }

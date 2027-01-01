@@ -56,6 +56,7 @@ struct ActiveTurn {
 pub struct SessionRuntime {
     session_id: String,
     workspace: PathBuf,
+    extra_read_roots: Vec<PathBuf>,
     runner: Arc<AgentRunner>,
     subagents: Option<pluto_engine::agent::SubagentRuntimeHandle>,
     mcp: McpManager,
@@ -75,6 +76,7 @@ impl SessionRuntime {
     pub async fn start(
         session_id: String,
         workspace: PathBuf,
+        extra_read_roots: Vec<PathBuf>,
         parts: RuntimeParts,
         connection: ConnectionTo<agent_client_protocol::Client>,
         client_can_read_files: bool,
@@ -82,6 +84,7 @@ impl SessionRuntime {
         let session = Arc::new(Self {
             session_id,
             workspace,
+            extra_read_roots,
             runner: Arc::clone(&parts.runner),
             subagents: parts.subagents,
             mcp: parts.mcp.manager,
@@ -191,7 +194,7 @@ impl SessionRuntime {
     }
 
     fn readable_resource_path(&self, uri: &str) -> Result<PathBuf, AcpError> {
-        let path = resolve_resource_path(&self.workspace, uri)?;
+        let path = resolve_resource_path(&self.workspace, &self.extra_read_roots, uri)?;
         if self.runner.execution_context().is_protected(&path) {
             return Err(AcpError::invalid_params()
                 .data(format!("resource link is inside a protected path: {uri:?}")));
@@ -618,7 +621,11 @@ impl SessionRuntime {
     }
 }
 
-fn resolve_resource_path(workspace: &Path, uri: &str) -> Result<PathBuf, AcpError> {
+fn resolve_resource_path(
+    workspace: &Path,
+    extra_read_roots: &[PathBuf],
+    uri: &str,
+) -> Result<PathBuf, AcpError> {
     let parsed = url::Url::parse(uri).map_err(|error| {
         AcpError::invalid_params().data(format!("invalid resource link URI {uri:?}: {error}"))
     })?;
@@ -662,9 +669,12 @@ fn resolve_resource_path(workspace: &Path, uri: &str) -> Result<PathBuf, AcpErro
             })?)
         }
     };
-    if !resolved.starts_with(&workspace) {
+    if !std::iter::once(&workspace)
+        .chain(extra_read_roots.iter())
+        .any(|root| resolved.starts_with(root))
+    {
         return Err(AcpError::invalid_params().data(format!(
-            "resource link is outside the session workspace: {uri:?}"
+            "resource link is outside the session read roots: {uri:?}"
         )));
     }
     Ok(resolved)
@@ -768,6 +778,44 @@ async fn join_or_abort<T>(name: &'static str, handle: Option<JoinHandle<T>>) {
                 tracing::debug!(task = name, %error, "ACP task failed after shutdown abort");
             }
             tracing::debug!(task = name, "aborted task after ACP shutdown timeout");
+        }
+    }
+}
+
+#[cfg(test)]
+mod resource_path_tests {
+    use super::resolve_resource_path;
+    use std::path::PathBuf;
+
+    #[test]
+    fn resource_links_accept_additional_roots_and_reject_symlink_escapes() {
+        let base = tempfile::tempdir().expect("base directory");
+        let workspace = base.path().join("workspace");
+        let extra = base.path().join("extra");
+        let outside = base.path().join("outside");
+        std::fs::create_dir_all(&workspace).expect("workspace directory");
+        std::fs::create_dir_all(&extra).expect("additional directory");
+        std::fs::create_dir_all(&outside).expect("outside directory");
+        std::fs::write(extra.join("inside.txt"), "inside").expect("additional file");
+        std::fs::write(outside.join("secret.txt"), "outside").expect("outside file");
+        let extra = std::fs::canonicalize(extra).expect("canonical additional directory");
+        let workspace = std::fs::canonicalize(workspace).expect("canonical workspace");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.join("secret.txt"), extra.join("escape.txt"))
+            .expect("symlink outside the root");
+
+        let link = url::Url::from_file_path(extra.join("inside.txt")).expect("file URI");
+        let resolved =
+            resolve_resource_path(&workspace, std::slice::from_ref(&extra), link.as_str())
+                .expect("file link in an additional root");
+        assert_eq!(resolved, extra.join("inside.txt"));
+
+        #[cfg(unix)]
+        {
+            let link = url::Url::from_file_path(extra.join("escape.txt")).expect("file URI");
+            let error = resolve_resource_path(&workspace, &[PathBuf::from(&extra)], link.as_str())
+                .expect_err("symlink outside every root");
+            assert!(format!("{error:?}").contains("outside the session read roots"));
         }
     }
 }

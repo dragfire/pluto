@@ -184,10 +184,14 @@ impl AcpClient {
     }
 
     fn new_session(&mut self, workspace: &Path) {
+        self.new_session_with_servers(workspace, Vec::new());
+    }
+
+    fn new_session_with_servers(&mut self, workspace: &Path, mcp_servers: Vec<Value>) {
         self.request(
             1,
             "session/new",
-            json!({ "cwd": workspace, "mcpServers": [] }),
+            json!({ "cwd": workspace, "mcpServers": mcp_servers }),
         );
     }
 
@@ -529,6 +533,92 @@ fn a_signal_ends_an_acp_host_whose_servers_are_starting() {
 }
 
 #[test]
+fn an_acp_client_server_ends_when_the_client_disconnects() {
+    let fixture = McpFixture::new();
+    let mut host = Host::acp(NO_MODEL, "");
+    let mut client = AcpClient::of(&mut host);
+    client.new_session_with_servers(
+        host.workspace.path(),
+        vec![fixture.client_stdio_server("client", "grandchild")],
+    );
+    client.session_id();
+    let processes = ["client.server", "client.grandchild"]
+        .into_iter()
+        .flat_map(|role| fixture.wait_for(role, 1))
+        .collect::<Vec<_>>();
+
+    drop(client.input);
+    host.assert_ends_with(0);
+    assert_gone(&processes);
+    assert_eq!(fixture.processes("client.ended"), processes[..1]);
+}
+
+#[test]
+fn an_acp_client_server_ends_when_the_client_disconnects_during_startup() {
+    let fixture = McpFixture::new();
+    let mut host = Host::acp(NO_MODEL, "");
+    let mut client = AcpClient::of(&mut host);
+    client.new_session_with_servers(
+        host.workspace.path(),
+        vec![fixture.client_stdio_server("client", &format!("silent {STUBBORN}"))],
+    );
+    let processes = ["client.server", "client.grandchild"]
+        .into_iter()
+        .flat_map(|role| fixture.wait_for(role, 1))
+        .collect::<Vec<_>>();
+
+    drop(client.input);
+    host.assert_ends_with(0);
+    processes.iter().for_each(FixtureProcess::wait_for_end);
+}
+
+#[test]
+fn signals_end_acp_client_servers_after_startup() {
+    for_each_signal(|signal| {
+        let model = silent_model();
+        let fixture = McpFixture::new();
+        let mut host = Host::acp(&model.api_base_url(), "");
+        let mut client = AcpClient::of(&mut host);
+        client.new_session_with_servers(
+            host.workspace.path(),
+            vec![fixture.client_stdio_server("client", STUBBORN)],
+        );
+        let session_id = client.session_id();
+        let processes = ["client.server", "client.grandchild"]
+            .into_iter()
+            .flat_map(|role| fixture.wait_for(role, 1))
+            .collect::<Vec<_>>();
+        client.prompt(&session_id);
+        wait_for_a_request(&model);
+
+        host.send(signal);
+        host.assert_ends_with(128 + signal);
+        assert_gone(&processes);
+    });
+}
+
+#[test]
+fn signals_end_acp_client_servers_during_startup() {
+    for_each_signal(|signal| {
+        let fixture = McpFixture::new();
+        let mut host = Host::acp(NO_MODEL, "");
+        let mut client = AcpClient::of(&mut host);
+        client.new_session_with_servers(
+            host.workspace.path(),
+            vec![fixture.client_stdio_server("client", &format!("silent {STUBBORN}"))],
+        );
+        let processes = ["client.server", "client.grandchild"]
+            .into_iter()
+            .flat_map(|role| fixture.wait_for(role, 1))
+            .collect::<Vec<_>>();
+
+        host.send(signal);
+        host.assert_ends_with(128 + signal);
+        processes.iter().for_each(FixtureProcess::wait_for_end);
+    });
+}
+
+#[test]
 fn an_acp_host_that_ignores_a_hangup_ends_with_its_input() {
     let fixture = McpFixture::new();
     let entry = fixture.entry("a", "grandchild", "");
@@ -671,13 +761,13 @@ fn no_log_level_shows_a_secret_of_an_http_server() {
 }
 
 #[test]
-fn without_servers_a_signal_kills_an_acp_host() {
+fn a_signal_ends_an_acp_host_without_servers() {
     for_each_signal(|signal| {
         let mut host = Host::acp(NO_MODEL, "");
         let mut client = AcpClient::of(&mut host);
         client.new_session(host.workspace.path());
         client.session_id();
         host.send(signal);
-        host.assert_is_killed_by(signal);
+        host.assert_ends_with(128 + signal);
     });
 }

@@ -1,5 +1,5 @@
 use super::*;
-use crate::mcp::{McpConfig, McpConfigError};
+use crate::mcp::{McpConfig, McpConfigError, McpLiteralServer};
 
 type Source = (
     McpServerSource,
@@ -39,11 +39,68 @@ fn a_key_in_two_sources_is_rejected_in_both() {
     assert_eq!(
         failures,
         [
-            "MCP server `both` (config.toml, .mcp.json): the name is used in more than one \
-             place, so none of these servers is started"
+            "MCP server `both` (config.toml, .mcp.json): the name is used more than once, so \
+             none of these servers is started"
         ]
     );
     assert_eq!(merge_sources([project, global]), merged);
+}
+
+#[test]
+fn duplicate_client_keys_are_rejected_once_with_one_bounded_name() {
+    let config = McpConfig::default();
+    let first = config
+        .server_from_literal(McpLiteralServer::stdio(
+            "same",
+            "npx",
+            Vec::new(),
+            Vec::new(),
+        ))
+        .unwrap();
+    let second = config
+        .server_from_literal(McpLiteralServer::stdio(
+            "same",
+            "bunx",
+            Vec::new(),
+            Vec::new(),
+        ))
+        .unwrap();
+
+    let merged = merge_sources([(
+        McpServerSource::AcpSession,
+        (vec![first, second], Vec::new()),
+    )]);
+    assert!(merged.servers.is_empty());
+    assert_eq!(merged.failures.len(), 1);
+    assert_eq!(merged.failures[0].reason(), &McpServerError::DuplicateKey);
+    assert_eq!(merged.failures[0].server(), "same");
+}
+
+#[test]
+fn an_original_client_failure_is_replaced_by_one_collision_failure() {
+    let client_failure = McpServerFailure::new_for_key(
+        "client/docs-entry",
+        "docs".parse().unwrap(),
+        [McpServerSource::AcpSession],
+        McpConfigError::InvalidEnvName,
+    );
+    let merged = merge_sources([
+        source(McpServerSource::GlobalConfig, &stdio("docs")),
+        (
+            McpServerSource::AcpSession,
+            (Vec::new(), vec![client_failure]),
+        ),
+    ]);
+    assert!(merged.servers.is_empty());
+    assert_eq!(merged.failures.len(), 1);
+    assert_eq!(merged.failures[0].server(), "client/docs-entry");
+    assert_eq!(merged.failures[0].reason(), &McpServerError::DuplicateKey);
+    assert_eq!(
+        merged.failures[0].sources(),
+        &[McpServerSource::GlobalConfig, McpServerSource::AcpSession]
+            .into_iter()
+            .collect()
+    );
 }
 
 #[test]

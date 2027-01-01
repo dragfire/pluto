@@ -6,7 +6,6 @@ use anyhow::{Context, Result, bail};
 use dotenvy::dotenv;
 use pluto_engine::config::EngineConfig;
 use pluto_engine::history::History;
-use pluto_engine::mcp::McpRuntimeInput;
 
 use super::bootstrap;
 use super::end_signals::EndSignals;
@@ -86,9 +85,7 @@ pub async fn run(args: &[String]) -> Result<i32> {
     let history = Arc::new(History::connect(layout.db()).await?);
     let host_paths = HostPaths::from_home()?;
 
-    // Each session starts them for itself.
-    let mcp = McpRuntimeInput::from(&config.mcp);
-    let end_signals = EndSignals::listen(mcp.starts_servers() || parsed.trust_project_mcp);
+    let end_signals = EndSignals::listen(true);
     let options = pluto_acp::AcpServeOptions {
         config,
         catalog,
@@ -184,12 +181,10 @@ fn print_help() {
     );
     println!();
     println!("Runs the Agent Client Protocol server over stdin/stdout.");
-    println!(
-        "Prompt input accepts text and file resource links. MCP servers come from ~/.pluto/config.toml and each session's cwd/.mcp.json;"
-    );
-    println!(
-        "project servers need --trust-project-mcp for this process. The flag is independent of --yolo. Servers that the client sends and additional directories are unsupported."
-    );
+    println!("Session requests can include stdio or HTTP MCP servers and additional directories.");
+    println!("References such as ${{env:NAME}} in what the client sends are not expanded.");
+    println!("Other MCP servers come from ~/.pluto/config.toml and each session's cwd/.mcp.json.");
+    println!("Those of .mcp.json need --trust-project-mcp, which is independent of --yolo.");
 }
 
 #[cfg(test)]

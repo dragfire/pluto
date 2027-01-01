@@ -1,6 +1,7 @@
 //! Calls of MCP tools through a whole ACP connection, with a real server and a
 //! model that follows a script.
 
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -9,6 +10,7 @@ use agent_client_protocol::schema::v1::{
     ContentBlock, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
     SelectedPermissionOutcome, SessionUpdate, StopReason, TextContent, ToolCallContent, ToolKind,
 };
+use pluto_engine::history::WorkspaceKey;
 use serde_json::{Value, json};
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
@@ -108,6 +110,17 @@ async fn converse(
     cancel: &[Option<&str>],
     answer: impl Fn(&RequestPermissionRequest) -> &'static str + Send + Sync + 'static,
 ) -> Seen {
+    converse_with_session_inputs(options, fixture, cancel, Vec::new(), Vec::new(), answer).await
+}
+
+async fn converse_with_session_inputs(
+    options: AcpServeOptions,
+    fixture: &McpFixture,
+    cancel: &[Option<&str>],
+    mcp_servers: Vec<agent_client_protocol::schema::v1::McpServer>,
+    additional_directories: Vec<PathBuf>,
+    answer: impl Fn(&RequestPermissionRequest) -> &'static str + Send + Sync + 'static,
+) -> Seen {
     let workspace = tempfile::tempdir().unwrap();
     let (server, client) = Channel::duplex();
     let served = tokio::spawn(PlutoAcpAgent::new(options).connect_to(server));
@@ -131,8 +144,10 @@ async fn converse(
             },
             agent_client_protocol::on_receive_request!(),
         )
-        .connect_with(client, async |connection| {
-            let new = NewSessionRequest::new(workspace.path());
+        .connect_with(client, async move |connection| {
+            let new = NewSessionRequest::new(workspace.path())
+                .mcp_servers(mcp_servers)
+                .additional_directories(additional_directories);
             let session = connection.send_request(new).block_task().await?.session_id;
             for report in cancel {
                 let text = ContentBlock::Text(TextContent::new("go"));
@@ -283,6 +298,335 @@ async fn a_failed_server_is_reported_and_the_session_goes_on() {
     let names = tool_names(&requests[0]);
     assert!(names.contains(&TOOL), "{names:?}");
     assert!(!names.iter().any(|name| name.starts_with("mcp__b")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_sse_client_server_is_reported_and_a_good_server_prompt_completes() {
+    let model = model(|_| text_completion_stream("the answer")).await;
+    let fixture = McpFixture::new();
+    let stdio = agent_client_protocol::schema::v1::McpServerStdio::new("a", "/bin/sh")
+        .args(fixture.client_stdio_args("a", ""));
+    let sse = agent_client_protocol::schema::v1::McpServerSse::new("b", "https://example.com/mcp");
+    let options = options(&model, "").await;
+    let seen = converse_with_session_inputs(
+        options,
+        &fixture,
+        &[None],
+        vec![
+            agent_client_protocol::schema::v1::McpServer::Stdio(stdio),
+            agent_client_protocol::schema::v1::McpServer::Sse(sse),
+        ],
+        Vec::new(),
+        |_| "deny",
+    )
+    .await;
+
+    assert_eq!(seen.stops, [StopReason::EndTurn]);
+    let messages = messages(&seen);
+    assert!(
+        messages.contains(
+            "skipped MCP server `b` (ACP client): unsupported transport; use `stdio` or `http`"
+        ),
+        "{messages}"
+    );
+    assert!(messages.contains("the answer"), "{messages}");
+    let requests = requests(&model).await;
+    let names = tool_names(&requests[0]);
+    assert!(names.contains(&TOOL), "{names:?}");
+    assert!(!names.iter().any(|name| name.starts_with("mcp__b")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_server_colliding_with_config_starts_neither_and_prompt_completes() {
+    let model = model(|_| text_completion_stream("the answer")).await;
+    let fixture = McpFixture::new();
+    let client_server = agent_client_protocol::schema::v1::McpServerStdio::new("shared", "/bin/sh")
+        .args(fixture.client_stdio_args("shared", ""));
+    let options = options(&model, &fixture.entry("shared", "", "")).await;
+    let seen = converse_with_session_inputs(
+        options,
+        &fixture,
+        &[None],
+        vec![agent_client_protocol::schema::v1::McpServer::Stdio(
+            client_server,
+        )],
+        Vec::new(),
+        |_| "deny",
+    )
+    .await;
+
+    assert_eq!(seen.stops, [StopReason::EndTurn]);
+    let messages = messages(&seen);
+    assert!(
+        messages.contains("the name is used more than once"),
+        "{messages}"
+    );
+    assert!(messages.contains("the answer"), "{messages}");
+    assert!(fixture.processes("shared").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_server_tool_call_still_asks_for_permission() {
+    let model = model(|request| match tool_results(request).len() {
+        0 => calls(vec![call("client-call", "mcp__client__client", "{}")]),
+        _ => text_completion_stream("done"),
+    })
+    .await;
+    let fixture = McpFixture::new();
+    let stdio = agent_client_protocol::schema::v1::McpServerStdio::new("client", "/bin/sh")
+        .args(fixture.client_stdio_args("client", ""));
+    let options = options(&model, "").await;
+    let seen = converse_with_session_inputs(
+        options,
+        &fixture,
+        &[None],
+        vec![agent_client_protocol::schema::v1::McpServer::Stdio(stdio)],
+        Vec::new(),
+        |_| "allow_once",
+    )
+    .await;
+
+    assert_eq!(seen.stops, [StopReason::EndTurn]);
+    assert_eq!(seen.asked.len(), 1);
+    assert_eq!(
+        seen.asked[0].tool_call.fields.title.as_deref(),
+        Some("Call MCP tool `client` of server `client`")
+    );
+    assert_eq!(fixture.calls("client").len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn additional_root_reads_need_no_question_but_writes_still_ask() {
+    let additional = tempfile::tempdir().unwrap();
+    let read_path = additional.path().join("read.txt");
+    let write_path = additional.path().join("write.txt");
+    std::fs::write(&read_path, "additional read content").unwrap();
+    let read_path = read_path.display().to_string();
+    let write_path = write_path.display().to_string();
+    let model_write_path = write_path.clone();
+    let model = model(move |request| match tool_results(request).len() {
+        0 => calls(vec![call(
+            "read",
+            "read_file",
+            &json!({ "absolute_path": read_path }).to_string(),
+        )]),
+        1 => calls(vec![call(
+            "write",
+            "write_file",
+            &json!({ "absolute_path": model_write_path, "content": "write approved" }).to_string(),
+        )]),
+        _ => text_completion_stream("done"),
+    })
+    .await;
+    let fixture = McpFixture::new();
+    let options = options(&model, "").await;
+    let seen = converse_with_session_inputs(
+        options,
+        &fixture,
+        &[None],
+        Vec::new(),
+        vec![additional.path().to_path_buf()],
+        |_| "allow_once",
+    )
+    .await;
+
+    assert_eq!(seen.stops, [StopReason::EndTurn]);
+    assert_eq!(seen.asked.len(), 1);
+    assert_eq!(
+        seen.asked[0]
+            .tool_call
+            .fields
+            .raw_input
+            .as_ref()
+            .and_then(|value| value["absolute_path"].as_str()),
+        Some(write_path.as_str())
+    );
+    assert_eq!(
+        std::fs::read_to_string(&write_path).unwrap(),
+        "write approved"
+    );
+    let requests = requests(&model).await;
+    assert!(tool_results(&requests[1])[0].contains("additional read content"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_new_and_load_sessions_keep_their_servers_and_read_roots_separate() {
+    let workspace = tempfile::tempdir().unwrap();
+    let alpha_root = tempfile::tempdir().unwrap();
+    let beta_root = tempfile::tempdir().unwrap();
+    let alpha_path = alpha_root.path().join("alpha.txt");
+    let beta_path = beta_root.path().join("beta.txt");
+    std::fs::write(&alpha_path, "ALPHA-ROOT-CONTENT").unwrap();
+    std::fs::write(&beta_path, "BETA-ROOT-CONTENT").unwrap();
+    let alpha_path = alpha_path.display().to_string();
+    let beta_path = beta_path.display().to_string();
+    let model = model(move |request| {
+        let result_count = tool_results(request).len();
+        if result_count >= 2 {
+            return text_completion_stream("done");
+        }
+        let messages = request["messages"].as_array().unwrap();
+        let prompt = messages
+            .iter()
+            .rev()
+            .find(|message| message["role"] == "user")
+            .and_then(|message| message["content"].as_str())
+            .unwrap();
+        let is_alpha = prompt.contains("alpha");
+        let path = match (is_alpha, result_count) {
+            (true, 0) => &alpha_path,
+            (true, _) => &beta_path,
+            (false, 0) => &beta_path,
+            (false, _) => &alpha_path,
+        };
+        calls(vec![call(
+            if result_count == 0 {
+                "read-own"
+            } else {
+                "read-other"
+            },
+            "read_file",
+            &json!({ "absolute_path": path }).to_string(),
+        )])
+    })
+    .await;
+    let fixture = McpFixture::new();
+    let options = options(&model, "").await;
+    options
+        .history
+        .register_session("loaded-beta", &WorkspaceKey::new(workspace.path()))
+        .await
+        .unwrap();
+    options
+        .history
+        .append_message_identified(
+            "loaded-beta",
+            pluto_engine::history::Message {
+                role: pluto_engine::history::Role::User,
+                content: "persisted before load".to_string(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+                reasoning: None,
+                tool_status: None,
+            },
+        )
+        .await
+        .unwrap();
+    let alpha_server = agent_client_protocol::schema::v1::McpServerStdio::new("alpha", "/bin/sh")
+        .args(fixture.client_stdio_args("alpha", ""));
+    let beta_server = agent_client_protocol::schema::v1::McpServerStdio::new("beta", "/bin/sh")
+        .args(fixture.client_stdio_args("beta", ""));
+    let (server, client) = Channel::duplex();
+    let served = tokio::spawn(PlutoAcpAgent::new(options).connect_to(server));
+    let permissions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let permission_count = Arc::clone(&permissions);
+    let client = Client
+        .builder()
+        .on_receive_request(
+            async move |_request: RequestPermissionRequest, responder, _connection| {
+                permission_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                responder.respond(RequestPermissionResponse::new(
+                    RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new("deny")),
+                ))
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .connect_with(client, async move |connection| {
+            let create_alpha = connection
+                .send_request(
+                    NewSessionRequest::new(workspace.path())
+                        .mcp_servers(vec![agent_client_protocol::schema::v1::McpServer::Stdio(
+                            alpha_server,
+                        )])
+                        .additional_directories(vec![alpha_root.path().to_path_buf()]),
+                )
+                .block_task();
+            let load_beta = connection
+                .send_request(
+                    LoadSessionRequest::new("loaded-beta", workspace.path())
+                        .mcp_servers(vec![agent_client_protocol::schema::v1::McpServer::Stdio(
+                            beta_server,
+                        )])
+                        .additional_directories(vec![beta_root.path().to_path_buf()]),
+                )
+                .block_task();
+            let (alpha, beta) = tokio::join!(create_alpha, load_beta);
+            let alpha = alpha?.session_id;
+            beta?;
+            let prompt_alpha = connection
+                .send_request(PromptRequest::new(
+                    alpha,
+                    vec![ContentBlock::Text(TextContent::new("read alpha file"))],
+                ))
+                .block_task();
+            let prompt_beta = connection
+                .send_request(PromptRequest::new(
+                    "loaded-beta",
+                    vec![ContentBlock::Text(TextContent::new("read beta file"))],
+                ))
+                .block_task();
+            let (alpha, beta) = tokio::join!(prompt_alpha, prompt_beta);
+            assert_eq!(alpha?.stop_reason, StopReason::EndTurn);
+            assert_eq!(beta?.stop_reason, StopReason::EndTurn);
+            Ok(())
+        })
+        .await;
+    assert!(client.is_ok(), "ACP client failed: {client:?}");
+    served.await.unwrap().unwrap();
+    assert_eq!(permissions.load(std::sync::atomic::Ordering::Relaxed), 2);
+
+    let requests = requests(&model).await;
+    let for_prompt = |fragment: &str| {
+        requests
+            .iter()
+            .filter(|request| {
+                request["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .rev()
+                    .find(|message| message["role"] == "user")
+                    .and_then(|message| message["content"].as_str())
+                    .is_some_and(|content| content.contains(fragment))
+            })
+            .collect::<Vec<_>>()
+    };
+    let alpha = for_prompt("alpha");
+    let beta = for_prompt("beta");
+    let alpha_tools = alpha
+        .iter()
+        .find(|request| tool_results(request).is_empty())
+        .map(|request| tool_names(request))
+        .unwrap();
+    let beta_tools = beta
+        .iter()
+        .find(|request| tool_results(request).is_empty())
+        .map(|request| tool_names(request))
+        .unwrap();
+    assert!(alpha_tools.contains(&"mcp__alpha__alpha"));
+    assert!(!alpha_tools.contains(&"mcp__beta__beta"));
+    assert!(beta_tools.contains(&"mcp__beta__beta"));
+    assert!(!beta_tools.contains(&"mcp__alpha__alpha"));
+    let alpha_result = alpha
+        .iter()
+        .find(|request| !tool_results(request).is_empty())
+        .map(|request| tool_results(request).join("\n"))
+        .unwrap();
+    let beta_result = beta
+        .iter()
+        .find(|request| !tool_results(request).is_empty())
+        .map(|request| tool_results(request).join("\n"))
+        .unwrap();
+    assert!(
+        alpha_result.contains("ALPHA-ROOT-CONTENT"),
+        "{alpha_result}"
+    );
+    assert!(
+        !alpha_result.contains("BETA-ROOT-CONTENT"),
+        "{alpha_result}"
+    );
+    assert!(beta_result.contains("BETA-ROOT-CONTENT"), "{beta_result}");
+    assert!(!beta_result.contains("ALPHA-ROOT-CONTENT"), "{beta_result}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

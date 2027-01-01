@@ -39,6 +39,7 @@ reply() {
 }
 
 has environment && env >"$dir/$name.environment"
+has arguments && report arguments "$behaviors"
 has directory && pwd -P >"$dir/$name.directory"
 has ignore-term && trap '' TERM
 has report-term && trap 'report_process terminated $$; exit 0' TERM

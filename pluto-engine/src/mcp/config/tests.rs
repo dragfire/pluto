@@ -7,6 +7,7 @@ use crate::mcp::{McpServerError, McpServerSet, merge_sources};
 
 /// Used in no other test: a captured log also holds what runs beside it.
 const SENTINEL: &str = "CONFIG-SENTINEL";
+const CLIENT_SENTINEL: &str = "CLIENT-MCP-SECRET";
 
 fn load(body: &str) -> Result<McpConfig, ConfigError> {
     let dir = tempfile::tempdir().unwrap();
@@ -32,6 +33,57 @@ fn server_named(name: &str, entry: &str) -> Result<McpServerConfig, McpConfigErr
         },
         other => panic!("{other:?}"),
     }
+}
+
+fn literal_stdio(
+    config: &McpConfig,
+    name: &str,
+    command: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> Result<McpServerConfig, McpConfigError> {
+    config.server_from_literal(McpLiteralServer::stdio(
+        name,
+        command,
+        args.iter().map(|value| (*value).to_string()).collect(),
+        env.iter()
+            .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+            .collect(),
+    ))
+}
+
+fn literal_http(
+    config: &McpConfig,
+    name: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+) -> Result<McpServerConfig, McpConfigError> {
+    config.server_from_literal(McpLiteralServer::stream_http(
+        name,
+        url,
+        headers
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+            .collect(),
+    ))
+}
+
+fn assert_client_failure(
+    result: Result<McpServerConfig, McpConfigError>,
+    expected: fn(&McpConfigError) -> bool,
+) {
+    let Err(error) = result else {
+        panic!("the literal input should be refused");
+    };
+    assert!(expected(&error), "{error:?}");
+    let failure = McpServerFailure::new_for_key(
+        "docs",
+        "docs".parse().unwrap(),
+        [McpServerSource::AcpSession],
+        error.clone(),
+    );
+    let shown = format!("{error} {error:?} {failure} {failure:?}");
+    assert!(!shown.contains(CLIENT_SENTINEL), "{shown}");
 }
 
 #[test]
@@ -91,6 +143,243 @@ fn every_key_of_a_stdio_server_is_read() {
     assert_eq!(
         stdio.env()["MODE"],
         ValueSource::Literal("x${env:MY_TOKEN}".into())
+    );
+}
+
+#[test]
+fn literal_server_values_are_not_read_as_config_references() {
+    let reference = "${env:PLUTO_LITERAL_TEST_SECRET}";
+    let stdio = literal_stdio(
+        &McpConfig::default(),
+        "docs",
+        "npx",
+        &[reference],
+        &[("TOKEN", reference)],
+    )
+    .unwrap();
+    assert!(stdio.enabled());
+    assert_eq!(stdio.enabled_tools(), None);
+    assert_eq!(stdio.startup_timeout(), Duration::from_secs(15));
+    assert_eq!(stdio.tool_timeout(), Duration::from_secs(120));
+    let McpTransport::Stdio(stdio_transport) = stdio.transport() else {
+        panic!("{stdio:?}");
+    };
+    assert_eq!(stdio_transport.args()[0].expose(), reference);
+    assert_eq!(
+        stdio_transport.env()["TOKEN"],
+        ValueSource::Literal(reference.into())
+    );
+
+    let url = format!("https://{CLIENT_SENTINEL}.example/mcp?token={reference}");
+    let http = literal_http(
+        &McpConfig::default(),
+        "remote",
+        &url,
+        &[("Authorization", reference)],
+    )
+    .unwrap();
+    let McpTransport::StreamHttp(http_transport) = http.transport() else {
+        panic!("{http:?}");
+    };
+    assert_eq!(http_transport.url.configured, url);
+    assert_eq!(
+        http_transport.headers()["authorization"],
+        ValueSource::Literal(reference.into())
+    );
+
+    let debug = format!("{stdio:?} {http:?}");
+    assert!(!debug.contains(reference), "{debug}");
+    assert!(!debug.contains(CLIENT_SENTINEL), "{debug}");
+}
+
+#[test]
+fn literal_servers_use_the_mcp_section_timeouts() {
+    let config: McpConfig =
+        toml::from_str("startup_timeout_secs = 23\ntool_timeout_secs = 41\n").unwrap();
+    let server = literal_stdio(&config, "docs", "npx", &[], &[]).unwrap();
+    assert_eq!(server.startup_timeout(), Duration::from_secs(23));
+    assert_eq!(server.tool_timeout(), Duration::from_secs(41));
+}
+
+#[test]
+fn literal_servers_apply_the_shared_validation_rules_without_showing_values() {
+    use McpConfigError as E;
+
+    let invalid_stdio = [
+        literal_stdio(&McpConfig::default(), "docs", "run\0secret", &[], &[]),
+        literal_stdio(
+            &McpConfig::default(),
+            "docs",
+            "run",
+            &["secret\0value"],
+            &[],
+        ),
+        literal_stdio(
+            &McpConfig::default(),
+            "docs",
+            "run",
+            &[],
+            &[("TOKEN", "secret\0value")],
+        ),
+    ];
+    assert!(matches!(invalid_stdio[0], Err(E::Nul("command"))));
+    assert!(matches!(invalid_stdio[1], Err(E::Nul("args"))));
+    assert!(matches!(invalid_stdio[2], Err(E::Nul("env"))));
+    assert!(matches!(
+        literal_stdio(&McpConfig::default(), "docs", "bin/run", &[], &[]),
+        Err(E::RelativeCommandPath)
+    ));
+    assert!(matches!(
+        literal_stdio(&McpConfig::default(), "docs", "run", &[], &[("", "value")]),
+        Err(E::InvalidEnvName)
+    ));
+    assert!(matches!(
+        literal_stdio(
+            &McpConfig::default(),
+            "docs",
+            "run",
+            &[],
+            &[("A=B", "value")]
+        ),
+        Err(E::InvalidEnvName)
+    ));
+    assert!(matches!(
+        literal_stdio(
+            &McpConfig::default(),
+            "docs",
+            "run",
+            &[],
+            &[("TOKEN", "first"), ("TOKEN", "second")]
+        ),
+        Err(E::DuplicateEnvName)
+    ));
+
+    assert!(matches!(
+        literal_http(
+            &McpConfig::default(),
+            "remote",
+            "ftp://example.com/mcp",
+            &[]
+        ),
+        Err(E::UnsupportedUrlScheme)
+    ));
+    assert!(matches!(
+        literal_http(&McpConfig::default(), "remote", "not a url", &[]),
+        Err(E::InvalidUrl)
+    ));
+    assert!(matches!(
+        literal_http(
+            &McpConfig::default(),
+            "remote",
+            "http://example.com/mcp",
+            &[("Authorization", "secret-value")]
+        ),
+        Err(E::Unencrypted)
+    ));
+    assert!(
+        literal_http(
+            &McpConfig::default(),
+            "remote",
+            "http://127.0.0.1/mcp",
+            &[("Authorization", "secret-value")]
+        )
+        .is_ok()
+    );
+    assert!(matches!(
+        literal_http(
+            &McpConfig::default(),
+            "remote",
+            "https://example.com/mcp",
+            &[("MCP-SESSION-ID", "secret-value")]
+        ),
+        Err(E::ReservedHeader("mcp-session-id"))
+    ));
+    assert!(matches!(
+        literal_http(
+            &McpConfig::default(),
+            "remote",
+            "https://example.com/mcp",
+            &[("X-Token", "first"), ("x-token", "second")]
+        ),
+        Err(E::DuplicateHeader(_))
+    ));
+    assert!(matches!(
+        literal_http(
+            &McpConfig::default(),
+            "remote",
+            "https://example.com/mcp",
+            &[("X-Token", "bad\nvalue")]
+        ),
+        Err(E::InvalidHeaderValue(_))
+    ));
+
+    let failure = McpServerFailure::new_for_key(
+        "docs",
+        "docs".parse().unwrap(),
+        [McpServerSource::AcpSession],
+        E::Nul("env"),
+    );
+    let shown = format!("{failure} {failure:?}");
+    assert!(!shown.contains("secret"), "{shown}");
+}
+
+#[test]
+fn client_failure_debug_and_report_hide_values_for_each_shared_check() {
+    use McpConfigError as E;
+
+    let input = McpLiteralServer::stdio(
+        "docs",
+        CLIENT_SENTINEL,
+        vec![CLIENT_SENTINEL.to_string()],
+        vec![("TOKEN".to_string(), CLIENT_SENTINEL.to_string())],
+    );
+    assert!(!format!("{input:?}").contains(CLIENT_SENTINEL));
+
+    assert_client_failure(
+        literal_stdio(
+            &McpConfig::default(),
+            "docs",
+            "run",
+            &[],
+            &[("A\0B", CLIENT_SENTINEL)],
+        ),
+        |error| matches!(error, E::InvalidEnvName),
+    );
+    assert_client_failure(
+        literal_http(
+            &McpConfig::default(),
+            "remote",
+            &format!("https://example.com/mcp?token={CLIENT_SENTINEL}\0"),
+            &[],
+        ),
+        |error| matches!(error, E::Nul("url")),
+    );
+    assert_client_failure(
+        literal_http(
+            &McpConfig::default(),
+            "remote",
+            "https://example.com/mcp",
+            &[("X Token", CLIENT_SENTINEL)],
+        ),
+        |error| matches!(error, E::InvalidHeaderName),
+    );
+    assert_client_failure(
+        literal_http(
+            &McpConfig::default(),
+            "remote",
+            "https://example.com/mcp",
+            &[("X-Token", &format!("{CLIENT_SENTINEL}\0value"))],
+        ),
+        |error| matches!(error, E::InvalidHeaderValue(_)),
+    );
+    assert_client_failure(
+        literal_http(
+            &McpConfig::default(),
+            "remote",
+            "https://example.com/mcp",
+            &[("X-Token", CLIENT_SENTINEL), ("x-token", CLIENT_SENTINEL)],
+        ),
+        |error| matches!(error, E::DuplicateHeader(_)),
     );
 }
 
@@ -479,9 +768,11 @@ fn no_secret_reaches_an_error_a_log_or_debug_output() {
 }
 
 #[test]
-fn a_url_is_shown_as_its_origin() {
+fn a_url_hides_user_info_path_and_query_from_display_and_debug_output() {
     let server = server(
-        "transport = \"http\"\nurl = \"https://user:pw@example.com:8443/key/mcp?token=1#x\"\n",
+        &format!(
+            "transport = \"http\"\nurl = \"https://user:{SENTINEL}@example.com:8443/{SENTINEL}/mcp?token={SENTINEL}#x\"\n"
+        ),
     )
     .unwrap();
     let McpTransport::StreamHttp(http) = server.transport() else {
@@ -492,6 +783,8 @@ fn a_url_is_shown_as_its_origin() {
         format!("{:?}", http.url()),
         "ServerUrl(https://example.com:8443)"
     );
+    assert!(!http.url().to_string().contains(SENTINEL));
+    assert!(!format!("{:?}", http.url()).contains(SENTINEL));
 }
 
 #[test]

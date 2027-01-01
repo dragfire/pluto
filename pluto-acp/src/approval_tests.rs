@@ -206,9 +206,15 @@ async fn answer_with(reason: ApprovalReason, option_id: &'static str) -> Answere
             let root = root.clone();
             let task_connection = connection.clone();
             connection.spawn(async move {
-                let session =
-                    SessionRuntime::start(SESSION.to_string(), root, parts, task_connection, false)
-                        .await;
+                let session = SessionRuntime::start(
+                    SESSION.to_string(),
+                    root,
+                    Vec::new(),
+                    parts,
+                    task_connection,
+                    false,
+                )
+                .await;
                 let end = session
                     .begin_prompt("go".to_string(), responder.cancellation())
                     .await?

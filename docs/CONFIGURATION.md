@@ -568,7 +568,48 @@ A name has 1 to 32 letters, digits, `_`, or `-`.
 Pluto supports the protocol versions 2024-11-05, 2025-03-26, 2025-06-18, and
 2025-11-25. Pluto reads global servers from this file. It also reads
 `<workspace>/.mcp.json` for the current session. It does not search parent or
-child folders. ACP clients cannot send servers in this version.
+child folders. ACP clients may also send servers and additional directories in
+`session/new` and `session/load`; see [ACP session inputs](#acp-session-inputs).
+
+### ACP session inputs
+
+An ACP request's `mcpServers` and `additionalDirectories` apply only to the
+session that request creates or loads. `session/load` uses the directories and
+servers in its own request. Pluto does not remember them from an earlier
+session.
+
+Client MCP values are literal. `${env:NAME}` in a command argument, environment
+value, URL, or header is passed as those characters; Pluto does not expand it.
+Client servers use the `[mcp]` startup and tool timeout values, and
+`[mcp].enabled = false` disables them. All tools of a usable client server are
+enabled.
+
+ACP accepts stdio and Streamable HTTP servers. Pluto skips an entry when it:
+
+- uses SSE or another unsupported transport;
+- has a non-UTF-8 command or a relative command path with a separator;
+- contains NULs, invalid environment or header names/values, or duplicate
+  environment or header names;
+- sets a reserved header;
+- uses a URL other than HTTP(S); or
+- sends credentials to a non-local server over unencrypted HTTP.
+
+Other entries in the request still start and the failure is reported. An
+absolute command path or a bare command such as `npx` is accepted.
+
+A server name that already follows the `[A-Za-z0-9_-]{1,32}` namespace grammar
+is used unchanged. Other names are normalized to a short safe prefix plus a
+SHA-256 suffix. If two client names normalize to one key, neither starts. A key
+used by `config.toml`, `.mcp.json`, or the client request is rejected in every
+source that uses it.
+
+Each additional directory must be an absolute path to an existing folder. Pluto
+canonicalizes them, removes duplicates and the workspace root, then adds them
+to that session's read roots. Reading, listing, and searching those folders
+needs no question. Writes still ask for external-write approval. Protected roots
+and credential files keep the same rules as `[access].extra_read_roots`. A file
+link into an additional directory is accepted only when its canonical target
+stays inside an allowed root.
 
 ### Project `.mcp.json`
 

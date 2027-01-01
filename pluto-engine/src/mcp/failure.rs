@@ -68,7 +68,7 @@ pub enum McpServerError {
     Config(#[from] McpConfigError),
     #[error("{0}")]
     ProjectFile(&'static str),
-    #[error("the name is used in more than one place, so none of these servers is started")]
+    #[error("the name is used more than once, so none of these servers is started")]
     DuplicateKey,
     #[error("the `{0}` transport is not supported yet")]
     UnsupportedTransport(McpTransportKind),
@@ -90,6 +90,7 @@ pub enum McpServerError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpServerFailure {
     server: String,
+    key: Option<NamespaceId>,
     sources: BTreeSet<McpServerSource>,
     transport: Option<McpTransportKind>,
     reason: McpServerError,
@@ -105,6 +106,23 @@ impl McpServerFailure {
     ) -> Self {
         Self {
             server: visible_excerpt(server, MAX_SHOWN_NAME_BYTES),
+            key: server.parse().ok(),
+            sources: sources.into_iter().collect(),
+            transport: None,
+            reason: reason.into(),
+        }
+    }
+
+    /// Keeps a visible client name while merging collisions by its checked key.
+    pub(super) fn new_for_key(
+        server: &str,
+        key: NamespaceId,
+        sources: impl IntoIterator<Item = McpServerSource>,
+        reason: impl Into<McpServerError>,
+    ) -> Self {
+        Self {
+            server: visible_excerpt(server, MAX_SHOWN_NAME_BYTES),
+            key: Some(key),
             sources: sources.into_iter().collect(),
             transport: None,
             reason: reason.into(),
@@ -118,6 +136,11 @@ impl McpServerFailure {
 
     pub fn server(&self) -> &str {
         &self.server
+    }
+
+    /// The checked key of this entry, if it could be determined.
+    pub(super) fn key(&self) -> Option<&NamespaceId> {
+        self.key.as_ref()
     }
 
     /// `None` if the entry does not say, or if there is more than one entry.

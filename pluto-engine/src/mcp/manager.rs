@@ -16,8 +16,9 @@ use super::rmcp_client::{connect_http, connect_streams};
 use super::secrets::KnownSecrets;
 use super::{
     EnvVarName, HttpServer, McpConfig, McpConnection, McpError, McpFingerprintError,
-    McpProjectConfig, McpServerConfig, McpServerError, McpServerFailure, McpServerSet,
-    McpServerSource, McpSession, McpTransport, McpTransportKind, StdioServer, merge_sources,
+    McpLiteralServer, McpProjectConfig, McpServerConfig, McpServerError, McpServerFailure,
+    McpServerSet, McpServerSource, McpSession, McpTransport, McpTransportKind, StdioServer,
+    merge_sources,
 };
 use crate::credentials::SecretString;
 use crate::tools::NamespaceId;
@@ -62,55 +63,21 @@ impl McpRuntimeInput {
         project: McpProjectConfig,
         approved: impl IntoIterator<Item = (String, String)>,
     ) -> Result<Self, McpFingerprintError> {
-        let approved: BTreeSet<_> = approved.into_iter().collect();
-        let (global_servers, global_failures) = config.servers();
-        let all = merge_sources([
-            (
-                McpServerSource::GlobalConfig,
-                (global_servers, global_failures),
-            ),
-            (
-                McpServerSource::ProjectFile,
-                (project.servers().to_vec(), project.failures().to_vec()),
-            ),
-        ]);
-        let mut servers = Vec::new();
-        let mut untrusted = Vec::new();
-        let mut named_variables = config.named_variables();
-        for (source, server) in all.servers {
-            match source {
-                McpServerSource::GlobalConfig => servers.push((source, server)),
-                McpServerSource::ProjectFile => {
-                    let name = server.key().as_str().to_string();
-                    let fingerprint = server.trust_fingerprint()?;
-                    let is_approved = approved.contains(&(name.clone(), fingerprint));
-                    if is_approved {
-                        named_variables.extend(server.named_variables());
-                    }
-                    if is_approved || !server.enabled() {
-                        servers.push((source, server));
-                    } else {
-                        untrusted.push(UntrustedServer {
-                            name,
-                            transport: server.transport().kind(),
-                        });
-                    }
-                }
-                McpServerSource::AcpSession => {
-                    named_variables.extend(server.named_variables());
-                    servers.push((source, server));
-                }
-            }
+        Self::builder(config, approved)
+            .with_project(project)
+            .build()
+    }
+
+    pub fn builder(
+        config: &McpConfig,
+        approved: impl IntoIterator<Item = (String, String)>,
+    ) -> McpRuntimeInputBuilder<'_> {
+        McpRuntimeInputBuilder {
+            config,
+            project: None,
+            approved: approved.into_iter().collect(),
+            session_servers: Vec::new(),
         }
-        Ok(Self {
-            enabled: config.enabled,
-            servers: McpServerSet {
-                servers,
-                failures: all.failures,
-            },
-            named_variables,
-            untrusted,
-        })
     }
 
     /// Restricts this input without overriding a disabled MCP configuration.
@@ -161,6 +128,100 @@ impl McpRuntimeInput {
                 count - NAMED
             )),
         }
+    }
+}
+
+#[derive(Debug)]
+pub struct McpRuntimeInputBuilder<'a> {
+    config: &'a McpConfig,
+    project: Option<McpProjectConfig>,
+    approved: BTreeSet<(String, String)>,
+    session_servers: Vec<McpLiteralServer>,
+}
+
+impl McpRuntimeInputBuilder<'_> {
+    pub fn with_project(mut self, project: McpProjectConfig) -> Self {
+        self.project = Some(project);
+        self
+    }
+
+    pub fn with_session_servers(
+        mut self,
+        servers: impl IntoIterator<Item = McpLiteralServer>,
+    ) -> Self {
+        self.session_servers.extend(servers);
+        self
+    }
+
+    pub fn build(self) -> Result<McpRuntimeInput, McpFingerprintError> {
+        let project = self.project.unwrap_or_default();
+        let (global_servers, global_failures) = self.config.servers();
+        let mut session_servers = Vec::new();
+        let mut session_failures = Vec::new();
+        for candidate in self.session_servers {
+            let name = candidate.name().to_string();
+            let key = candidate.key().clone();
+            match self.config.server_from_literal(candidate) {
+                Ok(server) => session_servers.push(server),
+                Err(reason) => session_failures.push(McpServerFailure::new_for_key(
+                    &name,
+                    key,
+                    [McpServerSource::AcpSession],
+                    reason,
+                )),
+            }
+        }
+        let all = merge_sources([
+            (
+                McpServerSource::GlobalConfig,
+                (global_servers, global_failures),
+            ),
+            (
+                McpServerSource::ProjectFile,
+                (project.servers().to_vec(), project.failures().to_vec()),
+            ),
+            (
+                McpServerSource::AcpSession,
+                (session_servers, session_failures),
+            ),
+        ]);
+        let mut servers = Vec::new();
+        let mut untrusted = Vec::new();
+        let mut named_variables = self.config.named_variables();
+        for (source, server) in all.servers {
+            match source {
+                McpServerSource::GlobalConfig => servers.push((source, server)),
+                McpServerSource::ProjectFile => {
+                    let name = server.key().as_str().to_string();
+                    let fingerprint = server.trust_fingerprint()?;
+                    let is_approved = self.approved.contains(&(name.clone(), fingerprint));
+                    if is_approved {
+                        named_variables.extend(server.named_variables());
+                    }
+                    if is_approved || !server.enabled() {
+                        servers.push((source, server));
+                    } else {
+                        untrusted.push(UntrustedServer {
+                            name,
+                            transport: server.transport().kind(),
+                        });
+                    }
+                }
+                McpServerSource::AcpSession => {
+                    named_variables.extend(server.named_variables());
+                    servers.push((source, server));
+                }
+            }
+        }
+        Ok(McpRuntimeInput {
+            enabled: self.config.enabled,
+            servers: McpServerSet {
+                servers,
+                failures: all.failures,
+            },
+            named_variables,
+            untrusted,
+        })
     }
 }
 

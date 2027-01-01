@@ -589,7 +589,8 @@ record, and attach no `AGENTS.md`.
 
 ## Tools of MCP servers
 
-A tool of a server in [`[mcp]`](CONFIGURATION.md#mcp) is called
+A tool of a server from [`[mcp]`](CONFIGURATION.md#mcp), `.mcp.json`, or an ACP
+session request is called
 `mcp__<server>__<tool>`. Characters that model providers refuse become `_`, and a
 name over 64 bytes is cut and ends in a digest. If a name is already taken, the
 tool is left out with a warning. The set of tools stays the same for the whole
@@ -795,12 +796,11 @@ an absolute path to the installed Pluto binary:
 For a checkout under development, use `"command": "cargo"` and
 `"args": ["run", "--quiet", "-p", "pluto-cli", "--", "acp"]` instead.
 Configure the provider and credentials in Pluto's `~/.pluto/config.toml`; Zed
-does not supply the model configuration. Pluto v1 accepts text prompts and file
-resource links, plus empty MCP/additional-directory lists. File links are read
-through Zed when its `fs.readTextFile` capability is available, with a
-workspace-local fallback. MCP servers come from
-[`[mcp]`](CONFIGURATION.md#mcp) in Pluto's own configuration. Leave Zed MCP
-forwarding disabled for this entry until Pluto advertises that capability.
+does not supply the model configuration. Zed can forward stdio and HTTP MCP
+servers and additional directories to Pluto; text prompts and file links into
+the workspace or additional directories also work. Enable Zed's MCP forwarding
+to send those session inputs; see [ACP session inputs](CONFIGURATION.md#acp-session-inputs)
+for the supported values and their behavior.
 
 Smoke-test the connection by selecting `pluto` in Zed's agent panel, opening a
 project, and sending a short prompt. A tool requiring host access should show

@@ -25,6 +25,7 @@ use crate::visible::visible_excerpt;
 const DEFAULT_TOOL_TIMEOUT_SECS: u64 = 120;
 const DEFAULT_STARTUP_TIMEOUT_SECS: u64 = 15;
 const MAX_SHOWN_KEY_BYTES: usize = 128;
+const MAX_SHOWN_NAME_BYTES: usize = 128;
 
 /// Headers that the protocol itself sets.
 const RESERVED_HEADERS: [&str; 4] = [
@@ -142,6 +143,12 @@ pub enum McpConfigError {
     Nul(&'static str),
     #[error("`env` contains an invalid variable name")]
     InvalidEnvName,
+    #[error("`env` contains a duplicate variable name")]
+    DuplicateEnvName,
+    #[error("a relative command path must not include a path separator")]
+    RelativeCommandPath,
+    #[error("the command path is not valid UTF-8")]
+    NonUtf8Command,
     #[error("`url` is not a valid URL")]
     InvalidUrl,
     #[error("`url` must start with `http://` or `https://`")]
@@ -166,15 +173,120 @@ pub enum McpConfigError {
     Unencrypted,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpLiteralServerError {
+    UnsupportedTransport,
+    NonUtf8Command,
+}
+
 /// One checked server entry. Its `Debug` output holds no secret.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpServerConfig {
     key: NamespaceId,
+    display_name: String,
     transport: McpTransport,
     enabled: bool,
     enabled_tools: Option<BTreeSet<String>>,
     startup_timeout: Duration,
     tool_timeout: Duration,
+}
+
+/// A server whose environment and header values are already literal text.
+///
+/// The display name is bounded and made visible when the input is created.
+#[derive(Clone, PartialEq, Eq)]
+pub struct McpLiteralServer {
+    name: String,
+    key: NamespaceId,
+    transport: LiteralTransport,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum LiteralTransport {
+    Stdio {
+        command: String,
+        args: Vec<String>,
+        env: Vec<(String, String)>,
+    },
+    StreamHttp {
+        url: String,
+        headers: Vec<(String, String)>,
+    },
+    Unsupported(McpLiteralServerError),
+}
+
+impl fmt::Debug for McpLiteralServer {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let transport = match &self.transport {
+            LiteralTransport::Stdio { .. } => "stdio",
+            LiteralTransport::StreamHttp { .. } => "http",
+            LiteralTransport::Unsupported(_) => "unsupported",
+        };
+        formatter
+            .debug_struct("McpLiteralServer")
+            .field("name", &self.name)
+            .field("key", &self.key)
+            .field("transport", &transport)
+            .finish()
+    }
+}
+
+impl McpLiteralServer {
+    /// Creates a stdio candidate with literal environment values.
+    pub fn stdio(
+        name: impl AsRef<str>,
+        command: impl Into<String>,
+        args: Vec<String>,
+        env: Vec<(String, String)>,
+    ) -> Self {
+        let raw_name = name.as_ref();
+        Self {
+            name: visible_excerpt(raw_name, MAX_SHOWN_NAME_BYTES),
+            key: NamespaceId::for_client_name(raw_name),
+            transport: LiteralTransport::Stdio {
+                command: command.into(),
+                args,
+                env,
+            },
+        }
+    }
+
+    /// Creates an HTTP candidate with literal header values.
+    pub fn stream_http(
+        name: impl AsRef<str>,
+        url: impl Into<String>,
+        headers: Vec<(String, String)>,
+    ) -> Self {
+        let raw_name = name.as_ref();
+        Self {
+            name: visible_excerpt(raw_name, MAX_SHOWN_NAME_BYTES),
+            key: NamespaceId::for_client_name(raw_name),
+            transport: LiteralTransport::StreamHttp {
+                url: url.into(),
+                headers,
+            },
+        }
+    }
+
+    /// Creates a client candidate that cannot use a supported transport.
+    pub fn unsupported(name: impl AsRef<str>, reason: McpLiteralServerError) -> Self {
+        let raw_name = name.as_ref();
+        Self {
+            name: visible_excerpt(raw_name, MAX_SHOWN_NAME_BYTES),
+            key: NamespaceId::for_client_name(raw_name),
+            transport: LiteralTransport::Unsupported(reason),
+        }
+    }
+
+    /// The bounded, visible name used in reports.
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The checked namespace under which the tools will be registered.
+    pub(crate) fn key(&self) -> &NamespaceId {
+        &self.key
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -286,13 +398,20 @@ impl McpConfig {
 
         self.checked_server(
             name,
+            name.parse()?,
             ServerFields {
                 transport,
                 command,
                 args,
-                env,
+                env: env
+                    .into_iter()
+                    .map(|(name, value)| (name, ValueInput::Configured(value)))
+                    .collect(),
                 url,
-                headers,
+                headers: headers
+                    .into_iter()
+                    .map(|(name, value)| (name, ValueInput::Configured(value)))
+                    .collect(),
                 enabled,
                 enabled_tools,
                 startup_timeout,
@@ -381,13 +500,20 @@ impl McpConfig {
 
         self.checked_server(
             name,
+            name.parse()?,
             ServerFields {
                 transport: Some(transport.to_string()),
                 command,
                 args,
-                env,
+                env: env
+                    .into_iter()
+                    .map(|(name, value)| (name, ValueInput::Configured(value)))
+                    .collect(),
                 url,
-                headers,
+                headers: headers
+                    .into_iter()
+                    .map(|(name, value)| (name, ValueInput::Configured(value)))
+                    .collect(),
                 enabled,
                 enabled_tools,
                 startup_timeout,
@@ -399,6 +525,7 @@ impl McpConfig {
     fn checked_server(
         &self,
         name: &str,
+        key: NamespaceId,
         fields: ServerFields,
     ) -> Result<McpServerConfig, McpConfigError> {
         let ServerFields {
@@ -413,7 +540,6 @@ impl McpConfig {
             startup_timeout,
             tool_timeout,
         } = fields;
-        let key = name.parse()?;
         let kind: McpTransportKind = transport
             .ok_or(McpConfigError::Missing("transport"))?
             .parse()?;
@@ -442,12 +568,80 @@ impl McpConfig {
         };
         Ok(McpServerConfig {
             key,
+            display_name: visible_excerpt(name, MAX_SHOWN_NAME_BYTES),
             transport,
             enabled: enabled.unwrap_or(true),
             enabled_tools,
             startup_timeout,
             tool_timeout,
         })
+    }
+
+    /// Checks one server whose environment and header values are literal text.
+    pub(crate) fn server_from_literal(
+        &self,
+        server: McpLiteralServer,
+    ) -> Result<McpServerConfig, McpConfigError> {
+        self.validate().map_err(|error| match error {
+            McpSettingsError::ZeroTimeout(name) => McpConfigError::ZeroTimeout(name),
+        })?;
+        let McpLiteralServer {
+            name,
+            key,
+            transport,
+        } = server;
+        let (kind, command, args, env, url, headers) = match transport {
+            LiteralTransport::Stdio { command, args, env } => {
+                if !std::path::Path::new(&command).is_absolute() && command.contains(['/', '\\']) {
+                    return Err(McpConfigError::RelativeCommandPath);
+                }
+                (
+                    McpTransportKind::Stdio,
+                    Some(command),
+                    args,
+                    env.into_iter()
+                        .map(|(name, value)| (name, ValueInput::Literal(value)))
+                        .collect(),
+                    None,
+                    Vec::new(),
+                )
+            }
+            LiteralTransport::StreamHttp { url, headers } => (
+                McpTransportKind::StreamHttp,
+                None,
+                Vec::new(),
+                Vec::new(),
+                Some(url),
+                headers
+                    .into_iter()
+                    .map(|(name, value)| (name, ValueInput::Literal(value)))
+                    .collect(),
+            ),
+            LiteralTransport::Unsupported(reason) => {
+                return Err(match reason {
+                    McpLiteralServerError::UnsupportedTransport => {
+                        McpConfigError::UnsupportedProjectTransport
+                    }
+                    McpLiteralServerError::NonUtf8Command => McpConfigError::NonUtf8Command,
+                });
+            }
+        };
+        self.checked_server(
+            &name,
+            key,
+            ServerFields {
+                transport: Some(kind.to_string()),
+                command,
+                args,
+                env,
+                url,
+                headers,
+                enabled: Some(true),
+                enabled_tools: None,
+                startup_timeout: Duration::from_secs(self.startup_timeout_secs),
+                tool_timeout: Duration::from_secs(self.tool_timeout_secs),
+            },
+        )
     }
 }
 
@@ -572,13 +766,35 @@ struct ServerFields {
     transport: Option<String>,
     command: Option<String>,
     args: Vec<String>,
-    env: BTreeMap<String, String>,
+    env: Vec<(String, ValueInput)>,
     url: Option<String>,
-    headers: BTreeMap<String, String>,
+    headers: Vec<(String, ValueInput)>,
     enabled: Option<bool>,
     enabled_tools: Option<BTreeSet<String>>,
     startup_timeout: Duration,
     tool_timeout: Duration,
+}
+
+enum ValueInput {
+    Configured(String),
+    Literal(String),
+}
+
+impl ValueInput {
+    fn env_source(self) -> ValueSource {
+        match self {
+            Self::Configured(value) => ValueSource::from_config(value),
+            Self::Literal(value) => ValueSource::Literal(value.into()),
+        }
+    }
+
+    fn header_source(self, name: &str) -> Result<ValueSource, McpConfigError> {
+        match self {
+            Self::Configured(value) => ValueSource::from_header_config(value)
+                .ok_or_else(|| McpConfigError::InvalidReference(name.to_string())),
+            Self::Literal(value) => Ok(ValueSource::Literal(value.into())),
+        }
+    }
 }
 
 impl Entry {
@@ -613,9 +829,14 @@ impl Entry {
 }
 
 impl McpServerConfig {
+    pub(super) fn display_name(&self) -> &str {
+        &self.display_name
+    }
+
     pub fn trust_fingerprint(&self) -> Result<String, McpFingerprintError> {
         let McpServerConfig {
             key,
+            display_name: _,
             transport,
             enabled: _,
             enabled_tools,
@@ -749,7 +970,7 @@ impl StdioServer {
     fn new(
         command: String,
         args: Vec<String>,
-        env: BTreeMap<String, String>,
+        env: Vec<(String, ValueInput)>,
     ) -> Result<Self, McpConfigError> {
         if command.is_empty() {
             return Err(McpConfigError::Empty("command"));
@@ -757,25 +978,30 @@ impl StdioServer {
         for (key, has_nul) in [
             ("command", command.contains('\0')),
             ("args", args.iter().any(|arg| arg.contains('\0'))),
-            ("env", env.values().any(|value| value.contains('\0'))),
+            (
+                "env",
+                env.iter().any(|(_, value)| {
+                    matches!(value, ValueInput::Configured(value) | ValueInput::Literal(value) if value.contains('\0'))
+                }),
+            ),
         ] {
             if has_nul {
                 return Err(McpConfigError::Nul(key));
             }
         }
-        if env
-            .keys()
-            .any(|name| name.is_empty() || name.contains(['=', '\0']))
-        {
-            return Err(McpConfigError::InvalidEnvName);
+        let mut checked_env = BTreeMap::new();
+        for (name, value) in env {
+            if name.is_empty() || name.contains(['=', '\0']) {
+                return Err(McpConfigError::InvalidEnvName);
+            }
+            if checked_env.insert(name, value.env_source()).is_some() {
+                return Err(McpConfigError::DuplicateEnvName);
+            }
         }
         Ok(Self {
             command,
             args: args.into_iter().map(SecretString::from).collect(),
-            env: env
-                .into_iter()
-                .map(|(name, value)| (name, ValueSource::from_config(value)))
-                .collect(),
+            env: checked_env,
         })
     }
 
@@ -793,7 +1019,7 @@ impl StdioServer {
 }
 
 impl HttpServer {
-    fn new(url: &str, configured: BTreeMap<String, String>) -> Result<Self, McpConfigError> {
+    fn new(url: &str, configured: Vec<(String, ValueInput)>) -> Result<Self, McpConfigError> {
         if url.contains('\0') {
             return Err(McpConfigError::Nul("url"));
         }
@@ -813,8 +1039,7 @@ impl HttpServer {
             if let Some(reserved) = RESERVED_HEADERS.iter().find(|reserved| **reserved == name) {
                 return Err(McpConfigError::ReservedHeader(reserved));
             }
-            let value = ValueSource::from_header_config(value)
-                .ok_or_else(|| McpConfigError::InvalidReference(name.clone()))?;
+            let value = value.header_source(&name)?;
             if value
                 .written_text()
                 .any(|text| HeaderValue::from_str(text).is_err())
@@ -906,7 +1131,7 @@ impl ServerUrl {
     }
 }
 
-/// Scheme, host, and port. Hosted servers also put keys into the path.
+/// A URL that may contain credentials or other client-supplied data.
 impl fmt::Display for ServerUrl {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(&self.parsed.origin().ascii_serialization())

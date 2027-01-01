@@ -51,35 +51,65 @@ pub fn merge_sources(
     >,
 ) -> McpServerSet {
     let mut merged = McpServerSet::default();
-    let mut used_by: BTreeMap<NamespaceId, BTreeSet<McpServerSource>> = BTreeMap::new();
+    let mut used_by: BTreeMap<NamespaceId, BTreeMap<McpServerSource, usize>> = BTreeMap::new();
+    let mut display_names: BTreeMap<NamespaceId, BTreeSet<String>> = BTreeMap::new();
     for (source, (servers, failures)) in sources {
-        let failed = failures
-            .iter()
-            .filter_map(|failure| failure.server().parse().ok());
-        for key in servers
-            .iter()
-            .map(|server| server.key().clone())
-            .chain(failed)
-        {
-            used_by.entry(key).or_default().insert(source);
+        for server in &servers {
+            let key = server.key().clone();
+            *used_by
+                .entry(key.clone())
+                .or_default()
+                .entry(source)
+                .or_default() += 1;
+            display_names
+                .entry(key)
+                .or_default()
+                .insert(server.display_name().to_string());
+        }
+        for failure in &failures {
+            if let Some(key) = failure.key() {
+                *used_by
+                    .entry(key.clone())
+                    .or_default()
+                    .entry(source)
+                    .or_default() += 1;
+                display_names
+                    .entry(key.clone())
+                    .or_default()
+                    .insert(failure.server().to_string());
+            }
         }
         merged
             .servers
             .extend(servers.into_iter().map(|server| (source, server)));
         merged.failures.extend(failures);
     }
-    used_by.retain(|_, sources| sources.len() > 1);
+    used_by.retain(|_, sources| sources.values().sum::<usize>() > 1);
+    let conflicts = used_by;
 
     merged
         .servers
-        .retain(|(_, server)| !used_by.contains_key(server.key()));
+        .retain(|(_, server)| !conflicts.contains_key(server.key()));
     merged
         .servers
         .sort_by(|(_, left), (_, right)| left.key().cmp(right.key()));
     merged
         .failures
-        .extend(used_by.into_iter().map(|(key, sources)| {
-            McpServerFailure::new(key.as_str(), sources, McpServerError::DuplicateKey)
+        .retain(|failure| !failure.key().is_some_and(|key| conflicts.contains_key(key)));
+    merged
+        .failures
+        .extend(conflicts.into_iter().map(|(key, sources)| {
+            let name = display_names
+                .get(&key)
+                .and_then(|names| names.first())
+                .cloned()
+                .unwrap_or_else(|| key.to_string());
+            McpServerFailure::new_for_key(
+                &name,
+                key,
+                sources.into_keys(),
+                McpServerError::DuplicateKey,
+            )
         }));
     merged.failures.sort_by(|left, right| {
         (left.server(), left.sources()).cmp(&(right.server(), right.sources()))

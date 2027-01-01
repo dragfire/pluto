@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::schema::v1::{HttpHeader, McpServerStdio};
 use agent_client_protocol::{Channel, Lines};
 use futures::channel::mpsc;
 use futures::{SinkExt, StreamExt};
@@ -13,6 +14,7 @@ use tokio::task::JoinHandle;
 
 use super::*;
 use crate::mcp_fixture::{FixtureProcess, McpFixture};
+use crate::mcp_http::{HttpFixture, Server as HttpServer};
 use crate::tests::test_options;
 
 /// Far less than the startup timeout of the servers here.
@@ -64,11 +66,195 @@ async fn started(fixture: &McpFixture, role: &str) -> Vec<FixtureProcess> {
     fixture.processes(role)
 }
 
+async fn http_started(fixture: &HttpFixture, method: &str, count: usize) {
+    let started = async {
+        while fixture.received(method).len() < count {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(SOON, started)
+        .await
+        .expect("HTTP MCP server did not receive the request");
+}
+
 fn assert_gone(processes: &[FixtureProcess]) {
     assert!(!processes.is_empty());
     for process in processes {
         assert!(!process.is_alive(), "{process:?} is alive");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_stdio_env_and_arguments_reach_the_server_literally() {
+    assert!(std::env::var_os("HOME").is_some());
+    let fixture = McpFixture::new();
+    let workspace = tempfile::tempdir().unwrap();
+    let mut args = fixture.client_stdio_args("literal", "environment arguments");
+    args.push("${env:HOME}".to_string());
+    let stdio = McpServerStdio::new("literal", "/bin/sh")
+        .args(args)
+        .env(vec![agent_client_protocol::schema::v1::EnvVariable::new(
+            "MCP_LITERAL_PROBE",
+            "${env:HOME}",
+        )]);
+    let (served, client) = serve_over_channel(options("").await);
+    let run = Client
+        .builder()
+        .connect_with(client, async |connection| {
+            connection
+                .send_request(
+                    NewSessionRequest::new(workspace.path())
+                        .mcp_servers(vec![McpServer::Stdio(stdio)]),
+                )
+                .block_task()
+                .await?;
+            let environment = async {
+                while fixture.report("literal.environment").is_none() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            tokio::time::timeout(SOON, environment)
+                .await
+                .expect("stdio server did not report its environment");
+            let environment = fixture.report("literal.environment").unwrap();
+            assert!(
+                environment
+                    .lines()
+                    .any(|line| line == "MCP_LITERAL_PROBE=${env:HOME}"),
+                "{environment}"
+            );
+            let arguments_seen = async {
+                while fixture.report("literal.arguments").is_none() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            tokio::time::timeout(SOON, arguments_seen)
+                .await
+                .expect("stdio server did not report its arguments");
+            let arguments = fixture.report("literal.arguments").unwrap();
+            assert!(arguments.contains("${env:HOME}"), "{arguments}");
+            Ok(())
+        })
+        .await;
+    assert!(run.is_ok(), "ACP client failed: {run:?}");
+    ended(served).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_http_url_and_header_reach_the_server_literally() {
+    let workspace = tempfile::tempdir().unwrap();
+    let fixture = HttpFixture::serving(HttpServer::default());
+    let url = format!("{}?literal=${{env:HOME}}", fixture.url());
+    let http = agent_client_protocol::schema::v1::McpServerHttp::new("literal-http", url)
+        .headers(vec![HttpHeader::new("X-Literal", "${env:HOME}")]);
+    let (served, client) = serve_over_channel(options("").await);
+    let run = Client
+        .builder()
+        .connect_with(client, async |connection| {
+            connection
+                .send_request(
+                    NewSessionRequest::new(workspace.path())
+                        .mcp_servers(vec![McpServer::Http(http)]),
+                )
+                .block_task()
+                .await?;
+            http_started(&fixture, "initialize", 1).await;
+            let request = fixture.received("initialize").remove(0);
+            let parsed = url::Url::parse(&format!("http://localhost{}", request.path))
+                .expect("fixture request path");
+            let value = parsed
+                .query_pairs()
+                .find(|(name, _)| name == "literal")
+                .map(|(_, value)| value.into_owned());
+            assert_eq!(value.as_deref(), Some("${env:HOME}"));
+            assert_eq!(request.header("x-literal"), Some("${env:HOME}"));
+            Ok(())
+        })
+        .await;
+    assert!(run.is_ok(), "ACP client failed: {run:?}");
+    ended(served).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_stdio_and_http_servers_start_for_new_and_load_requests() {
+    let fixture = McpFixture::new();
+    let http = HttpFixture::serving(HttpServer::default());
+    let workspace = tempfile::tempdir().unwrap();
+    let options = options("").await;
+    for session_id in ["load-stdio", "load-http"] {
+        options
+            .history
+            .register_session(session_id, &WorkspaceKey::new(workspace.path()))
+            .await
+            .unwrap();
+        options
+            .history
+            .append_message_identified(
+                session_id,
+                Message {
+                    role: Role::User,
+                    content: "persisted".to_string(),
+                    tool_call_id: None,
+                    tool_calls: Vec::new(),
+                    reasoning: None,
+                    tool_status: None,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let (served, client) = serve_over_channel(options);
+    let run = Client
+        .builder()
+        .connect_with(client, async |connection| {
+            let stdio = |name: &str| {
+                McpServer::Stdio(
+                    McpServerStdio::new(name, "/bin/sh").args(fixture.client_stdio_args(name, "")),
+                )
+            };
+            let http_server = |name: &str| {
+                McpServer::Http(agent_client_protocol::schema::v1::McpServerHttp::new(
+                    name,
+                    http.url(),
+                ))
+            };
+            connection
+                .send_request(
+                    NewSessionRequest::new(workspace.path()).mcp_servers(vec![stdio("new-stdio")]),
+                )
+                .block_task()
+                .await?;
+            connection
+                .send_request(
+                    LoadSessionRequest::new("load-stdio", workspace.path())
+                        .mcp_servers(vec![stdio("load-stdio")]),
+                )
+                .block_task()
+                .await?;
+            connection
+                .send_request(
+                    NewSessionRequest::new(workspace.path())
+                        .mcp_servers(vec![http_server("new-http")]),
+                )
+                .block_task()
+                .await?;
+            connection
+                .send_request(
+                    LoadSessionRequest::new("load-http", workspace.path())
+                        .mcp_servers(vec![http_server("load-http")]),
+                )
+                .block_task()
+                .await?;
+            started(&fixture, "new-stdio.server").await;
+            started(&fixture, "load-stdio.server").await;
+            http_started(&http, "initialize", 2).await;
+            Ok(())
+        })
+        .await;
+    assert!(run.is_ok(), "ACP client failed: {run:?}");
+    ended(served).await.unwrap();
+    assert_gone(&fixture.processes("new-stdio.server"));
+    assert_gone(&fixture.processes("load-stdio.server"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -164,7 +350,10 @@ async fn a_shutdown_waits_for_a_session_that_is_still_starting() {
         ending.store(true, Ordering::Release);
         Ok(())
     };
-    state.run_session_start(start).await.unwrap();
+    state
+        .run_session_start(Vec::new(), move |_| start)
+        .await
+        .unwrap();
     assert!(!has_ended.load(Ordering::Acquire));
     state.shutdown().await;
     assert!(has_ended.load(Ordering::Acquire));

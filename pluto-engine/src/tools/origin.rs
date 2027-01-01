@@ -1,6 +1,7 @@
 use std::fmt;
 use std::str::FromStr;
 
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 /// What the exposed name of every namespaced tool starts with.
@@ -29,6 +30,32 @@ pub struct NamespaceId(String);
 
 impl NamespaceId {
     pub const MAX_BYTES: usize = 32;
+
+    pub(crate) fn for_client_name(name: &str) -> Self {
+        if let Ok(namespace) = name.parse() {
+            return namespace;
+        }
+
+        let mut normalized: String = name
+            .chars()
+            .map(|character| {
+                if character.is_ascii_alphanumeric() || matches!(character, '_' | '-') {
+                    character
+                } else {
+                    '_'
+                }
+            })
+            .take(20)
+            .collect();
+        if normalized.is_empty() {
+            normalized.push_str("srv");
+        }
+        let digest = Sha256::digest(name.as_bytes());
+        let digest = format!("{digest:x}");
+        normalized.push('-');
+        normalized.push_str(&digest[..8]);
+        Self(normalized)
+    }
 
     pub fn as_str(&self) -> &str {
         &self.0
@@ -98,6 +125,27 @@ mod tests {
         assert_eq!(
             NamespaceId::from_str("n".repeat(33).as_str()),
             Err(NamespaceIdError::TooLong(33))
+        );
+    }
+
+    #[test]
+    fn client_names_keep_valid_names_and_hash_normalized_names() {
+        assert_eq!(NamespaceId::for_client_name("docs").as_str(), "docs");
+        assert_eq!(
+            NamespaceId::for_client_name("two names").as_str(),
+            "two_names-88aa5d56"
+        );
+        assert_eq!(
+            NamespaceId::for_client_name("two.names").as_str(),
+            "two_names-f915d8e0"
+        );
+        assert_eq!(NamespaceId::for_client_name("🎨").as_str(), "_-dbb0dbc0");
+        assert_eq!(NamespaceId::for_client_name("").as_str(), "srv-e3b0c442");
+        let long_name = format!("{}{}", "x".repeat(24), "y".repeat(10));
+        let digest = format!("{:x}", Sha256::digest(long_name.as_bytes()));
+        assert_eq!(
+            NamespaceId::for_client_name(&long_name).as_str(),
+            format!("{}-{}", "x".repeat(20), &digest[..8])
         );
     }
 }

@@ -2,9 +2,15 @@
 
 ## Status
 
-**Phases 1 to 6 and slice 7.1 are implemented.** Slice 7.1 has no `/mcp trust` and
-no `/mcp revoke`: the prompt before a session approves, and deleting an entry
-under `mcp_project_trust` in `state.toml` withdraws.
+**All phases are implemented.** Two slices differ from the text below:
+
+- 7.1 has no `/mcp trust` and no `/mcp revoke`: the prompt before a session
+  approves, and deleting an entry under `mcp_project_trust` in `state.toml`
+  withdraws.
+- 7.2 leaves out an unusable server of an ACP client and reports it, where the
+  plan refuses the session. It keeps a client's server name that is valid, and
+  takes a command without a path, such as `npx`.
+
 This plan defines the approved design and implementation gates. The `rmcp`
 3.17.1 and ACP schema 1.5.0 adapter details were checked against their pinned
 source. The path policy applies in the TUI, `pluto run`, and ACP. The

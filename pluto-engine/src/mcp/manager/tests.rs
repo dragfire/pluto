@@ -5,7 +5,7 @@ use std::time::Instant as StdInstant;
 use serde_json::Map;
 
 use super::*;
-use crate::mcp::{McpCallResult, McpResultBlock, McpServerState, is_library_log};
+use crate::mcp::{McpCallResult, McpConfigError, McpResultBlock, McpServerState, is_library_log};
 use crate::mcp_fixture::{FixtureProcess, McpFixture, link_shell, runtime_input};
 
 mod over_http;
@@ -19,6 +19,91 @@ const LESS_THAN_A_GRACE: Duration = Duration::from_millis(1500);
 
 fn servers(entries: &[String]) -> McpServerSet {
     runtime_input(&entries.concat()).servers
+}
+
+#[test]
+fn one_bad_client_server_keeps_good_session_servers_admitted() {
+    let workspace = tempfile::tempdir().unwrap();
+    let config = McpConfig::default();
+    let project = McpProjectConfig::read(workspace.path(), &config);
+    let session_servers = vec![
+        McpLiteralServer::stdio("good", "npx", Vec::new(), Vec::new()),
+        McpLiteralServer::stdio("bad", "relative/path", Vec::new(), Vec::new()),
+    ];
+    let input = McpRuntimeInput::builder(&config, Vec::new())
+        .with_project(project)
+        .with_session_servers(session_servers)
+        .build()
+        .unwrap();
+
+    assert!(input.starts_servers());
+    assert_eq!(input.servers.servers.len(), 1);
+    assert_eq!(input.servers.servers[0].0, McpServerSource::AcpSession);
+    assert_eq!(input.servers.servers[0].1.key().as_str(), "good");
+    assert_eq!(input.servers.failures.len(), 1);
+    assert_eq!(input.servers.failures[0].server(), "bad");
+    assert_eq!(
+        input.servers.failures[0].sources(),
+        &std::collections::BTreeSet::from([McpServerSource::AcpSession])
+    );
+    assert_eq!(
+        input.servers.failures[0].reason(),
+        &McpServerError::Config(McpConfigError::RelativeCommandPath)
+    );
+    assert_eq!(input.untrusted_project_servers().count(), 0);
+}
+
+#[test]
+fn disabled_mcp_config_disables_client_server_candidates() {
+    let workspace = tempfile::tempdir().unwrap();
+    let config: McpConfig = toml::from_str("enabled = false\n").unwrap();
+    let project = McpProjectConfig::read(workspace.path(), &config);
+    let input = McpRuntimeInput::builder(&config, Vec::new())
+        .with_project(project)
+        .with_session_servers(vec![McpLiteralServer::stdio(
+            "docs",
+            "npx",
+            Vec::new(),
+            Vec::new(),
+        )])
+        .build()
+        .unwrap();
+    assert!(!input.starts_servers());
+}
+
+#[test]
+fn client_server_admission_is_independent_of_builder_step_order() {
+    let config: McpConfig =
+        toml::from_str("[servers.docs]\ntransport = \"stdio\"\ncommand = \"npx\"\n").unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let project = McpProjectConfig::read(workspace.path(), &config);
+    let client_servers = || {
+        vec![McpLiteralServer::stdio(
+            "docs",
+            "bunx",
+            Vec::new(),
+            Vec::new(),
+        )]
+    };
+
+    let project_then_client = McpRuntimeInput::builder(&config, Vec::new())
+        .with_project(project.clone())
+        .with_session_servers(client_servers())
+        .build()
+        .unwrap();
+    let client_then_project = McpRuntimeInput::builder(&config, Vec::new())
+        .with_session_servers(client_servers())
+        .with_project(project)
+        .build()
+        .unwrap();
+
+    assert_eq!(project_then_client.servers, client_then_project.servers);
+    assert!(!project_then_client.starts_servers());
+    assert_eq!(project_then_client.servers.failures.len(), 1);
+    assert_eq!(
+        project_then_client.servers.failures[0].reason(),
+        &McpServerError::DuplicateKey
+    );
 }
 
 fn user() -> UserEnvironment {

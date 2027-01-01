@@ -31,14 +31,17 @@ use async_trait::async_trait;
 use serde_json::{Map, Value};
 
 pub use config::{
-    HttpServer, McpConfig, McpConfigError, McpFingerprintError, McpServerConfig, McpSettingsError,
-    McpTransport, McpTransportKind, ServerUrl, StdioServer,
+    HttpServer, McpConfig, McpConfigError, McpFingerprintError, McpLiteralServer,
+    McpLiteralServerError, McpServerConfig, McpSettingsError, McpTransport, McpTransportKind,
+    ServerUrl, StdioServer,
 };
 pub use discovery::{McpToolList, McpToolSpec, PartialList};
 pub use failure::{
     McpError, McpServerError, McpServerFailure, McpToolError, McpToolFailure, SchemaError,
 };
-pub use manager::{McpManager, McpRuntime, McpRuntimeInput, McpServerSession};
+pub use manager::{
+    McpManager, McpRuntime, McpRuntimeInput, McpRuntimeInputBuilder, McpServerSession,
+};
 pub use names::{NamedMcpTool, exposed_tool_name, name_tools};
 pub use project::McpProjectConfig;
 pub use rmcp_client::is_library_log;

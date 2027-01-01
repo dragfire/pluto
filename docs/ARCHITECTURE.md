@@ -435,7 +435,8 @@ results show it in full. A result for an external file attaches no nested
 ```text
 config.toml [mcp] ─────┐
                        ├─> McpRuntimeInput ─> McpRuntime::start ─> McpRuntime
-.mcp.json + approval ──┘    (host, admission)     (runtime.rs)       │
+.mcp.json + approval ──┤    (host, admission)     (runtime.rs)       │
+ACP client servers ────┘                                              │
                                                                        ▼
 ToolRegistry <── tools::mcp::register <── name_tools (fixed order, no name twice)
 ```
@@ -452,8 +453,9 @@ ToolRegistry <── tools::mcp::register <── name_tools (fixed order, no na
   stream on which a server sends by itself. Only the forgotten session closes the
   connection. The library MUST NOT set up a new session after a 404: it would
   send the failed message again.
-- Configuration readers make `ValueSource` references. Values supplied by an
-  ACP client stay literal.
+- Configuration readers make `ValueSource` references. What an ACP client sends
+  comes in as `McpLiteralServer` and MUST stay literal. It belongs to one session
+  and MUST NOT be stored on the shared `AcpServeOptions`.
 - `tools/mcp.rs` makes a `Tool` of each listed tool. Its origin is the namespace
   of the server, so `ToolFilter` and `child_tools` need no rule for MCP.
 - The host reads the workspace-root `.mcp.json` once per session. The engine
@@ -1039,23 +1041,19 @@ JSON-RPC errors. Tool approval requests carry the exact retained call arguments
 and the options in the call's `ApprovalOffer`. An unknown option denies the
 call, and an option the call was not offered refuses it.
 
-The implementation advertises durable `session/load`, text prompt blocks, and
-file resource links, with no support for MCP servers or additional directories
-that the client sends. Images, audio, embedded resources, such MCP servers, and
-additional roots are rejected with `InvalidParams` rather than silently ignored.
-Each session starts servers from the user's `config.toml`. Project servers
-come from that session's workspace-root `.mcp.json` and need a matching
-approval. ACP's `--trust-project-mcp` flag admits all valid project entries
-for the process; ACP client-supplied servers remain unsupported.
+The implementation advertises durable `session/load`, HTTP MCP, and additional
+directories. See [ACP session inputs](CONFIGURATION.md#acp-session-inputs) for
+the supported request values and their behavior.
 
 A file resource link is resolved
 against the canonical session `cwd`; when the client advertises
 `fs.readTextFile`, Pluto requests the content from the client first so unsaved
-editor buffers are visible, then falls back to the workspace file if that
-request fails. Other resource URI schemes are rejected. Pluto's built-in tools
-still operate directly within the canonical session `cwd`. ACP transcript
-resume is supported across processes; in-flight provider/tool work is
-reconciled as interrupted and never resumed implicitly.
+editor buffers are visible, then falls back to a local file within the
+workspace or an additional read root if that request fails. Other resource URI
+schemes are rejected. Pluto's built-in tools use the session path policy, with
+additional roots available to read, list, and search. ACP transcript resume is
+supported across processes; in-flight provider/tool work is reconciled as
+interrupted and never resumed implicitly.
 
 On boot, persisted `AwaitingLlm`, `AwaitingApproval`, or `ExecutingTools` state is stale because no task survives the old process. Startup reconciles it idempotently with `ProcessEnded` before transcript restoration, restores partial reasoning/content and cancelled tools, and starts the actor in editable `Idle`. It never implicitly restarts provider or tool work. Graceful shutdown uses the same reconciliation path.
 

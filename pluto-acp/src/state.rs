@@ -1,4 +1,5 @@
 use std::collections::{HashMap, hash_map::Entry};
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -9,7 +10,7 @@ pub(crate) use pluto_engine::history::SubagentPageEntry as SubagentReplayEntry;
 use pluto_engine::history::{
     IdentifiedHistoryEntry, MAX_SUBAGENT_PAGE_SIZE, SessionSelector, WorkspaceKey,
 };
-use pluto_engine::mcp::{McpProjectConfig, McpRuntimeInput};
+use pluto_engine::mcp::{McpLiteralServer, McpProjectConfig, McpRuntimeInput};
 use pluto_engine::runtime::{self, RuntimeOptions};
 use pluto_engine::tools::subagent::{DelegationCapability, DelegationSupport};
 use tokio_util::sync::CancellationToken;
@@ -103,10 +104,12 @@ impl AcpState {
         }
     }
 
-    pub async fn create_session(
+    pub(crate) async fn create_session(
         &self,
         session_id: String,
         cwd: PathBuf,
+        session_mcp: Vec<McpLiteralServer>,
+        extra_read_roots: Vec<PathBuf>,
         connection: ConnectionTo<agent_client_protocol::Client>,
     ) -> Result<Arc<SessionRuntime>, AcpError> {
         let mut reservation = self.reserve_session(&session_id)?;
@@ -120,10 +123,13 @@ impl AcpState {
             .await
             .map_err(internal_error)?;
         let client_can_read_files = self.client_can_read_files().await;
-        let parts = self.build_runtime(cwd.clone()).await?;
+        let parts = self
+            .build_runtime(cwd.clone(), session_mcp, extra_read_roots.clone())
+            .await?;
         let session = SessionRuntime::start(
             session_id.clone(),
             cwd,
+            extra_read_roots,
             parts,
             connection,
             client_can_read_files,
@@ -141,6 +147,8 @@ impl AcpState {
         &self,
         session_id: String,
         cwd: PathBuf,
+        session_mcp: Vec<McpLiteralServer>,
+        extra_read_roots: Vec<PathBuf>,
         connection: ConnectionTo<agent_client_protocol::Client>,
     ) -> Result<(Arc<SessionRuntime>, SessionReplay), AcpError> {
         // Reserve first. `History::resume` reconciles stale active state, so
@@ -198,10 +206,13 @@ impl AcpState {
         // provider discovery and context lookup can await, and one slow load
         // must not prevent another session from accepting a prompt.
         let client_can_read_files = self.client_can_read_files().await;
-        let parts = self.build_runtime(cwd.clone()).await?;
+        let parts = self
+            .build_runtime(cwd.clone(), session_mcp, extra_read_roots.clone())
+            .await?;
         let session = SessionRuntime::start(
             session_id.clone(),
             cwd,
+            extra_read_roots,
             parts,
             connection,
             client_can_read_files,
@@ -247,12 +258,20 @@ impl AcpState {
     /// With MCP servers that can take as long as their startup timeout. The
     /// connection handles nothing else until a handler returns, so the start
     /// then runs beside it.
-    pub(crate) async fn run_session_start(
+    pub(crate) async fn run_session_start<F, Fut>(
         &self,
-        start: impl Future<Output = Result<(), AcpError>> + Send + 'static,
-    ) -> Result<(), AcpError> {
+        session_servers: Vec<McpLiteralServer>,
+        start: F,
+    ) -> Result<(), AcpError>
+    where
+        F: FnOnce(Vec<McpLiteralServer>) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(), AcpError>> + Send + 'static,
+    {
+        let has_client_servers = !session_servers.is_empty();
+        let start = start(session_servers);
         if !McpRuntimeInput::from(&self.options.config.mcp).starts_servers()
             && !self.options.trust_project_mcp
+            && !has_client_servers
         {
             return start.await;
         }
@@ -334,6 +353,8 @@ impl AcpState {
     async fn build_runtime(
         &self,
         workspace: PathBuf,
+        session_mcp: Vec<McpLiteralServer>,
+        extra_read_roots: Vec<PathBuf>,
     ) -> Result<pluto_engine::runtime::RuntimeParts, AcpError> {
         let project = McpProjectConfig::read(&workspace, &self.options.config.mcp);
         let approved = if self.options.trust_project_mcp {
@@ -350,7 +371,10 @@ impl AcpState {
         } else {
             Vec::new()
         };
-        let mcp = McpRuntimeInput::with_project(&self.options.config.mcp, project, approved)
+        let mcp = McpRuntimeInput::builder(&self.options.config.mcp, approved)
+            .with_project(project)
+            .with_session_servers(session_mcp)
+            .build()
             .map_err(internal_error)?;
         let options = RuntimeOptions::new(
             Arc::clone(&self.options.history),
@@ -364,6 +388,7 @@ impl AcpState {
         .with_models(self.options.models.clone())
         .with_credentials(self.options.credentials.clone())
         .with_protected_roots(self.options.protected_roots.clone())
+        .with_extra_read_roots(extra_read_roots)
         .with_prompt_sources(self.options.prompt_sources.clone())
         // The option names carry the scope: see `external_files`.
         .with_approval_prompts(ApprovalPrompts::Interactive {
@@ -444,7 +469,7 @@ mod tests {
             config.access.enabled_external_approvals = enabled;
             let runtime = state(config, auto_approve)
                 .await
-                .build_runtime(workspace.path().to_path_buf())
+                .build_runtime(workspace.path().to_path_buf(), Vec::new(), Vec::new())
                 .await
                 .expect("ACP runtime");
             let expected = if enabled {
@@ -465,7 +490,7 @@ mod tests {
         let workspace = tempfile::tempdir().expect("workspace");
         let state = state(pluto_engine::config::EngineConfig::default(), false).await;
         let runtime = state
-            .build_runtime(workspace.path().to_path_buf())
+            .build_runtime(workspace.path().to_path_buf(), Vec::new(), Vec::new())
             .await
             .expect("ACP runtime");
         assert_eq!(
@@ -475,5 +500,33 @@ mod tests {
             }
         );
         assert!(runtime.subagents.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_client_server_uses_background_startup_without_configured_servers() {
+        let state = state(pluto_engine::config::EngineConfig::default(), false).await;
+        let (release, waiting) = tokio::sync::oneshot::channel();
+        let completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mark_completed = Arc::clone(&completed);
+        let start = async move {
+            waiting
+                .await
+                .map_err(|error| AcpError::internal_error().data(error.to_string()))?;
+            mark_completed.store(true, std::sync::atomic::Ordering::Release);
+            Ok(())
+        };
+        let server = McpLiteralServer::stdio("session", "/bin/true", Vec::new(), Vec::new());
+
+        tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            state.run_session_start(vec![server], move |_| start),
+        )
+        .await
+        .expect("client MCP startup must run in the background")
+        .expect("session start dispatch");
+        assert!(!completed.load(std::sync::atomic::Ordering::Acquire));
+        release.send(()).expect("startup receiver is still waiting");
+        state.shutdown().await;
+        assert!(completed.load(std::sync::atomic::Ordering::Acquire));
     }
 }
