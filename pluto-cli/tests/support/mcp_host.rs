@@ -95,10 +95,11 @@ pub fn assert_terminal_status(home: &IsolatedHome, expected: &str) {
     assert_eq!(last["status"], expected, "{last}");
 }
 
-/// The status that Pluto wanted to end with. `None` if it was killed.
+/// The status that Pluto wanted to end with. `None` if it was killed, or has
+/// created the file but not yet written to it.
 pub fn returned_code(home: &Path) -> Option<i32> {
     let code = std::fs::read_to_string(home.join("code")).ok()?;
-    Some(code.parse().unwrap())
+    (!code.is_empty()).then(|| code.parse().unwrap())
 }
 
 /// Fails if the host has ended.

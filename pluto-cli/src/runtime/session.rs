@@ -492,10 +492,8 @@ mod tests {
             committed.exists(),
             "shutdown returned before the mutation committed"
         );
-        assert!(
-            worker.is_finished(),
-            "shutdown returned while a mutation worker was still running"
-        );
+        // The drain can see the end of the work before the handle does.
+        worker.await.expect("the commit worker");
         assert_eq!(report.mutations, MutationDrain::Settled);
         // The abort still happened and is still reported — the drain does not
         // launder it into a clean shutdown.
@@ -528,7 +526,8 @@ mod tests {
             committed.exists(),
             "shutdown returned before the mutation committed"
         );
-        assert!(worker.is_finished());
+        // The drain can see the end of the work before the handle does.
+        worker.await.expect("the commit worker");
         assert_eq!(report.tasks[0].path, ShutdownPath::AlreadyFinished);
         assert_eq!(report.mutations, MutationDrain::Settled);
         assert!(report.all_clean());
