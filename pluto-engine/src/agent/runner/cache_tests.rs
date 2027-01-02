@@ -13,7 +13,9 @@ use crate::context::{ContextAssembler, message_bytes};
 use crate::history::History;
 use crate::instructions::runner_tests::{Harness, Step, Workspace};
 use crate::providers::{StopReason, StreamEvent, TokenUsage};
-use crate::store::{Message, Role, assert_extends, first_divergence, msg_bytes};
+use crate::store::{
+    Message, Role, assert_extends, first_divergence, flatten_identified, msg_bytes,
+};
 
 /// The request without its trailing plan message, and that message.
 fn split_plan(request: &[Message]) -> (&[Message], Option<&str>) {
@@ -49,7 +51,7 @@ fn assert_keys_sorted(value: &Value) {
 fn stubs(request: &[Message]) -> usize {
     request
         .iter()
-        .filter(|message| message.content.contains("elided to fit the request budget"))
+        .filter(|message| message.content.contains("cleared to fit"))
         .count()
 }
 
@@ -263,11 +265,18 @@ async fn trimmed_session(turns: usize) -> Trimmed {
                 .collect();
             harness.turn(steps).await;
         }
-        runs.push(harness.requests());
+        let identified = flatten_identified(
+            harness
+                .history
+                .load_identified_entries("nested-session")
+                .await
+                .unwrap(),
+        );
+        runs.push((harness.requests(), identified));
         harness.shutdown().await;
     }
-    let requests = runs.pop().unwrap();
-    let untrimmed = runs.pop().unwrap();
+    let (requests, _) = runs.pop().unwrap();
+    let (untrimmed, identified) = runs.pop().unwrap();
     assert_append_only(&untrimmed);
     assert_eq!(requests.len(), untrimmed.len());
 
@@ -281,12 +290,21 @@ async fn trimmed_session(turns: usize) -> Trimmed {
             let system = whole.remove(0);
             let total: usize = whole.iter().map(message_bytes).sum();
             steps.push(total.saturating_sub(BUDGET).div_ceil(BUDGET / 2));
+            let identified_request = identified[..whole.len()].to_vec();
+            assert_eq!(
+                identified_request
+                    .iter()
+                    .map(|entry| entry.message.clone())
+                    .collect::<Vec<_>>(),
+                whole,
+                "request {index} against its durable rows"
+            );
             let prepared = ContextAssembler {
                 system_message: &system.content,
                 budget: Some(BUDGET),
                 plan: None,
             }
-            .assemble(whole);
+            .assemble_identified(identified_request, 0, true);
             assert_extends(
                 &prepared.messages,
                 request,
@@ -435,12 +453,19 @@ async fn plan_edits_leave_the_trim_budget_of_a_trimmed_session_alone() {
         )
         .await;
         harness.turn(steps()).await;
-        runs.push(harness.requests());
+        let identified = flatten_identified(
+            harness
+                .history
+                .load_identified_entries("nested-session")
+                .await
+                .unwrap(),
+        );
+        runs.push((harness.requests(), identified));
         seen_events = std::mem::take(&mut harness.seen_events);
         harness.shutdown().await;
     }
-    let trimmed = runs.pop().unwrap();
-    let whole = runs.pop().unwrap();
+    let (trimmed, _) = runs.pop().unwrap();
+    let (whole, identified) = runs.pop().unwrap();
 
     let snapshots: Vec<_> = seen_events
         .iter()
@@ -468,12 +493,21 @@ async fn plan_edits_leave_the_trim_budget_of_a_trimmed_session_alone() {
     for (index, (request, whole)) in trimmed.iter().zip(&whole).enumerate() {
         let (request, _) = split_plan(request);
         let (whole, _) = split_plan(whole);
+        let identified_request = identified[..whole.len() - 1].to_vec();
+        assert_eq!(
+            identified_request
+                .iter()
+                .map(|entry| entry.message.clone())
+                .collect::<Vec<_>>(),
+            whole[1..],
+            "untrimmed request {index} against its durable rows"
+        );
         let expected = ContextAssembler {
             system_message: &whole[0].content,
             budget: Some(sizing.trim_budget_bytes),
             plan: None,
         }
-        .assemble(whole[1..].to_vec());
+        .assemble_identified(identified_request, 0, true);
         assert_eq!(request, expected.messages, "request {index}");
         engaged += usize::from(expected.touched() > 0);
     }

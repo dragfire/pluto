@@ -1,14 +1,16 @@
 # Pluto Tools Reference
 
-All built-in tools are registered by `pluto_engine::tools::build_registry`,
-except the [skill tools](#load_skill), which exist only when a skill loaded.
+The base built-in tools are registered by `pluto_engine::tools::build_registry`.
+`recall_result` is added by runtime construction because it needs the session's
+history store. The [skill tools](#load_skill) exist only when a skill loaded;
 [MCP servers](#tools-of-mcp-servers) add tools of their own.
 Built-in agents have code-defined access: `build` receives every tool, while
-`plan` receives `read_file`, `list_directory`, and `search_files` (and none of
-the shell, skill, or MCP tools). Custom agents select tools with their
-`tools = "all" | "none" | [...]` setting. In a tool-name list, naming `"bash"`
-also allows its companions `bash_output` and `bash_kill`; each companion can
-also be named alone without `"bash"`.
+`plan` receives `read_file`, `list_directory`, `search_files`, and
+`recall_result` (and none of the shell, skill, or MCP tools). Custom agents
+select tools with their `tools = "all" | "none" | [...]` setting, and child
+agents receive only tools allowed by their own filter. In a tool-name list,
+naming `"bash"` also allows its companions `bash_output` and `bash_kill`; each
+companion can also be named alone without `"bash"`.
 
 A successful `read_file`, `write_file`, or `edit_file` (including a preview) may
 have nested `AGENTS.md` files appended to the result the model reads. The UI
@@ -34,6 +36,32 @@ record the full-file digest in a per-session ledger keyed by canonical path;
 truncated reads do not. Edits and appends carry a record forward only when it
 matches the bytes they started from. The ledger only gates overwrites by
 `write_file`.
+
+## `recall_result`
+
+Reads a stored tool result from the session making the call. `ref` is the
+result row's reference, `r` followed by its numeric row id, such as `r1842`;
+provider call ids are not references. The tool takes no session argument and
+fails when there is no tool invocation context. A malformed reference, a
+missing row, a row from another session, and a row that is not a tool result
+all produce the same `no such result in this session` error. Store failures
+remain distinct.
+
+The response identifies the reference and tool, gives the total result size,
+and says that it is text from the time of the call and files may have changed
+since. Long results are returned in pages that fit `max_output_bytes`, including
+the response header, next-offset line, and any untrusted-content wrapper. Pass
+the number after `Next offset:` as the `offset` for the next page. Offsets count
+characters, and a page never splits one. Joining the pages reproduces the stored
+text. If the stored text holds MCP or web-search content, every page is inside a
+marker with its original source. Text in which such a block is surrounded by
+other words, such as an MCP error, is escaped and marked as a whole when it does
+not fit on one page.
+
+`recall_result` does not execute the original tool again, reread a file, attach
+current nested `AGENTS.md` files, or record a file read, digest, or artifact. It
+needs no approval. Recalling a file result does not count as reading that file
+for a later `write_file` overwrite.
 
 ## `list_directory`
 

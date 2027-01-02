@@ -80,6 +80,7 @@ impl AgentRunner {
                         ))
                     })?;
                 let spec = this.spec();
+                let recall_result_available = this.recall_result_available();
                 let plan = this.execution_context.plan_handle().for_prompt();
                 let mode = this.compaction_mode();
                 let RequestFrame {
@@ -151,7 +152,7 @@ impl AgentRunner {
                 };
                 let active_pressure_bytes = history
                     .iter()
-                    .map(message_bytes)
+                    .map(|identified| message_bytes(&identified.message))
                     .sum::<usize>()
                     .saturating_add(overhead_bytes);
                 let context_limit_tokens = automatic_sizing
@@ -222,26 +223,19 @@ impl AgentRunner {
                     budget,
                     plan,
                 };
-                let prepared = if history_snapshot.protected_prefix_len == 0 {
-                    assembler.assemble(history)
-                } else {
-                    assembler.assemble_with_protected_prefix(
-                        history,
-                        history_snapshot.protected_prefix_len,
-                    )
-                };
+                let prepared = assembler.assemble_identified(
+                    history,
+                    history_snapshot.protected_prefix_len,
+                    recall_result_available,
+                );
                 let assembled_request_bytes = prepared
                     .messages
                     .iter()
                     .map(message_bytes)
                     .sum::<usize>()
                     .saturating_add(schema_bytes);
-                // The elided calls are no longer in the conversation, so
-                // whatever they established has to stop being answered for —
-                // otherwise a stub says "re-run the call" and the re-run
-                // answers from state the model can no longer see. Which calls
-                // that matters for is a tools-layer question; the runner only
-                // ever hands over an id.
+                // The model can no longer see these results, so nothing they
+                // established may still be answered for.
                 for call_id in &prepared.invalidated_calls {
                     this.forget_call(call_id);
                 }

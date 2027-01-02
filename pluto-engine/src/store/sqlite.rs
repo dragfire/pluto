@@ -17,13 +17,14 @@ use crate::{
     store::{
         Checkpoint, CompactedHistory, CompletionNoticeKind, CompletionNoticePage,
         CompletionNoticePageEntry, DeliveryOutcome, GrantId, HistoryEntry, HistoryError,
-        HistoryStore, IdentifiedHistoryEntry, InterruptionCause, MAX_COMPLETION_NOTICE_PAGE_SIZE,
-        MAX_NOTICE_BYTES, MAX_SUBAGENT_OUTCOME_BYTES, MAX_SUBAGENT_PAGE_SIZE, Message, MessageId,
-        NoticeState, PendingCompletionNotice, Result, Role, SessionSummary, StoredGrant,
-        SubagentFinalizationCheckpoint, SubagentMode, SubagentOperationScope, SubagentPage,
-        SubagentPageEntry, SubagentRecord, SubagentRecordStatus, SubagentRegistration,
-        SubagentRegistrationResult, SubagentTerminalStatus, SubagentTerminalUpdate,
-        SubagentTerminalWrite, ToolOutcome, WorkspaceKey, flatten,
+        HistoryStore, IdentifiedHistoryEntry, IdentifiedMessage, InterruptionCause,
+        MAX_COMPLETION_NOTICE_PAGE_SIZE, MAX_NOTICE_BYTES, MAX_SUBAGENT_OUTCOME_BYTES,
+        MAX_SUBAGENT_PAGE_SIZE, Message, MessageId, NoticeState, PendingCompletionNotice, Result,
+        Role, SessionSummary, StoredGrant, StoredToolResult, SubagentFinalizationCheckpoint,
+        SubagentMode, SubagentOperationScope, SubagentPage, SubagentPageEntry, SubagentRecord,
+        SubagentRecordStatus, SubagentRegistration, SubagentRegistrationResult,
+        SubagentTerminalStatus, SubagentTerminalUpdate, SubagentTerminalWrite, ToolOutcome,
+        WorkspaceKey,
     },
     tools::{ApprovalReason, GrantKey, GrantScope, PermissionRule},
 };
@@ -1773,12 +1774,16 @@ impl HistoryStore for SqliteStore {
             .transpose()?;
 
         let Some(checkpoint) = checkpoint else {
-            let tail = self.load_entries(session_id).await?;
-            let durable_history_bytes = tail.iter().map(crate::context::history_entry_bytes).sum();
+            let tail = self.load_identified_entries(session_id).await?;
+            let durable_history_bytes = tail
+                .iter()
+                .map(|identified| crate::context::history_entry_bytes(&identified.entry))
+                .sum();
             return Ok(CompactedHistory {
                 checkpoint: None,
                 pinned: Vec::new(),
                 tail,
+                covered: Vec::new(),
                 durable_history_bytes,
                 active_summary_covered_entries: None,
             });
@@ -1788,31 +1793,45 @@ impl HistoryStore for SqliteStore {
         // separately, and a superseded one is not conversation. Including them
         // in the tail would put the active checkpoint in its own tail.
         let (covered, tail): (Vec<_>, Vec<_>) = self
-            .load_identified(session_id)
+            .load_identified_entries(session_id)
             .await?
             .into_iter()
-            .filter(|(_, entry)| !entry.is_summary())
-            .partition(|(id, _)| *id <= checkpoint.covers_through_id);
+            .filter(|identified| !identified.entry.is_summary())
+            .partition(|identified| identified.id <= checkpoint.covers_through_id);
 
         let active_summary_covered_entries = Some(covered.len() as u64);
         let durable_history_bytes = covered
             .iter()
             .chain(tail.iter())
-            .map(|(_, entry)| crate::context::history_entry_bytes(entry))
+            .map(|identified| crate::context::history_entry_bytes(&identified.entry))
             .sum();
 
-        let covered = flatten(covered.into_iter().map(|(_, entry)| entry));
-        let tail: Vec<HistoryEntry> = tail.into_iter().map(|(_, entry)| entry).collect();
-
-        // The same definition the in-request trim uses, applied to the span the
-        // checkpoint covers. Covered rows cannot collide with the tail by id,
-        // so the only duplication worth avoiding is semantic: when the tail
-        // already carries a user instruction, the newest *covered* one is no
-        // longer current and pinning it presents stale direction as live.
-        let mut pinned = crate::context::pinned_prompts(&covered, covered.len());
-        if tail.iter().any(
-            |entry| matches!(entry, HistoryEntry::Message(message) if message.role == Role::User),
-        ) {
+        let mut covered_prompts = covered
+            .iter()
+            .filter_map(|identified| match &identified.entry {
+                HistoryEntry::Message(message) if message.role == Role::User => {
+                    Some(IdentifiedMessage {
+                        id: Some(identified.id),
+                        message: message.clone(),
+                    })
+                }
+                HistoryEntry::Message(_)
+                | HistoryEntry::ToolCancelled { .. }
+                | HistoryEntry::TurnInterrupted { .. }
+                | HistoryEntry::AgentTransition { .. }
+                | HistoryEntry::Summary { .. }
+                | HistoryEntry::Attachment { .. } => None,
+            });
+        let first_prompt = covered_prompts.next();
+        let last_prompt = covered_prompts.next_back();
+        let mut pinned = match (first_prompt, last_prompt) {
+            (Some(first), Some(last)) if first.id != last.id => vec![first, last],
+            (Some(only), _) => vec![only],
+            (None, _) => Vec::new(),
+        };
+        if tail.iter().any(|identified| {
+            matches!(&identified.entry, HistoryEntry::Message(message) if message.role == Role::User)
+        }) {
             pinned.truncate(1);
         }
 
@@ -1820,9 +1839,61 @@ impl HistoryStore for SqliteStore {
             checkpoint: Some(checkpoint),
             pinned,
             tail,
+            covered,
             durable_history_bytes,
             active_summary_covered_entries,
         })
+    }
+
+    async fn load_tool_result(
+        &self,
+        session_id: &str,
+        id: MessageId,
+    ) -> Result<Option<StoredToolResult>> {
+        let row: Option<RawEntry> = sqlx::query_as(concat!(
+            "SELECT ",
+            entry_columns!(),
+            " FROM messages WHERE session_id = ? AND id = ?",
+            " AND role = 'tool' AND entry_kind = 'message'"
+        ))
+        .bind(session_id)
+        .bind(id.as_i64())
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some((_, HistoryEntry::Message(message))) =
+            row.map(|raw| decode_entry(session_id, raw)).transpose()?
+        else {
+            return Ok(None);
+        };
+        let Some(call_id) = message.tool_call_id.as_deref() else {
+            return Ok(None);
+        };
+        let call_rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT tool_calls_json
+               FROM messages
+              WHERE session_id = ? AND id < ? AND role = 'assistant'
+                AND entry_kind = 'message' AND tool_calls_json IS NOT NULL
+              ORDER BY id DESC",
+        )
+        .bind(session_id)
+        .bind(id.as_i64())
+        .fetch_all(&self.pool)
+        .await?;
+        for (raw_calls,) in call_rows {
+            let calls: Vec<ToolCall> = serde_json::from_str(&raw_calls).map_err(|source| {
+                HistoryError::InvalidMessage {
+                    session_id: session_id.to_string(),
+                    source,
+                }
+            })?;
+            if let Some(call) = calls.iter().find(|call| call.id.as_str() == call_id) {
+                return Ok(Some(StoredToolResult {
+                    message,
+                    tool_name: call.name.clone(),
+                }));
+            }
+        }
+        Ok(None)
     }
 
     async fn save_checkpoint(
@@ -5033,7 +5104,7 @@ mod tests {
             MessageId::from(covers_through_id)
         );
         assert_eq!(checkpoint.content, "durable checkpoint summary");
-        let messages = compacted.into_messages();
+        let messages = compacted.into_plain_messages();
         assert_eq!(
             messages
                 .iter()
@@ -5072,7 +5143,7 @@ mod tests {
             Some("durable checkpoint summary")
         );
         assert!(reopened.tail.iter().any(
-            |entry| matches!(entry, HistoryEntry::Message(message) if message.content == "written after upgrade")
+            |row| matches!(&row.entry, HistoryEntry::Message(message) if message.content == "written after upgrade")
         ));
     }
 
@@ -5562,9 +5633,7 @@ mod tests {
         use super::super::SqliteStore;
         use crate::history::{Message, Role};
         use crate::providers::{ToolCall, ToolCallId};
-        use crate::store::{
-            HistoryEntry, HistoryStore, MessageId, ToolOutcome, assert_extends, msg_bytes,
-        };
+        use crate::store::{HistoryStore, MessageId, ToolOutcome, assert_extends, msg_bytes};
 
         const SESSION: &str = "checkpoint-session";
 
@@ -5637,6 +5706,110 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn tool_result_lookup_is_session_scoped_and_uses_its_result_row_id() {
+            let store = SqliteStore::connect(":memory:").await.unwrap();
+            let mut missing_call_id = tool_result("unused", "not a call result");
+            missing_call_id.tool_call_id = None;
+            store
+                .save_messages(
+                    "owner",
+                    &[
+                        assistant_calling("first call", "reused", "read_file"),
+                        tool_result("reused", "old file text"),
+                        assistant_calling("later call", "reused", "bash"),
+                        tool_result("reused", "later shell text"),
+                        user("not a tool result"),
+                        missing_call_id,
+                        tool_result("missing-call", "not a call result"),
+                    ],
+                )
+                .await
+                .unwrap();
+            let entries = store.load_identified_entries("owner").await.unwrap();
+            let first_result_id = entries[1].id;
+            let later_result_id = entries[3].id;
+            let user_id = entries[4].id;
+            let missing_call_id = entries[5].id;
+            let unmatched_call_id = entries[6].id;
+
+            let first = store
+                .load_tool_result("owner", first_result_id)
+                .await
+                .unwrap()
+                .unwrap();
+            let later = store
+                .load_tool_result("owner", later_result_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(first.message.content, "old file text");
+            assert_eq!(first.tool_name, "read_file");
+            assert_eq!(later.message.content, "later shell text");
+            assert_eq!(later.tool_name, "bash");
+            assert!(
+                store
+                    .load_tool_result("other-session", first_result_id)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                store
+                    .load_tool_result("owner", user_id)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                store
+                    .load_tool_result("owner", missing_call_id)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                store
+                    .load_tool_result("owner", unmatched_call_id)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        #[tokio::test]
+        async fn session_filter_is_required_when_provider_call_ids_overlap() {
+            let store = SqliteStore::connect(":memory:").await.unwrap();
+            store
+                .save_messages(
+                    "owner",
+                    &[assistant_calling("owner call", "shared", "read_file")],
+                )
+                .await
+                .unwrap();
+            store
+                .save_messages(
+                    "other-session",
+                    &[assistant_calling("other call", "shared", "bash")],
+                )
+                .await
+                .unwrap();
+            store
+                .save_messages("owner", &[tool_result("shared", "owner-only text")])
+                .await
+                .unwrap();
+            let owner_rows = store.load_identified_entries("owner").await.unwrap();
+            let result_id = owner_rows[1].id;
+
+            assert!(
+                store
+                    .load_tool_result("other-session", result_id)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        #[tokio::test]
         async fn a_session_without_a_checkpoint_reads_as_an_uncompacted_tail() {
             let store = seeded(":memory:").await;
             let compacted = store.load_compacted(SESSION).await.unwrap();
@@ -5683,12 +5856,12 @@ mod tests {
             assert_eq!(compacted.durable_history_bytes, 256);
             assert_eq!(compacted.active_summary_covered_entries, Some(5));
             assert!(
-                !compacted.tail.iter().any(HistoryEntry::is_summary),
+                !compacted.tail.iter().any(|row| row.entry.is_summary()),
                 "a summary reached the tail: {:?}",
                 compacted.tail
             );
 
-            let rendered = compacted.into_messages();
+            let rendered = compacted.into_plain_messages();
             let summaries = rendered
                 .iter()
                 .filter(|message| message.content.ends_with("SUMMARY"))
@@ -5726,7 +5899,7 @@ mod tests {
             }
         }
 
-        /// The prompts `pinned_prompts` protects live *below* the boundary, in
+        /// The prompts a checkpoint pins live *below* the boundary, in
         /// the span the tail query excludes. A `load_compacted` that returned
         /// only the checkpoint and the tail could not produce them at all, and
         /// the opening task — the one message a session cannot re-derive —
@@ -5749,11 +5922,11 @@ mod tests {
                 compacted
                     .pinned
                     .iter()
-                    .any(|message| message.content == "the original task"),
+                    .any(|pin| pin.message.content == "the original task"),
                 "pinned: {:?}",
                 compacted.pinned
             );
-            let rendered = compacted.into_messages();
+            let rendered = compacted.into_plain_messages();
             let task = rendered
                 .iter()
                 .position(|m| m.content == "the original task")
@@ -5792,7 +5965,7 @@ mod tests {
 
             let compacted = store.load_compacted(SESSION).await.unwrap();
             assert_eq!(compacted.pinned.len(), 1, "{:?}", compacted.pinned);
-            assert_eq!(compacted.pinned[0].content, "the original task");
+            assert_eq!(compacted.pinned[0].message.content, "the original task");
         }
 
         #[tokio::test]
@@ -5820,7 +5993,11 @@ mod tests {
             let load = async || store.load_compacted(SESSION).await.unwrap();
 
             let before = load().await;
-            let pinned: Vec<&str> = before.pinned.iter().map(|m| m.content.as_str()).collect();
+            let pinned: Vec<&str> = before
+                .pinned
+                .iter()
+                .map(|pin| pin.message.content.as_str())
+                .collect();
             assert_eq!(pinned, ["the original task", "second instruction"]);
 
             store
@@ -5830,8 +6007,8 @@ mod tests {
             let appended = load().await;
             assert_eq!(appended.checkpoint, before.checkpoint);
             assert_extends(
-                &before.clone().into_messages(),
-                &appended.clone().into_messages(),
+                &before.clone().into_plain_messages(),
+                &appended.clone().into_plain_messages(),
                 "an append without a prompt",
             );
 
@@ -5842,13 +6019,17 @@ mod tests {
             let shrunk = load().await;
             assert_eq!(shrunk.checkpoint, before.checkpoint);
             assert_eq!(shrunk.pinned, before.pinned[..1]);
-            let mut expected = appended.into_messages();
+            let mut expected = appended.into_plain_messages();
             expected.remove(1);
-            assert_extends(&expected, &shrunk.clone().into_messages(), "after the pin");
+            assert_extends(
+                &expected,
+                &shrunk.clone().into_plain_messages(),
+                "after the pin",
+            );
 
             assert_eq!(
-                msg_bytes(&load().await.into_messages()),
-                msg_bytes(&shrunk.into_messages())
+                msg_bytes(&load().await.into_plain_messages()),
+                msg_bytes(&shrunk.into_plain_messages())
             );
         }
 
@@ -5991,7 +6172,11 @@ mod tests {
                     .save_checkpoint(SESSION, boundary, "SUMMARY OF THE WORK")
                     .await
                     .unwrap();
-                store.load_compacted(SESSION).await.unwrap().into_messages()
+                store
+                    .load_compacted(SESSION)
+                    .await
+                    .unwrap()
+                    .into_plain_messages()
             };
 
             let reopened = SqliteStore::connect(path).await.unwrap();
@@ -5999,7 +6184,7 @@ mod tests {
                 .load_compacted(SESSION)
                 .await
                 .unwrap()
-                .into_messages();
+                .into_plain_messages();
 
             assert_eq!(before, after);
             assert!(after.iter().any(|m| m.content == "SUMMARY OF THE WORK"));

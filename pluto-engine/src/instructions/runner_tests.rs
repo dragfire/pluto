@@ -192,10 +192,12 @@ impl Harness {
         providers.register("script", script.clone());
         let (event_tx, events) = mpsc::channel(1_024);
         let (input_tx, input_rx) = mpsc::channel(256);
+        let mut tools = crate::tools::build_registry();
+        crate::tools::recall_result::register(&mut tools, Arc::clone(&history));
         let runner = AgentRunner::new(
             Arc::clone(&history),
             providers,
-            crate::tools::build_registry(),
+            tools,
             context,
             event_tx,
             input_tx,
@@ -1053,7 +1055,7 @@ async fn an_attachment_stays_with_its_result_across_reload_and_checkpoint_bounda
     assert_eq!(loaded.len(), 4);
     assert_eq!(loaded[2].content, "body\n\nRULES");
     let compacted = history.load_compacted(SESSION).await.unwrap();
-    assert_eq!(compacted.clone().into_messages(), loaded);
+    assert_eq!(compacted.clone().into_plain_messages(), loaded);
     assert_eq!(
         compacted.durable_history_bytes,
         loaded

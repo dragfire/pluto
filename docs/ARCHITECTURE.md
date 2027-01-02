@@ -899,6 +899,13 @@ are saved, and is released when trimming or compaction removes the call's
 result. An attachment row stays adjacent to its result, so a checkpoint boundary
 never falls between them.
 
+Request assembly keeps each durable row id beside its provider `Message` in an
+internal request type. The id is never serialized or sent to a provider; the
+tool-result row id is the `recall_result` reference. That tool reads one result
+row filtered by both the invocation's session and the row id. It does not load
+attachment rows or current filesystem instructions, so recalling a file does
+not record a file read or authorize a later overwrite.
+
 ## Skill discovery
 
 `skills/` turns the skill directories into an immutable `SkillCatalog` and a
@@ -967,6 +974,22 @@ failure streak and becomes eligible again after the base growth gap. Fallback
 trimming protects the active checkpoint and pinned prompts as a prefix, so it
 can remove only eligible uncovered history.
 
+When `recall_result` is available, assembly adds an ephemeral index to the
+active checkpoint from the rows it covers. It omits results smaller than 512
+bytes and `recall_result` results, and each entry shows the reference, tool,
+and a short visible form of the arguments. The newest eligible results win;
+entries are displayed oldest first, within 2 KiB, with a count of eligible
+entries left out. The list is regenerated from the covered rows after reload,
+counts with the checkpoint message, and is not sent to the summarizer.
+
+An elided tool result becomes `[N bytes of <tool> output cleared to fit the
+request budget. Call recall_result with ref "rM" to see it again.]` when the
+active agent has that tool. Otherwise the note ends after the first sentence;
+it never recommends repeating a call. If a recalled result is later elided,
+its note names the reference that was requested. A result is elided only when
+the note is shorter than its content. Dropping a whole message also drops its
+reference.
+
 Trim mode skips the summary request and applies the budget directly. Off
 disables future summary requests, the automatic window-derived budget, and
 fallback trim; an explicit agent history cap still applies. Trimming can
@@ -987,8 +1010,8 @@ Expected to change the prefix:
 
 | Cause | First difference |
 | --- | --- |
-| Agent switch, new runtime generation | system message or `tools` |
-| Compaction | the checkpoint or its pins |
+| Agent switch, new runtime generation | system, `tools`, trim note, or reference-index availability |
+| Compaction | checkpoint, pins, or generated reference index |
 | First new prompt in the tail, same checkpoint | the dropped second pin |
 | First message with reasoning in the window | earlier bare assistant messages gain empty reasoning keys, once |
 | Last reasoning message leaves the window | those keys disappear |
@@ -1005,6 +1028,10 @@ only continues the decision for a shorter one:
 - When the protected prefix, the pinned prompts and the newest group exceed about
   half the budget, a step cannot reclaim its whole target. The request is then
   rewritten as soon as it stops fitting, which can be before the next step.
+
+The checkpoint reference index is stable for the same checkpoint, including
+after a session reload. Its bytes are part of the checkpoint message, so adding
+the index cannot rewrite later requests independently of a new checkpoint.
 
 Those promises hold for appended history under one budget. A different budget
 (model, agent, or overhead change) or a different active view (checkpoint, or

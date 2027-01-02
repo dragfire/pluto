@@ -27,6 +27,8 @@ mod external_files_tests;
 #[cfg(test)]
 mod external_scope_tests;
 #[cfg(test)]
+mod recall_result_tests;
+#[cfg(test)]
 mod tests;
 
 use std::collections::HashSet;

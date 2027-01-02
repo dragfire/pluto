@@ -14,6 +14,7 @@ pub mod plan;
 #[cfg(test)]
 pub(crate) mod race;
 pub(crate) mod reach;
+pub(crate) mod recall_result;
 pub mod sandbox;
 pub mod search;
 pub mod session_changes;

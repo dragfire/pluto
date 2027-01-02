@@ -233,21 +233,8 @@ fn selected_user(id: i64, text: &str) -> crate::store::IdentifiedHistoryEntry {
     }
 }
 
-fn checkpointed_history() -> crate::store::CompactedHistory {
-    crate::store::CompactedHistory {
-        checkpoint: Some(crate::store::Checkpoint {
-            id: crate::history::MessageId::from(10),
-            covers_through_id: crate::history::MessageId::from(8),
-            content: "checkpoint".to_string(),
-        }),
-        pinned: vec![selected_user(1, "same text").entry.into_message()],
-        ..crate::store::CompactedHistory::default()
-    }
-}
-
 #[test]
 fn pinned_prompt_deferral_tracks_which_rows_reconstruction_will_keep() {
-    let no_checkpoint = crate::store::CompactedHistory::default();
     let one = [selected_user(1, "opening")];
     let two = [selected_user(1, "opening"), selected_user(2, "followup")];
     let three = [
@@ -256,35 +243,18 @@ fn pinned_prompt_deferral_tracks_which_rows_reconstruction_will_keep() {
         selected_user(3, "latest"),
     ];
 
-    assert!(selected_user_prompts_are_pinned(
-        &no_checkpoint,
-        &one,
-        false
-    ));
-    assert!(selected_user_prompts_are_pinned(
-        &no_checkpoint,
-        &two,
-        false
-    ));
-    assert!(!selected_user_prompts_are_pinned(
-        &no_checkpoint,
-        &three,
-        false
-    ));
-    assert!(selected_user_prompts_are_pinned(&no_checkpoint, &one, true));
+    assert!(selected_user_prompts_are_pinned(false, &one, false));
+    assert!(selected_user_prompts_are_pinned(false, &two, false));
+    assert!(!selected_user_prompts_are_pinned(false, &three, false));
+    assert!(selected_user_prompts_are_pinned(false, &one, true));
 
-    let checkpointed = checkpointed_history();
-    assert!(selected_user_prompts_are_pinned(&checkpointed, &one, false));
+    assert!(selected_user_prompts_are_pinned(true, &one, false));
     let duplicate_prompt_after_coverage = [selected_user(9, "same text")];
     assert!(
-        !selected_user_prompts_are_pinned(&checkpointed, &duplicate_prompt_after_coverage, true),
+        !selected_user_prompts_are_pinned(true, &duplicate_prompt_after_coverage, true),
         "a selected row after the old coverage boundary is not the pinned opening row"
     );
-    assert!(!selected_user_prompts_are_pinned(
-        &checkpointed,
-        &two,
-        false
-    ));
+    assert!(!selected_user_prompts_are_pinned(true, &two, false));
 }
 
 #[tokio::test]

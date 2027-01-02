@@ -15,12 +15,13 @@ use std::time::SystemTime;
 
 pub use crate::agent::AgentTransition;
 pub use crate::identity::NoticeId;
+pub(crate) use crate::store::CompactedHistory;
 pub use crate::store::{
-    Checkpoint, CompactedHistory, CompletionNoticeKind, CompletionNoticePage,
-    CompletionNoticePageEntry, DeliveryOutcome, GrantId, HistoryEntry, HistoryError,
-    IdentifiedHistoryEntry, InterruptionCause, MAX_COMPLETION_NOTICE_PAGE_SIZE, MAX_NOTICE_BYTES,
-    MAX_NOTICE_TITLE_BYTES, MAX_SUBAGENT_OUTCOME_BYTES, MAX_SUBAGENT_PAGE_SIZE, Message, MessageId,
-    NoticeState, PendingCompletionNotice, Role, SessionSummary, StoredGrant, SubagentMode,
+    Checkpoint, CompletionNoticeKind, CompletionNoticePage, CompletionNoticePageEntry,
+    DeliveryOutcome, GrantId, HistoryEntry, HistoryError, IdentifiedHistoryEntry,
+    InterruptionCause, MAX_COMPLETION_NOTICE_PAGE_SIZE, MAX_NOTICE_BYTES, MAX_NOTICE_TITLE_BYTES,
+    MAX_SUBAGENT_OUTCOME_BYTES, MAX_SUBAGENT_PAGE_SIZE, Message, MessageId, NoticeState,
+    PendingCompletionNotice, Role, SessionSummary, StoredGrant, SubagentMode,
     SubagentOperationScope, SubagentPage, SubagentPageEntry, SubagentRecord, SubagentRecordStatus,
     SubagentRegistration, SubagentRegistrationResult, SubagentTerminalStatus,
     SubagentTerminalUpdate, SubagentTerminalWrite, ToolOutcome, WorkspaceKey,
@@ -583,6 +584,14 @@ impl crate::store::HistoryStore for History {
 
     async fn load_compacted(&self, session_id: &str) -> Result<CompactedHistory> {
         self.store.load_compacted(session_id).await
+    }
+
+    async fn load_tool_result(
+        &self,
+        session_id: &str,
+        id: MessageId,
+    ) -> Result<Option<crate::store::StoredToolResult>> {
+        self.store.load_tool_result(session_id, id).await
     }
 
     async fn save_checkpoint(

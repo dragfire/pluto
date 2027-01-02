@@ -239,7 +239,13 @@ fn resolves_built_in_and_custom_agents() {
     let plan = resolve_agent("plan", "configured-provider", &[]).unwrap();
     assert_eq!(
         plan.tools,
-        ToolFilter::subset(["read_file", "list_directory", "search_files"]).unwrap()
+        ToolFilter::subset([
+            "read_file",
+            "list_directory",
+            "search_files",
+            "recall_result",
+        ])
+        .unwrap()
     );
 
     let custom = AgentSpec {

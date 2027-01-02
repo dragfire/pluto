@@ -403,30 +403,48 @@ pub(crate) const ATTACHMENT_SEPARATOR: &str = "\n\n";
 
 /// Entries as provider messages, each attachment folded into its result.
 pub(crate) fn flatten(entries: impl IntoIterator<Item = HistoryEntry>) -> Vec<Message> {
-    let mut messages: Vec<Message> = Vec::new();
-    for entry in entries {
+    flatten_rows(entries.into_iter().map(|entry| (None, entry)))
+        .into_iter()
+        .map(|identified| identified.message)
+        .collect()
+}
+
+/// Entries as request messages without discarding their durable row ids.
+pub(crate) fn flatten_identified(
+    entries: impl IntoIterator<Item = IdentifiedHistoryEntry>,
+) -> Vec<IdentifiedMessage> {
+    flatten_rows(
+        entries
+            .into_iter()
+            .map(|identified| (Some(identified.id), identified.entry)),
+    )
+}
+
+fn flatten_rows(
+    rows: impl Iterator<Item = (Option<MessageId>, HistoryEntry)>,
+) -> Vec<IdentifiedMessage> {
+    let mut messages: Vec<IdentifiedMessage> = Vec::new();
+    for (id, entry) in rows {
         match entry {
             HistoryEntry::Attachment {
                 tool_call_id,
                 content,
-            } => match messages
-                .last_mut()
-                .filter(|message| message.tool_call_id.as_deref() == Some(tool_call_id.as_str()))
-            {
+            } => match messages.last_mut().filter(|identified| {
+                identified.message.tool_call_id.as_deref() == Some(tool_call_id.as_str())
+            }) {
                 Some(result) => {
-                    result.content.push_str(ATTACHMENT_SEPARATOR);
-                    result.content.push_str(&content);
+                    result.message.content.push_str(ATTACHMENT_SEPARATOR);
+                    result.message.content.push_str(&content);
                 }
                 None => tracing::warn!(
                     tool_call_id = %tool_call_id.as_str(),
                     "dropping an attachment whose tool result is missing"
                 ),
             },
-            entry @ (HistoryEntry::Message(_)
-            | HistoryEntry::ToolCancelled { .. }
-            | HistoryEntry::TurnInterrupted { .. }
-            | HistoryEntry::AgentTransition { .. }
-            | HistoryEntry::Summary { .. }) => messages.push(entry.into_message()),
+            entry => messages.push(IdentifiedMessage {
+                id,
+                message: entry.into_message(),
+            }),
         }
     }
     messages
@@ -498,28 +516,78 @@ impl HistoryEntry {
     }
 }
 
+/// A provider message paired with its durable row identity for request assembly.
+///
+/// This type is request-local; the id is never serialized or put on the wire.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct IdentifiedMessage {
+    pub(crate) id: Option<MessageId>,
+    pub(crate) message: Message,
+}
+
+/// One result and the tool that produced it, resolved by its durable row id.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct StoredToolResult {
+    pub(crate) message: Message,
+    pub(crate) tool_name: String,
+}
+
 /// A session's history as a request should carry it once compaction has run.
 ///
-/// The three parts are separate because they come from different places and
-/// have different rules: the checkpoint is chosen, the pinned prompts are
-/// recovered from the span the checkpoint covers, and the tail is everything
-/// the checkpoint does not account for.
+/// The parts are separate because they come from different places and have
+/// different rules: the checkpoint is chosen, the pinned prompts are recovered
+/// from the span the checkpoint covers, and the tail is everything the
+/// checkpoint does not account for.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct CompactedHistory {
+pub(crate) struct CompactedHistory {
     /// The active checkpoint, or `None` when the session has never compacted.
-    pub checkpoint: Option<Checkpoint>,
+    pub(crate) checkpoint: Option<Checkpoint>,
     /// User prompts from the covered span that must survive it, oldest first.
     ///
     /// Empty when there is no checkpoint, because nothing has been covered and
     /// the tail already holds every prompt.
-    pub pinned: Vec<Message>,
+    pub(crate) pinned: Vec<IdentifiedMessage>,
     /// Entries the checkpoint does not cover, oldest first, checkpoints
     /// excluded.
-    pub tail: Vec<HistoryEntry>,
+    pub(crate) tail: Vec<IdentifiedHistoryEntry>,
+    /// Entries the checkpoint covers, oldest first, checkpoints excluded.
+    pub(crate) covered: Vec<IdentifiedHistoryEntry>,
     /// Estimated bytes of every retained original non-summary entry.
-    pub durable_history_bytes: usize,
+    pub(crate) durable_history_bytes: usize,
     /// Number of original entries covered by the selected checkpoint.
-    pub active_summary_covered_entries: Option<u64>,
+    pub(crate) active_summary_covered_entries: Option<u64>,
+}
+
+impl CompactedHistory {
+    /// The messages a request should carry, in order: pinned prompts, then the
+    /// checkpoint, then the uncovered tail.
+    ///
+    /// Pinned prompts precede the checkpoint because the opening task is older
+    /// than everything the summary describes, and a request that states the
+    /// task after summarizing the work done on it reads as a new instruction.
+    pub(crate) fn into_messages(self) -> Vec<IdentifiedMessage> {
+        let mut messages = self.pinned;
+        if let Some(checkpoint) = self.checkpoint {
+            messages.push(IdentifiedMessage {
+                id: Some(checkpoint.id),
+                message: HistoryEntry::Summary {
+                    covers_through_id: checkpoint.covers_through_id,
+                    content: checkpoint.content,
+                }
+                .into_message(),
+            });
+        }
+        messages.extend(flatten_identified(self.tail));
+        messages
+    }
+
+    #[cfg(test)]
+    pub(crate) fn into_plain_messages(self) -> Vec<Message> {
+        self.into_messages()
+            .into_iter()
+            .map(|identified| identified.message)
+            .collect()
+    }
 }
 
 /// One persisted compaction checkpoint.
@@ -530,29 +598,6 @@ pub struct Checkpoint {
     /// The newest entry this summary consumed.
     pub covers_through_id: MessageId,
     pub content: String,
-}
-
-impl CompactedHistory {
-    /// The messages a request should carry, in order: pinned prompts, then the
-    /// checkpoint, then the uncovered tail.
-    ///
-    /// Pinned prompts precede the checkpoint because the opening task is older
-    /// than everything the summary describes, and a request that states the
-    /// task after summarizing the work done on it reads as a new instruction.
-    pub fn into_messages(self) -> Vec<Message> {
-        let mut messages = self.pinned;
-        if let Some(checkpoint) = self.checkpoint {
-            messages.push(
-                HistoryEntry::Summary {
-                    covers_through_id: checkpoint.covers_through_id,
-                    content: checkpoint.content,
-                }
-                .into_message(),
-            );
-        }
-        messages.extend(flatten(self.tail));
-        messages
-    }
 }
 
 pub(crate) fn transition_annotation(transition: &AgentTransition) -> String {
@@ -1099,6 +1144,13 @@ pub(crate) trait HistoryStore: Send + Sync {
     /// session that has never compacted, so a caller needs no special case for
     /// the first turn.
     async fn load_compacted(&self, session_id: &str) -> Result<CompactedHistory>;
+
+    /// Loads one tool-result row only when both its session and row id match.
+    async fn load_tool_result(
+        &self,
+        session_id: &str,
+        id: MessageId,
+    ) -> Result<Option<StoredToolResult>>;
 
     /// Publish a checkpoint covering every entry through `covers_through_id`.
     ///

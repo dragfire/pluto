@@ -113,6 +113,12 @@ impl AgentRunner {
             .clone()
     }
 
+    pub(super) fn recall_result_available(&self) -> bool {
+        let spec = self.spec();
+        FilteredToolView::new(&self.tools, &spec.allowed_tools())
+            .contains(crate::tools::recall_result::RECALL_RESULT_TOOL_NAME)
+    }
+
     /// The provider and model a request is going to, for log fields: the
     /// adapter's own name (`openrouter`, or `openai-compatible` for a custom
     /// endpoint) and the selected model id.

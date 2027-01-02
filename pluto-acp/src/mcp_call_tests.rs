@@ -691,7 +691,12 @@ async fn a_read_only_agent_gets_no_mcp_tool_even_by_its_name() {
     let requests = requests(&model).await;
     assert_eq!(
         tool_names(&requests[0]),
-        ["list_directory", "read_file", "search_files"]
+        [
+            "list_directory",
+            "read_file",
+            "recall_result",
+            "search_files"
+        ]
     );
 }
 

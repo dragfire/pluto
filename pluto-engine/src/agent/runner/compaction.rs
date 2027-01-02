@@ -15,10 +15,10 @@ use crate::agent::compaction::{
 };
 use crate::agent::protocol::{AgentEvent, AgentInput, CompactionBudgetDecision, CompactionFailure};
 use crate::agent::{AgentError, Result};
-use crate::context::{BYTES_PER_TOKEN, message_bytes};
-use crate::history::{HistoryEntry, IdentifiedHistoryEntry, Message, MessageId, Role};
+use crate::context::{BYTES_PER_TOKEN, add_checkpoint_recall_index, message_bytes};
+use crate::history::{Checkpoint, HistoryEntry, IdentifiedHistoryEntry, Message, MessageId, Role};
 use crate::providers::TokenUsage;
-use crate::store::{CompactedHistory, HistoryStore as _, flatten};
+use crate::store::{CompactedHistory, HistoryStore as _, IdentifiedMessage, flatten};
 use std::sync::Mutex;
 /// What the pre-assembly compaction attempt settled on.
 pub(super) enum CompactionAttempt {
@@ -26,7 +26,7 @@ pub(super) enum CompactionAttempt {
     /// summarization was attempted and produced no checkpoint, so the trim that
     /// follows can be reported as the fallback it is.
     Prepared {
-        messages: Vec<Message>,
+        messages: Vec<IdentifiedMessage>,
         failure: Option<CompactionFailure>,
         history_snapshot: CompactionHistorySnapshot,
     },
@@ -132,8 +132,40 @@ fn entry_is_user(entry: &HistoryEntry) -> bool {
     matches!(entry, HistoryEntry::Message(message) if message.role == Role::User)
 }
 
+fn request_messages(
+    mut history: CompactedHistory,
+    recall_result_available: bool,
+) -> (Vec<IdentifiedMessage>, CompactionSummaryHistory) {
+    let checkpoint_id = history.checkpoint.as_ref().map(|checkpoint| checkpoint.id);
+    let summary_history = CompactionSummaryHistory {
+        checkpoint: history.checkpoint.clone(),
+        pinned: history.pinned.clone(),
+        tail_user_positions: history
+            .tail
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| entry_is_user(&entry.entry).then_some(index))
+            .collect(),
+    };
+    let covered = std::mem::take(&mut history.covered);
+    let messages = add_checkpoint_recall_index(
+        history.into_messages(),
+        &covered,
+        checkpoint_id,
+        recall_result_available,
+    );
+    (messages, summary_history)
+}
+
+/// What choosing a span to summarize needs after the request took the rest.
+struct CompactionSummaryHistory {
+    checkpoint: Option<Checkpoint>,
+    pinned: Vec<IdentifiedMessage>,
+    tail_user_positions: Vec<usize>,
+}
+
 pub(super) fn selected_user_prompts_are_pinned(
-    compacted: &CompactedHistory,
+    has_checkpoint: bool,
     selected: &[IdentifiedHistoryEntry],
     newer_user_in_tail: bool,
 ) -> bool {
@@ -144,7 +176,7 @@ pub(super) fn selected_user_prompts_are_pinned(
     // covered prompt, except that a newer user prompt in the tail suppresses
     // the latter. The selected slice is clipped by row id, so duplicate text
     // cannot make a newly covered row look already pinned.
-    match (compacted.checkpoint.is_some(), newer_user_in_tail) {
+    match (has_checkpoint, newer_user_in_tail) {
         (false, false) => selected.len() <= 2,
         (false, true) => selected.len() == 1,
         (true, false) => selected.len() == 1,
@@ -163,10 +195,14 @@ impl AgentRunner {
         cancel_token: &tokio_util::sync::CancellationToken,
     ) -> Result<CompactionAttempt> {
         let mode = self.compaction_mode();
+        let recall_result_available = self.recall_result_available();
         let compacted = self.history_store.load_compacted(session_id).await?;
         let mut history_snapshot = CompactionHistorySnapshot::from(&compacted);
-        let active = compacted.clone().into_messages();
-        let active_bytes: usize = active.iter().map(message_bytes).sum();
+        let (active, compacted) = request_messages(compacted, recall_result_available);
+        let active_bytes: usize = active
+            .iter()
+            .map(|entry| message_bytes(&entry.message))
+            .sum();
         let Some(budget) = budget.filter(|_| mode.summarizes()) else {
             return Ok(CompactionAttempt::Prepared {
                 messages: active,
@@ -262,7 +298,11 @@ impl AgentRunner {
         let system_and_output_bytes = message_bytes(&summary_system)
             .saturating_add(SUMMARY_MAX_OUTPUT_TOKENS as usize * BYTES_PER_TOKEN);
         let summary_input_limit = budget.saturating_sub(system_and_output_bytes);
-        let mut used_bytes = compacted.pinned.iter().map(message_bytes).sum::<usize>();
+        let mut used_bytes = compacted
+            .pinned
+            .iter()
+            .map(|entry| message_bytes(&entry.message))
+            .sum::<usize>();
         used_bytes = used_bytes.saturating_add(prior_checkpoint.as_ref().map_or(0, message_bytes));
         let safe_len = summarizable_len(&span, used_bytes, summary_input_limit);
         if safe_len == 0 {
@@ -272,8 +312,15 @@ impl AgentRunner {
         let newer_user_in_tail = span[safe_len..]
             .iter()
             .any(|entry| entry_is_user(&entry.entry))
-            || compacted.tail.iter().skip(span.len()).any(entry_is_user);
-        if selected_user_prompts_are_pinned(&compacted, selected, newer_user_in_tail) {
+            || compacted
+                .tail_user_positions
+                .iter()
+                .any(|index| *index >= span.len());
+        if selected_user_prompts_are_pinned(
+            compacted.checkpoint.is_some(),
+            selected,
+            newer_user_in_tail,
+        ) {
             return Ok(self.compaction_deferred(active, history_snapshot, budget));
         }
         let boundary = selected.last().map(|entry| entry.id).ok_or_else(|| {
@@ -283,7 +330,7 @@ impl AgentRunner {
         let mut covered = Vec::with_capacity(
             covered_entries + compacted.pinned.len() + usize::from(prior_checkpoint.is_some()),
         );
-        covered.extend(compacted.pinned.iter().cloned());
+        covered.extend(compacted.pinned.iter().map(|entry| entry.message.clone()));
         if let Some(checkpoint) = prior_checkpoint {
             covered.push(checkpoint);
         }
@@ -418,8 +465,11 @@ impl AgentRunner {
 
         let after = self.history_store.load_compacted(session_id).await?;
         history_snapshot = CompactionHistorySnapshot::from(&after);
-        let messages = after.clone().into_messages();
-        let after_bytes: usize = messages.iter().map(message_bytes).sum();
+        let (messages, _) = request_messages(after, recall_result_available);
+        let after_bytes: usize = messages
+            .iter()
+            .map(|entry| message_bytes(&entry.message))
+            .sum();
         let reclaimed = active_bytes.saturating_sub(after_bytes);
         let required = min_reclaim_bytes(budget);
         if reclaimed < required {
@@ -484,7 +534,7 @@ impl AgentRunner {
     pub(super) fn compaction_failed(
         &self,
         session_id: &str,
-        messages: Vec<Message>,
+        messages: Vec<IdentifiedMessage>,
         history_snapshot: CompactionHistorySnapshot,
         budget: usize,
         failure: CompactionFailure,
@@ -536,7 +586,7 @@ impl AgentRunner {
 
     fn compaction_deferred(
         &self,
-        messages: Vec<Message>,
+        messages: Vec<IdentifiedMessage>,
         history_snapshot: CompactionHistorySnapshot,
         budget: usize,
     ) -> CompactionAttempt {

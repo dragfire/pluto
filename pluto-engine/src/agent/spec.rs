@@ -333,10 +333,11 @@ impl AgentSpec {
     /// Built-in "plan" agent — repository inspection without mutation.
     /// Unpinned for the same reason as [`AgentSpec::build`].
     pub fn plan() -> Self {
-        const TOOLS: [ExactToolName; 3] = [
+        const TOOLS: [ExactToolName; 4] = [
             ExactToolName::literal("read_file"),
             ExactToolName::literal("list_directory"),
             ExactToolName::literal("search_files"),
+            ExactToolName::literal("recall_result"),
         ];
         Self {
             name: "plan".to_string(),

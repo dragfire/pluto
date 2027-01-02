@@ -889,6 +889,7 @@ pub async fn build_headless(options: HeadlessOptions) -> Result<RuntimeParts> {
         )?,
         None => tools::build_registry(),
     };
+    tools::recall_result::register(&mut tools, Arc::clone(&options.history));
     let mut policy = ExecutionPolicy::new(
         options.command_timeout,
         options.max_output_bytes,
@@ -1080,6 +1081,7 @@ pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<Run
         &credentials,
         tools::web_search::http_client().map_err(tools::ToolConfigError::WebSearch)?,
     )?;
+    tools::recall_result::register(&mut tools, Arc::clone(&history));
     let factory = Arc::new(RuntimeChildFactory::new(
         Arc::clone(&history),
         Arc::clone(&catalog),

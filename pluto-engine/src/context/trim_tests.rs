@@ -6,11 +6,14 @@ use std::collections::{HashMap, HashSet};
 use proptest::prelude::*;
 
 use crate::context::{
-    MIN_AUTOMATIC_HISTORY_BYTES, ResolvedHistoryBudget, TrimOutcome, message_bytes, trim_history,
-    trim_history_with_protected_prefix,
+    MIN_AUTOMATIC_HISTORY_BYTES, ResolvedHistoryBudget, TrimOutcome, add_checkpoint_recall_index,
+    checkpoint_recall_index, message_bytes, trim_history, trim_history_with_protected_prefix,
+    trim_identified_history,
 };
-use crate::providers::{ToolCall, ToolCallId};
-use crate::store::{Message, Role};
+use crate::providers::{ToolCall, ToolCallArgs, ToolCallId};
+use crate::store::{
+    HistoryEntry, IdentifiedHistoryEntry, IdentifiedMessage, Message, MessageId, Role,
+};
 
 /// The previous algorithm, kept as the yardstick for what has to fit. It shares
 /// no helper with the current one.
@@ -50,21 +53,20 @@ mod recomputed {
             if reclaimed >= target {
                 break;
             }
-            let before = message_bytes(&history[index]);
+            let old_bytes = message_bytes(&history[index]);
+            let before = history[index].content.len();
             let tool = history[index]
                 .tool_call_id
                 .as_deref()
                 .and_then(|id| calls.get(id))
                 .map_or("a tool", String::as_str);
-            let stub = format!(
-                "[{before} bytes of {tool} output elided to fit the request budget. \
-                 Re-run the call if you still need it.]"
-            );
+            let stub =
+                format!("[{before} bytes of {tool} output cleared to fit the request budget.]");
             if stub.len() >= history[index].content.len() {
                 continue;
             }
             history[index].content = stub;
-            reclaimed += before - message_bytes(&history[index]);
+            reclaimed += old_bytes - message_bytes(&history[index]);
         }
         reclaimed
     }
@@ -129,6 +131,246 @@ fn message(role: Role, content: String) -> Message {
         reasoning: None,
         tool_status: None,
     }
+}
+
+fn identified(id: i64, message: Message) -> IdentifiedMessage {
+    IdentifiedMessage {
+        id: Some(MessageId::from(id)),
+        message,
+    }
+}
+
+fn identified_entry(id: i64, entry: HistoryEntry) -> IdentifiedHistoryEntry {
+    IdentifiedHistoryEntry {
+        id: MessageId::from(id),
+        entry,
+    }
+}
+
+#[test]
+fn trimmed_result_note_uses_its_row_reference_and_never_advises_a_repeat() {
+    let mut call = message(Role::Assistant, String::new());
+    call.tool_calls = vec![ToolCall {
+        id: ToolCallId::from("read"),
+        name: "read_file".to_string(),
+        args: ToolCallArgs::Object(r#"{"absolute_path":"file.txt"}"#.to_string()),
+    }];
+    let mut output = message(Role::Tool, "x".repeat(4_000));
+    output.tool_call_id = Some("read".to_string());
+    let mut history = vec![
+        identified(10, message(Role::User, "task".to_string())),
+        identified(11, call),
+        identified(12, output),
+        identified(13, message(Role::Assistant, "continue".to_string())),
+    ];
+
+    let trim = trim_identified_history(&mut history, 1_024, 0, true);
+
+    assert_eq!(trim.elided, 1);
+    let note = &history[2].message.content;
+    assert_eq!(
+        note,
+        "[4000 bytes of read_file output cleared to fit the request budget. Call recall_result with ref \"r12\" to see it again.]"
+    );
+    assert!(
+        !note.contains("repeat") && !note.contains("Re-run"),
+        "{note}"
+    );
+}
+
+#[test]
+fn a_recalled_result_note_names_the_requested_reference() {
+    let mut call = message(Role::Assistant, String::new());
+    call.tool_calls = vec![ToolCall {
+        id: ToolCallId::from("recall"),
+        name: "recall_result".to_string(),
+        args: ToolCallArgs::Object(r#"{"ref":"r777"}"#.to_string()),
+    }];
+    let mut output = message(Role::Tool, "x".repeat(4_000));
+    output.tool_call_id = Some("recall".to_string());
+    let mut history = vec![
+        identified(20, message(Role::User, "task".to_string())),
+        identified(21, call),
+        identified(22, output),
+        identified(23, message(Role::Assistant, "continue".to_string())),
+    ];
+
+    let trim = trim_identified_history(&mut history, 1_024, 0, true);
+
+    assert_eq!(trim.elided, 1);
+    let note = &history[2].message.content;
+    assert!(note.contains("ref \"r777\""), "{note}");
+    assert!(!note.contains("ref \"r22\""), "{note}");
+}
+
+#[test]
+fn an_orphan_result_note_does_not_offer_an_unusable_reference() {
+    let mut output = message(Role::Tool, "x".repeat(4_000));
+    output.tool_call_id = Some("orphan".to_string());
+    let mut history = vec![
+        identified(24, message(Role::User, "task".to_string())),
+        identified(25, output),
+        identified(26, message(Role::Assistant, "continue".to_string())),
+    ];
+
+    let trim = trim_identified_history(&mut history, 1_024, 0, true);
+
+    assert_eq!(trim.elided, 1);
+    assert_eq!(
+        history[1].message.content,
+        "[4000 bytes of a tool output cleared to fit the request budget.]"
+    );
+}
+
+#[test]
+fn an_agent_without_recall_gets_no_reference_or_advice() {
+    let mut call = message(Role::Assistant, String::new());
+    call.tool_calls = vec![ToolCall {
+        id: ToolCallId::from("shell"),
+        name: "bash".to_string(),
+        args: "{}".into(),
+    }];
+    let mut output = message(Role::Tool, "x".repeat(4_000));
+    output.tool_call_id = Some("shell".to_string());
+    let mut history = vec![
+        identified(30, message(Role::User, "task".to_string())),
+        identified(31, call),
+        identified(32, output),
+        identified(33, message(Role::Assistant, "continue".to_string())),
+    ];
+
+    let trim = trim_identified_history(&mut history, 1_024, 0, false);
+
+    assert_eq!(trim.elided, 1);
+    let note = &history[2].message.content;
+    assert_eq!(
+        note,
+        "[4000 bytes of bash output cleared to fit the request budget.]"
+    );
+    assert!(!note.contains("recall_result") && !note.contains("Re-run"));
+}
+
+#[test]
+fn checkpoint_recall_index_keeps_newest_eligible_rows_with_a_stable_two_kib_limit() {
+    let mut covered = Vec::new();
+    for number in 1..=30 {
+        let call_id = format!("c{number}");
+        let mut call = message(Role::Assistant, String::new());
+        call.tool_calls = vec![ToolCall {
+            id: ToolCallId::from(call_id.clone()),
+            name: "bash".to_string(),
+            args: ToolCallArgs::Object(format!(r#"{{"command":"printf 'line {number}'"}}"#)),
+        }];
+        let mut output = message(Role::Tool, "x".repeat(600));
+        output.tool_call_id = Some(call_id);
+        covered.push(identified_entry(
+            i64::from(number * 2 - 1),
+            HistoryEntry::Message(call),
+        ));
+        covered.push(identified_entry(
+            i64::from(number * 2),
+            HistoryEntry::Message(output),
+        ));
+    }
+    let mut short_call = message(Role::Assistant, String::new());
+    short_call.tool_calls = vec![ToolCall {
+        id: ToolCallId::from("short"),
+        name: "read_file".to_string(),
+        args: "{}".into(),
+    }];
+    let mut short_result = message(Role::Tool, "x".repeat(511));
+    short_result.tool_call_id = Some("short".to_string());
+    covered.push(identified_entry(61, HistoryEntry::Message(short_call)));
+    covered.push(identified_entry(62, HistoryEntry::Message(short_result)));
+    let mut recall_call = message(Role::Assistant, String::new());
+    recall_call.tool_calls = vec![ToolCall {
+        id: ToolCallId::from("recall"),
+        name: "recall_result".to_string(),
+        args: ToolCallArgs::Object(r#"{"ref":"r2"}"#.to_string()),
+    }];
+    let mut recall_result = message(Role::Tool, "x".repeat(600));
+    recall_result.tool_call_id = Some("recall".to_string());
+    covered.push(identified_entry(63, HistoryEntry::Message(recall_call)));
+    covered.push(identified_entry(64, HistoryEntry::Message(recall_result)));
+
+    let index = checkpoint_recall_index(&covered);
+    assert!(
+        index.len() + "\n\n".len() <= 2 * 1024,
+        "{} bytes with separator",
+        index.len() + "\n\n".len()
+    );
+    assert_eq!(index, checkpoint_recall_index(&covered));
+    assert!(!index.contains("r62") && !index.contains("r64"), "{index}");
+    assert!(
+        index.contains("arguments") && index.contains("printf"),
+        "{index}"
+    );
+    let references: Vec<i64> = index
+        .lines()
+        .filter_map(|line| {
+            let reference = line.strip_prefix("- ref \"r")?.split('"').next()?;
+            reference.parse().ok()
+        })
+        .collect();
+    assert!(!references.is_empty(), "{index}");
+    assert!(references.is_sorted(), "{references:?}");
+    assert_eq!(references.last(), Some(&60));
+    let left_out = index
+        .lines()
+        .find_map(|line| {
+            line.strip_suffix(
+                " eligible result(s) left out because the reference list is limited to 2 KiB.",
+            )
+            .and_then(|count| count.parse::<usize>().ok())
+        })
+        .expect("the cap reports omitted results");
+    assert_eq!(left_out, 30 - references.len());
+}
+
+#[test]
+fn checkpoint_recall_index_includes_a_result_at_exactly_512_bytes() {
+    let mut call = message(Role::Assistant, String::new());
+    call.tool_calls = vec![ToolCall {
+        id: ToolCallId::from("exact"),
+        name: "bash".to_string(),
+        args: ToolCallArgs::Object(r#"{"command":"printf ok"}"#.to_string()),
+    }];
+    let mut output = message(Role::Tool, "x".repeat(512));
+    output.tool_call_id = Some("exact".to_string());
+    let covered = [
+        identified_entry(1, HistoryEntry::Message(call)),
+        identified_entry(2, HistoryEntry::Message(output)),
+    ];
+
+    let index = checkpoint_recall_index(&covered);
+
+    assert!(index.contains("ref \"r2\""), "{index}");
+}
+
+#[test]
+fn checkpoint_reference_list_is_added_only_when_recall_is_available() {
+    let mut call = message(Role::Assistant, String::new());
+    call.tool_calls = vec![ToolCall {
+        id: ToolCallId::from("bash-call"),
+        name: "bash".to_string(),
+        args: ToolCallArgs::Object(r#"{"command":"echo ok"}"#.to_string()),
+    }];
+    let mut output = message(Role::Tool, "x".repeat(600));
+    output.tool_call_id = Some("bash-call".to_string());
+    let covered = [
+        identified_entry(2, HistoryEntry::Message(call)),
+        identified_entry(3, HistoryEntry::Message(output)),
+    ];
+    let checkpoint_id = Some(MessageId::from(20));
+    let checkpoint = identified(20, message(Role::System, "summary".to_string()));
+
+    let unavailable =
+        add_checkpoint_recall_index(vec![checkpoint.clone()], &covered, checkpoint_id, false);
+    let available = add_checkpoint_recall_index(vec![checkpoint], &covered, checkpoint_id, true);
+
+    assert_eq!(unavailable[0].message.content, "summary");
+    assert!(available[0].message.content.contains("r3"));
+    assert!(available[0].message.content.contains("bash"));
 }
 
 /// One appended message group.
