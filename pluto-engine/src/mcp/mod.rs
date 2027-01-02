@@ -32,8 +32,8 @@ use serde_json::{Map, Value};
 
 pub use config::{
     HttpServer, McpConfig, McpConfigError, McpFingerprintError, McpLiteralServer,
-    McpLiteralServerError, McpServerConfig, McpSettingsError, McpTransport, McpTransportKind,
-    ServerUrl, StdioServer,
+    McpLiteralServerError, McpServerConfig, McpSettingsError, McpToolLoading,
+    McpToolLoadingDecision, McpTransport, McpTransportKind, ServerUrl, StdioServer,
 };
 pub use discovery::{McpToolList, McpToolSpec, PartialList};
 pub use failure::{

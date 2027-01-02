@@ -802,10 +802,13 @@ impl UiState {
                 self.model.note_model_refresh(&report);
                 Vec::new()
             }
-            UiCommand::McpServers(servers) => {
+            UiCommand::McpServers {
+                servers,
+                tool_loading,
+            } => {
                 // Like `/context`, it can come while a turn is running.
                 self.model
-                    .on_progress(crate::ui::mcp_report::mcp_report(&servers));
+                    .on_progress(crate::ui::mcp_report::mcp_report(&servers, tool_loading));
                 Vec::new()
             }
             UiCommand::Quit => vec![UiEffect::Quit],

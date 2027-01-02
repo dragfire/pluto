@@ -457,7 +457,23 @@ ToolRegistry <── tools::mcp::register <── name_tools (fixed order, no na
   comes in as `McpLiteralServer` and MUST stay literal. It belongs to one session
   and MUST NOT be stored on the shared `AcpServeOptions`.
 - `tools/mcp.rs` makes a `Tool` of each listed tool. Its origin is the namespace
-  of the server, so `ToolFilter` and `child_tools` need no rule for MCP.
+  of the server, so the filter, approval planner, and dispatcher use the real
+  exposed name in both loading modes.
+- `McpToolLoading` is the config choice. Registration resolves it once to a
+  `McpToolLoadingDecision`; `auto` selects on-demand when the combined MCP
+  definition bytes exceed 10% of the context window. On demand, the registry holds
+  the two helpers, and a child gets them with the other tools its filter admits.
+- `direct` keeps MCP definitions in each request. In on-demand mode, the
+  filtered view leaves MCP definitions out of `tools` and offers the fixed
+  `find_mcp_tools` and `call_mcp_tool` helpers only when the agent's filter
+  admits a registered MCP tool. The system message contains only admitted
+  server and tool names plus the helper instructions. Server descriptions and
+  schemas arrive only in marked search results and schema errors.
+- A valid `call_mcp_tool` call is rewritten to the real MCP name and arguments
+  as completed calls arrive, before validation, requirement planning, approval,
+  or assistant-turn persistence. This keeps all MCP calls on the ordinary
+  filter, approval, event, history, and dispatch path. Invalid helper targets
+  return a tool failure and never dispatch another tool.
 - The host reads the workspace-root `.mcp.json` once per session. The engine
   admits an entry only when its name and versioned fingerprint match an
   approval. The fingerprint covers the configured command, arguments, values,
@@ -470,10 +486,12 @@ ToolRegistry <── tools::mcp::register <── name_tools (fixed order, no na
   the next build.
 - The host owns `RuntimeParts::mcp` and shuts it down with the session. A child
   shares the tools and never starts or ends a server.
-- `AgentRunner::room_for_more_tools` limits the definitions, so a server cannot
-  make a model window too small for the session.
+- `AgentRunner::room_for_more_tools` bounds direct definitions and the names
+  and fixed helper overhead used on demand, so MCP cannot make a model window
+  too small for the session. A name that does not fit is reported as `NoRoom`.
 - Failures travel in `CapabilityReport::mcp`, beside those of skills and
-  instructions. `McpRuntime::status` is what `/mcp` shows.
+  instructions. `/mcp` shows `McpRuntime::status` and says when
+  `McpRuntime::tool_loading_decision` is on demand.
 
 What a server sends is not trusted. Its hints about a tool are not read. Its text
 reaches the model only inside `<untrusted_external_content>`, and the user only in
@@ -1004,7 +1022,8 @@ A provider cache reuses a request only up to the first byte that differs. With
 no trim or compaction, each request repeats the previous one's messages, apart
 from the plan tail, and sends the same `tools` bytes. The system message comes
 from the startup snapshot, tool schemas are sorted by name and key, and history
-is read back from rows that are only appended to.
+is read back from rows that are only appended to. On-demand MCP searches and
+calls append to history; they do not change the system message or `tools`.
 
 Expected to change the prefix:
 
@@ -1013,6 +1032,7 @@ Expected to change the prefix:
 | Agent switch, new runtime generation | system, `tools`, trim note, or reference-index availability |
 | Compaction | checkpoint, pins, or generated reference index |
 | First new prompt in the tail, same checkpoint | the dropped second pin |
+| On-demand MCP search or call | history tail; system and `tools` stay byte-identical |
 | First message with reasoning in the window | earlier bare assistant messages gain empty reasoning keys, once |
 | Last reasoning message leaves the window | those keys disappear |
 | Trim | see below |

@@ -4,14 +4,14 @@
 use thiserror::Error;
 
 use super::AgentRunner;
-use super::selection::snapshot_of;
 use crate::access::PromptExternalAccess;
+use crate::agent::protocol::AgentCapabilitySnapshot;
 use crate::agent::spec::Agent;
 use crate::agent::{AgentError, Result, ToolFilter};
 use crate::config::CompactionMode;
 use crate::context::{
     AutomaticBudgetSizing, BYTES_PER_TOKEN, MIN_AUTOMATIC_HISTORY_BYTES, ResolvedHistoryBudget,
-    build_system_message, estimate_max_history_bytes, plain_message_bytes,
+    SystemMessageSupplement, build_system_message, estimate_max_history_bytes, plain_message_bytes,
 };
 use crate::skills::{LOAD_SKILL_TOOL_NAME, READ_SKILL_FILE_TOOL_NAME, catalog_block};
 use crate::tools::FilteredToolView;
@@ -78,14 +78,22 @@ impl AgentRunner {
                 catalog_block(&self.prompt_snapshot.skills, read_files)
             })
             .flatten();
+        let capabilities = AgentCapabilitySnapshot::new(
+            spec.name(),
+            view.request_tool_names().map(str::to_string).collect(),
+        );
+        let on_demand_mcp_tools = view.on_demand_mcp_tools();
         let system_message = build_system_message(
             spec.system_prompt(),
             self.execution_context.workspace_root(),
             self.execution_context.read_roots(),
-            &snapshot_of(spec.name(), &view),
-            instructions,
-            skills.as_deref(),
+            &capabilities,
             PromptExternalAccess::from(self.execution_context.external_access()),
+            SystemMessageSupplement {
+                instructions_block: instructions,
+                skills_block: skills.as_deref(),
+                on_demand_mcp_tools: &on_demand_mcp_tools,
+            },
         );
         let instruction_bytes = instructions.map_or(0, str::len);
         let skill_bytes = skills.as_deref().map_or(0, str::len);

@@ -17,8 +17,8 @@ use super::secrets::KnownSecrets;
 use super::{
     EnvVarName, HttpServer, McpConfig, McpConnection, McpError, McpFingerprintError,
     McpLiteralServer, McpProjectConfig, McpServerConfig, McpServerError, McpServerFailure,
-    McpServerSet, McpServerSource, McpSession, McpTransport, McpTransportKind, StdioServer,
-    merge_sources,
+    McpServerSet, McpServerSource, McpSession, McpToolLoading, McpToolLoadingDecision,
+    McpTransport, McpTransportKind, StdioServer, merge_sources,
 };
 use crate::credentials::SecretString;
 use crate::tools::NamespaceId;
@@ -33,6 +33,7 @@ const STDERR_WAIT: Duration = Duration::from_millis(200);
 #[derive(Debug, Clone, Default)]
 pub struct McpRuntimeInput {
     enabled: bool,
+    tool_loading: McpToolLoading,
     servers: McpServerSet,
     named_variables: BTreeSet<EnvVarName>,
     untrusted: Vec<UntrustedServer>,
@@ -42,6 +43,7 @@ impl From<&McpConfig> for McpRuntimeInput {
     fn from(config: &McpConfig) -> Self {
         Self {
             enabled: config.enabled,
+            tool_loading: config.tool_loading,
             servers: merge_sources([(McpServerSource::GlobalConfig, config.servers())]),
             named_variables: config.named_variables(),
             untrusted: Vec::new(),
@@ -215,6 +217,7 @@ impl McpRuntimeInputBuilder<'_> {
         }
         Ok(McpRuntimeInput {
             enabled: self.config.enabled,
+            tool_loading: self.config.tool_loading,
             servers: McpServerSet {
                 servers,
                 failures: all.failures,
@@ -238,6 +241,9 @@ pub struct McpRuntime {
     /// The servers that nobody wanted to start, in the order of their names.
     pub(super) disabled: Vec<DisabledServer>,
     pub(super) untrusted: Vec<UntrustedServer>,
+    pub(crate) tool_loading: McpToolLoading,
+    /// Set when the tools are registered.
+    pub(crate) tool_loading_decision: McpToolLoadingDecision,
 }
 
 #[derive(Debug)]
@@ -291,11 +297,21 @@ impl McpRuntime {
     ///
     /// Dropping the future kills what it has started.
     pub(crate) async fn start(input: McpRuntimeInput, workspace: &Path) -> Self {
-        if !input.enabled {
-            return Self::without_start(input.servers, input.untrusted, true);
+        let runtime = if input.enabled {
+            let user = UserEnvironment::of_this_process();
+            Self::start_for(input.servers, input.untrusted, workspace, &user).await
+        } else {
+            Self::without_start(input.servers, input.untrusted, true)
+        };
+        Self {
+            tool_loading: input.tool_loading,
+            ..runtime
         }
-        let user = UserEnvironment::of_this_process();
-        Self::start_for(input.servers, input.untrusted, workspace, &user).await
+    }
+
+    /// How the model gets the tool definitions in this session.
+    pub fn tool_loading_decision(&self) -> McpToolLoadingDecision {
+        self.tool_loading_decision
     }
 
     /// Every entry is disabled, also one that could not be used.

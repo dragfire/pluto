@@ -1338,7 +1338,7 @@ pub(crate) fn reduce_ui_message(
                 | UiCommand::DiffScanned(_)
                 | UiCommand::SubagentTranscriptLoaded { .. }
                 | UiCommand::SubagentActionFinished { .. }
-                | UiCommand::McpServers(_)
+                | UiCommand::McpServers { .. }
                 | UiCommand::ModelCatalogRefreshed(_) => PromptDispatch::SubmitToRunner,
             };
             (

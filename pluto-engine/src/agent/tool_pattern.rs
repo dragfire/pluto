@@ -107,7 +107,7 @@ impl ToolPattern {
             Self::Exact(exact) => exact.as_str() == name,
             Self::NamespaceAll { namespace } => match origin {
                 ToolOrigin::Namespace(owner) => owner == namespace,
-                ToolOrigin::Native => false,
+                ToolOrigin::Native | ToolOrigin::McpToolLoadingHelper => false,
             },
         }
     }

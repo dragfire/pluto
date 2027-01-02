@@ -618,12 +618,37 @@ A tool of a server from [`[mcp]`](CONFIGURATION.md#mcp), `.mcp.json`, or an ACP
 session request is called
 `mcp__<server>__<tool>`. Characters that model providers refuse become `_`, and a
 name over 64 bytes is cut and ends in a digest. If a name is already taken, the
-tool is left out with a warning. The set of tools stays the same for the whole
-session.
+tool is left out with a warning. The registered names stay the same for the
+whole session.
 
 `build` has these tools, and `plan` never does. A custom agent gets them with
 `tools = "all"` or a [pattern](AGENTS_AUTHORING.md#tools-of-mcp-servers). A
-subagent uses the servers of its parent.
+subagent uses the servers of its parent and the session's loading mode. In
+`direct` mode, each request includes the definitions the agent may use, as
+before.
+
+In `on_demand` mode, an agent sees `find_mcp_tools` and `call_mcp_tool` when its
+filter admits at least one registered MCP tool. It does not need to list these
+helpers. The system message lists only admitted server and tool names and gives
+the fixed instructions for using the helpers. Server descriptions and schemas
+stay out of the system message.
+
+`find_mcp_tools` searches the admitted tools' names and descriptions locally;
+it does not contact a server or ask for approval. Exact names rank first, then
+word matches. It returns up to eight whole definitions that fit the output
+limit, with each definition inside
+`<untrusted_external_content source="mcp:<server>:<tool>">`. It also lists the
+names of other matches.
+
+`call_mcp_tool` takes a registered MCP name and an object of arguments. Pluto
+rewrites an allowed call to `mcp__<server>__<tool>` as soon as the completed
+model call arrives. The normal filter, approval, event, history, and dispatch
+paths then see that real name and those arguments. The approval prompt shows the
+server, the server's tool name, and the arguments. A real MCP name already in
+history can also be called directly. For the helper, Pluto checks that the
+arguments are an object and include the schema's required top-level fields
+before asking for approval; the server validates the rest. An invalid or
+unavailable helper target returns a tool error without calling another tool.
 
 **Approval.** Every call asks, also when a subagent makes it. One answer covers
 one call. There is no answer for the session or the workspace. The prompt shows

@@ -2,8 +2,8 @@
 
 ## Status
 
-**Proposed. No code is written.** Each slice is one reviewable change. Slices 1
-to 3 are independent of each other. Slice 4 depends on part of
+**Slices 1 to 3 are done. Slice 4 is not started.** Each slice is one reviewable
+change. Slice 4 depends on part of
 [`CONTEXT_COMPACTION_LONG_TASK_PLAN.md`](CONTEXT_COMPACTION_LONG_TASK_PLAN.md).
 
 | Slice | Change | Why in this order |
@@ -160,8 +160,9 @@ model ─> call_mcp_tool(name, arguments)  ─> handled as mcp__server__tool
 - An agent finds and calls only tools that its `ToolFilter` admits.
 - The system message holds names only. Descriptions are text from the server and
   come inside `<untrusted_external_content>`.
-- Arguments are checked against the tool's schema before the user is asked. An
-  error returns the schema.
+- Arguments MUST be an object with the top-level fields that the schema requires,
+  checked before the user is asked. An error returns the schema. The server checks
+  the rest.
 - Setting: `[mcp].tool_loading = "auto" | "direct" | "on_demand"`. An unknown
   value is a typed error. `auto` switches above 10% of the window; the number is
   a starting point to be measured.

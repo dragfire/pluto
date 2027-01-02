@@ -39,6 +39,7 @@ const RESERVED_HEADERS: [&str; 4] = [
 #[serde(default, deny_unknown_fields)]
 pub struct McpConfig {
     pub enabled: bool,
+    pub tool_loading: McpToolLoading,
     pub tool_timeout_secs: u64,
     pub startup_timeout_secs: u64,
     /// Decoded one by one in [`McpConfig::servers`], so that a bad entry leaves
@@ -61,11 +62,33 @@ impl Default for McpConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            tool_loading: McpToolLoading::Auto,
             tool_timeout_secs: DEFAULT_TOOL_TIMEOUT_SECS,
             startup_timeout_secs: DEFAULT_STARTUP_TIMEOUT_SECS,
             servers: BTreeMap::new(),
         }
     }
+}
+
+/// Whether MCP tool definitions are sent with every provider request.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum McpToolLoading {
+    /// Use on-demand definitions when they exceed ten percent of the window.
+    #[default]
+    Auto,
+    /// Send definitions with every request.
+    Direct,
+    /// Let the model fetch definitions when it needs them.
+    OnDemand,
+}
+
+/// The request behavior selected once when a session registers MCP tools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum McpToolLoadingDecision {
+    #[default]
+    Direct,
+    OnDemand,
 }
 
 /// A problem with `[mcp]` itself rather than with one server.

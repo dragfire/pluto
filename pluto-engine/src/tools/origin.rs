@@ -13,6 +13,8 @@ pub enum ToolOrigin {
     /// Compiled into Pluto.
     #[default]
     Native,
+    /// A fixed helper that is available only when an agent can use an MCP tool.
+    McpToolLoadingHelper,
     /// Supplied by the extension that owns this namespace.
     Namespace(NamespaceId),
 }

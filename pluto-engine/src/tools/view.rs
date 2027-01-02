@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use super::{Tool, ToolRegistry, complete_tool_schema};
+use super::{Tool, ToolOrigin, ToolRegistry, complete_tool_schema};
 use crate::agent::ToolFilter;
 
 /// The tools one request exposes, ordered by name.
@@ -10,32 +10,72 @@ use crate::agent::ToolFilter;
 #[derive(Debug)]
 pub struct FilteredToolView<'a> {
     tools: BTreeMap<&'a str, &'a dyn Tool>,
+    on_demand: bool,
 }
 
 impl<'a> FilteredToolView<'a> {
     pub fn new(registry: &'a ToolRegistry, filter: &ToolFilter) -> Self {
+        let on_demand = registry
+            .values()
+            .any(|tool| matches!(tool.origin(), ToolOrigin::McpToolLoadingHelper));
         Self {
             tools: registry
                 .values()
-                .filter(|tool| filter.admits(tool.as_ref()))
+                .filter(|tool| filter.admits_registered(registry, tool.as_ref()))
                 .map(|tool| (tool.name(), tool.as_ref()))
                 .collect(),
+            on_demand,
         }
     }
 
     pub fn schemas(&self) -> Vec<serde_json::Value> {
         self.tools
             .values()
+            .filter(|tool| self.is_in_request_tools(**tool))
             .map(|tool| complete_tool_schema(*tool))
             .collect()
     }
 
     pub fn exposed_names(&self) -> impl Iterator<Item = &str> {
-        self.tools.keys().copied()
+        self.tools
+            .values()
+            .filter(|tool| !matches!(tool.origin(), ToolOrigin::McpToolLoadingHelper))
+            .map(|tool| tool.name())
+    }
+
+    /// Names in the provider's tools array. MCP names remain in
+    /// `exposed_names` for filtering and history, but on-demand requests list
+    /// them in the system message instead.
+    pub fn request_tool_names(&self) -> impl Iterator<Item = &str> {
+        self.tools
+            .values()
+            .filter(move |tool| self.is_in_request_tools(**tool))
+            .map(|tool| tool.name())
+    }
+
+    /// The names of the MCP tools whose definitions are not in the request, by
+    /// server and in a fixed order.
+    pub fn on_demand_mcp_tools(&self) -> Vec<(String, Vec<String>)> {
+        let mut servers: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let left_out = self
+            .tools
+            .values()
+            .filter(|tool| !self.is_in_request_tools(**tool));
+        for tool in left_out {
+            if let ToolOrigin::Namespace(server) = tool.origin() {
+                let tools = servers.entry(server.to_string()).or_default();
+                tools.push(tool.name().to_string());
+            }
+        }
+        servers.into_iter().collect()
     }
 
     pub fn contains(&self, name: &str) -> bool {
         self.tools.contains_key(name)
+    }
+
+    fn is_in_request_tools(&self, tool: &dyn Tool) -> bool {
+        !self.on_demand || !matches!(tool.origin(), ToolOrigin::Namespace(_))
     }
 }
 

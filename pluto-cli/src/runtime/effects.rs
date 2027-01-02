@@ -436,12 +436,16 @@ impl EffectDeps {
                 ExecutionOutcome::Continue
             }
             UiEffect::ShowMcpServers => {
-                let status = self.mcp.status();
+                let servers = self.mcp.status();
+                let tool_loading = self.mcp.tool_loading_decision();
                 let control = self.control.clone();
                 self.spawn("mcp_status", async move {
                     deliver(
                         &control,
-                        crate::ui::contract::UiCommand::McpServers(status),
+                        crate::ui::contract::UiCommand::McpServers {
+                            servers,
+                            tool_loading,
+                        },
                         "MCP status",
                     )
                     .await;

@@ -16,6 +16,21 @@ fn load(body: &str) -> Result<McpConfig, ConfigError> {
     EngineConfig::load(&path).map(|config| config.mcp)
 }
 
+#[test]
+fn tool_loading_defaults_to_auto_and_rejects_unknown_values() {
+    assert_eq!(McpConfig::default().tool_loading, McpToolLoading::Auto);
+    for (value, expected) in [
+        ("auto", McpToolLoading::Auto),
+        ("direct", McpToolLoading::Direct),
+        ("on_demand", McpToolLoading::OnDemand),
+    ] {
+        let config: McpConfig = toml::from_str(&format!("tool_loading = \"{value}\"")).unwrap();
+        assert_eq!(config.tool_loading, expected);
+    }
+    let error = toml::from_str::<McpConfig>("tool_loading = \"sometimes\"").unwrap_err();
+    assert!(error.to_string().contains("unknown variant"), "{error}");
+}
+
 /// The only server of a file with this entry.
 fn server(entry: &str) -> Result<McpServerConfig, McpConfigError> {
     server_named("one", entry)

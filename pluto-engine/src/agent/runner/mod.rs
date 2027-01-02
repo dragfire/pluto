@@ -27,6 +27,8 @@ mod external_files_tests;
 #[cfg(test)]
 mod external_scope_tests;
 #[cfg(test)]
+mod mcp_loading_tests;
+#[cfg(test)]
 mod recall_result_tests;
 #[cfg(test)]
 mod tests;
@@ -268,7 +270,10 @@ impl AgentRunner {
     /// [`Self::with_prompt_snapshot`].
     pub(crate) fn with_mcp_tools(mut self, mcp: &mut McpRuntime) -> Self {
         let room = self.room_for_more_tools();
-        crate::tools::mcp::register(&mut self.tools, mcp, room);
+        let context_tokens = self.spec().automatic_budget_inputs().0;
+        let window_bytes =
+            (context_tokens as usize).saturating_mul(crate::context::BYTES_PER_TOKEN);
+        crate::tools::mcp::register(&mut self.tools, mcp, room, window_bytes);
         self
     }
 

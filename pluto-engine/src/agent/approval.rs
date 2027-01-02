@@ -237,7 +237,7 @@ impl ApprovalCall {
                     Some((ToolOrigin::Namespace(server), tool)) => {
                         Self::for_mcp_tool(id, name, args, server, tool.name_at_origin())
                     }
-                    Some((ToolOrigin::Native, _)) | None => {
+                    Some((ToolOrigin::Native | ToolOrigin::McpToolLoadingHelper, _)) | None => {
                         Self::new(id, name, args, ApprovalReason::McpToolCall)
                     }
                 })

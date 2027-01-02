@@ -550,6 +550,15 @@ call.** Add only servers you trust.
 | `enabled` | `false` starts no server | `true` |
 | `startup_timeout_secs` | time for a server to start and list its tools | `15` |
 | `tool_timeout_secs` | time for one tool call | `120` |
+| `tool_loading` | `"auto"`, `"direct"`, or `"on_demand"`; how MCP tool definitions reach the model | `"auto"` |
+
+Pluto chooses the mode once when it registers the session's MCP tools. `auto`
+uses on-demand loading when all MCP definitions together exceed 10% of the
+context window; otherwise it uses `direct`. If the window is unknown, Pluto uses
+the same sizing input as its tool-room calculation. Switching agents or models
+does not change the choice. `direct` includes tool definitions in each request
+as before. `on_demand` sends the tool names in the system message and loads a
+definition only when the model searches for it.
 
 | Key in `[mcp.servers.<name>]` | Meaning |
 |---|---|

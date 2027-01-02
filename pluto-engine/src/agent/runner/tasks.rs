@@ -34,6 +34,7 @@ use crate::identity::OperationId;
 use crate::instructions::Attachment;
 use crate::providers::{ProviderError, ProviderTimeoutPhase, StreamEvent, ToolCall, ToolCallId};
 use crate::store::HistoryStore as _;
+use crate::tools::mcp::resolve_mcp_call;
 use crate::tools::{FilteredToolView, TouchedFile};
 use std::sync::Mutex;
 /// File-producing tool calls can stream thousands of argument fragments. A
@@ -500,6 +501,10 @@ impl AgentRunner {
                                             }
                                         }
                                         StreamEvent::ToolCalls(mut stream_calls) => {
+                                            let filter = this.spec().allowed_tools();
+                                            for call in &mut stream_calls {
+                                                resolve_mcp_call(call, &this.tools, &filter);
+                                            }
                                             // Calls are attempt-local but already affect the next model turn.
                                             output.commit();
                                             calls.append(&mut stream_calls);

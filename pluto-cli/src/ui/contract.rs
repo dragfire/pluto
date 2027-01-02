@@ -195,7 +195,10 @@ pub enum UiCommand {
         result: Result<(), String>,
     },
     /// The MCP servers of the session, as they are now.
-    McpServers(Vec<pluto_engine::mcp::McpServerStatus>),
+    McpServers {
+        servers: Vec<pluto_engine::mcp::McpServerStatus>,
+        tool_loading: pluto_engine::mcp::McpToolLoadingDecision,
+    },
     /// A background model refresh completed. The event loop validates and
     /// publishes the resulting catalog at its safe turn boundary.
     ModelCatalogRefreshed(pluto_engine::models::RefreshReport),

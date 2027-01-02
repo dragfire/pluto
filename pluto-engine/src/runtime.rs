@@ -599,7 +599,8 @@ fn child_tools(
     let mut capability = WriteCapability::ReadOnly;
     let mut exposed = Vec::new();
     for (name, tool) in available.items() {
-        if crate::tools::subagent::is_subagent_tool(name) || !authored_filter.admits(tool.as_ref())
+        if crate::tools::subagent::is_subagent_tool(name)
+            || !authored_filter.admits_registered(available, tool.as_ref())
         {
             continue;
         }
@@ -1771,6 +1772,136 @@ mod tests {
             processes
         }
 
+        #[derive(Debug)]
+        struct ChildMcpConnection;
+
+        #[async_trait::async_trait]
+        impl crate::mcp::McpConnection for ChildMcpConnection {
+            async fn call_tool(
+                &self,
+                _wire_name: &str,
+                _arguments: serde_json::Map<String, serde_json::Value>,
+            ) -> std::result::Result<crate::mcp::McpCallResult, crate::mcp::McpError> {
+                Ok(crate::mcp::McpCallResult {
+                    is_error: false,
+                    blocks: vec![crate::mcp::McpResultBlock::Text(String::new())],
+                })
+            }
+
+            fn is_closed(&self) -> bool {
+                false
+            }
+
+            fn last_connect_failed(&self) -> bool {
+                false
+            }
+
+            async fn close(&self) {}
+        }
+
+        #[tokio::test]
+        async fn an_on_demand_child_sees_only_its_filtered_server_tools() {
+            use crate::access::PromptExternalAccess;
+            use crate::agent::AgentCapabilitySnapshot;
+            use crate::tools::{ExecutionGrant, FilteredToolView, ToolInvocation};
+
+            let workspace = tempfile::tempdir().unwrap();
+            let mut mcp = McpRuntime::default();
+            for (server, description) in [
+                ("docs", "Find a document by path"),
+                ("admin", "Find a protected document"),
+            ] {
+                mcp.servers.push(crate::mcp::McpServerSession {
+                    key: server.parse().unwrap(),
+                    source: crate::mcp::McpServerSource::GlobalConfig,
+                    transport: crate::mcp::McpTransportKind::Stdio,
+                    session: crate::mcp::McpSession {
+                        connection: Arc::new(ChildMcpConnection),
+                        tools: crate::mcp::McpToolList {
+                            tools: vec![crate::mcp::McpToolSpec::named("lookup", description)],
+                            failures: Vec::new(),
+                            partial: None,
+                        },
+                    },
+                    registered: 0,
+                });
+            }
+            let mut available = tools::build_registry();
+            tools::mcp::register(&mut available, &mut mcp, usize::MAX, 1);
+
+            let authored: Arc<dyn Agent> = Arc::new(AgentSpec {
+                name: "docs-child".to_string(),
+                provider: "mock".to_string(),
+                system_prompt: "Search documentation.".to_string(),
+                tools: ToolFilter::subset(["mcp__docs__lookup"]).unwrap(),
+                budget: PromptTurnBudget::default(),
+                max_history_bytes: None,
+            });
+            let (child_registry, child_spec, _) = child_tools(authored, &available);
+            let view = FilteredToolView::new(&child_registry, &child_spec.allowed_tools());
+            assert!(view.contains("find_mcp_tools"));
+            assert!(view.contains("call_mcp_tool"));
+            assert!(view.contains("mcp__docs__lookup"));
+            assert!(!view.contains("mcp__admin__lookup"));
+            assert_eq!(
+                view.on_demand_mcp_tools(),
+                [("docs".to_string(), vec!["mcp__docs__lookup".to_string()])]
+            );
+            let schemas = view.schemas();
+            let schema_names: Vec<_> = schemas
+                .iter()
+                .filter_map(|schema| schema["function"]["name"].as_str())
+                .collect();
+            assert!(schema_names.contains(&"find_mcp_tools"));
+            assert!(schema_names.contains(&"call_mcp_tool"));
+            assert!(!schema_names.contains(&"mcp__docs__lookup"));
+            assert!(!schema_names.contains(&"mcp__admin__lookup"));
+
+            let server_names = view.on_demand_mcp_tools();
+            let capabilities = AgentCapabilitySnapshot::new(
+                child_spec.name(),
+                view.request_tool_names().map(str::to_string).collect(),
+            );
+            let system_message = crate::context::build_system_message(
+                child_spec.system_prompt(),
+                workspace.path(),
+                &[],
+                &capabilities,
+                PromptExternalAccess::ConfiguredRootsOnly,
+                crate::context::SystemMessageSupplement {
+                    instructions_block: None,
+                    skills_block: None,
+                    on_demand_mcp_tools: &server_names,
+                },
+            );
+            assert!(system_message.contains("MCP server `docs`: mcp__docs__lookup"));
+            assert!(!system_message.contains("mcp__admin__lookup"));
+
+            let offered = view.exposed_names().map(str::to_string).collect();
+            let context = ExecutionContext::with_test_policy(workspace.path().to_path_buf());
+            let output = child_registry
+                .get("find_mcp_tools")
+                .unwrap()
+                .execute_invocation(
+                    r#"{"query":"document"}"#,
+                    &context,
+                    ExecutionGrant::sandboxed(),
+                    &ToolInvocation {
+                        offered: Some(offered),
+                        ..ToolInvocation::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(output.content.contains("mcp__docs__lookup"));
+            assert!(!output.content.contains("mcp__admin__lookup"));
+            assert!(
+                output
+                    .content
+                    .contains("<untrusted_external_content source=\"mcp:docs:lookup\">")
+            );
+        }
+
         #[tokio::test]
         async fn both_builders_start_the_servers_and_hand_them_over() {
             for is_headless in [true, false] {
@@ -1953,7 +2084,8 @@ mod tests {
                 registered.is_sorted() && registered.len() >= 4,
                 "{registered:?}"
             );
-            assert_eq!((registered[0], registered.last()), (0, Some(&100)));
+            assert!(registered[0] < 100, "{registered:?}");
+            assert_eq!(registered.last(), Some(&100));
         }
 
         #[tokio::test]

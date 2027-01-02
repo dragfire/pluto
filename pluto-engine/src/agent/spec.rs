@@ -44,7 +44,22 @@ impl ToolFilter {
 
     /// Whether an agent with this filter has `tool`.
     pub fn admits(&self, tool: &dyn Tool) -> bool {
+        if matches!(tool.origin(), ToolOrigin::McpToolLoadingHelper) {
+            return false;
+        }
         self.matches(tool.name(), &tool.origin())
+    }
+
+    /// Whether an agent may use `tool`, with MCP helpers admitted only when
+    /// this filter also admits a registered MCP tool.
+    pub(crate) fn admits_registered(&self, registry: &ToolRegistry, tool: &dyn Tool) -> bool {
+        if matches!(tool.origin(), ToolOrigin::McpToolLoadingHelper) {
+            return registry.values().any(|candidate| {
+                matches!(candidate.origin(), ToolOrigin::Namespace(_))
+                    && self.admits(candidate.as_ref())
+            });
+        }
+        self.admits(tool)
     }
 
     /// Whether an agent with this filter may call `name`.
@@ -54,7 +69,7 @@ impl ToolFilter {
     /// fails as an unknown tool, which the model can recover from.
     pub fn admits_call(&self, registry: &ToolRegistry, name: &str) -> bool {
         match registry.get(name) {
-            Some(tool) => self.admits(tool.as_ref()),
+            Some(tool) => self.admits_registered(registry, tool.as_ref()),
             None => self.matches(name, &ToolOrigin::Native),
         }
     }

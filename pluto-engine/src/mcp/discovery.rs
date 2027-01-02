@@ -65,6 +65,14 @@ impl McpToolSpec {
             input_schema: serde_json::json!({ "type": "object", "properties": {} }),
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn with_schema(self, input_schema: serde_json::Value) -> Self {
+        Self {
+            input_schema,
+            ..self
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
