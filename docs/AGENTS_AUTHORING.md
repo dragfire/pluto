@@ -162,7 +162,7 @@ leaves the others alone.
 |---|---|---|
 | `max_model_requests` | 800 | Provider requests, regardless of how many tool calls each returns. Batching well is therefore rewarded. |
 | `max_active_secs` | 14400 (4h) | Wall time spent *working*. Time waiting for you to answer an approval prompt is excluded. |
-| `max_model_silence_secs` | 120 | Longest wait before the first provider event or between later events. It resets after every event, so it detects a hung request without capping a healthy long stream. |
+| `max_model_silence_secs` | 120 | Longest wait before the first provider event or between later events. It resets after every event. Summary compaction also has an overall deadline of three times this value. |
 | `max_total_tokens` | none | Opt-in, and best-effort: not every provider reports usage, and one that does not gets a warning rather than a false guarantee. |
 
 Zero is rejected at parse time — a budget of zero would mean the agent may not
@@ -172,7 +172,9 @@ Running out is not a failure. The agent persists whatever it produced, explains
 which limit it hit, and returns to idle; sending a follow-up message continues
 from there under a completely fresh budget. Nothing resumes on its own. The
 silence watchdog is different: it reports a provider fault, because a request
-that produces no event has not reached a normal budget boundary.
+that produces no event has not reached a normal budget boundary. A summary
+stream that exceeds its overall deadline reports the same provider-failure
+outcome even if it kept producing events.
 
 ## Where agents come from
 

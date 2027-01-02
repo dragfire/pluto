@@ -4,7 +4,7 @@ use std::time::SystemTime;
 use super::actor::ControlDisposition;
 use super::compaction::{
     CompactionContinuation, CompactionHistorySnapshot, await_compaction_continuation,
-    selected_user_prompts_are_pinned,
+    most_reclaimable_bytes, request_messages,
 };
 use super::grants::resolve_grant;
 use super::turn::survives_cleanup;
@@ -94,6 +94,64 @@ struct BlockingSummaryProbe {
     summary_started: tokio::sync::Notify,
 }
 
+#[derive(Debug)]
+struct RunnerDropProbe(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for RunnerDropProbe {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[derive(Debug, Default)]
+struct TimeoutCompactionProbe {
+    requests: std::sync::Mutex<Vec<ProbeRequest>>,
+    dropped_streams: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl crate::registry::Named for TimeoutCompactionProbe {
+    fn name(&self) -> &'static str {
+        "timeout-compaction-probe"
+    }
+}
+
+#[async_trait]
+impl crate::providers::LlmProvider for TimeoutCompactionProbe {
+    async fn stream(
+        &self,
+        history: &[crate::history::Message],
+        _tools: &[serde_json::Value],
+        options: crate::providers::LlmRequestOptions,
+    ) -> std::result::Result<crate::providers::TokenStream, crate::providers::ProviderError> {
+        let is_summary = history
+            .first()
+            .is_some_and(|message| message.content == SUMMARY_SYSTEM_PROMPT);
+        self.requests.lock().unwrap().push(ProbeRequest {
+            history: history.to_vec(),
+            options,
+        });
+        if is_summary {
+            let dropped_streams = self.dropped_streams.clone();
+            return Ok(Box::pin(stream! {
+                let _drop_probe = RunnerDropProbe(dropped_streams);
+                loop {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    yield Ok(crate::providers::StreamEvent::TextChunk("partial summary".to_string()));
+                }
+            }));
+        }
+        Ok(Box::pin(stream! {
+            yield Ok(crate::providers::StreamEvent::TextChunk(
+                "continued after summary timeout".to_string(),
+            ));
+            yield Ok(crate::providers::StreamEvent::Done {
+                stop_reason: crate::providers::StopReason::EndTurn,
+                usage: None,
+            });
+        }))
+    }
+}
+
 impl crate::registry::Named for BlockingSummaryProbe {
     fn name(&self) -> &'static str {
         "blocking-summary-probe"
@@ -150,6 +208,26 @@ async fn run_probe_turn(
     store: Arc<crate::history::History>,
     provider: Arc<CompactionProbe>,
 ) -> (Vec<ProbeRequest>, Vec<ContextSnapshot>) {
+    let run = run_probe_turns(session_id, store, provider, 1, None).await;
+    (run.requests, run.snapshots)
+}
+
+#[derive(Debug, Default)]
+struct ProbeRun {
+    requests: Vec<ProbeRequest>,
+    snapshots: Vec<ContextSnapshot>,
+    compacting: usize,
+    compacted: usize,
+    failures: usize,
+}
+
+async fn run_probe_turns(
+    session_id: &'static str,
+    store: Arc<crate::history::History>,
+    provider: Arc<CompactionProbe>,
+    turn_count: usize,
+    max_history_bytes: Option<usize>,
+) -> ProbeRun {
     let mut providers: crate::providers::LlmProviderRegistry = crate::registry::Registry::new();
     providers.register("compaction-probe", provider.clone());
     let (event_tx, mut event_rx) = mpsc::channel(256);
@@ -167,31 +245,90 @@ async fn run_probe_turn(
             system_prompt: "You are a test agent.".to_string(),
             tools: crate::agent::ToolFilter::All,
             budget: crate::agent::PromptTurnBudget::default(),
-            max_history_bytes: None,
+            max_history_bytes,
         }),
     ));
     let running = runner.clone();
     let loop_task = tokio::spawn(async move { running.run_loop(session_id, input_rx).await });
-    input_tx
-        .send(AgentInput::Prompt("new turn".to_string()))
-        .await
-        .unwrap();
-    let mut snapshots = Vec::new();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            match event_rx.recv().await {
-                Some(AgentEvent::ContextSnapshot(snapshot)) => snapshots.push(snapshot),
-                Some(AgentEvent::PromptTurnComplete { .. }) => break,
-                Some(_) => {}
-                None => break,
+    let mut run = ProbeRun::default();
+    for turn in 0..turn_count {
+        input_tx
+            .send(AgentInput::Prompt(format!("new turn {turn}")))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match event_rx.recv().await {
+                    Some(AgentEvent::ContextSnapshot(snapshot)) => run.snapshots.push(snapshot),
+                    Some(AgentEvent::ContextCompacting) => run.compacting += 1,
+                    Some(AgentEvent::ContextCompacted { .. }) => run.compacted += 1,
+                    Some(AgentEvent::ContextCompactionFailed { .. }) => run.failures += 1,
+                    Some(AgentEvent::PromptTurnComplete { .. }) => break,
+                    Some(_) => {}
+                    None => break,
+                }
             }
-        }
-    })
-    .await
-    .expect("the probe turn should complete");
+        })
+        .await
+        .expect("the probe turn should complete");
+    }
     runner.shutdown().await.unwrap();
     loop_task.await.unwrap().unwrap();
-    (provider.requests.lock().unwrap().clone(), snapshots)
+    run.requests = provider.requests.lock().unwrap().clone();
+    run
+}
+
+async fn run_worker_turn(
+    runner: Arc<AgentRunner>,
+    session_id: &'static str,
+    input_tx: mpsc::Sender<AgentInput>,
+    mut input_rx: mpsc::Receiver<AgentInput>,
+    model_silence_timeout: Duration,
+) -> (usize, mpsc::Receiver<AgentInput>) {
+    let worker = runner.spawn_llm_task(
+        session_id,
+        input_tx,
+        tokio_util::sync::CancellationToken::new(),
+        super::LlmTaskControls {
+            model_silence_timeout,
+            attempts: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            requirements: Default::default(),
+            token_ceiling: None,
+            source_usage: Arc::new(std::sync::Mutex::new(crate::agent::BudgetUsage::default())),
+        },
+    );
+    let mut compaction_starts = 0;
+    loop {
+        match tokio::time::timeout(Duration::from_secs(30), input_rx.recv())
+            .await
+            .expect("the worker should finish")
+            .expect("the worker input channel should remain open")
+        {
+            AgentInput::CompactionStarted { decision, .. } => {
+                compaction_starts += 1;
+                if let Some(decision) = decision {
+                    decision
+                        .send(CompactionBudgetDecision::Proceed)
+                        .expect("the worker waits for the budget decision");
+                }
+            }
+            AgentInput::CompactionFinished {
+                continue_turn: Some(continue_turn),
+                ..
+            } => {
+                continue_turn
+                    .send(true)
+                    .expect("the worker waits for the finish decision");
+            }
+            AgentInput::CompactionFinished { .. } => {}
+            AgentInput::LlmCompleted { .. } => break,
+            AgentInput::LlmFailed(error) => panic!("the worker failed: {error}"),
+            AgentInput::LlmCancelled => panic!("the worker was cancelled"),
+            _ => {}
+        }
+    }
+    worker.await.unwrap().unwrap();
+    (compaction_starts, input_rx)
 }
 
 #[test]
@@ -233,28 +370,94 @@ fn selected_user(id: i64, text: &str) -> crate::store::IdentifiedHistoryEntry {
     }
 }
 
-#[test]
-fn pinned_prompt_deferral_tracks_which_rows_reconstruction_will_keep() {
-    let one = [selected_user(1, "opening")];
-    let two = [selected_user(1, "opening"), selected_user(2, "followup")];
-    let three = [
-        selected_user(1, "opening"),
-        selected_user(2, "followup"),
-        selected_user(3, "latest"),
-    ];
+#[tokio::test]
+async fn the_most_reclaimable_is_what_the_shortest_summary_reclaims() {
+    use crate::agent::compaction::SUMMARY_MIN_BYTES;
+    use crate::history::{History, Role};
 
-    assert!(selected_user_prompts_are_pinned(false, &one, false));
-    assert!(selected_user_prompts_are_pinned(false, &two, false));
-    assert!(!selected_user_prompts_are_pinned(false, &three, false));
-    assert!(selected_user_prompts_are_pinned(false, &one, true));
+    let prompts: [&[usize]; 4] = [&[0], &[0, 4], &[0, 4, 9], &[2, 3]];
+    let store = History::in_memory().await.unwrap();
+    for (case, prompts) in prompts.iter().enumerate() {
+        for covered_before in [None, Some(1), Some(5)] {
+            for covered in 1..=9 {
+                let name = format!("{case} {covered_before:?} {covered}");
+                for index in 0..12 {
+                    let role = if prompts.contains(&index) {
+                        Role::User
+                    } else {
+                        Role::Assistant
+                    };
+                    let message = probe_message(role, "x".repeat(100 << (index % 5)));
+                    store.save_message(&name, message).await.unwrap();
+                }
+                let ids: Vec<_> = store
+                    .load_identified_entries(&name)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|entry| entry.id)
+                    .collect();
+                if let Some(before) = covered_before {
+                    if before >= covered {
+                        continue;
+                    }
+                    let summary = "y".repeat(3_000);
+                    store
+                        .save_checkpoint(&name, ids[before], &summary)
+                        .await
+                        .unwrap();
+                }
+                let history = store.load_compacted(&name).await.unwrap();
+                let selected = covered - covered_before.map_or(0, |before| before + 1) + 1;
+                let selected = history.tail[..selected].to_vec();
+                assert_eq!(selected.last().unwrap().id, ids[covered]);
+                let (active, history) = request_messages(history, false);
 
-    assert!(selected_user_prompts_are_pinned(true, &one, false));
-    let duplicate_prompt_after_coverage = [selected_user(9, "same text")];
-    assert!(
-        !selected_user_prompts_are_pinned(true, &duplicate_prompt_after_coverage, true),
-        "a selected row after the old coverage boundary is not the pinned opening row"
-    );
-    assert!(!selected_user_prompts_are_pinned(true, &two, false));
+                let most = most_reclaimable_bytes(&active, &history, &selected);
+
+                let summary = "z".repeat(SUMMARY_MIN_BYTES);
+                store
+                    .save_checkpoint(&name, ids[covered], &summary)
+                    .await
+                    .unwrap();
+                let (after, _) =
+                    request_messages(store.load_compacted(&name).await.unwrap(), false);
+                let bytes = |messages: &[crate::store::IdentifiedMessage]| {
+                    let messages = messages.iter().map(|entry| &entry.message);
+                    messages.map(crate::context::message_bytes).sum::<usize>()
+                };
+                let reclaimed = bytes(&active).saturating_sub(bytes(&after));
+                assert_eq!(most, reclaimed, "{name}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_summary_is_requested_only_if_it_can_reclaim_the_minimum() {
+    use crate::agent::compaction::{SUMMARY_MIN_BYTES, min_reclaim_bytes};
+    use crate::history::{History, Role};
+
+    let budget = 48 * 1024;
+    for (missing, summaries) in [(1, 0), (0, 1)] {
+        let store = Arc::new(History::in_memory().await.unwrap());
+        let coverable = "x".repeat(min_reclaim_bytes(budget) + SUMMARY_MIN_BYTES - missing);
+        let old = [
+            (Role::User, "task".to_string()),
+            (Role::Assistant, coverable),
+        ];
+        let recent = (0..11).map(|_| (Role::Assistant, "tail ".repeat(450)));
+        for (role, content) in old.into_iter().chain(recent) {
+            let message = probe_message(role, content);
+            store.save_message("limit", message).await.unwrap();
+        }
+        let provider = Arc::new(CompactionProbe::default());
+        let run = run_probe_turns("limit", store, provider, 1, Some(budget)).await;
+        let pressure = run.snapshots[0].active_pressure_bytes;
+        assert!(pressure > (budget / 100 * 70 / 2) as u64, "{pressure}");
+        assert_eq!(run.compacting, summaries, "{missing} bytes missing");
+        assert_eq!(run.requests.len(), 1 + summaries);
+    }
 }
 
 #[tokio::test]
@@ -327,6 +530,16 @@ async fn prompt_only_deferral_uses_store_boundaries_and_allows_new_covered_rows(
     store
         .save_message(
             "duplicate-after-checkpoint",
+            probe_message(
+                crate::history::Role::Assistant,
+                "new coverable work ".repeat(10_000),
+            ),
+        )
+        .await
+        .unwrap();
+    store
+        .save_message(
+            "duplicate-after-checkpoint",
             probe_message(crate::history::Role::User, "same opening task"),
         )
         .await
@@ -352,8 +565,16 @@ async fn prompt_only_deferral_uses_store_boundaries_and_allows_new_covered_rows(
     }
 
     let provider = Arc::new(CompactionProbe::default());
-    let (requests, snapshots) =
-        run_probe_turn("duplicate-after-checkpoint", store.clone(), provider).await;
+    let run = run_probe_turns(
+        "duplicate-after-checkpoint",
+        store.clone(),
+        provider,
+        1,
+        Some(256 * 1024),
+    )
+    .await;
+    let requests = run.requests;
+    let snapshots = run.snapshots;
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0].history[0].content, SUMMARY_SYSTEM_PROMPT);
     assert!(snapshots[0].active_pressure_bytes > snapshots[0].compaction_threshold_bytes.unwrap());
@@ -378,6 +599,415 @@ async fn prompt_only_deferral_uses_store_boundaries_and_allows_new_covered_rows(
             .unwrap()
             .checkpoint
             .is_some()
+    );
+}
+
+#[tokio::test]
+async fn an_unreclaimable_tail_skips_summary_spend_and_a_coverable_prefix_uses_one_summary() {
+    let budget = 48 * 1024;
+    let unreclaimable = Arc::new(crate::history::History::in_memory().await.unwrap());
+    for (role, content) in [
+        (crate::history::Role::User, "opening task".to_string()),
+        (crate::history::Role::Assistant, "setup".to_string()),
+        (crate::history::Role::User, "covered followup".to_string()),
+    ] {
+        unreclaimable
+            .save_message("unreclaimable-tail", probe_message(role, content))
+            .await
+            .unwrap();
+    }
+    for _ in 0..12 {
+        unreclaimable
+            .save_message(
+                "unreclaimable-tail",
+                probe_message(crate::history::Role::Assistant, "tail ".repeat(700)),
+            )
+            .await
+            .unwrap();
+    }
+    let provider = Arc::new(CompactionProbe::default());
+    let run = run_probe_turns(
+        "unreclaimable-tail",
+        unreclaimable,
+        provider,
+        2,
+        Some(budget),
+    )
+    .await;
+    assert_eq!(run.requests.len(), 2);
+    assert!(run.requests.iter().all(|request| {
+        request
+            .history
+            .first()
+            .is_none_or(|message| message.content != SUMMARY_SYSTEM_PROMPT)
+    }));
+    assert_eq!(run.compacting, 0);
+    assert_eq!(run.compacted, 0);
+    assert_eq!(run.failures, 0);
+    assert!(run.snapshots[0].active_pressure_bytes > (budget * 70 / 100) as u64);
+
+    let coverable = Arc::new(crate::history::History::in_memory().await.unwrap());
+    coverable
+        .save_message(
+            "coverable-prefix",
+            probe_message(crate::history::Role::User, "opening task"),
+        )
+        .await
+        .unwrap();
+    coverable
+        .save_message(
+            "coverable-prefix",
+            probe_message(
+                crate::history::Role::Assistant,
+                "coverable work ".repeat(2_000),
+            ),
+        )
+        .await
+        .unwrap();
+    coverable
+        .save_message(
+            "coverable-prefix",
+            probe_message(crate::history::Role::User, "covered followup"),
+        )
+        .await
+        .unwrap();
+    for _ in 0..12 {
+        coverable
+            .save_message(
+                "coverable-prefix",
+                probe_message(crate::history::Role::Assistant, "tail ".repeat(100)),
+            )
+            .await
+            .unwrap();
+    }
+    let provider = Arc::new(CompactionProbe::default());
+    let run = run_probe_turns("coverable-prefix", coverable, provider, 1, Some(budget)).await;
+    assert_eq!(run.requests.len(), 2);
+    assert_eq!(run.requests[0].history[0].content, SUMMARY_SYSTEM_PROMPT);
+    assert_eq!(run.compacting, 1);
+    assert_eq!(run.compacted, 1);
+    assert_eq!(run.failures, 0);
+}
+
+#[tokio::test]
+async fn an_unreclaimable_tail_sends_no_reservation_on_two_small_growth_requests() {
+    let budget: usize = 48 * 1024;
+    let store = Arc::new(crate::history::History::in_memory().await.unwrap());
+    for (role, content) in [
+        (crate::history::Role::User, "opening task".to_string()),
+        (
+            crate::history::Role::Assistant,
+            "small covered work".to_string(),
+        ),
+        (crate::history::Role::User, "covered followup".to_string()),
+    ] {
+        store
+            .save_message("no-reservation", probe_message(role, content))
+            .await
+            .unwrap();
+    }
+    for _ in 0..12 {
+        store
+            .save_message(
+                "no-reservation",
+                probe_message(crate::history::Role::Assistant, "tail ".repeat(700)),
+            )
+            .await
+            .unwrap();
+    }
+    let provider = Arc::new(CompactionProbe::default());
+    let mut providers: crate::providers::LlmProviderRegistry = crate::registry::Registry::new();
+    providers.register("compaction-probe", provider.clone());
+    let (event_tx, mut event_rx) = mpsc::channel(256);
+    let (input_tx, input_rx) = mpsc::channel(256);
+    let runner = Arc::new(AgentRunner::new(
+        store.clone(),
+        providers,
+        crate::registry::Registry::new(),
+        crate::tools::ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
+        event_tx,
+        input_tx.clone(),
+        Arc::new(crate::agent::AgentSpec {
+            name: "test".to_string(),
+            provider: "compaction-probe".to_string(),
+            system_prompt: "You are a test agent.".to_string(),
+            tools: crate::agent::ToolFilter::All,
+            budget: crate::agent::PromptTurnBudget::default(),
+            max_history_bytes: Some(budget),
+        }),
+    ));
+
+    store
+        .save_message(
+            "no-reservation",
+            probe_message(crate::history::Role::User, "first current turn"),
+        )
+        .await
+        .unwrap();
+    let (first_starts, input_rx) = run_worker_turn(
+        runner.clone(),
+        "no-reservation",
+        input_tx.clone(),
+        input_rx,
+        Duration::from_secs(5),
+    )
+    .await;
+    store
+        .save_message(
+            "no-reservation",
+            probe_message(crate::history::Role::User, "second current turn"),
+        )
+        .await
+        .unwrap();
+    let (second_starts, _) = run_worker_turn(
+        runner.clone(),
+        "no-reservation",
+        input_tx,
+        input_rx,
+        Duration::from_secs(5),
+    )
+    .await;
+    let events: Vec<_> = std::iter::from_fn(|| event_rx.try_recv().ok()).collect();
+
+    assert_eq!((first_starts, second_starts), (0, 0));
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(|request| {
+        request
+            .history
+            .first()
+            .is_none_or(|message| message.content != SUMMARY_SYSTEM_PROMPT)
+    }));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, AgentEvent::ContextCompacting))
+            .count(),
+        0
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, AgentEvent::ContextCompactionFailed { .. }))
+            .count(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn a_huge_opening_prompt_is_retained_in_the_reclaim_projection() {
+    let budget = 48 * 1024;
+    let opening = "opening ".repeat(2_500);
+
+    let without_checkpoint = Arc::new(crate::history::History::in_memory().await.unwrap());
+    without_checkpoint
+        .save_message(
+            "huge-opening-no-checkpoint",
+            probe_message(crate::history::Role::User, opening.clone()),
+        )
+        .await
+        .unwrap();
+    for _ in 0..12 {
+        without_checkpoint
+            .save_message(
+                "huge-opening-no-checkpoint",
+                probe_message(crate::history::Role::Assistant, "tail ".repeat(240)),
+            )
+            .await
+            .unwrap();
+    }
+    let provider = Arc::new(CompactionProbe::default());
+    let run = run_probe_turns(
+        "huge-opening-no-checkpoint",
+        without_checkpoint,
+        provider,
+        1,
+        Some(budget),
+    )
+    .await;
+    assert_eq!(run.requests.len(), 1);
+    assert!(
+        run.requests[0]
+            .history
+            .iter()
+            .any(|message| message.content == opening)
+    );
+    assert_eq!(run.compacting, 0);
+
+    let with_checkpoint = Arc::new(crate::history::History::in_memory().await.unwrap());
+    with_checkpoint
+        .save_message(
+            "huge-opening-with-checkpoint",
+            probe_message(crate::history::Role::User, opening.clone()),
+        )
+        .await
+        .unwrap();
+    with_checkpoint
+        .save_message(
+            "huge-opening-with-checkpoint",
+            probe_message(crate::history::Role::Assistant, "earlier covered work"),
+        )
+        .await
+        .unwrap();
+    let initial_boundary = with_checkpoint
+        .checkpoint_boundary("huge-opening-with-checkpoint", 0)
+        .await
+        .unwrap()
+        .unwrap();
+    with_checkpoint
+        .save_checkpoint(
+            "huge-opening-with-checkpoint",
+            initial_boundary,
+            "Short earlier checkpoint.",
+        )
+        .await
+        .unwrap();
+    for _ in 0..13 {
+        with_checkpoint
+            .save_message(
+                "huge-opening-with-checkpoint",
+                probe_message(crate::history::Role::Assistant, "tail ".repeat(240)),
+            )
+            .await
+            .unwrap();
+    }
+    let provider = Arc::new(CompactionProbe::default());
+    let run = run_probe_turns(
+        "huge-opening-with-checkpoint",
+        with_checkpoint.clone(),
+        provider,
+        1,
+        Some(budget),
+    )
+    .await;
+    assert_eq!(run.requests.len(), 1);
+    assert!(
+        run.requests[0]
+            .history
+            .iter()
+            .any(|message| message.content == opening)
+    );
+    assert_eq!(run.compacting, 0);
+    let compacted = with_checkpoint
+        .load_compacted("huge-opening-with-checkpoint")
+        .await
+        .unwrap();
+    assert_eq!(compacted.pinned[0].message.content, opening);
+    assert_eq!(
+        compacted.checkpoint.unwrap().content,
+        "Short earlier checkpoint."
+    );
+}
+
+#[tokio::test]
+async fn an_overall_summary_timeout_trims_and_sends_the_main_request_once() {
+    let budget = 48 * 1024;
+    let store = Arc::new(crate::history::History::in_memory().await.unwrap());
+    store
+        .save_message(
+            "overall-timeout",
+            probe_message(crate::history::Role::User, "opening task"),
+        )
+        .await
+        .unwrap();
+    store
+        .save_message(
+            "overall-timeout",
+            probe_message(
+                crate::history::Role::Assistant,
+                "coverable work ".repeat(2_500),
+            ),
+        )
+        .await
+        .unwrap();
+    store
+        .save_message(
+            "overall-timeout",
+            probe_message(crate::history::Role::User, "covered followup"),
+        )
+        .await
+        .unwrap();
+    for _ in 0..12 {
+        store
+            .save_message(
+                "overall-timeout",
+                probe_message(crate::history::Role::Assistant, "tail ".repeat(240)),
+            )
+            .await
+            .unwrap();
+    }
+    store
+        .save_message(
+            "overall-timeout",
+            probe_message(crate::history::Role::User, "current turn"),
+        )
+        .await
+        .unwrap();
+
+    let provider = Arc::new(TimeoutCompactionProbe::default());
+    let mut providers: crate::providers::LlmProviderRegistry = crate::registry::Registry::new();
+    providers.register("timeout-compaction-probe", provider.clone());
+    let (event_tx, mut event_rx) = mpsc::channel(256);
+    let (input_tx, input_rx) = mpsc::channel(256);
+    let runner = Arc::new(AgentRunner::new(
+        store,
+        providers,
+        crate::registry::Registry::new(),
+        crate::tools::ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
+        event_tx,
+        input_tx.clone(),
+        Arc::new(crate::agent::AgentSpec {
+            name: "test".to_string(),
+            provider: "timeout-compaction-probe".to_string(),
+            system_prompt: "You are a test agent.".to_string(),
+            tools: crate::agent::ToolFilter::All,
+            budget: crate::agent::PromptTurnBudget::default(),
+            max_history_bytes: Some(budget),
+        }),
+    ));
+
+    // Real time: a paused clock runs ahead while SQLite works on its own thread.
+    let (compaction_starts, _) = run_worker_turn(
+        runner.clone(),
+        "overall-timeout",
+        input_tx,
+        input_rx,
+        Duration::from_secs(1),
+    )
+    .await;
+    let events: Vec<_> = std::iter::from_fn(|| event_rx.try_recv().ok()).collect();
+    let failures: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::ContextCompactionFailed {
+                reason,
+                elided,
+                dropped,
+            } => Some((reason, *elided, *dropped)),
+            _ => None,
+        })
+        .collect();
+    let requests = provider.requests.lock().unwrap();
+
+    assert_eq!(compaction_starts, 1);
+    assert_eq!(
+        provider
+            .dropped_streams
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].history[0].content, SUMMARY_SYSTEM_PROMPT);
+    assert_ne!(requests[1].history[0].content, SUMMARY_SYSTEM_PROMPT);
+    assert_eq!(failures.len(), 1);
+    let CompactionFailure::Provider(detail) = failures[0].0 else {
+        panic!("expected one provider timeout, got {:?}", failures[0].0);
+    };
+    assert!(detail.contains("finish the whole response"), "{detail}");
+    assert!(detail.contains("within 3 seconds"), "{detail}");
+    assert!(
+        failures[0].1 + failures[0].2 > 0,
+        "the fallback must trim history"
     );
 }
 
@@ -494,6 +1124,16 @@ fn capture_runner_compaction_failure(payload_logging: bool) -> (String, String) 
                 store
                     .save_message(
                         session_id,
+                        probe_message(
+                            crate::history::Role::Assistant,
+                            "coverable work ".repeat(9_500),
+                        ),
+                    )
+                    .await
+                    .unwrap();
+                store
+                    .save_message(
+                        session_id,
                         probe_message(crate::history::Role::User, "newer tail task"),
                     )
                     .await
@@ -535,7 +1175,7 @@ fn capture_runner_compaction_failure(payload_logging: bool) -> (String, String) 
                         system_prompt: "You are a test agent.".to_string(),
                         tools: crate::agent::ToolFilter::All,
                         budget: crate::agent::PromptTurnBudget::default(),
-                        max_history_bytes: None,
+                        max_history_bytes: Some(256 * 1024),
                     }),
                 ));
                 let running = Arc::clone(&runner);
@@ -620,7 +1260,10 @@ async fn cancelling_a_summary_request_sends_no_followup_provider_request() {
     store
         .save_message(
             "cancel-summary",
-            probe_message(crate::history::Role::Assistant, "selected work"),
+            probe_message(
+                crate::history::Role::Assistant,
+                "selected work ".repeat(10_000),
+            ),
         )
         .await
         .unwrap();
@@ -662,7 +1305,7 @@ async fn cancelling_a_summary_request_sends_no_followup_provider_request() {
             system_prompt: "You are a test agent.".to_string(),
             tools: crate::agent::ToolFilter::All,
             budget: crate::agent::PromptTurnBudget::default(),
-            max_history_bytes: None,
+            max_history_bytes: Some(256 * 1024),
         }),
     ));
     let running = runner.clone();
@@ -703,7 +1346,10 @@ async fn cancellation_while_waiting_for_compaction_ack_stops_before_primary_requ
     let store = Arc::new(crate::history::History::in_memory().await.unwrap());
     for (role, content) in [
         (crate::history::Role::User, "opening".to_string()),
-        (crate::history::Role::Assistant, "selected work".to_string()),
+        (
+            crate::history::Role::Assistant,
+            "selected work ".repeat(10_000),
+        ),
         (crate::history::Role::User, "newer tail task".to_string()),
     ] {
         store
@@ -749,7 +1395,7 @@ async fn cancellation_while_waiting_for_compaction_ack_stops_before_primary_requ
             system_prompt: "You are a test agent.".to_string(),
             tools: crate::agent::ToolFilter::All,
             budget: crate::agent::PromptTurnBudget::default(),
-            max_history_bytes: None,
+            max_history_bytes: Some(256 * 1024),
         }),
     ));
     let cancel = tokio_util::sync::CancellationToken::new();

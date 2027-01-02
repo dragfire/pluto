@@ -980,6 +980,12 @@ checkpoint with a `covers_through_id`; inserting it leaves durable messages
 untouched. Loading the active view selects the furthest covering checkpoint
 (with its row id as a retry tie-break), excludes summary records from the
 uncovered tail, and recovers pinned opening prompts from the covered span.
+Before reserving a summary request, the runner compares the maximum possible
+reclaim at that boundary with the required reclaim, counting pinned prompts, a
+minimum-size summary, and the retained tail. A summary is skipped when even
+that upper bound is too small. The summary stream also has an overall deadline
+of three configured model-silence intervals; a response that exceeds it follows
+the provider-failure trim path, while per-event silence limits remain unchanged.
 Tool-call groups define safe checkpoint boundaries, and covered call ids are
 invalidated in the read ledger. Auxiliary summary usage adds to session spend
 but not to main-request occupancy. If summary generation is unavailable,

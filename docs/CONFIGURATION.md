@@ -133,9 +133,13 @@ Conversation compaction is global and defaults to summarization:
 compaction = "summarize" # "summarize", "trim", or "off"
 ```
 
-Summarize mode creates a model-generated checkpoint when active history reaches
-its soft threshold. The checkpoint is stored alongside durable history and is
-used in the active request view; it does not delete the original transcript.
+Summarize mode may create a model-generated checkpoint when active history
+reaches its soft threshold. Before sending the summary request, Pluto estimates
+the most that boundary could reclaim after keeping pinned prompts, a
+minimum-size summary, and the tail; it skips a request when that upper bound is
+below the required reclaim. The checkpoint is stored alongside durable history
+and is used in the active request view; it does not delete the original
+transcript.
 Summary usage counts toward session spend but does not replace the main request
 occupancy in the meter. Provider and validation failures back off until history
 grows; three consecutive failures of those kinds disable summarization for the
@@ -143,7 +147,10 @@ session. A valid checkpoint that provides too little relief does not count as
 a failure: it remains eligible after the base history-growth gap. Fallback
 trimming preserves the active checkpoint and pinned prompts in the request.
 Failures and trim outcomes are reported in the transcript. Cancellation during
-summary ends the turn without sending another provider request.
+summary ends the turn without sending another provider request. Each summary
+request also has an overall deadline of three times `max_model_silence_secs`,
+even if provider events continue to arrive; that timeout follows the provider
+failure and trim path. The per-event silence watchdog remains in effect.
 
 Trim mode skips summary requests and applies the byte budget directly. `auto`
 is accepted as a legacy spelling for `trim`; it does not request a summary.
@@ -833,7 +840,7 @@ Applies to `[[agents]]` entries too, as `[agents.budget]` per agent:
 |---|---|---|
 | `max_model_requests` | model round-trips per turn (alias `max_round_trips`) | `800` |
 | `max_active_secs` | wall-clock per turn | `14400` (4 h) |
-| `max_model_silence_secs` | silence before/between model events | `120` |
+| `max_model_silence_secs` | silence before/between model events; summary compaction also has a 3× overall deadline | `120` |
 | `max_total_tokens` | opt-in; only where the provider reports usage | unset |
 | `max_no_progress_model_requests` | consecutive requests without progress; `false` disables | `12` |
 

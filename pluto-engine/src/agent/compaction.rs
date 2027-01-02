@@ -65,6 +65,8 @@ pub const MIN_BUDGET_FOR_SUMMARY_BYTES: usize =
 /// cleanly.
 pub const SUMMARY_MIN_BYTES: usize = 200;
 
+const SUMMARY_OVERALL_TIMEOUT_FACTOR: u32 = 3;
+
 /// What the summarizer is asked to preserve.
 ///
 /// Ordered by what a resumed turn needs first. "Omit what can be re-derived" is
@@ -199,6 +201,22 @@ impl ModelCompactor {
 
 impl ModelCompactor {
     pub(crate) async fn compact(
+        &self,
+        request: CompactionRequest,
+    ) -> crate::agent::Result<CompactionOutcome> {
+        let overall_timeout = self
+            .model_silence_timeout
+            .saturating_mul(SUMMARY_OVERALL_TIMEOUT_FACTOR);
+        tokio::time::timeout(overall_timeout, self.compact_until_deadline(request))
+            .await
+            .map_err(|_| ProviderError::TimedOut {
+                provider: self.provider.name().to_string(),
+                phase: ProviderTimeoutPhase::OverallResponse,
+                timeout: overall_timeout,
+            })?
+    }
+
+    async fn compact_until_deadline(
         &self,
         request: CompactionRequest,
     ) -> crate::agent::Result<CompactionOutcome> {
@@ -380,6 +398,161 @@ pub fn min_reclaim_bytes(budget: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Debug)]
+    struct DropProbe(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum StreamBehavior {
+        Periodic,
+        SlowComplete,
+        Silent,
+    }
+
+    #[derive(Debug)]
+    struct DeadlineProvider {
+        behavior: StreamBehavior,
+        dropped_streams: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl crate::registry::Named for DeadlineProvider {
+        fn name(&self) -> &'static str {
+            "deadline-provider"
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for DeadlineProvider {
+        async fn stream(
+            &self,
+            _history: &[Message],
+            _tools: &[serde_json::Value],
+            _options: LlmRequestOptions,
+        ) -> std::result::Result<crate::providers::TokenStream, ProviderError> {
+            let behavior = self.behavior;
+            let dropped_streams = self.dropped_streams.clone();
+            Ok(Box::pin(async_stream::stream! {
+                let _drop_probe = DropProbe(dropped_streams);
+                match behavior {
+                    StreamBehavior::Periodic => loop {
+                        tokio::time::sleep(Duration::from_millis(900)).await;
+                        yield Ok(StreamEvent::TextChunk("x".repeat(100)));
+                    },
+                    StreamBehavior::SlowComplete => {
+                        tokio::time::sleep(Duration::from_millis(900)).await;
+                        yield Ok(StreamEvent::TextChunk("x".repeat(100)));
+                        tokio::time::sleep(Duration::from_millis(900)).await;
+                        yield Ok(StreamEvent::TextChunk("y".repeat(100)));
+                        tokio::time::sleep(Duration::from_millis(900)).await;
+                        yield Ok(StreamEvent::Done {
+                            stop_reason: StopReason::EndTurn,
+                            usage: None,
+                        });
+                    }
+                    StreamBehavior::Silent => std::future::pending::<()>().await,
+                }
+            }))
+        }
+    }
+
+    fn deadline_compactor(
+        behavior: StreamBehavior,
+    ) -> (
+        ModelCompactor,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let dropped_streams = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let provider = std::sync::Arc::new(DeadlineProvider {
+            behavior,
+            dropped_streams: dropped_streams.clone(),
+        });
+        (
+            ModelCompactor::new(provider, Duration::from_secs(1)),
+            dropped_streams,
+        )
+    }
+
+    fn request() -> CompactionRequest {
+        CompactionRequest {
+            session_id: "deadline-test".to_string(),
+            covered: Vec::new(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_overall_deadline_drops_a_periodic_stream_at_three_silence_intervals() {
+        let (compactor, dropped_streams) = deadline_compactor(StreamBehavior::Periodic);
+        let started = tokio::time::Instant::now();
+        let error = tokio::time::timeout(Duration::from_secs(5), compactor.compact(request()))
+            .await
+            .expect("the compaction deadline should finish before the test guard")
+            .unwrap_err();
+
+        assert_eq!(started.elapsed(), Duration::from_secs(3));
+        assert_eq!(
+            dropped_streams.load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        assert!(error.to_string().contains("finish the whole response"));
+        let crate::agent::AgentError::Provider(ProviderError::TimedOut { phase, timeout, .. }) =
+            error
+        else {
+            panic!("expected provider timeout, got {error:?}");
+        };
+        assert_eq!(phase, ProviderTimeoutPhase::OverallResponse);
+        assert_eq!(timeout, Duration::from_secs(3));
+        assert!(
+            !ProviderError::TimedOut {
+                provider: "deadline-provider".to_string(),
+                phase,
+                timeout,
+            }
+            .is_retryable()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_summary_finishing_before_the_overall_deadline_succeeds() {
+        let (compactor, dropped_streams) = deadline_compactor(StreamBehavior::SlowComplete);
+        let started = tokio::time::Instant::now();
+        let outcome = compactor.compact(request()).await.unwrap();
+
+        assert_eq!(started.elapsed(), Duration::from_millis(2_700));
+        assert_eq!(outcome.summary.len(), SUMMARY_MIN_BYTES);
+        assert_eq!(outcome.stop_reason, StopReason::EndTurn);
+        assert_eq!(
+            dropped_streams.load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stream_silence_keeps_its_existing_timeout_phase() {
+        let (compactor, dropped_streams) = deadline_compactor(StreamBehavior::Silent);
+        let started = tokio::time::Instant::now();
+        let error = compactor.compact(request()).await.unwrap_err();
+
+        assert_eq!(started.elapsed(), Duration::from_secs(1));
+        assert_eq!(
+            dropped_streams.load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        assert!(matches!(
+            error,
+            crate::agent::AgentError::Provider(ProviderError::TimedOut {
+                phase: ProviderTimeoutPhase::StreamInactivity,
+                timeout,
+                ..
+            }) if timeout == Duration::from_secs(1)
+        ));
+        assert!(error.to_string().contains("continue responding"));
+    }
 
     fn outcome(summary: &str, stop_reason: StopReason) -> CompactionOutcome {
         CompactionOutcome {

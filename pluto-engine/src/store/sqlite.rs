@@ -24,7 +24,7 @@ use crate::{
         SubagentMode, SubagentOperationScope, SubagentPage, SubagentPageEntry, SubagentRecord,
         SubagentRecordStatus, SubagentRegistration, SubagentRegistrationResult,
         SubagentTerminalStatus, SubagentTerminalUpdate, SubagentTerminalWrite, ToolOutcome,
-        WorkspaceKey,
+        WorkspaceKey, pinned_prompts,
     },
     tools::{ApprovalReason, GrantKey, GrantScope, PermissionRule},
 };
@@ -1806,7 +1806,7 @@ impl HistoryStore for SqliteStore {
             .map(|identified| crate::context::history_entry_bytes(&identified.entry))
             .sum();
 
-        let mut covered_prompts = covered
+        let covered_prompts = covered
             .iter()
             .filter_map(|identified| match &identified.entry {
                 HistoryEntry::Message(message) if message.role == Role::User => {
@@ -1822,18 +1822,10 @@ impl HistoryStore for SqliteStore {
                 | HistoryEntry::Summary { .. }
                 | HistoryEntry::Attachment { .. } => None,
             });
-        let first_prompt = covered_prompts.next();
-        let last_prompt = covered_prompts.next_back();
-        let mut pinned = match (first_prompt, last_prompt) {
-            (Some(first), Some(last)) if first.id != last.id => vec![first, last],
-            (Some(only), _) => vec![only],
-            (None, _) => Vec::new(),
-        };
-        if tail.iter().any(|identified| {
+        let tail_has_prompt = tail.iter().any(|identified| {
             matches!(&identified.entry, HistoryEntry::Message(message) if message.role == Role::User)
-        }) {
-            pinned.truncate(1);
-        }
+        });
+        let pinned = pinned_prompts(covered_prompts, tail_has_prompt);
 
         Ok(CompactedHistory {
             checkpoint: Some(checkpoint),

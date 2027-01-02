@@ -558,6 +558,17 @@ pub(crate) struct CompactedHistory {
     pub(crate) active_summary_covered_entries: Option<u64>,
 }
 
+/// Which of the user's prompts that a checkpoint covers stay in the request:
+/// the first one, and the last one unless a newer prompt follows in the tail.
+pub(crate) fn pinned_prompts<T>(
+    mut covered: impl DoubleEndedIterator<Item = T>,
+    tail_has_prompt: bool,
+) -> Vec<T> {
+    let first = covered.next();
+    let last = covered.next_back().filter(|_| !tail_has_prompt);
+    first.into_iter().chain(last).collect()
+}
+
 impl CompactedHistory {
     /// The messages a request should carry, in order: pinned prompts, then the
     /// checkpoint, then the uncovered tail.

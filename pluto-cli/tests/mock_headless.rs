@@ -2975,11 +2975,17 @@ fn unusable_summary_responses_never_become_checkpoints() {
 #[test]
 fn an_ineffective_checkpoint_still_invalidates_file_read_visibility() {
     let mut turns = vec![Turn::summary(compaction_briefing("INEFFECTIVE-CHECKPOINT"))];
-    turns.push(Turn::text("Read the small file first.").calling(
-        "read_file",
-        "small-first-read",
-        json!({"absolute_path": "reread.txt"}),
-    ));
+    turns.push(
+        Turn::text(format!(
+            "Read the small file first. {}",
+            "x".repeat(31 * 1024)
+        ))
+        .calling(
+            "read_file",
+            "small-first-read",
+            json!({"absolute_path": "reread.txt"}),
+        ),
+    );
     for group in 2..=7 {
         let path = format!("heavy-{group}.txt");
         turns.push(Turn::text(format!("Read heavy file {group}.")).calling(
@@ -3191,12 +3197,17 @@ compaction = "summarize"
 "#;
     let mut headless = Headless::new(&mock)
         .context_limit(53_000)
-        .max_output_bytes(4_096)
+        .max_output_bytes(16 * 1024)
         .max_model_requests(40)
         .with_home_file(".pluto/config.toml", config)
         .with_file("trigger.txt", "trigger read is successful");
     for index in 0..7 {
-        headless = headless.with_file(&format!("warm-up-{index}.txt"), "warm-up read");
+        let contents = if index < 2 {
+            "warm-up file contents\n".repeat(700)
+        } else {
+            "warm-up read".to_string()
+        };
+        headless = headless.with_file(&format!("warm-up-{index}.txt"), &contents);
     }
     let run = headless.run("PROMPT-PIN-SENTINEL: keep this original task intact.");
 

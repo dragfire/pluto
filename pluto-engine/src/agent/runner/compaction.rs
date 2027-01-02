@@ -10,15 +10,19 @@ use super::turn::record_source_response;
 use crate::agent::budget::SharedTokenCeiling;
 use crate::agent::compaction::{
     CompactionRequest, KEEP_RECENT_ENTRIES, MIN_BUDGET_FOR_SUMMARY_BYTES, ModelCompactor,
-    SUMMARY_MAX_OUTPUT_TOKENS, SUMMARY_SYSTEM_PROMPT, compaction_threshold_bytes,
-    min_reclaim_bytes,
+    SUMMARY_MAX_OUTPUT_TOKENS, SUMMARY_MIN_BYTES, SUMMARY_SYSTEM_PROMPT,
+    compaction_threshold_bytes, min_reclaim_bytes,
 };
 use crate::agent::protocol::{AgentEvent, AgentInput, CompactionBudgetDecision, CompactionFailure};
 use crate::agent::{AgentError, Result};
-use crate::context::{BYTES_PER_TOKEN, add_checkpoint_recall_index, message_bytes};
+use crate::context::{
+    BYTES_PER_TOKEN, add_checkpoint_recall_index, message_bytes, plain_message_bytes,
+};
 use crate::history::{Checkpoint, HistoryEntry, IdentifiedHistoryEntry, Message, MessageId, Role};
 use crate::providers::TokenUsage;
-use crate::store::{CompactedHistory, HistoryStore as _, IdentifiedMessage, flatten};
+use crate::store::{
+    CompactedHistory, HistoryStore as _, IdentifiedMessage, flatten, pinned_prompts,
+};
 use std::sync::Mutex;
 /// What the pre-assembly compaction attempt settled on.
 pub(super) enum CompactionAttempt {
@@ -132,7 +136,7 @@ fn entry_is_user(entry: &HistoryEntry) -> bool {
     matches!(entry, HistoryEntry::Message(message) if message.role == Role::User)
 }
 
-fn request_messages(
+pub(super) fn request_messages(
     mut history: CompactedHistory,
     recall_result_available: bool,
 ) -> (Vec<IdentifiedMessage>, CompactionSummaryHistory) {
@@ -158,30 +162,51 @@ fn request_messages(
 }
 
 /// What choosing a span to summarize needs after the request took the rest.
-struct CompactionSummaryHistory {
+pub(super) struct CompactionSummaryHistory {
     checkpoint: Option<Checkpoint>,
     pinned: Vec<IdentifiedMessage>,
     tail_user_positions: Vec<usize>,
 }
 
-pub(super) fn selected_user_prompts_are_pinned(
-    has_checkpoint: bool,
+/// The most that a summary of `selected`, the first entries of the tail, can
+/// take off the request. It assumes the shortest valid summary and leaves out
+/// the reference index, because neither is known yet.
+pub(super) fn most_reclaimable_bytes(
+    active: &[IdentifiedMessage],
+    history: &CompactionSummaryHistory,
     selected: &[IdentifiedHistoryEntry],
-    newer_user_in_tail: bool,
-) -> bool {
-    if selected.is_empty() || !selected.iter().all(|item| entry_is_user(&item.entry)) {
-        return false;
-    }
-    // Checkpoint reconstruction pins the opening prompt and the newest
-    // covered prompt, except that a newer user prompt in the tail suppresses
-    // the latter. The selected slice is clipped by row id, so duplicate text
-    // cannot make a newly covered row look already pinned.
-    match (has_checkpoint, newer_user_in_tail) {
-        (false, false) => selected.len() <= 2,
-        (false, true) => selected.len() == 1,
-        (true, false) => selected.len() == 1,
-        (true, true) => false,
-    }
+) -> usize {
+    let Some(boundary) = selected.last().map(|entry| entry.id) else {
+        return 0;
+    };
+    let newer_prompt_in_tail = history
+        .tail_user_positions
+        .iter()
+        .any(|index| *index >= selected.len());
+    let covered_prompts = history
+        .pinned
+        .iter()
+        .filter_map(|pinned| pinned.id)
+        .chain(
+            selected
+                .iter()
+                .filter(|entry| entry_is_user(&entry.entry))
+                .map(|entry| entry.id),
+        )
+        .collect::<Vec<_>>();
+    let kept = pinned_prompts(covered_prompts.into_iter(), newer_prompt_in_tail);
+    // Compared by id, because the row of a checkpoint is newer than its boundary.
+    let old_checkpoint = history.checkpoint.as_ref().map(|checkpoint| checkpoint.id);
+    let replaced = active
+        .iter()
+        .filter(|message| {
+            message.id.is_some_and(|id| {
+                Some(id) == old_checkpoint || (id <= boundary && !kept.contains(&id))
+            })
+        })
+        .map(|message| message_bytes(&message.message))
+        .sum::<usize>();
+    replaced.saturating_sub(plain_message_bytes("").saturating_add(SUMMARY_MIN_BYTES))
 }
 
 impl AgentRunner {
@@ -309,18 +334,10 @@ impl AgentRunner {
             return Ok(self.compaction_deferred(active, history_snapshot, budget));
         }
         let selected = &span[..safe_len];
-        let newer_user_in_tail = span[safe_len..]
-            .iter()
-            .any(|entry| entry_is_user(&entry.entry))
-            || compacted
-                .tail_user_positions
-                .iter()
-                .any(|index| *index >= span.len());
-        if selected_user_prompts_are_pinned(
-            compacted.checkpoint.is_some(),
-            selected,
-            newer_user_in_tail,
-        ) {
+        let reclaimable = most_reclaimable_bytes(&active, &compacted, selected);
+        let required = min_reclaim_bytes(budget);
+        if reclaimable < required {
+            tracing::debug!(reclaimable, required, "a summary could not reclaim enough");
             return Ok(self.compaction_deferred(active, history_snapshot, budget));
         }
         let boundary = selected.last().map(|entry| entry.id).ok_or_else(|| {
@@ -471,7 +488,6 @@ impl AgentRunner {
             .map(|entry| message_bytes(&entry.message))
             .sum();
         let reclaimed = active_bytes.saturating_sub(after_bytes);
-        let required = min_reclaim_bytes(budget);
         if reclaimed < required {
             // The checkpoint stays, but the growth gap prevents repeatedly
             // spending a summary request on marginal relief.

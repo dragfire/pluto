@@ -47,6 +47,8 @@ pub enum ProviderTimeoutPhase {
     InitialResponse,
     /// A stream had begun, then stopped yielding provider events.
     StreamInactivity,
+    /// The stream kept making progress but did not finish before its total deadline.
+    OverallResponse,
 }
 
 impl fmt::Display for ProviderTimeoutPhase {
@@ -54,6 +56,7 @@ impl fmt::Display for ProviderTimeoutPhase {
         match self {
             Self::InitialResponse => formatter.write_str("start responding"),
             Self::StreamInactivity => formatter.write_str("continue responding"),
+            Self::OverallResponse => formatter.write_str("finish the whole response"),
         }
     }
 }
@@ -156,7 +159,9 @@ impl ProviderError {
             // just repeat the whole wait.
             Self::TimedOut { phase, .. } => match phase {
                 ProviderTimeoutPhase::InitialResponse => true,
-                ProviderTimeoutPhase::StreamInactivity => false,
+                ProviderTimeoutPhase::StreamInactivity | ProviderTimeoutPhase::OverallResponse => {
+                    false
+                }
             },
             Self::Http { status, .. } | Self::Rejected { status, .. } => {
                 is_retryable_status(*status)
@@ -228,6 +233,7 @@ impl ProviderError {
                 match phase {
                     ProviderTimeoutPhase::InitialResponse => "initial_response",
                     ProviderTimeoutPhase::StreamInactivity => "stream_inactivity",
+                    ProviderTimeoutPhase::OverallResponse => "overall_response",
                 },
                 timeout.as_secs()
             ),
@@ -2738,6 +2744,14 @@ mod retryable_tests {
                     timeout: Duration::from_secs(1),
                 },
             ),
+            (
+                "a response that exceeded its overall deadline",
+                ProviderError::TimedOut {
+                    provider: provider(),
+                    phase: ProviderTimeoutPhase::OverallResponse,
+                    timeout: Duration::from_secs(3),
+                },
+            ),
             ("HTTP 400", rejected(400)),
             ("HTTP 401", rejected(401)),
             ("HTTP 403", rejected(403)),
@@ -2913,6 +2927,15 @@ mod log_safety_tests {
                 },
                 "timed_out",
                 "provider=p phase=stream_inactivity timeout_secs=7",
+            ),
+            (
+                ProviderError::TimedOut {
+                    provider: "p".to_string(),
+                    phase: ProviderTimeoutPhase::OverallResponse,
+                    timeout: Duration::from_secs(21),
+                },
+                "timed_out",
+                "provider=p phase=overall_response timeout_secs=21",
             ),
             (
                 ProviderError::Http {

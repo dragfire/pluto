@@ -382,7 +382,8 @@ impl PromptTurnBudget {
         Duration::from_secs(self.max_active_secs.get())
     }
 
-    /// The per-request interval after which a provider is considered silent.
+    /// The per-event interval after which a provider is considered silent.
+    /// Summary compaction also has a total deadline of three such intervals.
     pub fn max_model_silence_duration(&self) -> Duration {
         Duration::from_secs(self.max_model_silence_secs.get())
     }
